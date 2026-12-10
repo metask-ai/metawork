@@ -17,6 +17,7 @@ const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const session_control = contract.control;
 const session_model_error = contract.model_error;
+const session_environment_fault = contract.environment_fault;
 const core_identity = @import("agentcore_identity");
 const session_wire = contract.wire;
 const capabilities = contract.capabilities;
@@ -174,6 +175,7 @@ pub const TerminalReceipts = session_control.TerminalReceipts;
 pub const tool_route_digest_bytes = session_control.tool_route_digest_bytes;
 pub const toolRouteDigest = session_control.toolRouteDigest;
 pub const ModelError = session_control.ModelError;
+pub const EnvironmentFault = session_control.EnvironmentFault;
 pub const CallbackRejection = session_control.CallbackRejection;
 pub const CoreEventKind = session_control.CoreEventKind;
 pub const core_manifest_sha256 = core_identity.manifest_sha256;
@@ -585,6 +587,7 @@ pub const Session = struct {
     terminal_diagnostic_len: usize = 0,
     terminal_diagnostic_truncated: bool = false,
     model_error: ?ModelError = null,
+    environment_fault: ?session_control.EnvironmentFault = null,
     output_segment: ?struct { index: u32, turn: u32, group: u32, bytes: u64 = 0 } = null,
     last_output_index: ?u32 = null,
     terminal_phase: ?RunStatePhase = null,
@@ -771,6 +774,7 @@ pub const Session = struct {
         self.terminal_diagnostic_len = 0;
         self.terminal_diagnostic_truncated = false;
         self.model_error = null;
+        self.environment_fault = null;
         self.output_segment = null;
         self.last_output_index = null;
         self.terminal_phase = null;
@@ -2601,6 +2605,7 @@ pub const Session = struct {
             self.terminal_diagnostic = null;
         }
         self.model_error = null;
+        self.environment_fault = null;
         self.terminal_phase = null;
         self.callback_fatal_observed = false;
         self.run_done = true;
@@ -2726,6 +2731,8 @@ pub const Session = struct {
         const final_failure: ?TerminalFailure = if (self.dependency_contract_failure) .dependency_contract else failure;
         const observed_model_error = self.model_error;
         self.model_error = null;
+        const observed_environment_fault = self.environment_fault;
+        self.environment_fault = null;
         self.terminal_phase = null;
         self.callback_fatal_observed = false;
         return .{
@@ -2748,6 +2755,7 @@ pub const Session = struct {
             .receipts = self.takeTerminalReceiptsLocked(),
             .failure = final_failure,
             .model_error = if (final_failure == .dependency_contract) null else observed_model_error,
+            .environment_fault = if (final_failure == .dependency_contract) null else observed_environment_fault,
             .session_disposition_at_completion = self.dispositionLocked(),
             .durable_budget = durable_budget,
             .input_counts = if (self.dependency_contract_failure) null else self.input_counts,
@@ -3550,6 +3558,10 @@ pub const Session = struct {
 
     pub fn onEvent(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
         const self: *Session = @ptrCast(@alignCast(context orelse return wire.EVENT_FATAL));
+        // An opened observation with no Run, such as `config_changed` during
+        // an idle mode change. Core calls this while that facade call runs,
+        // which may hold this Session's lock, so nothing here takes it.
+        if (raw_run == null and self.acceptsIdleObservation(event_json)) return wire.EVENT_CONTINUE;
         const run_id = self.retainCoreCallback(raw_run, true) orelse {
             recordFatalReply(context);
             return wire.EVENT_FATAL;
@@ -3571,6 +3583,15 @@ pub const Session = struct {
         const reply = self.handleUiRequest(run_id, request_json, out_response);
         if (reply == wire.UI_FATAL) recordFatalReply(context);
         return reply;
+    }
+
+    fn acceptsIdleObservation(self: *Session, event_json: wire.BytesViewV1) bool {
+        const encoded = sdk.borrowedBytes(event_json) catch return false;
+        if (encoded.len > self.agent_runtime.max_event_bytes) return false;
+        var parsed = decodeCoreEvent(self.agent_runtime.allocator, encoded) catch return false;
+        defer parsed.deinit();
+        const observation = session_wire.extendedObservation(parsed.value) orelse return false;
+        return observation == .dropped;
     }
 
     fn recordFatalReply(context: ?*anyopaque) void {
@@ -3612,6 +3633,19 @@ pub const Session = struct {
                 parsed.deinit();
                 return wire.EVENT_CONTINUE;
             },
+        }
+        if (session_wire.extendedObservation(parsed.value)) |observation| {
+            // Never queued: Product reads the breaker from the terminal result.
+            if (observation == .environment_fault) {
+                const fault = parsed.value.known.environment_fault;
+                if (session_control.EnvironmentFault.observed(fault.tool, fault.code, fault.count, fault.limit)) |next| {
+                    self.lock();
+                    self.environment_fault = session_control.EnvironmentFault.keepLatest(self.environment_fault, next);
+                    self.unlock();
+                }
+            }
+            parsed.deinit();
+            return wire.EVENT_CONTINUE;
         }
         if (parsed.value.known == .model_error) {
             self.lock();
@@ -4494,6 +4528,7 @@ test {
     _ = session_wire;
     _ = session_control;
     _ = session_model_error;
+    _ = session_environment_fault;
     _ = session_binding;
     _ = session_runtime;
     _ = session_prompt;

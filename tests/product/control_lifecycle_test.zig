@@ -657,6 +657,81 @@ test "Task recent order advances once for a completed or failed Run" {
     }
 }
 
+test "an environment fault without a tool or a code ends its Run as a tool failure and its history saves" {
+    const Case = struct { event: []const u8, outcome: []const u8, cause: []const u8, guidance: []const u8, saved: []const u8 };
+    for ([_]Case{
+        .{
+            .event = "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"spawn_failed\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}",
+            .outcome = "failed",
+            .cause = "environment_unavailable",
+            .guidance = "prepare_retry",
+            .saved = "\"cause\":\"environment_unavailable\"",
+        },
+        .{
+            .event = "{\"environment_fault\":{\"tool\":\"\",\"code\":\"spawn_failed\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}",
+            .outcome = "stopped",
+            .cause = "tool_failure",
+            .guidance = "review_changes",
+            .saved = "\"cause\":\"tool_failure\"",
+        },
+        .{
+            .event = "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}",
+            .outcome = "stopped",
+            .cause = "tool_failure",
+            .guidance = "review_changes",
+            .saved = "\"cause\":\"tool_failure\"",
+        },
+    }) |case| {
+        fake_core.reset();
+        fake_core.setNextPlan(.tool_loop);
+        fake_core.tool_loop_fault = case.event;
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        const history = try std.testing.allocator.alloc(u8, 1024 * 1024);
+        defer std.testing.allocator.free(history);
+        var persistence = TaskPersistenceProbe{ .storage = history };
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runPreparedTask(&control, id, .{ .text = "Run into the environment breaker" });
+        try waitControlSnapshot(&control, "\"activeOperation\":null");
+
+        var output: [128 * 1024]u8 = undefined;
+        const snapshot = try control.writeAggregateFixture(&output);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer parsed.deinit();
+        const terminal = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("terminal").?.object;
+        try std.testing.expectEqualStrings(case.outcome, terminal.get("outcome").?.string);
+        try std.testing.expectEqualStrings(case.cause, terminal.get("cause").?.string);
+        try std.testing.expectEqualStrings(case.guidance, terminal.get("feedback").?.object.get("guidance").?.string);
+        const shown = terminal.get("environmentFault").?;
+        if (std.mem.eql(u8, case.cause, "environment_unavailable")) {
+            try std.testing.expectEqualStrings("Bash", shown.object.get("tool").?.string);
+            try std.testing.expectEqualStrings("spawn_failed", shown.object.get("code").?.string);
+        } else try std.testing.expect(shown == .null);
+
+        // The terminal Run reaches history, and history keeps no fault
+        // AgentCore did not name.
+        try waitHistoryNeedle(&control, &persistence, case.saved);
+        const saved = history[0..persistence.len];
+        try std.testing.expectEqual(
+            std.mem.eql(u8, case.cause, "environment_unavailable"),
+            std.mem.indexOf(u8, saved, "\"environment_fault\":{") != null,
+        );
+        var restored = try product_task.history.decodeRecovering(std.testing.allocator, saved, product_control.persistenceLimits(.{}, 16));
+        defer restored.deinit();
+        try std.testing.expect(!restored.degraded);
+        try std.testing.expectEqual(@as(usize, 0), restored.dropped_tasks);
+        try std.testing.expectEqual(@as(usize, 1), restored.value.tasks.len);
+    }
+}
+
 test "Task recent order counts a submitted message once through queued Run admission" {
     const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .immediate, false, .manual, "\"terminal\":{\"outcome\":\"completed\"");
     defer scenario.deinit();
@@ -8975,10 +9050,15 @@ test "Product Control cancel of a completed Run is an idempotent no-op" {
     try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
     // Terminal publication precedes automatic-title completion and lease release.
     // Observe quiescence before attributing any revision change to cancellation.
+    // The worker releases its leases last and then wakes Control, which
+    // publishes the release on its next lifecycle pass. Seen here only after
+    // the last drain, that pass would be the one inside `cancel`, and its
+    // revision not the cancellation's: the release is seen before a drain.
     const task = workbench.testTask(task_id).?;
     for (0..5000) |_| {
+        const released = !task.runtime.worker_leases.hasLive();
         try workbench.drainAgentEvents();
-        if (!task.runtime.worker_leases.hasLive() and
+        if (released and
             (task.durable.runs[0].?.execution == null or task.durable.runs[0].?.execution.?.automatic_title.state.load(.acquire) == .settled)) break;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.RunDidNotSettle;
@@ -9612,6 +9692,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
             "",
             false,
             false,
+            null,
             null,
             false,
         ));

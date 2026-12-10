@@ -7412,6 +7412,12 @@ export default function App() {
                 }
                 onEditInput={editRunInput}
                 onOpenSettings={openSettings}
+                onOpenConnectors={() => openWorkbenchPage("mcp")}
+                connectorName={(namespace) =>
+                  snapshot.mcp?.servers.find(
+                    (server) => server.namespace === namespace,
+                  )?.displayName ?? null
+                }
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,

@@ -143,6 +143,10 @@ pub const Callback = enum(u16) {
     video_commit = 12,
     vision_read = 13,
     office_read = 14,
+    /// AgentCore retired a connection on this transport after a FATAL
+    /// exchange; only a catalog refresh opens a replacement. Names the
+    /// transport.
+    mcp_connection_lost = 15,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -404,7 +408,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_open => struct { purpose: mcp_connector.Purpose, era: mcp_connector.Era, timeout_ms: u32 },
         .mcp_request => struct { bytes: []const u8, timeout_ms: u32, tool: bool },
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
-        .mcp_close, .mcp_release, .mcp_install_wake => Empty,
+        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => Empty,
         .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
@@ -420,7 +424,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_open => McpOpened,
         .mcp_request => McpExchanged,
         .mcp_notify => ?mcp_connector.Failure,
-        .mcp_close, .mcp_release, .mcp_install_wake => void,
+        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => void,
         .mcp_install_put => contract.McpInstallationResult,
         .office_read => contract.read_office.Outcome,
         .vision_read => contract.view_image.Read,
@@ -1043,6 +1047,17 @@ test "a callback is read with the callback set, and a control frame says which i
         mcp_connector.Failure.cancelled,
         (try decodeResponse(Callback.mcp_request, arena.allocator(), answer)).ok.failure,
     );
+
+    // A retired connection is reported by the transport it ran on.
+    const lost = try encodeRequest(Callback.mcp_connection_lost, testing.allocator, 4, .{});
+    defer testing.allocator.free(lost);
+    const lost_header = try decodeHeader(Callback, lost);
+    try testing.expectEqual(Callback.mcp_connection_lost, lost_header.method);
+    try testing.expectEqual(@as(u64, 4), lost_header.handle);
+    _ = try decodeRequest(Callback.mcp_connection_lost, arena.allocator(), lost_header.body);
+    const lost_answer = try encodeOk(Callback.mcp_connection_lost, testing.allocator, {});
+    defer testing.allocator.free(lost_answer);
+    try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
 
     for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);

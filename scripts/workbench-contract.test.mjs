@@ -731,6 +731,7 @@ function terminal(outcome, cause = null, diagnosticDisposition = "absent") {
     diagnosticDisposition,
     recordingIncomplete: false,
     feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+    environmentFault: null,
     modelError: null,
   };
 }
@@ -838,6 +839,7 @@ test("model error details accept the Host fixture and reject malformed or author
   run.activity = null;
   run.terminal = {
     ...terminal("failed", "provider_failure"),
+    environmentFault: null,
     modelError: detail,
     feedback: {
       guidance: "account_settings",
@@ -871,6 +873,7 @@ test("model error details accept the Host fixture and reject malformed or author
   assert.throws(() => decodeWorkbenchSnapshot(value), /Metask/);
   run.terminal = {
     ...terminal("failed", "agent_failure"),
+    environmentFault: null,
     modelError: detail,
     feedback: {
       guidance: "prepare_retry",
@@ -968,6 +971,7 @@ test("settings guidance names only the page that can fix the model error's sourc
   const decodedGuidance = (source, category, guidance) => {
     run.terminal = {
       ...terminal("failed", "provider_failure"),
+      environmentFault: null,
       modelError: { ...detail, source, category },
       feedback: { guidance, reason: null, offerInputPreparation: true },
     };
@@ -1039,6 +1043,7 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
   run.activity = null;
   run.terminal = {
     ...terminal("failed", "provider_failure"),
+    environmentFault: null,
     modelError: sample.modelError,
     feedback: sample.feedback,
   };
@@ -1833,6 +1838,103 @@ test("event size and queue capacity retain distinct Host fixture causes", () => 
   }
 });
 
+test("a terminal that shows no environment fault accepts the Host fixture", () => {
+  // An ignored fault without a tool or a code, and a fault hidden for a
+  // credential: neither names a fault, and the guidance follows that.
+  const cases = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/control/environment_fault_unshown.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(cases.length, 2);
+  for (const expected of cases) {
+    const value = clone(fixture);
+    const task = value.tasks[0];
+    task.activeOperation = null;
+    task.currentRunId = "0";
+    task.currentRunPhase = null;
+    task.runs[0].phase = expected.outcome;
+    task.runs[0].activity = null;
+    task.runs[0].terminal = expected;
+    assert.deepEqual(
+      decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal,
+      expected,
+    );
+  }
+});
+
+test("an environment-breaker terminal names its fault and matching guidance", () => {
+  const base = clone(fixture);
+  const task = base.tasks[0];
+  task.activeOperation = null;
+  task.currentRunId = "0";
+  task.currentRunPhase = null;
+  task.runs[0].phase = "failed";
+  task.runs[0].activity = null;
+  const terminal = (fault, guidance, cause = "environment_unavailable") => {
+    const value = clone(base);
+    value.tasks[0].runs[0].terminal = {
+      outcome: "failed",
+      cause,
+      diagnosticDisposition: "absent",
+      modelError: null,
+      environmentFault: fault,
+      recordingIncomplete: false,
+      feedback: { guidance, reason: null, offerInputPreparation: true },
+    };
+    return value;
+  };
+  const connector = {
+    kind: "connector",
+    connectorNamespace: "metateam",
+    tool: "mcp__metateam__0123456789abcdef",
+    code: "instance_unavailable",
+  };
+  const folder = {
+    kind: "working_directory",
+    connectorNamespace: null,
+    tool: "Bash",
+    code: "working_dir_unavailable",
+  };
+  for (const [fault, guidance] of [
+    [connector, "review_connector"],
+    [folder, "review_workspace"],
+    [
+      { ...folder, kind: "command_start", code: "spawn_failed" },
+      "prepare_retry",
+    ],
+    [null, "prepare_retry"],
+  ]) {
+    const value = terminal(fault, guidance);
+    assert.deepEqual(
+      decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal,
+      value.tasks[0].runs[0].terminal,
+    );
+  }
+  for (const value of [
+    // A fault belongs to the breaker's cause.
+    terminal(folder, "review_workspace", "tool_failure"),
+    // Guidance follows the fault.
+    terminal(connector, "prepare_retry"),
+    terminal(null, "review_connector"),
+    terminal(folder, "review_connector"),
+    // Only a connector names a connector.
+    terminal({ ...connector, connectorNamespace: null }, "review_connector"),
+    terminal({ ...folder, connectorNamespace: "files" }, "review_workspace"),
+    // Bounded as the Agent bounds them.
+    terminal({ ...folder, tool: "" }, "review_workspace"),
+    terminal({ ...folder, code: "x".repeat(65) }, "review_workspace"),
+  ])
+    assert.throws(() => decodeWorkbenchSnapshot(value));
+  const missing = terminal(null, "prepare_retry");
+  delete missing.tasks[0].runs[0].terminal.environmentFault;
+  assert.throws(() => decodeWorkbenchSnapshot(missing), /expected keys/);
+});
+
 test("Task model intent is a source-qualified durable fact independent of installed and default models", () => {
   const snapshot = clone(fixture);
   snapshot.tasks[0].modelIntent = {
@@ -2076,6 +2178,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
           taskId: "3",
           reason: null,
           taskOutcome: null,
+          taskCause: null,
         },
       ],
     },
@@ -2143,6 +2246,20 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
   const unavailableTask = clone(scheduled);
   unavailableTask.scheduledTasks[0].occurrences[0].taskOutcome = "unavailable";
   assert.deepEqual(decodeWorkbenchSnapshot(unavailableTask), unavailableTask);
+  unavailableTask.scheduledTasks[0].occurrences[0].taskCause = "tool_failure";
+  assert.throws(() => decodeWorkbenchSnapshot(unavailableTask));
+
+  const failedWithCause = clone(scheduled);
+  failedWithCause.scheduledTasks[0].occurrences[0].taskOutcome = "failed";
+  failedWithCause.scheduledTasks[0].occurrences[0].taskCause =
+    "environment_unavailable";
+  assert.deepEqual(decodeWorkbenchSnapshot(failedWithCause), failedWithCause);
+  failedWithCause.scheduledTasks[0].occurrences[0].taskCause = "connector_gone";
+  assert.throws(() => decodeWorkbenchSnapshot(failedWithCause));
+  const causeWithoutOutcome = clone(scheduled);
+  causeWithoutOutcome.scheduledTasks[0].occurrences[0].taskCause =
+    "tool_failure";
+  assert.throws(() => decodeWorkbenchSnapshot(causeWithoutOutcome));
 
   const rejectedAfterTaskCreation = clone(scheduled);
   rejectedAfterTaskCreation.scheduledTasks[0].occurrences[0] = {
@@ -2240,6 +2357,7 @@ test("MCP management is capability-gated and identity checked", () => {
         canAuthorize: false,
         desiredEnabled: true,
         runtimeStatus: "ready",
+        connectionRecovery: null,
         newTaskAccess: "available",
         safeDiagnostic: "",
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -2277,6 +2395,7 @@ test("MCP management is capability-gated and identity checked", () => {
         canAuthorize: true,
         desiredEnabled: true,
         runtimeStatus: "needs_authentication",
+        connectionRecovery: null,
         newTaskAccess: "unavailable",
         safeDiagnostic: "Sign in again.",
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -2362,6 +2481,7 @@ test("MCP management is capability-gated and identity checked", () => {
   Object.assign(disabled, {
     desiredEnabled: false,
     runtimeStatus: "disabled",
+    connectionRecovery: null,
     newTaskAccess: "not_allowed",
     taskReferenceCount: 2,
   });
@@ -2377,6 +2497,7 @@ test("MCP management is capability-gated and identity checked", () => {
   Object.assign(failed.mcp.servers[0], {
     applyStatus: "rejected",
     runtimeStatus: "not_loaded",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
     tools: [],
   });
@@ -2387,6 +2508,24 @@ test("MCP management is capability-gated and identity checked", () => {
   assert.deepEqual(decodeWorkbenchSnapshot(failed), failed);
   failed.mcp.applyFailureCount = 0;
   assert.throws(() => decodeWorkbenchSnapshot(failed), /failure count/);
+  const disconnected = clone(withMcp);
+  disconnected.mcp.availability = "degraded";
+  Object.assign(disconnected.mcp.servers[0], {
+    runtimeStatus: "disconnected",
+    connectionRecovery: "reconnecting",
+  });
+  assert.deepEqual(decodeWorkbenchSnapshot(disconnected), disconnected);
+  disconnected.mcp.servers[0].connectionRecovery = "stopped";
+  assert.deepEqual(decodeWorkbenchSnapshot(disconnected), disconnected);
+  // Reconnection belongs to a disconnected server only, and is never ready.
+  disconnected.mcp.servers[0].connectionRecovery = null;
+  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /reconnection/);
+  disconnected.mcp.servers[0].connectionRecovery = "reconnecting";
+  disconnected.mcp.servers[0].runtimeStatus = "unreachable";
+  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /reconnection/);
+  disconnected.mcp.servers[0].runtimeStatus = "disconnected";
+  disconnected.mcp.availability = "ready";
+  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /attention/);
   const recoveryProjections = JSON.parse(
     readFileSync(
       new URL(
@@ -2401,6 +2540,7 @@ test("MCP management is capability-gated and identity checked", () => {
     const server = recovering.mcp.servers[1];
     Object.assign(server, projection, {
       runtimeStatus: "not_loaded",
+      connectionRecovery: null,
       newTaskAccess: "unavailable",
       tools: [],
     });
@@ -2431,6 +2571,7 @@ test("MCP management is capability-gated and identity checked", () => {
     Object.assign(server, {
       applyStatus: "unknown",
       runtimeStatus: "not_loaded",
+      connectionRecovery: null,
       newTaskAccess: "unavailable",
       tools: [],
     });

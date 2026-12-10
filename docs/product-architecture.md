@@ -396,6 +396,17 @@ MCP apply、catalog refresh、durable OAuth mutation 与运行时 reauthorizatio
 
 Product MCP 的自动刷新共享单一作业并合并重复请求；极短 TTL 受最小网络间隔约束，持续失败有有界退避和暂停，普通 Task 输入不能重置预算或跳过退避。显式刷新或新配置可以恢复尝试；队列、timer/wake 与网络失败分别保留可诊断事实。查询只观察当前 freshness，不登记网络或恢复工作；正常推进由 Host timer、控制入口和 completion 承担。
 
+AgentCore 在一次 MCP exchange 得到 `MCP_EXCHANGE_FATAL` 后永久退休该客户端，只有之后的目录刷新才会为该服务打开替代连接。Agent connector 在 `actual` 连接上返回 FATAL 时向该成员的 transport 报告一次连接丢失（执行进程经执行链路回调 `mcp_connection_lost` 交给窗口进程），Application 把它记为该成员的连接观测；transport 自己持有这份观测，直到 transport 释放，所以替换、结果未知的 apply 或先于 Agent 停止的 Host 都不会让报告落空。Product MCP 只接受当前 Runtime 仍以同一来源加载、且用户仍以同一来源启用的成员：
+
+- 该服务显示为 `disconnected`，`connectionRecovery` 为 `reconnecting` 或 `stopped`，直到之后的刷新证明它已恢复，或该成员不再可恢复（停用、删除、编辑导致来源变化，或离开 Runtime）；在证明恢复之前，同一成员的后续报告都属于这次丢失，不重新计数；
+- 恢复使用普通目录刷新（重连全部服务），刷新期间不使 Admission 失效。新目录取决于刷新时该服务的状态：已恢复的，它的工具与丢失前相同，新 Task 拿到的工具集合不变，既有 Task 的成员不变、不调用 `update_selection`，会话授权保留；仍不可用的，新目录里没有它的工具，Admission 随之缩小，新 Task 拿不到这些工具，既有 Task 在下一轮 Run 准入时按上文的成员替换规则移除它们，相关会话授权随之丢失，服务恢复后再用要重新询问。服务暂时不可用时保留既有 Task 的工具与会话授权是已知的后续问题，尚未解决；
+- 任何在丢失之后才开始打开连接的刷新（其 request generation 不小于记录的 generation），只要显示该服务 ready 且目录新鲜，就清除记录，不论是谁发起的、记录正在等待、退避还是已停止；
+- 每次重连尝试是记录所依托的一次刷新：自己排的，或已在路上、且在丢失之后才开始的那次；只有这次刷新结束时服务仍未 ready 才计一次尝试，目录为自身原因（如 TTL）做的刷新不消耗次数。失败后按 5 s、30 s、2 min、5 min 再试，共 5 次后停止自动重连，由用户的显式刷新重新开始；
+- 整个目录刷新暂停时不自动重连，显示为 `stopped`，记录保留已有次数；刷新或 apply 解除暂停后自动重连继续；
+- 已准入的 Run 保留它在准入时取得的环境，用不了被退休的连接；丢失期间准入的 Run 同样如此，恢复后的下一轮 Run 才用上新连接；
+- STDIO 进程崩溃时进程观测与连接丢失来自同一次故障：进程观测从不触发刷新，Application 先交付进程事实再交付连接丢失，状态以 `disconnected` 为准，说明使用进程观测给出的原因；
+- 连接丢失只保存在内存中，不持久化，也不作为执行链路断开的恢复依据。
+
 无可信 challenge 的 HTTP 401/403 只形成绑定来源与 token revision 的拒绝事实，不自动退休 grant。手动重试仅凭该事实请求一次受控刷新；普通网络失败不触发无依据的刷新，已知过期仍遵守连接前恢复。当前目标失败且未加载的 ready 授权允许用户显式重新登录。重新登录在确认 consent 前取消不改变旧 grant；确认 consent 即提交新 epoch 并退休旧 access/refresh grant，之后取消、浏览器打不开或拒绝授权均不恢复旧 grant，停在 awaiting_tokens 并允许再次登录。旧 Runtime 成员继续遵循 Task 引用规则；无引用的待替换旧成员可能因当前 Desired 不再具备加载资格而移除。此行为必须在确认前告知用户，不能把取消解释为旧授权仍有效。disabled 来源的认证失败作为不再适用的终态确认，不退休 grant 或反复定时投递。失败候选只保留不在 active 集合中的候选 slot，形成一份待交付的有界引用集合，不作为实际成员或 rotation authority；Product 消费或判定过期后释放，分配失败由既有 OAuth 交付 timer 重试。
 
 OAuth grant 的提前刷新时间在提交安装或启动恢复时固定；暂缺合法时间时，由后续显式生命周期观察补齐，查询保持纯读并暂用真实 expiry。Product 按 server、connection/consent 和 token revision 保留进程内有界退避，返回 `max(refresh_due, retry_not_before)` 最早的一台；marker 确认清除或目标刷新 begin 被拒后才推进相应重试状态，全局事务忙不归为单台服务器失败。旧 operation 不得影响新绑定；调度不得改写 grant 的真实 expiry。Product Control 只注入既有系统时钟的读能力，Application 继续拥有单个 OAuth timer 及其全局下限，不借用 Schedule 的 arm/cancel 或另建持久化调度状态。catalog refresh 等待 OAuth marker/apply/在途作业时由完成事件继续推进，不能以到期的 retry floor 形成毫秒轮询；独立的 freshness deadline 仍须及时失效准入。

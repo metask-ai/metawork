@@ -212,6 +212,15 @@ pub const Options = struct {
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,
+    /// Tests only: the clock the restart policy reads instead of the awake
+    /// clock, so a test can end a hold when it chooses rather than count the
+    /// asks that fit into one.
+    restart_clock: ?RestartClock = null,
+};
+
+pub const RestartClock = struct {
+    context: ?*anyopaque,
+    now_ms_fn: *const fn (?*anyopaque) i64,
 };
 
 pub const StartHook = struct {
@@ -368,7 +377,7 @@ pub const Owner = struct {
             self.current = null;
         }
         // Held back: the answer is the one a process that died would give.
-        if (now(self.io) < self.starts_held_until_ms) {
+        if (now(self) < self.starts_held_until_ms) {
             self.mutex.unlock(self.io);
             return null;
         }
@@ -474,7 +483,7 @@ pub const Owner = struct {
         if (self.quick_losses < quick_losses_allowed) return;
         const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
         const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
-        self.starts_held_until_ms = now(self.io) + hold_ms;
+        self.starts_held_until_ms = now(self) + hold_ms;
         if (self.options.log_sink) |sink| sink.record(.warn, .@"execution.start_held", .{
             .origin = .unknown,
             .quick_losses = self.quick_losses,
@@ -578,7 +587,7 @@ const Generation = struct {
     }
 
     fn startProcess(owner: *Owner, number: u32, start_failure: *execution_host.StartFailure) ?*Generation {
-        const start_ms = now(owner.io);
+        const start_ms = now(owner);
         const self = owner.allocator.create(Generation) catch return null;
         self.* = .{
             .owner = owner,
@@ -647,7 +656,7 @@ const Generation = struct {
             return null;
         }
         self.host.settle = .{ .context = self, .settle_fn = settleReader };
-        self.started_ms = now(owner.io);
+        self.started_ms = now(owner);
         if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
             .process_number = number,
             .pid = self.host.pid,
@@ -697,7 +706,7 @@ const Generation = struct {
         if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
             .process_number = self.number,
             .pid = self.host.pid,
-            .lived_ms = now(owner.io) - self.started_ms,
+            .lived_ms = now(owner) - self.started_ms,
             .reason = std.meta.activeTag(reason),
             .silent_ms = if (reason == .heartbeat_timeout) @as(?i64, reason.heartbeat_timeout) else null,
             .origin = if (stopping) null else @as(?log.Origin, .unknown),
@@ -712,7 +721,7 @@ const Generation = struct {
         owner.mutex.lockUncancelable(owner.io);
         if (owner.current == self) owner.current = null;
         if (!stopping) {
-            owner.noteLossLocked(now(owner.io) - self.started_ms);
+            owner.noteLossLocked(now(owner) - self.started_ms);
             const range: RouteRange = .{
                 .first = self.floor,
                 .end = self.floor + generation_span,
@@ -883,8 +892,11 @@ fn readerMain(self: *Generation) void {
     self.releaseCallees();
 }
 
-fn now(io: std.Io) i64 {
-    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+/// The restart policy's clock: how long a process lived, and until when
+/// starts are held.
+fn now(owner: *const Owner) i64 {
+    if (builtin.is_test) if (owner.options.restart_clock) |clock| return clock.now_ms_fn(clock.context);
+    return std.Io.Timestamp.now(owner.io, .awake).toMilliseconds();
 }
 
 // This clock advances during system sleep. Keep the restart policy and wait
@@ -1281,6 +1293,23 @@ fn performCallback(
                 refused.deinit();
             }
             return rpc.encodeOk(method, allocator, result);
+        },
+        .mcp_connection_lost => {
+            generation.calls_mutex.lockUncancelable(io);
+            const transport = generation.transports.get(handle) orelse {
+                generation.calls_mutex.unlock(io);
+                return error.InvalidHandle;
+            };
+            // Reported only during an exchange, but the connection's own call
+            // has already returned: a stopping generation may close it and
+            // release the transport now. The member, whose transport owner
+            // keeps the notifier alive, stays for the notification.
+            const member = transport.member;
+            member.retain();
+            generation.calls_mutex.unlock(io);
+            defer member.release();
+            if (member.transport().connection_lost) |lost| lost.notify();
+            return rpc.encodeOk(method, allocator, {});
         },
         .mcp_install_wake => {
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);

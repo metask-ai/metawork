@@ -110,6 +110,16 @@ export const enUS = {
   "run.guidance.review_permissions": "Check the permissions before continuing.",
   "run.guidance.review_image_input":
     "Confirm that the selected model supports image input, then add the images again.",
+  "run.guidance.review_connector":
+    "Check {name} on the Connectors page, then send again.",
+  "run.guidance.review_workspace":
+    "Make sure the project folder hasn't been moved or deleted, then send again.",
+  "run.environment_fault.connector": "Connector {name} is unavailable",
+  "run.environment_fault.working_directory":
+    "The working folder is missing or cannot be opened",
+  "run.environment_fault.command_start": "The command could not start",
+  "run.environment_fault.other":
+    "The environment hit a fault that retrying can't fix ({tool}: {code})",
   "run.provider_failure.no_response_title": "Could not generate a response",
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
@@ -441,7 +451,9 @@ export const enUS = {
   "report.send": "Send",
   "report.sending": "Sending…",
   "report.preview_description":
-    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with credentials hidden; the raw session checkpoint is not sent. Check it before you send it.",
+    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with the account and model credentials MetaWork stores hidden. Other keys in file contents or command output can't be recognized, so check it before you send it. The raw session checkpoint is not sent.",
+  "report.preview_truncated":
+    "The preview shows the first {shown} of {total} characters. The full conversation is uploaded.",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
   "report.upload_session": "Upload",
@@ -739,6 +751,7 @@ export const enUS = {
   "mcp.status.needs_authentication": "Sign-in required",
   "mcp.status.unreachable": "Cannot connect",
   "mcp.status.invalid_catalog": "Invalid tool catalog",
+  "mcp.status.disconnected": "Disconnected",
   "mcp.transport.stdio": "Local · STDIO",
   "mcp.transport.streamable_http": "Remote · HTTP",
   "mcp.access.not_allowed": "Not allowed",
@@ -946,6 +959,11 @@ export const enUS = {
   "mcp.next.retry_connection.body":
     "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",
+  "mcp.next.disconnected.reconnecting.body":
+    "The connection to this server was lost and is reconnecting automatically. A task already running can't use it this turn; its next turn will use the restored connection.",
+  "mcp.next.disconnected.stopped.body":
+    "The connection to this server was lost. Several automatic attempts failed, so reconnecting has stopped.",
+  "mcp.next.disconnected.action": "Reconnect now",
   "mcp.next.invalid_catalog.body":
     "This tool catalog cannot be used. Remove the server and add it again.",
   "mcp.next.choose_tools.title": "Choose tools",
@@ -2275,6 +2293,7 @@ export const enUS = {
   "cause.agent_failure": "Agent execution failed",
   "cause.provider_failure": "Model service request failed",
   "cause.tool_failure": "The tool process could not complete",
+  "cause.environment_unavailable": "The runtime environment is unavailable",
   "cause.image_input_unsupported":
     "The current model could not accept this image input",
   "cause.dependency_contract_failure": "Task runtime became incompatible",
@@ -2470,6 +2489,7 @@ export const enUS = {
   "scheduled.open_run": "View run",
   "scheduled.occurrence.completed": "Completed",
   "scheduled.occurrence.failed": "Run failed",
+  "scheduled.occurrence.failed_with_cause": "Run failed · {cause}",
   "scheduled.occurrence.running": "Running",
   "scheduled.occurrence.skipped": "Skipped",
   "scheduled.occurrence.rejected": "Could not start",

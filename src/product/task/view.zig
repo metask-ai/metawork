@@ -366,9 +366,14 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
     writer.print("{{\"outcome\":\"{s}\",\"cause\":", .{@tagName(terminal.outcome)}) catch return error.SnapshotTooLarge;
     if (terminal.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.print(",\"diagnosticDisposition\":\"{s}\",\"modelError\":", .{@tagName(terminal.diagnostic_disposition)}) catch return error.SnapshotTooLarge;
-    const detail = task_state.terminalPayload(run).?.model_error;
+    const payload = task_state.terminalPayload(run).?;
+    const detail = payload.model_error;
     try writeModelError(writer, text, detail);
-    const feedback = task_policy.runFeedback(terminal.outcome, terminal.cause, detail);
+    // The fault the view shows is the one the guidance follows: a hidden
+    // fault points nowhere, so its Run asks for a retry.
+    const environment_fault = shownEnvironmentFault(text, payload);
+    try writeEnvironmentFault(writer, environment_fault);
+    const feedback = task_policy.runFeedback(terminal.outcome, terminal.cause, detail, environment_fault);
     writer.print(",\"recordingIncomplete\":{},\"feedback\":{{\"guidance\":\"{s}\",\"reason\":", .{
         run.event_projection_failure != null, @tagName(feedback.guidance),
     }) catch return error.SnapshotTooLarge;
@@ -378,6 +383,30 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
     writer.print(",\"offerInputPreparation\":{}}}}}", .{
         feedback.offer_input_preparation and safeInputForPreparation(text, run.input),
     }) catch return error.SnapshotTooLarge;
+}
+
+/// The breaker fault the view may show: none when its tool or code holds a
+/// credential.
+fn shownEnvironmentFault(text: TextProjection, payload: *const task_state.TerminalPayload) ?*const agent.EnvironmentFault {
+    const value = if (payload.environment_fault) |*fault| fault else return null;
+    if (text.containsSensitive(value.toolName()) or text.containsSensitive(value.codeName())) return null;
+    return value;
+}
+
+/// The breaker fault as AgentCore named it, plus what it is about. A
+/// connector is named by its namespace; the Renderer shows the server's
+/// display name when it still knows that namespace.
+fn writeEnvironmentFault(writer: *std.Io.Writer, fault: ?*const agent.EnvironmentFault) Error!void {
+    writer.writeAll(",\"environmentFault\":") catch return error.SnapshotTooLarge;
+    const value = fault orelse return writer.writeAll("null") catch error.SnapshotTooLarge;
+    const subject = task_policy.environmentFaultSubject(value);
+    writer.print("{{\"kind\":\"{s}\",\"connectorNamespace\":", .{@tagName(subject.kind)}) catch return error.SnapshotTooLarge;
+    if (subject.connector_namespace) |namespace| jsonValue(writer, namespace) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"tool\":") catch return error.SnapshotTooLarge;
+    jsonValue(writer, value.toolName()) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"code\":") catch return error.SnapshotTooLarge;
+    jsonValue(writer, value.codeName()) catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// The readable form of a Run's own input: text as written, a Skill as

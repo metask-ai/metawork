@@ -209,6 +209,7 @@ pub const TerminalResult = struct {
     controlled_callback_close: ?control.ExternalInterruption,
     model_error: ?control.ModelError,
     permission_verification: ?control.PermissionVerification = null,
+    environment_fault: ?control.EnvironmentFault = null,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
         return .{
@@ -236,6 +237,7 @@ pub const TerminalResult = struct {
             .controlled_callback_close = value.controlled_callback_close,
             .model_error = value.model_error,
             .permission_verification = value.permission_verification,
+            .environment_fault = value.environment_fault,
         };
     }
 
@@ -275,6 +277,7 @@ pub const TerminalResult = struct {
             .controlled_callback_close = self.controlled_callback_close,
             .model_error = self.model_error,
             .permission_verification = self.permission_verification,
+            .environment_fault = self.environment_fault,
         };
     }
 };

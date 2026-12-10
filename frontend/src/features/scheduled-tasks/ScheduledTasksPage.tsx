@@ -614,7 +614,12 @@ export function ScheduledTasksPage({
       return t("scheduled.occurrence.stopped");
     if (occurrence.taskOutcome === "interrupted")
       return t("scheduled.occurrence.interrupted");
-    if (occurrence.taskOutcome) return t("scheduled.occurrence.failed");
+    if (occurrence.taskOutcome)
+      return occurrence.taskCause
+        ? t("scheduled.occurrence.failed_with_cause", {
+            cause: t(`cause.${occurrence.taskCause}`),
+          })
+        : t("scheduled.occurrence.failed");
     if (occurrence.result === "skipped")
       return t("scheduled.occurrence.skipped");
     return t("scheduled.occurrence.rejected");

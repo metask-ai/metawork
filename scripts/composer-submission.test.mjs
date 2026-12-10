@@ -2329,6 +2329,7 @@ function finishWithPendingContinuation(fixture) {
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
     additionalInputs: [
@@ -2482,6 +2483,7 @@ test("App uncertain submission is retained as a message and never replays on com
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
   });
@@ -2552,6 +2554,7 @@ test("App idle follow-up addresses only Task when currentRunId is zero", async (
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
   });
@@ -3871,6 +3874,7 @@ async function renderReferenceApp(ctx) {
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
     additionalInputs: [],

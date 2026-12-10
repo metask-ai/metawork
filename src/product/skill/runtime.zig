@@ -2208,7 +2208,9 @@ const TestHarness = struct {
     cancel_count: usize = 0,
     notify_count: usize = 0,
     projected_bytes: usize = 0,
-    last_root: [128]u8 = undefined,
+    /// Roots below a test's temporary directory are as long as the checkout
+    /// path makes them: room for any path the platform can name.
+    last_root: [std.Io.Dir.max_path_bytes]u8 = undefined,
     last_root_len: usize = 0,
     last_epoch: [32]u8 = undefined,
     last_epoch_len: usize = 0,
@@ -2216,7 +2218,7 @@ const TestHarness = struct {
     last_default_source_priority: i32 = 0,
     last_source_scopes: [1]agent.CatalogSourceScope = undefined,
 
-    last_builtin_root: [4096]u8 = undefined,
+    last_builtin_root: [std.Io.Dir.max_path_bytes]u8 = undefined,
     last_builtin_root_len: usize = 0,
     last_source_lifetime: ?agent.CatalogSourceLifetime = null,
 

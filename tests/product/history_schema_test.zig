@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "environment_fault_json", .version = 22 },
     .{ .column = "pinned", .version = 21 },
     .{ .column = "project_pinned", .version = 21 },
     .{ .column = "last_live_profile_run_id", .version = 19 },
@@ -2283,4 +2284,84 @@ test "pins migrate unset, persist with their Task and project entry, and need th
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{removed}));
     const orphan: sql.Mutation = .{ .statement = .{ .sql = "UPDATE workspaces SET project_pinned=1" } };
     try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{orphan}));
+}
+
+test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    const cause: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET cause='environment_unavailable'" } };
+    try std.testing.expectEqualStrings("run_environment_fault", schema.migrations[21].name);
+    {
+        // A store written before the breaker's cause existed rejects it.
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..21]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 21);
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, old.capability().mutate(&.{cause}));
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+    // Everything the 0021 store held reads back unchanged, with no fault.
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = try history.load(a, db.capability());
+        for (upgraded.tasks) |task| for (task.runs) |run| try std.testing.expect(run.environment_fault == null);
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    const task = &state.tasks[0];
+    const run = &task.runs[0];
+    // The breaker ends the Run failed; a completion is acknowledged only for
+    // a completed Run.
+    task.completion_seen_run_id = null;
+    run.phase = "failed";
+    run.outcome = "failed";
+    run.cause = "environment_unavailable";
+    run.environment_fault = .{ .tool = "mcp__metateam__0123456789abcdef", .code = "instance_unavailable" };
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    {
+        const loaded = try history.load(a, db.capability());
+        const fault = loaded.tasks[0].runs[0].environment_fault.?;
+        try std.testing.expectEqualStrings("mcp__metateam__0123456789abcdef", fault.tool);
+        try std.testing.expectEqualStrings("instance_unavailable", fault.code);
+    }
+
+    // The breaker's cause without a fault reads back as null.
+    run.environment_fault = null;
+    {
+        var tx = try repo.prepare(state, .{}, @splat(2));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    try std.testing.expect((try history.load(a, db.capability())).tasks[0].runs[0].environment_fault == null);
+
+    // A fault belongs to the breaker's cause and is the typed object.
+    for ([_][]const u8{
+        "UPDATE runs SET environment_fault_json='{\"tool\":\"Bash\",\"code\":\"spawn_failed\"}',cause='tool_failure'",
+        "UPDATE runs SET environment_fault_json='{\"tool\":\"Bash\"'",
+        "UPDATE runs SET environment_fault_json='[\"Bash\",\"spawn_failed\"]'",
+        "UPDATE runs SET environment_fault_json='{\"tool\":\"Bash\",\"code\":7}'",
+        "UPDATE runs SET environment_fault_json=X'7B7D'",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const valid: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET environment_fault_json='{\"tool\":\"Bash\",\"code\":\"spawn_failed\"}'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{valid}));
+
+    // An older build cannot open the store once the breaker's cause is part of it.
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..21]));
 }

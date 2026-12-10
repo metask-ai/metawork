@@ -78,6 +78,7 @@ const attentionStatuses = new Set<McpServer["runtimeStatus"]>([
   "needs_authentication",
   "unreachable",
   "invalid_catalog",
+  "disconnected",
 ]);
 
 export function filterMcpServers(
@@ -1671,6 +1672,25 @@ export function McpPage({
         >
           {t("mcp.next.retry_connection.action")}
         </Button>,
+      );
+
+    if (server.runtimeStatus === "disconnected")
+      return nextActionCard(
+        t("mcp.status.disconnected"),
+        t(
+          server.connectionRecovery === "stopped"
+            ? "mcp.next.disconnected.stopped.body"
+            : "mcp.next.disconnected.reconnecting.body",
+        ),
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={refreshLocked}
+          onClick={() => void refreshCatalog()}
+        >
+          {t("mcp.next.disconnected.action")}
+        </Button>,
+        server.safeDiagnostic ? <p>{server.safeDiagnostic}</p> : undefined,
       );
 
     if (server.runtimeStatus !== "ready") {

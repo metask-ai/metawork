@@ -977,6 +977,47 @@ test "scheduled task store round trips bounded occurrence history" {
     try std.testing.expectEqual(store.next_id, restored.next_id);
 }
 
+test "an occurrence whose Task failed is saved as main saves it, with no Task cause" {
+    // Schedule keeps no cause: 0.3.5 rejects a field it does not know, and a
+    // store it cannot read stops every scheduled task.
+    var store = try scheduled.Store.init(std.testing.allocator, .{
+        .max_items = 1,
+        .max_projection_bytes = 16 * 1024,
+    });
+    defer store.deinit();
+    const id = try store.create(.{
+        .title = "Daily brief",
+        .binding = .{
+            .model_ref = .{ .source_id = "metask:test", .model_id = "gpt-test" },
+            .source_generation = 9,
+            .protocol = .openai_chat_completions,
+        },
+        .permission_profile = .full_access,
+        .input = "Summarize today's work",
+        .recurrence = .{ .interval = .{
+            .start_at_unix_seconds = 2_000,
+            .every_seconds = 3_600,
+        } },
+    }, 1_000);
+    const item = store.find(id).?;
+    try store.claim(item, 2_000, 2_001, .timer);
+    try store.finalizeClaimSubmitted(item, 2_000, .timer, 42);
+    _ = try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .failed, null);
+    var output: [max_store_bytes]u8 = undefined;
+    const bytes = try encode(&output, &store);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "cause") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"task_outcome\":\"failed\",\"notification_sent\":true}") != null);
+    var restored = try decode(std.testing.allocator, bytes, .{
+        .max_items = 1,
+        .max_projection_bytes = 16 * 1024,
+    });
+    defer restored.deinit();
+    try std.testing.expectEqual(
+        scheduled.OccurrenceTaskOutcome.failed,
+        restored.find(id).?.occurrences()[0].task_outcome.?,
+    );
+}
+
 test "scheduled task store rejects unknown fields and revisions" {
     const limits: scheduled.Limits = .{
         .max_items = 2,

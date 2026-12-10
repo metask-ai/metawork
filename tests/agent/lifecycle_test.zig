@@ -165,6 +165,51 @@ test "Agent checks only the promised terminal and fatal return invariants" {
     }
 }
 
+test "an environment fault without a tool or a code is ignored and the Session stays usable" {
+    const Case = struct { event: []const u8, kept: bool };
+    for ([_]Case{
+        .{ .event = "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"spawn_failed\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}", .kept = true },
+        .{ .event = "{\"environment_fault\":{\"tool\":\"\",\"code\":\"spawn_failed\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}", .kept = false },
+        .{ .event = "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}", .kept = false },
+    }) |case| {
+        fake_core.reset();
+        fake_core.setNextPlan(.tool_loop);
+        fake_core.tool_loop_fault = case.event;
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        const id = try session.prepareRun(.{ .text = "environment breaker" });
+        var run = try session.beginRun(id);
+        var terminal = run.execute();
+        run.deinit();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, null), terminal.failure);
+        try std.testing.expectEqual(@as(?lifecycle.StopReason, .tool_loop), terminal.stop_reason);
+        try std.testing.expectEqual(lifecycle.SessionDisposition.reusable, terminal.session_disposition_at_completion);
+        if (case.kept) {
+            const fault = terminal.environment_fault orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("Bash", fault.toolName());
+            try std.testing.expectEqualStrings("spawn_failed", fault.codeName());
+            try std.testing.expect(fault.tripped());
+        } else try std.testing.expectEqual(@as(?lifecycle.EnvironmentFault, null), terminal.environment_fault);
+
+        // The Session takes the next Run.
+        fake_core.setSessionPlan(.immediate);
+        const next_id = try session.prepareRun(.{ .text = "after the breaker" });
+        var next = try session.beginRun(next_id);
+        var next_terminal = next.execute();
+        next.deinit();
+        defer next_terminal.deinit();
+        try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, null), next_terminal.failure);
+        try std.testing.expectEqual(@as(?lifecycle.StopReason, .end_turn), next_terminal.stop_reason);
+        try std.testing.expectEqual(@as(?lifecycle.EnvironmentFault, null), next_terminal.environment_fault);
+        try session.close(.session_close);
+    }
+}
+
 test "admitted reusable errors confirm Session health once and BUSY stays reusable" {
     for ([_]u32{ wire.STATUS_OK, wire.STATUS_BUSY, wire.STATUS_RESOURCE_LIMIT }) |status| {
         for ([_]bool{ false, true }) |poisoned| {

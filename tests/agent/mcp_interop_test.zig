@@ -911,6 +911,189 @@ const membership_limits: agent.CheckpointLimits = .{
     .chunk_bytes = 4096,
 };
 
+test "a retired MCP connection is reported once and the next Run after a refresh reconnects" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/broken.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.spawn(&.{
+        options.node_path, options.fixture_path, "--transport",         "http",
+        "--protocol",      "2026-07-28",         "--framing",           "json",
+        "--trace",         trace_path,           "--broken-tool-calls", "1",
+    });
+    defer fixture.deinit();
+
+    const Wake = struct {
+        count: usize = 0,
+        fn notify(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+        }
+    };
+    var wake: Wake = .{};
+    var preparation = try MembershipCase.preparation(fixture.endpoint, null);
+    defer preparation.deinit();
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
+        .http_engine = &http_engine,
+        .connection_notifier = .{ .context = &wake, .notify_fn = Wake.notify },
+    });
+    defer build.deinit();
+    const slot = build.connections.?.slots[0];
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&build.input.?));
+    var activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "membership-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    _ = try case.tools(session.raw.?);
+    // Handshake and catalog traffic never reported a loss.
+    try std.testing.expectEqual(@as(usize, 0), wake.count);
+    try std.testing.expectEqual(@as(?mcp_platform.ConnectionObservation, null), slot.take());
+
+    // The broken response makes the connector answer FATAL: AgentCore retires
+    // the client and the Host hears of it once, for this server.
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+    const lost = slot.take() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("deterministic-http", lost.server_id);
+    try std.testing.expectEqualSlices(u8, &mcp_configuration.runtimeDescriptorFingerprint(preparation.registry.?.value.servers[0]), &lost.source);
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("broken.jsonl"));
+
+    // Until a refresh, the next Run cannot reach the server, and its failures
+    // never reach the connector to report again.
+    _ = try case.run(session, .echo, .allow_session);
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("broken.jsonl"));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+    try std.testing.expectEqual(@as(?mcp_platform.ConnectionObservation, null), slot.take());
+
+    // A refresh opens a replacement. The same Session's next Run reaches the
+    // server with its earlier grant and no Selection replacement: the tools a
+    // new Task receives are unchanged.
+    var refreshed = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer refreshed.deinit();
+    try std.testing.expectEqual(activation.selectedTools().len, refreshed.selectedTools().len);
+    for (activation.selectedTools(), refreshed.selectedTools()) |before, after| {
+        try std.testing.expectEqualStrings(before.server_id, after.server_id);
+        try std.testing.expectEqualStrings(before.name, after.name);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 2), try case.calls("broken.jsonl"));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+}
+
+test "a connection retired after the Host released its observation still reports to a live one" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/broken.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.spawn(&.{
+        options.node_path, options.fixture_path, "--transport",         "http",
+        "--protocol",      "2026-07-28",         "--framing",           "json",
+        "--trace",         trace_path,           "--broken-tool-calls", "1",
+    });
+    defer fixture.deinit();
+
+    const Wake = struct {
+        count: usize = 0,
+        fn notify(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+        }
+    };
+    var wake: Wake = .{};
+    var preparation = try MembershipCase.preparation(fixture.endpoint, null);
+    defer preparation.deinit();
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
+        .http_engine = &http_engine,
+        .connection_notifier = .{ .context = &wake, .notify_fn = Wake.notify },
+    });
+    defer build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&build.input.?));
+    // Core holds the member. The Host lets its observation go, as an apply
+    // that replaces the member while a Run keeps it does, or an apply that
+    // ends unknown, or a Host stopping before the Agent.
+    const slot = build.connections.?.slots[0];
+    build.connections.?.deinit();
+    build.connections = null;
+    // Only the transport's own reference is left. Without it the slot is
+    // already freed here, and this reads its released count.
+    try std.testing.expectEqual(@as(usize, 1), slot.refs.load(.acquire));
+    var activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "membership-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    _ = try case.tools(session.raw.?);
+    // The FATAL exchange reports to the slot the transport still holds. Had
+    // the Host's release freed it, the report would write freed memory and
+    // call a freed notifier; the testing allocator then sees the slot freed
+    // exactly once, with the transport.
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("broken.jsonl"));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+}
+
 test "canonical MCP replacement of an idle Session's selection reaches its next Run" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
@@ -2463,7 +2646,14 @@ fn expectProductIncrementalConvergence(bad_first: bool) !void {
     defer shutdownProduct(&control, runtime);
     for (0..2) |index| {
         const bad = (index == 0) == bad_first;
-        try std.testing.expectEqual(.saved, (try control.createMcpHttpServer(index, .{ .display_name = if (bad) "Bad" else "Healthy", .url = if (bad) bad_endpoint else fixture.endpoint, .timeout_ms = 200, .negotiation = "modern_only" })).outcome);
+        // Only the rejected candidate's timeout is short, so its stopped
+        // endpoint is given up on quickly. The healthy member is added as a
+        // user adds one: a slow answer from its fixture must not reject it.
+        const created = if (bad)
+            try control.createMcpHttpServer(index, .{ .display_name = "Bad", .url = bad_endpoint, .timeout_ms = 200, .negotiation = "modern_only" })
+        else
+            try control.createMcpHttpServer(index, .{ .display_name = "Healthy", .url = fixture.endpoint, .negotiation = "modern_only" });
+        try std.testing.expectEqual(.saved, created.outcome);
     }
     var desired = try mcp_configuration.decode(a, durable.storage[0..durable.len], product_mcp_limits);
     defer desired.deinit();
@@ -3191,6 +3381,283 @@ fn expectToolCallAfterLostResponse(version: []const u8, framing: []const u8) !vo
     try session.close(.session_close);
     try runtime.releaseClosedSession(session);
     session_open = false;
+}
+
+/// AgentCore's extended observations a Session opens and never queues.
+const extended_event_prefixes = [_][]const u8{
+    "{\"stream_begin\"",       "{\"set_current_tool\"",    "{\"clear_current_tool\"",
+    "{\"ui_request_pending\"", "{\"ui_request_resolved\"", "{\"policy_decision\"",
+    "{\"context_projection\"", "{\"config_changed\"",      "{\"session_lifecycle\"",
+    "{\"agent_lifecycle\"",    "{\"tasks_changed\"",       "{\"environment_fault\"",
+};
+
+const ScriptedRun = struct {
+    session: *agent.Session,
+    run_id: u64,
+    generation: std.atomic.Value(u64) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?agent.TerminalResult = null,
+    failure: ?anyerror = null,
+
+    fn execute(self: *@This()) void {
+        defer self.done.store(true, .release);
+        var run = self.session.beginRun(self.run_id) catch |err| {
+            self.failure = err;
+            return;
+        };
+        self.generation.store(run.generation, .release);
+        self.result = run.execute();
+        run.deinit();
+    }
+};
+
+const ScriptedOutcome = struct {
+    terminal: agent.TerminalResult,
+    answers: usize,
+    /// Whether a mode change made while the first permission prompt waited
+    /// was accepted; null when none was made.
+    switched: ?bool = null,
+};
+
+/// Runs `text`, answering every permission prompt with `choice`. With
+/// `switch_to`, it first changes the Run's permission mode while the first
+/// prompt waits, the path a live approval-mode change takes. Every queued
+/// event is checked: no extended observation may reach the event pump.
+fn runScripted(
+    runtime: *agent.Runtime,
+    session: *agent.Session,
+    text: []const u8,
+    choice: agent.PermissionChoice,
+    switch_to: ?agent.PermissionMode,
+) !ScriptedOutcome {
+    const run_id = try session.prepareRun(.{ .text = text });
+    var work = ScriptedRun{ .session = session, .run_id = run_id };
+    const thread = std.Thread.spawn(.{}, ScriptedRun.execute, .{&work}) catch |err| {
+        try session.cancelPreparedRun(run_id);
+        return err;
+    };
+    var joined = false;
+    defer if (!joined) {
+        _ = session.requestTermination(run_id, .{ .interrupted = .user_cancel }) catch {};
+        thread.join();
+        if (work.result) |*result| result.deinit();
+    };
+    var previous_request: ?u64 = null;
+    var outcome: ScriptedOutcome = .{ .terminal = undefined, .answers = 0 };
+    var leaked: ?[]const u8 = null;
+    for (0..10_000) |_| {
+        while (runtime.takeEvent()) |value| {
+            var event = value;
+            defer event.deinit();
+            for (extended_event_prefixes) |prefix|
+                if (std.mem.startsWith(u8, event.json, prefix)) {
+                    leaked = prefix;
+                };
+        }
+        if (work.done.load(.acquire)) break;
+        if (session.pendingUiRequest()) |request| if (previous_request == null or previous_request.? != request) {
+            if (switch_to) |target| if (outcome.switched == null) {
+                outcome.switched = switch (session.updateRunPermissionMode(run_id, work.generation.load(.acquire), target)) {
+                    .accepted => true,
+                    else => false,
+                };
+            };
+            try session.respondPermission(run_id, request, choice);
+            previous_request = request;
+            outcome.answers += 1;
+        };
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    if (!work.done.load(.acquire)) return error.TestUnexpectedResult;
+    thread.join();
+    joined = true;
+    if (work.failure) |err| return err;
+    outcome.terminal = work.result.?;
+    if (leaked) |prefix| {
+        std.debug.print("extended observation reached the event pump: {s}\n", .{prefix});
+        outcome.terminal.deinit();
+        return error.TestUnexpectedResult;
+    }
+    return outcome;
+}
+
+fn expectCompletedRun(outcome: *ScriptedOutcome) !void {
+    defer outcome.terminal.deinit();
+    if (outcome.terminal.failure != null or outcome.terminal.stop_reason != .end_turn)
+        std.debug.print("status={any} stop={any} signal={any} diagnostic={s}\n", .{ outcome.terminal.abi_status, outcome.terminal.stop_reason, outcome.terminal.termination_signal, outcome.terminal.diagnostic() });
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), outcome.terminal.failure);
+    try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), outcome.terminal.stop_reason);
+    try std.testing.expectEqual(@as(?agent.EnvironmentFault, null), outcome.terminal.environment_fault);
+}
+
+test "AgentCore extended observations keep idle, live and restored mode changes usable" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/trace.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.start("2026-07-28", "json", trace_path);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixture(fixture.endpoint, "2026-07-28");
+    defer preparation.deinit();
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .mcp_input = &runtime_build.input.? });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const options_value: agent.SessionOpenOptions = .{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "scripted-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    };
+    const session = try runtime.createSession(options_value);
+    var session_open = true;
+    defer if (session_open) {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    };
+    var encoded = std.mem.zeroes(wire.OwnedBytesV1);
+    _ = runtime.api.sessionControl().describe()(session.raw.?, &encoded, null);
+    var description = try sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }));
+    const echo = try std.fmt.allocPrint(std.testing.allocator, "SCRIPT:call:1:{s}", .{description.value.mcp.tools[0].model_name});
+    defer std.testing.allocator.free(echo);
+    description.deinit();
+    runtime.api.bufferRelease()(&encoded);
+
+    // An idle mode change: AgentCore reports it with no Run.
+    try std.testing.expect((try session.updatePermissionMode(.accept_edits, .full_access)).changed);
+    try std.testing.expect((try session.updatePermissionMode(.full_access, .accept_edits)).changed);
+    var after_idle = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_idle);
+
+    // A live mode change while the Run waits on its permission prompt.
+    var live = try runScripted(runtime, session, echo, .allow_once, .default);
+    try std.testing.expectEqual(@as(?bool, true), live.switched);
+    try std.testing.expectEqual(@as(usize, 1), live.answers);
+    try expectCompletedRun(&live);
+    try std.testing.expect((try session.updatePermissionMode(.default, .accept_edits)).changed);
+    var after_live = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_live);
+
+    // The same from a Session restored out of a checkpoint.
+    const limits: agent.CheckpointLimits = .{
+        .hard_bytes = 1024 * 1024,
+        .max_section_bytes = 1024 * 1024,
+        .max_string_bytes = 64 * 1024,
+        .max_messages = 128,
+        .max_blocks_per_message = 128,
+        .chunk_bytes = 4096,
+    };
+    var bytes = RestoreBytes{};
+    defer bytes.bytes.deinit(std.testing.allocator);
+    var exported = try session.exportCheckpoint(limits, .{ .context = &bytes, .write_fn = RestoreBytes.write }, 3, 0, "scripted-model");
+    defer exported.deinit();
+    const checkpoint = switch (exported) {
+        .success => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+    session_open = false;
+    var restore_options = options_value;
+    restore_options.operation_id_floor = .{ .last_run_id = 3 };
+    const restored = try runtime.restoreSessionRoute(.{
+        .session = restore_options,
+        .checkpoint_limits = limits,
+        .source = .{ .context = &bytes, .read_fn = RestoreBytes.read },
+        .expectation = .{
+            .logical_session_id = checkpoint.description.session_id,
+            .checkpoint_generation = checkpoint.checkpoint.generation,
+            .last_run_id = 3,
+            .last_compact_id = 0,
+            .model = "scripted-model",
+        },
+    });
+    defer {
+        restored.session.close(.session_close) catch {};
+        runtime.releaseClosedSession(restored.session) catch {};
+    }
+    try std.testing.expect((try restored.session.updatePermissionMode(.accept_edits, .full_access)).changed);
+    var after_restore = try runScripted(runtime, restored.session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_restore);
+    var restored_live = try runScripted(runtime, restored.session, echo, .allow_once, null);
+    try expectCompletedRun(&restored_live);
+}
+
+test "AgentCore environment-fault breaker reaches the terminal result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/trace.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.start("2026-07-28", "json", trace_path);
+    defer fixture.deinit();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace = try std.fmt.allocPrint(std.testing.allocator, "{s}/workspace", .{root});
+    defer std.testing.allocator.free(workspace);
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "scripted-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .full_access,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = workspace, .trust = .explicitly_trusted },
+        .mcp_selection = null,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var healthy = try runScripted(runtime, session, "SCRIPT:bash:1", .allow_once, null);
+    try expectCompletedRun(&healthy);
+
+    try tmp.dir.deleteTree(std.testing.io, "workspace");
+    var broken = try runScripted(runtime, session, "SCRIPT:bash:6", .allow_once, null);
+    defer broken.terminal.deinit();
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), broken.terminal.failure);
+    try std.testing.expectEqual(@as(?agent.StopReason, .tool_loop), broken.terminal.stop_reason);
+    const fault = broken.terminal.environment_fault orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Bash", fault.toolName());
+    try std.testing.expectEqualStrings("working_dir_unavailable", fault.codeName());
+    try std.testing.expectEqual(@as(u32, 3), fault.count);
+    try std.testing.expectEqual(@as(u32, 3), fault.limit);
+    try std.testing.expect(fault.tripped());
+    // The breaker ends the Run; the Session takes the next one.
+    var after = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after);
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    // Three Bash calls, then the breaker: no request after the third result.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"command\":\"bash:6\""));
 }
 
 test "MCP Selection made before catalog expiry can still open a Session" {

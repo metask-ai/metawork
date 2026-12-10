@@ -83,6 +83,15 @@ export const zhCN: Record<MessageId, string> = {
   "run.guidance.review_permissions": "继续前请检查权限设置。",
   "run.guidance.review_image_input":
     "请确认所选模型支持图片输入，再重新添加图片。",
+  "run.guidance.review_connector":
+    "请到连接器页面检查 {name} 的连接，恢复后再发送。",
+  "run.guidance.review_workspace":
+    "请确认项目文件夹没有被移动或删除，然后再发送。",
+  "run.environment_fault.connector": "连接器 {name} 不可用",
+  "run.environment_fault.working_directory": "工作目录不存在或无法进入",
+  "run.environment_fault.command_start": "命令无法启动",
+  "run.environment_fault.other":
+    "运行环境出现重试也无法解决的故障（{tool}：{code}）",
   "run.provider_failure.no_response_title": "无法生成回复",
   "run.provider_failure.partial_title": "回复未能完整生成",
   "run.model_error.open_account": "打开账号设置",
@@ -387,7 +396,9 @@ export const zhCN: Record<MessageId, string> = {
   "report.send": "发送",
   "report.sending": "正在发送…",
   "report.preview_description":
-    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，凭据已隐藏；不会发送原始会话检查点。发送前请检查。",
+    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，发送前请检查。不会发送原始会话检查点。",
+  "report.preview_truncated":
+    "预览只显示前 {shown} 个字符（共 {total} 个），上传的是完整内容。",
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
   "report.upload_session": "上传",
@@ -650,6 +661,7 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.status.needs_authentication": "需要登录",
   "mcp.status.unreachable": "无法连接",
   "mcp.status.invalid_catalog": "工具目录无效",
+  "mcp.status.disconnected": "连接已断开",
   "mcp.transport.stdio": "本地 · STDIO",
   "mcp.transport.streamable_http": "远程 · HTTP",
   "mcp.access.not_allowed": "未授权",
@@ -828,6 +840,11 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.next.retry_connection.body":
     "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",
+  "mcp.next.disconnected.reconnecting.body":
+    "与此服务的连接已断开，正在自动重新连接。正在进行的任务这一轮用不了它，下一轮会用上恢复后的连接。",
+  "mcp.next.disconnected.stopped.body":
+    "与此服务的连接已断开，多次自动重连没有成功，已停止自动重连。",
+  "mcp.next.disconnected.action": "立即重新连接",
   "mcp.next.invalid_catalog.body": "此工具目录无法使用。请删除服务后重新添加。",
   "mcp.next.choose_tools.title": "选择工具",
   "mcp.next.choose_tools.body":
@@ -2011,6 +2028,7 @@ export const zhCN: Record<MessageId, string> = {
   "cause.agent_failure": "Agent 执行失败",
   "cause.provider_failure": "模型服务请求失败",
   "cause.tool_failure": "工具流程未能完成",
+  "cause.environment_unavailable": "运行环境不可用",
   "cause.image_input_unsupported": "当前模型无法接收此图片输入",
   "cause.dependency_contract_failure": "任务运行环境已不兼容",
   "cause.stale_catalog": "技能未开始执行：所选目录已过期",
@@ -2170,6 +2188,7 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.open_run": "查看运行",
   "scheduled.occurrence.completed": "已完成",
   "scheduled.occurrence.failed": "运行失败",
+  "scheduled.occurrence.failed_with_cause": "运行失败 · {cause}",
   "scheduled.occurrence.running": "正在运行",
   "scheduled.occurrence.skipped": "已跳过",
   "scheduled.occurrence.rejected": "未能开始",
