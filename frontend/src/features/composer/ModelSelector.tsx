@@ -1,4 +1,4 @@
-import { useEffect, useState, type Ref } from "react";
+import { useEffect, useState, type CSSProperties, type Ref } from "react";
 import type {
   ModelMetadata,
   ReasoningEffort,
@@ -8,6 +8,8 @@ import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
 import { useI18n } from "../../i18n/context.ts";
+
+const MODEL_PICKER_CATALOG_WIDTH = 320;
 
 export type ModelSelectorOption = {
   selectionId: string;
@@ -136,13 +138,20 @@ export function ModelSelector({
           side="top"
           align="end"
           // Align the catalog, rather than the reserved right-hand detail area.
-          alignOffset={({ positioner }) => -Math.max(0, positioner.width - 400)}
+          alignOffset={({ positioner }) =>
+            -Math.max(0, positioner.width - MODEL_PICKER_CATALOG_WIDTH)
+          }
           collisionAvoidance={{ side: "flip", align: "shift" }}
           sideOffset={8}
           collisionPadding={12}
         >
           <Select.Popup
             className="composer-model-menu model-picker-popup"
+            style={
+              {
+                "--model-picker-catalog-width": `${MODEL_PICKER_CATALOG_WIDTH}px`,
+              } as CSSProperties
+            }
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (

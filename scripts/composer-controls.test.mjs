@@ -3063,9 +3063,13 @@ test("the narrow model menu offers the selected model's efforts inside details",
     onSelectReasoningEffort: (effort) => chosen.push(effort),
   };
   const openDetails = async () => {
-    await user.click(screen.getByRole("combobox", { name: "Model" }));
+    act(() => screen.getByRole("combobox", { name: "Model" }).focus());
+    await user.keyboard("{ArrowDown}");
+    const detailsToggle = await screen.findByRole("button", {
+      name: "Model details",
+    });
     assert.equal(screen.queryByRole("radiogroup"), null);
-    await user.click(screen.getByRole("button", { name: "Model details" }));
+    await user.click(detailsToggle);
     return screen.findByRole("complementary", { name: "Model details" });
   };
   renderComposer(menu);
