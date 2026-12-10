@@ -5,7 +5,7 @@ export const enUS = {
   "marketing.choose": "Choose offer",
   "marketing.new_title": "Double your first top-up",
   "marketing.new_body":
-    "New users: first top-up ¥{price}, receive {amount} U. More room for your first idea.",
+    "First top-up ¥{price}, receive {amount} U. More room for your first idea.",
   "marketing.repeat_title": "A little extra with your top-up",
   "marketing.repeat_body":
     "Top up ¥{price}, receive {amount} U, including {bonus} U bonus credit.",

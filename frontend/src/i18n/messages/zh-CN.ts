@@ -4,7 +4,7 @@ export const zhCN: Record<MessageId, string> = {
   "marketing.close": "关闭活动推荐",
   "marketing.reopen": "查看活动推荐",
   "marketing.choose": "切换活动",
-  "marketing.new_title": "新用户首充翻倍",
+  "marketing.new_title": "首充翻倍",
   "marketing.new_body":
     "首次充值 ¥{price}，到账 {amount} U。给第一份灵感，多一份可能。",
   "marketing.repeat_title": "充值有礼，额度加一点",
