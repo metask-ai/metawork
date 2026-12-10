@@ -6,6 +6,33 @@
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-10
+
+### Added
+
+- 新增 Host 工具 `ReadOffice`，分页读取 DOCX、XLSX、PPTX；读取 Office 附件不再需要准备文档创作环境。新增构建依赖 Expat 2.11.0。
+- 对话和项目可以置顶，左栏新增「置顶」分组，置顶由 Host 存进历史库。
+- 反馈可以附上任务会话：模型出错后询问、在「反馈建议」里选择、崩溃上报时勾选，任务顶栏新增「报告问题」。上传前仍先预览，预览截断时注明上传的是完整内容。
+
+### Changed
+
+- 历史库 schema 从 18 升到 22，迁移 0019–0022 分别记录跨档审批切换、Run 预算原因、置顶和环境故障。用过 0.3.6 的数据再用 0.3.5 打开，历史不会加载，新任务也不会保存；回到 0.3.6 后照常。
+- 执行链路修订号从 4 升到 11。
+- MCP 服务的增删、停用和工具放行，从下一轮 Run 起对已有 Task 生效，进行中的 Run 不受影响。
+- Run 预算统一，并计入附件和图片；超出时按原因拒收，保留草稿和图片。
+- 品牌标志和应用图标更新；插件页改为左侧导航，技能分「系统 / 个人」，可以从技能详情带入新对话；左栏「项目」「最近」可以分别折叠。
+- 首次调用工具前，主会话先写一条简短更新，只调用一次工具的任务也一样。
+
+### Fixed
+
+- 运行中切换审批模式，当前 Run 不再中止。
+- MCP Streamable HTTP 只在会话失效或协议损坏时判死连接；判死后显示「连接已断开」，按退避自动重连，MCP 页也可以手动重连。
+- AgentCore 因环境故障熔断时，Run 以「运行环境不可用」结束，并说明是连接器、工作目录还是命令出了问题。
+- AgentCore 状态改放在 `<数据目录>/agentcore`，不再覆盖 `METACODES_HOME`，工具输出不再写进用户主目录。
+- 只有文件、没有文字的草稿可以发送。
+- Foundation HTTP：DNS 解析卡住不再拖住取消和退出；超时按「无网络进度」计算；响应截断不再当作成功；生图、生视频区分「未发出」和「结果未知」。
+- AgentCore 升级至 `0.21.1-fork.1`：kimi 的流不再被误判为中断；请求里的图片超出预算时，替换最旧的图片后继续，不再停下。
+
 ## [0.3.5] - 2026-12-08
 
 ### Added
@@ -798,7 +825,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.5...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/metask-ai/metawork/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/metask-ai/metawork/compare/v0.3.2...v0.3.3
