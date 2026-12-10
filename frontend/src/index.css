@@ -12726,3 +12726,191 @@ button.run-output-file,
     flex-wrap: wrap;
   }
 }
+
+/* Compact model catalog: Host-provided names and declared input capabilities. */
+.composer-model-menu.model-picker-popup {
+  width: min(672px, calc(100vw - 24px));
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+  --ui-action-selected-surface: color-mix(
+    in srgb,
+    var(--metask-primary) 12%,
+    var(--ui-surface-panel)
+  );
+}
+.model-picker-layout {
+  position: relative;
+  width: 400px;
+}
+.model-picker-catalog,
+.model-picker-detail {
+  min-width: 0;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-surface-panel);
+  box-shadow: 0 6px 24px
+    color-mix(in srgb, var(--ui-content-primary) 8%, transparent);
+}
+.model-picker-catalog {
+  padding: 8px;
+}
+.model-picker-context {
+  margin: 4px 10px 8px;
+  color: var(--ui-content-muted);
+  font-size: 11px;
+}
+.model-picker-list {
+  max-height: min(416px, calc(var(--available-height) - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.model-picker-group {
+  margin-top: 6px;
+  font-size: 11px;
+}
+.model-picker-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+.model-picker-row[data-selected] {
+  background: var(--ui-action-selected-surface);
+}
+.model-picker-row[data-selected] .model-picker-name {
+  font-weight: 500;
+}
+.model-picker-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-picker-detail {
+  position: absolute;
+  inset-inline-start: calc(100% + 12px);
+  bottom: 0;
+  width: 260px;
+  padding: 18px;
+  max-height: var(--available-height);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.model-picker-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.model-picker-detail-title h3 {
+  min-width: 0;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.model-picker-close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  margin: -5px -5px 0 auto;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-content-muted);
+  cursor: pointer;
+}
+.model-picker-close svg {
+  width: 14px;
+  height: 14px;
+}
+.model-picker-close:focus-visible {
+  outline: 2px solid var(--ui-focus-ring);
+  outline-offset: 2px;
+}
+.model-picker-detail-section {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ui-border);
+}
+.model-picker-detail-section h4 {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 400;
+}
+.model-picker-capabilities {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.model-picker-capabilities span {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--ui-surface-panel-2);
+  color: var(--ui-content-muted);
+  font-size: 11px;
+}
+.model-picker-details-toggle,
+.model-picker-details-back {
+  display: none;
+}
+@media (pointer: coarse) {
+  .model-picker-row {
+    min-height: 44px;
+  }
+  .model-picker-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (max-width: 1100px) {
+  .composer-model-menu.model-picker-popup {
+    width: min(400px, calc(100vw - 24px));
+  }
+  .model-picker-layout {
+    width: 100%;
+  }
+  .model-picker-details-toggle,
+  .model-picker-details-back {
+    display: block;
+    padding: 8px 10px;
+    border: 0;
+    background: transparent;
+    color: var(--ui-content-muted);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .model-picker-details-toggle {
+    width: 100%;
+    text-align: left;
+    border-top: 1px solid var(--ui-border);
+  }
+  .model-picker-details-back {
+    margin: -6px 0 10px -10px;
+  }
+  .model-picker-detail {
+    inset-inline-start: 0;
+    width: 100%;
+    max-height: var(--available-height);
+  }
+  .model-picker-popup[data-details-active] .model-picker-catalog {
+    visibility: hidden;
+  }
+}

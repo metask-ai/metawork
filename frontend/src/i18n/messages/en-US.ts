@@ -1,4 +1,14 @@
 export const enUS = {
+  "model_picker.close": "Close model menu",
+  "model_picker.back": "Back to models",
+  "model_picker.unknown": "Not provided",
+  "model_picker.details": "Model details",
+  "model_picker.inputs": "Capabilities",
+  "model_picker.text": "Text",
+  "model_picker.image": "Images",
+  "model_picker.audio": "Audio",
+  "model_picker.video": "Video",
+  "model_picker.pdf": "PDF",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":

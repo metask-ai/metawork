@@ -1,5 +1,15 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "model_picker.close": "关闭模型菜单",
+  "model_picker.back": "返回模型列表",
+  "model_picker.unknown": "未提供",
+  "model_picker.details": "模型详情",
+  "model_picker.inputs": "支持能力",
+  "model_picker.text": "文字",
+  "model_picker.image": "识图",
+  "model_picker.audio": "理解声音",
+  "model_picker.video": "理解视频",
+  "model_picker.pdf": "读 PDF",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
   "task.project_change_not_confirmed":
     "项目归属变更尚未确认，请刷新查看当前归属。",
