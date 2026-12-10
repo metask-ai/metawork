@@ -2829,6 +2829,8 @@ summary::-webkit-details-marker {
     )
 ),
 .ai-message[data-role="user"]:is(:hover, :focus-within) + .message-info-bar,
+.run-terminal-feedback:is(:hover, :focus-within)
+  + .message-info-bar[data-role="assistant"],
 .message-info-bar:is(:hover, :focus-within),
 .ai-message[data-role="assistant"]:is(:hover, :focus-within)
   > .message-info-bar {

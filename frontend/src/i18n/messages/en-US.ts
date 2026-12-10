@@ -1482,7 +1482,6 @@ export const enUS = {
   "run.terminal.partial_failed": "Work failed before the response was complete",
   "run.conversation_history_excluded":
     "This message remains in the task history, but is not included in the restored model context. You can still continue with a new message.",
-  "process.complete": "Completed",
   "process.kinds": "{n} kinds of actions",
   "process.failed": "{n} failed",
   "process.unfinished": "{n} unfinished",
@@ -1581,7 +1580,6 @@ export const enUS = {
   "process.other.count": "{n} tool calls",
   "process.other.one": "{n} tool call",
   "run.process.title": "Execution details",
-  "run.process.elapsed": "Turn time {duration}",
   "run.process.toggle_tool": "Show or hide details for {name}",
   "run.process.tool_detail": "Details for {name}",
   "run.process.tools_loading": "Loading tool calls…",

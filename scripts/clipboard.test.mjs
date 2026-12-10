@@ -16,12 +16,8 @@ const {
   writePlainClipboard,
   writeRichClipboard,
 } = await vite.ssrLoadModule("/src/platform/clipboard.ts");
-const {
-  latestCopyableResponseId,
-  responseCopyEligible,
-  runInputClipboardText,
-  runInputCopyAction,
-} = await vite.ssrLoadModule("/src/features/tasks/response-copy.ts");
+const { responseCopyEligible, runInputClipboardText, runInputCopyAction } =
+  await vite.ssrLoadModule("/src/features/tasks/response-copy.ts");
 
 test.after(async () => {
   await vite.close();
@@ -340,33 +336,16 @@ test("input copy preserves text and projects structured inputs readably", async 
   assert.deepEqual(writes, ["/xlsx Summarize by month"]);
 });
 
-function run(
-  id,
-  { terminal = {}, responseKind = "final", response = "ok" } = {},
-) {
-  return { id, terminal, output: { responseKind, response } };
+function run({ terminal = {}, responseKind = "final", response = "ok" } = {}) {
+  return { terminal, output: { responseKind, response } };
 }
 
 test("only frozen non-empty final or partial responses are copyable", () => {
-  assert.equal(responseCopyEligible(run("final")), true);
-  assert.equal(
-    responseCopyEligible(run("partial", { responseKind: "partial" })),
-    true,
-  );
-  assert.equal(responseCopyEligible(run("stream", { terminal: null })), false);
-  assert.equal(
-    responseCopyEligible(run("none", { responseKind: null })),
-    false,
-  );
-  assert.equal(responseCopyEligible(run("empty", { response: "" })), false);
-  assert.equal(
-    latestCopyableResponseId([
-      run("old"),
-      run("stream", { terminal: null }),
-      run("latest", { responseKind: "partial" }),
-    ]),
-    "latest",
-  );
+  assert.equal(responseCopyEligible(run()), true);
+  assert.equal(responseCopyEligible(run({ responseKind: "partial" })), true);
+  assert.equal(responseCopyEligible(run({ terminal: null })), false);
+  assert.equal(responseCopyEligible(run({ responseKind: null })), false);
+  assert.equal(responseCopyEligible(run({ response: "" })), false);
 });
 
 test("an image is written as one PNG item before it is encoded, or not at all", async () => {

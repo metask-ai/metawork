@@ -1296,7 +1296,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.terminal.partial_failed": "工作失败，回复未完整生成",
   "run.conversation_history_excluded":
     "本轮消息仍保留在任务记录中，但未包含在恢复后的模型上下文中。后续消息仍可继续。",
-  "process.complete": "已完成",
   "process.kinds": "{n} 类操作",
   "process.failed": "{n} 项失败",
   "process.unfinished": "{n} 项未完成",
@@ -1395,7 +1394,6 @@ export const zhCN: Record<MessageId, string> = {
   "process.other.count": "已调用 {n} 次",
   "process.other.one": "已调用 {n} 次",
   "run.process.title": "执行详情",
-  "run.process.elapsed": "本轮用时 {duration}",
   "run.process.toggle_tool": "展开或收起 {name} 的详情",
   "run.process.tool_detail": "{name} 的详情",
   "run.process.tools_loading": "正在读取工具调用…",

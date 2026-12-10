@@ -15,12 +15,6 @@ export function responseCopyEligible(
   );
 }
 
-export function latestCopyableResponseId(
-  runs: readonly Pick<RunView, "id" | "terminal" | "output">[],
-): string | null {
-  return runs.filter(responseCopyEligible).at(-1)?.id ?? null;
-}
-
 export async function copyResponseMarkdown(markdown: string): Promise<void> {
   await writeRichClipboard(markdown, () =>
     renderMarkdownForClipboard(markdown),
