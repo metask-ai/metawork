@@ -104,7 +104,7 @@ test.after(async () => {
  */
 async function renderApp(
   ctx,
-  describe = { crashBytes: null, detailLogs: false },
+  describe = { crashBytes: null, detailLogs: false, automaticReports: true },
 ) {
   window.localStorage.setItem("metawork.model-setup-handled", "true");
   const snapshot = structuredClone(fixture);
@@ -137,6 +137,7 @@ async function renderApp(
   other.runs = [];
   snapshot.tasks = [failed, other];
   let revision;
+  let described = 0;
   const sent = [];
   for (const [name, fn] of Object.entries({
     available: () => true,
@@ -156,7 +157,10 @@ async function renderApp(
       sent.push(report);
       return { requestId: "1", state: "sent", reportId: "FB-1" };
     },
-    describeFeedback: async () => describe,
+    describeFeedback: async () => {
+      described += 1;
+      return describe;
+    },
   }))
     ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
@@ -177,6 +181,7 @@ async function renderApp(
   return {
     user,
     sent,
+    described: () => described,
     open: async (title) =>
       user.click(
         (await screen.findAllByRole("button", { name: new RegExp(title) }))[0],
@@ -217,7 +222,11 @@ test("a model error is reported once without asking to attach the session", asyn
 });
 
 test("a previous run that did not exit cleanly is reported once, silently, while automatic reports are on", async (ctx) => {
-  const app = await renderApp(ctx, { crashBytes: "39", detailLogs: false });
+  const app = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: true,
+  });
   await waitFor(() => assert.equal(app.sent.length, 1));
   assert.deepEqual(
     { ...app.sent[0], key: undefined },
@@ -237,7 +246,11 @@ test("a previous run that did not exit cleanly is reported once, silently, while
     "metawork.feedback.automatic-error-reports",
     "false",
   );
-  const quiet = await renderApp(ctx, { crashBytes: "39", detailLogs: false });
+  const quiet = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: true,
+  });
   await quiet.open("Other task");
   assert.equal(quiet.sent.length, 0);
 });
@@ -282,7 +295,11 @@ test("a problem reported from the title bar starts with no session attached and 
 });
 
 test("the report dialog says when the logs hold detailed diagnostics", async (ctx) => {
-  const app = await renderApp(ctx, { crashBytes: null, detailLogs: true });
+  const app = await renderApp(ctx, {
+    crashBytes: null,
+    detailLogs: true,
+    automaticReports: true,
+  });
   await app.open("Failed task");
   await app.user.click(
     screen.getByRole("button", {
@@ -298,4 +315,18 @@ test("the report dialog says when the logs hold detailed diagnostics", async (ct
       true,
     ),
   );
+});
+
+test("a development build sends no automatic reports", async (ctx) => {
+  const app = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: false,
+  });
+  await waitFor(() => assert.ok(app.described() >= 1));
+  await app.open("Failed task");
+  await screen.findAllByRole("button", { name: /Failed task/ });
+  await app.publish();
+  // Neither the crash summary nor the Run's model error went out.
+  assert.equal(app.sent.length, 0);
 });

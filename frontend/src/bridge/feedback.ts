@@ -64,6 +64,8 @@ export type FeedbackDescription = {
   crashBytes: string | null;
   /** Whether the logs a report carries include detailed diagnostics. */
   detailLogs: boolean;
+  /** Whether this build sends automatic reports; a development build does not. */
+  automaticReports: boolean;
 };
 
 const reportIdPattern = /^[A-Za-z0-9._:+@/-]{1,64}$/;
@@ -85,7 +87,11 @@ export function decodeFeedbackResult(value: unknown): FeedbackResult {
 }
 
 export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
-  const item = object(value, "$", ["crashBytes", "detailLogs"]);
+  const item = object(value, "$", [
+    "crashBytes",
+    "detailLogs",
+    "automaticReports",
+  ]);
   const crashBytes =
     item.crashBytes === null
       ? null
@@ -93,6 +99,7 @@ export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
   return {
     crashBytes,
     detailLogs: booleanValue(item.detailLogs, "$.detailLogs"),
+    automaticReports: booleanValue(item.automaticReports, "$.automaticReports"),
   };
 }
 

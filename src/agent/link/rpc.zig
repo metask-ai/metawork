@@ -25,9 +25,8 @@
 //!   * `response` -- `[u16 status]` then, when the status is zero, the
 //!     method's response. Any other status is the error's registered number.
 //!   * `event`    -- an `Event`, from the execution half.
-//!   * `control`  -- a `Control`: credit, pings and log flush requests from
-//!     the UI half; pongs, cancellations and flush answers from the
-//!     execution half.
+//!   * `control`  -- a `Control`: credit and pings from the UI half, pongs and
+//!     cancellations from the execution half.
 
 const std = @import("std");
 const contract = @import("agent_contract");
@@ -295,12 +294,6 @@ pub const Control = union(enum) {
     /// Execution half to UI half: the callback under this correlation is no
     /// longer wanted. Its answer still comes.
     cancel: u64,
-    /// UI half to execution half: write out the log, then answer with a
-    /// `log_flushed` of the same number. A feedback report asks this before
-    /// it packs the log files.
-    log_flush: u64,
-    /// Execution half to UI half: its log flush ended, done or out of time.
-    log_flushed: u64,
 };
 
 pub const SessionRoute = struct {
@@ -1066,7 +1059,7 @@ test "a callback is read with the callback set, and a control frame says which i
     defer testing.allocator.free(lost_answer);
     try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
 
-    for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } }, .{ .log_flush = 5 }, .{ .log_flushed = 5 } }) |sent| {
+    for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);
         defer testing.allocator.free(encoded);
         try testing.expectEqualDeep(sent, try payload.decodeExact(Control, arena.allocator(), encoded));

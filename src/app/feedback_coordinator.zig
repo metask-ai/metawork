@@ -1,8 +1,8 @@
 //! Feedback lifecycle coordinator. On the main thread it checks the report,
 //! copies the transcript the Renderer staged and, for a report the user
-//! sends, moves one Account lease into the request; a worker packs this
-//! launch's logs into a report the user sends, frames the report, and uploads
-//! it or writes the archive, and the main thread answers the Renderer. Jobs
+//! sends, moves one Account lease into the request; a worker packs the log
+//! directory into a report the user sends, frames the report, and uploads it
+//! or writes the archive, and the main thread answers the Renderer. Jobs
 //! never hold Product state.
 const std = @import("std");
 const log = @import("metawork_log_contract");
@@ -11,7 +11,6 @@ const feedback = @import("metawork_product_feedback");
 const account_contract = @import("metawork_account_contract");
 const control_ports = @import("metawork_product_control_ports");
 const http = @import("feedback_http_transport.zig");
-const app_logging = @import("app_logging");
 
 pub const timer_id: u64 = 0x4d574642;
 const busy_timer_ms = 100;
@@ -30,26 +29,24 @@ pub const Host = struct {
     on_main_thread_fn: *const fn (?*anyopaque) bool,
 };
 
-/// How long a report waits for both processes to write out their logs. Past
-/// it the logs are packed as they are, and the report says the last records
-/// may be missing.
+/// How long a report waits for the window process to write out its log.
+/// Past it the logs are packed as they are, and the report says the last
+/// records may be missing.
 pub const log_flush_ms = 1000;
 
-/// This launch's logs, which every report the user sends carries.
+/// The log directory, which every report the user sends carries.
 pub const Logs = struct {
     context: ?*anyopaque,
     /// The log directory, absolute.
     directory: []const u8,
-    /// The launch's log session, as log lines print it.
+    /// This launch's log session, as log lines print it.
     session: []const u8,
-    /// What the startup header records, as a JSON object.
-    system: []const u8,
-    /// Asks both processes to write out what they have recorded by `until`.
-    /// Called on a report's worker thread.
-    flush_fn: *const fn (?*anyopaque, std.Io.Clock.Timestamp) Flushes,
+    /// Asks the window process to write out what it has recorded by `until`;
+    /// false when it did not finish. Called on a report's worker thread. The
+    /// execution process's writer writes each record at once, and its file
+    /// holds little, so it is not asked.
+    flush_fn: *const fn (?*anyopaque, std.Io.Clock.Timestamp) bool,
 };
-
-pub const Flushes = struct { ui: feedback.Flushed, execution: feedback.Flushed };
 
 /// What `metawork.feedback.describe` tells the Renderer.
 pub const Description = struct {
@@ -57,6 +54,8 @@ pub const Description = struct {
     crash_bytes: ?usize,
     /// Whether the logs a report carries include detailed diagnostics.
     detail_logs: bool,
+    /// Whether this build sends automatic reports at all.
+    automatic_reports: bool,
 };
 
 /// A transcript the Renderer sends in bounded parts, keyed by its report.
@@ -149,6 +148,8 @@ const Job = struct {
     /// Only a report the user sends carries logs.
     pack_logs: bool = false,
     logs: ?Logs = null,
+    /// The largest request the service takes, which the logs must fit.
+    upload_limit: u64 = feedback.Limits.upload_bytes,
     files: std.ArrayList(OwnedFile) = .empty,
     authorization: ?[]u8 = null,
     principal: ?[]u8 = null,
@@ -198,16 +199,15 @@ const Job = struct {
         };
     }
 
-    /// Packs this launch's logs into `logs.zip` beside the other files. Logs
+    /// Packs the log directory into `logs.zip` beside the other files. Logs
     /// never keep a report from going: whatever goes wrong, the report says
     /// so and goes without them.
     fn attachLogs(self: *Job) feedback.Logs {
         const logs = self.logs orelse return .{ .omitted = .unavailable };
-        const flushes = logs.flush_fn(logs.context, .fromNow(self.io, .{ .clock = .awake, .raw = .fromMilliseconds(log_flush_ms) }));
+        const complete = logs.flush_fn(logs.context, .fromNow(self.io, .{ .clock = .awake, .raw = .fromMilliseconds(log_flush_ms) }));
         var other: u64 = 0;
         for (self.files.items) |file| other += file.bytes.len;
-        var complete = false;
-        const bytes = self.bundleLogs(logs, flushes, feedback.logRoom(other), &complete) catch |err| return .{ .omitted = switch (err) {
+        const bytes = self.packLogs(logs.directory, feedback.logRoom(self.upload_limit, other)) catch |err| return .{ .omitted = switch (err) {
             error.Unreadable => .unreadable,
             error.TooLarge => .too_large,
             error.OutOfMemory, error.Stopped => .failed,
@@ -219,52 +219,44 @@ const Job = struct {
         return .{ .attached = .{ .complete = complete } };
     }
 
-    fn bundleLogs(self: *Job, logs: Logs, flushes: Flushes, room: u64, complete: *bool) (error{ Unreadable, TooLarge, Stopped } || std.mem.Allocator.Error)![]u8 {
-        var dir = std.Io.Dir.openDirAbsolute(self.io, logs.directory, .{ .iterate = true }) catch return error.Unreadable;
+    /// Every `.log` file in the directory, the most recently written first.
+    fn packLogs(self: *Job, directory: []const u8, room: u64) (error{ Unreadable, TooLarge, Stopped } || std.mem.Allocator.Error)![]u8 {
+        var dir = std.Io.Dir.openDirAbsolute(self.io, directory, .{ .iterate = true }) catch return error.Unreadable;
         defer dir.close(self.io);
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const scratch = arena.allocator();
-        var listing: std.ArrayList(feedback.LogFile) = .empty;
+        const LogFile = struct {
+            name: []const u8,
+            bytes: u64,
+            modified_ns: i96,
+
+            fn newer(_: void, a: @This(), b: @This()) bool {
+                return a.modified_ns > b.modified_ns or (a.modified_ns == b.modified_ns and std.mem.order(u8, a.name, b.name) == .lt);
+            }
+        };
+        var listing: std.ArrayList(LogFile) = .empty;
         var iterator = dir.iterate();
         while (iterator.next(self.io) catch return error.Unreadable) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".log")) continue;
             // Retention may remove an archive while this lists them.
             const stat = dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch continue;
-            try listing.append(scratch, .{
-                .name = try scratch.dupe(u8, entry.name),
-                .bytes = stat.size,
-                .modified_ns = stat.mtime.nanoseconds,
-                .archive = app_logging.isLogArchive(entry.name),
-            });
+            try listing.append(arena.allocator(), .{ .name = try arena.allocator().dupe(u8, entry.name), .bytes = stat.size, .modified_ns = stat.mtime.nanoseconds });
         }
-        const plan = (try feedback.planLogs(scratch, listing.items)) orelse return error.TooLarge;
-        var entries: std.ArrayList(feedback.LogEntry) = .empty;
-        var unread: usize = 0;
-        for (plan.files()) |index| {
+        std.mem.sort(LogFile, listing.items, {}, LogFile.newer);
+        var zip = try feedback.LogZip.init(self.allocator, room);
+        defer zip.deinit();
+        for (listing.items) |file| {
             // Closing does not wait for the rest of a large directory.
             if (self.cancellation.isSet()) return error.Stopped;
-            const file = listing.items[index];
             const bytes = readPrefix(self.io, dir, file.name, file.bytes, self.allocator) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // Gone since it was listed, or not readable: the rest still go.
-                else => {
-                    unread += 1;
-                    continue;
-                },
+                else => continue,
             };
             defer self.allocator.free(bytes);
-            try entries.append(scratch, .{ .entry = try feedback.deflate(scratch, file.name, bytes), .archive = file.archive });
+            try zip.add(file.name, bytes);
         }
-        const bundle: feedback.LogBundle = .{
-            .session = logs.session,
-            .ui = flushes.ui,
-            .execution = flushes.execution,
-            .system = logs.system,
-            .omitted = plan.omitted() + unread,
-        };
-        complete.* = bundle.complete();
-        return feedback.logBundle(self.allocator, bundle, entries.items, room);
+        return zip.finish();
     }
 
     fn attachments(self: *Job) ![]feedback.Attachment {
@@ -380,8 +372,13 @@ pub const Coordinator = struct {
     environment: feedback.Environment,
     credentials: ?account_contract.CredentialSource,
     host: Host,
-    /// This launch's logs; null when it has no log directory.
+    /// The log directory; null when this launch has none.
     logs: ?Logs = null,
+    /// Only a distribution build sends automatic reports: a development
+    /// build stopped from a terminal would report every stop as a crash.
+    automatic_reports: bool = true,
+    /// The largest request the service takes; smaller in tests.
+    upload_limit: u64 = feedback.Limits.upload_bytes,
     /// The previous launch's crash summary, until one report takes it.
     crash: ?[]u8 = null,
     /// Whether that launch ended in a recorded fault rather than ending
@@ -405,11 +402,13 @@ pub const Coordinator = struct {
         self.crash_fault = fault;
     }
 
-    /// Main thread; looks at the log directory for detailed logs.
+    /// Main thread. It lists the log directory for detailed logs, which
+    /// retention bounds to 50 MiB of files, and reads nothing else.
     pub fn describe(self: *const Coordinator) Description {
         return .{
             .crash_bytes = if (self.crash) |summary| summary.len else null,
             .detail_logs = if (self.logs) |logs| hasDetailLogs(self.io, logs.directory) else false,
+            .automatic_reports = self.automatic_reports,
         };
     }
 
@@ -453,7 +452,8 @@ pub const Coordinator = struct {
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        if (!request.coherent()) return self.reject(responder, bridge_id, request.delivery);
+        if (!request.coherent() or (request.automatic and !self.automatic_reports))
+            return self.reject(responder, bridge_id, request.delivery);
         const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const report: feedback.Report = .{
@@ -530,6 +530,7 @@ pub const Coordinator = struct {
             .report = report,
             .pack_logs = !request.automatic,
             .logs = if (request.automatic) null else self.logs,
+            .upload_limit = self.upload_limit,
             .wake_context = self.host.context,
             .wake_fn = self.host.wake_fn,
         };
@@ -1078,13 +1079,14 @@ test "feedback shutdown wakes and joins an in-flight upload" {
     try std.testing.expect(harness.woken);
 }
 
-/// A launch's log directory with a file being written, an archive and a
-/// secondary launch's file, and a flush that answers as told.
+/// A log directory with the window's file, an archive and a secondary
+/// launch's file, written in that order from the oldest, and a flush that
+/// answers as told.
 const LogsFixture = struct {
     tmp: std.testing.TmpDir,
     directory: [:0]u8,
-    result: Flushes = .{ .ui = .complete, .execution = .not_running },
-    /// Hold the flush until its deadline, as a process that never answers.
+    finished: bool = true,
+    /// Hold the flush until its deadline, as a writer that never finishes.
     hold: bool = false,
     calls: usize = 0,
     remaining_ms: i64 = 0,
@@ -1095,9 +1097,19 @@ const LogsFixture = struct {
     fn init() !LogsFixture {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ui.log", .data = current });
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ui.1765000000000.42.0.log", .data = "{\"event\":\"app.exited\"}\n" });
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "launch.9.log", .data = "{\"event\":\"app.launch_result\"}\n" });
+        const files = [_][2][]const u8{
+            .{ "ui.1765000000000.42.0.log", "{\"event\":\"app.exited\"}\n" },
+            .{ "launch.9.log", "{\"event\":\"app.launch_result\"}\n" },
+            .{ "ui.log", current },
+        };
+        const now = std.Io.Timestamp.now(std.testing.io, .real);
+        for (files, 0..) |file, age| {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = file[1] });
+            const handle = try tmp.dir.openFile(std.testing.io, file[0], .{ .mode = .read_write });
+            defer handle.close(std.testing.io);
+            const minutes: i64 = @intCast(files.len - age);
+            try handle.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = now.subDuration(.fromSeconds(60 * minutes)) } });
+        }
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "not a log" });
         return .{ .tmp = tmp, .directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator) };
     }
@@ -1108,15 +1120,15 @@ const LogsFixture = struct {
     }
 
     fn logs(self: *LogsFixture) Logs {
-        return .{ .context = self, .directory = self.directory, .session = session, .system = "{\"os\":\"windows\"}", .flush_fn = flush };
+        return .{ .context = self, .directory = self.directory, .session = session, .flush_fn = flush };
     }
 
-    fn flush(context: ?*anyopaque, until: std.Io.Clock.Timestamp) Flushes {
+    fn flush(context: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
         const self: *LogsFixture = @ptrCast(@alignCast(context.?));
         self.calls += 1;
         self.remaining_ms = until.durationFromNow(std.testing.io).raw.toMilliseconds();
         if (self.hold) until.wait(std.testing.io) catch {};
-        return self.result;
+        return self.finished;
     }
 };
 
@@ -1149,7 +1161,7 @@ test "feedback a report the user sends carries this launch's logs, and its expor
     harness.answerDialog(.{ .files = .{ .count = 1, .paths = path } });
     settle(&coordinator);
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"saved\"") != null);
-    // The report asked both processes to write out their logs, for about a second.
+    // The report asked the window process to write out its log, for about a second.
     try std.testing.expectEqual(1, fixture.calls);
     try std.testing.expect(fixture.remaining_ms > log_flush_ms / 2 and fixture.remaining_ms <= log_flush_ms);
 
@@ -1187,18 +1199,20 @@ test "feedback a report the user sends carries this launch's logs, and its expor
     try logs_dir.access(io, "ui.1765000000000.42.0.log", .{});
     try logs_dir.access(io, "launch.9.log", .{});
     try std.testing.expectError(error.FileNotFound, logs_dir.access(io, "notes.txt", .{}));
-    try std.testing.expectEqualStrings("{\"os\":\"windows\"}", try logs_dir.readFile(io, "system.json", &read_buffer));
-    const manifest = try std.json.parseFromSlice(struct { session: []const u8, complete: bool, files: usize, omitted: usize }, std.testing.allocator, try logs_dir.readFile(io, "manifest.json", &read_buffer), .{ .ignore_unknown_fields = true });
-    defer manifest.deinit();
-    try std.testing.expect(manifest.value.complete);
-    try std.testing.expectEqual(3, manifest.value.files);
+    // The most recently written first.
+    const zipped = try exported.readFileAlloc(io, "files/logs.zip", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(zipped);
+    const newest = std.mem.indexOf(u8, zipped, "ui.log").?;
+    const middle = std.mem.indexOf(u8, zipped, "launch.9.log").?;
+    const oldest = std.mem.indexOf(u8, zipped, "ui.1765000000000.42.0.log").?;
+    try std.testing.expect(newest < middle and middle < oldest);
 }
 
 test "feedback a log flush that runs out of time still packs the logs and says the last records may be missing" {
     var fixture = try LogsFixture.init();
     defer fixture.deinit();
     fixture.hold = true;
-    fixture.result = .{ .ui = .complete, .execution = .timed_out };
+    fixture.finished = false;
     var harness: TestHarness = .{};
     var coordinator = harness.coordinator();
     coordinator.logs = fixture.logs();
@@ -1296,4 +1310,38 @@ test "feedback describes whether the logs a report carries include detailed diag
     try std.testing.expect(!coordinator.describe().detail_logs);
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ui.detail.log", .data = "{}\n" });
     try std.testing.expect(coordinator.describe().detail_logs);
+}
+
+test "feedback logs that would make the request too large are left out, and the report says why" {
+    var fixture = try LogsFixture.init();
+    defer fixture.deinit();
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.logs = fixture.logs();
+    // Room for the report and its framing, and for no more than 64 bytes of logs.
+    coordinator.upload_limit = feedback.Limits.upload_reserve + 64;
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
+    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "\"logs\":{\"state\":\"omitted\",\"reason\":\"too_large\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+}
+
+test "feedback a development build sends no automatic reports, and every report the user sends" {
+    var records: log.testing.Records = .{};
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.log_sink = records.sink();
+    coordinator.automatic_reports = false;
+    defer coordinator.shutdown();
+    coordinator.setCrash("The previous run did not exit cleanly.\n", false);
+    try std.testing.expect(!coordinator.describe().automatic_reports);
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true }));
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 4, .kind = .@"error", .description = "", .key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .diagnostics = .{ .source = .run } }));
+    try std.testing.expectEqual(2, records.count);
+    try std.testing.expectEqual(0, harness.body_len);
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
 }

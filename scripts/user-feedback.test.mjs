@@ -204,12 +204,20 @@ test("a report the service refused as too large is exported with the same key an
 
 test("the description names the crash summary while untaken and whether logs hold detail", () => {
   assert.deepEqual(
-    decodeFeedbackDescription({ crashBytes: "120", detailLogs: false }),
-    { crashBytes: "120", detailLogs: false },
+    decodeFeedbackDescription({
+      crashBytes: "120",
+      detailLogs: false,
+      automaticReports: true,
+    }),
+    { crashBytes: "120", detailLogs: false, automaticReports: true },
   );
   assert.deepEqual(
-    decodeFeedbackDescription({ crashBytes: null, detailLogs: true }),
-    { crashBytes: null, detailLogs: true },
+    decodeFeedbackDescription({
+      crashBytes: null,
+      detailLogs: true,
+      automaticReports: false,
+    }),
+    { crashBytes: null, detailLogs: true, automaticReports: false },
   );
   assert.throws(() => decodeFeedbackDescription({ crashBytes: "120" }));
   assert.throws(() =>

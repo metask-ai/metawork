@@ -86,6 +86,9 @@ export function useFeedbackReports(
   const [automatic, setAutomatic] = useState(
     () => readLocalPreference(automaticPreference) !== "false",
   );
+  // Whether this build sends automatic reports; unknown until the Host
+  // says. A development build sends none.
+  const [hostAutomatic, setHostAutomatic] = useState<boolean | null>(null);
   const reported = useRef(readRemembered(reportedPreference));
   const crashOffered = useRef(false);
 
@@ -94,11 +97,16 @@ export function useFeedbackReports(
   useEffect(() => {
     if (!connected || crashOffered.current) return;
     crashOffered.current = true;
-    if (!automatic) return;
     client
       .describeFeedback()
       .then((description) => {
-        if (description.crashBytes === null) return;
+        setHostAutomatic(description.automaticReports);
+        if (
+          !automatic ||
+          !description.automaticReports ||
+          description.crashBytes === null
+        )
+          return;
         return client.submitFeedback({
           kind: "error",
           description: "",
@@ -115,10 +123,12 @@ export function useFeedbackReports(
       const diagnostics = runDiagnostics(run);
       const finished = Number(run.finishedAtUnixMs ?? 0);
       if (!diagnostics || finished < launchedAt) return;
+      // Decided once the Host has said whether this build reports at all.
+      if (hostAutomatic === null) return;
       const id = `${task.id}:${run.id}`;
       if (reported.current.has(id)) return;
       remember(reportedPreference, reported.current, id);
-      if (automatic)
+      if (automatic && hostAutomatic)
         void client
           .submitFeedback({
             kind: "error",
@@ -130,7 +140,7 @@ export function useFeedbackReports(
           })
           .catch(() => {});
     },
-    [automatic, client],
+    [automatic, client, hostAutomatic],
   );
 
   const controls = useMemo<FeedbackControls>(

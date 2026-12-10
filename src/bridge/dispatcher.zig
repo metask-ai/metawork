@@ -228,6 +228,8 @@ pub const FeedbackDescription = struct {
     crash_bytes: ?usize,
     /// Whether the logs a report carries include detailed diagnostics.
     detail_logs: bool,
+    /// Whether this build sends automatic reports at all.
+    automatic_reports: bool,
 };
 
 pub const ModelsHost = struct {
@@ -1150,7 +1152,11 @@ pub const Dispatcher = struct {
         if (request_id == 0) return error.InvalidBridgePayload;
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
         const diagnostics: ?feedback.Diagnostics = if (value.diagnostics) |input| .{
-            .source = std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload,
+            // A crash or an abnormal exit is the Host's own report, never the Renderer's.
+            .source = switch (std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload) {
+                .run, .connection => |source| source,
+                .crash, .abnormal_exit => return error.InvalidBridgePayload,
+            },
             .category = input.category,
             .code = input.code,
             .http_status = input.httpStatus,
@@ -1182,11 +1188,11 @@ pub const Dispatcher = struct {
         if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
-        const description: FeedbackDescription = if (self.feedback_host) |host| host.describe_fn(host.context) else .{ .crash_bytes = null, .detail_logs = false };
+        const description: FeedbackDescription = if (self.feedback_host) |host| host.describe_fn(host.context) else .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
         return if (description.crash_bytes) |bytes|
-            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"detailLogs\":{}}}", .{ bytes, description.detail_logs })
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"detailLogs\":{},\"automaticReports\":{}}}", .{ bytes, description.detail_logs, description.automatic_reports })
         else
-            std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"detailLogs\":{}}}", .{description.detail_logs});
+            std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"detailLogs\":{},\"automaticReports\":{}}}", .{ description.detail_logs, description.automatic_reports });
     }
 
     fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -8954,7 +8960,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             return offset + text.len;
         }
         fn describeFeedback(_: *anyopaque) FeedbackDescription {
-            return .{ .crash_bytes = null, .detail_logs = false };
+            return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = true };
         }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -9570,6 +9576,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"3\",\"runId\":\"7\"}", 3, true },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"three\"}", 3, false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"automatic\":true,\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"automatic\":true,\"diagnostics\":{\"source\":\"crash\"}}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"diagnostics\":{\"source\":\"abnormal_exit\"}}", 3, false },
         }) |case| {
             const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
             defer std.testing.allocator.free(payload);
@@ -9582,7 +9590,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         defer std.testing.allocator.free(staged_request);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
-        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"detailLogs\":false}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"detailLogs\":false,\"automaticReports\":true}") != null);
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

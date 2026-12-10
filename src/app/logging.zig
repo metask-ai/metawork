@@ -11,8 +11,6 @@ var engine: Engine = undefined;
 var installed = std.atomic.Value(bool).init(false);
 
 pub const LanguageTag = log.LanguageTag;
-/// Whether a file in the log directory is a rotated archive.
-pub const isLogArchive = @import("metawork_log_engine").isArchive;
 
 pub const Launch = struct {
     directory: []const u8,
@@ -85,20 +83,6 @@ fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
         .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,
     });
 }
-
-/// What the window process's startup header records, as a JSON object: the
-/// system summary a feedback report's logs carry.
-pub const SystemSummary = struct {
-    fields: log.Fields,
-
-    pub fn read() SystemSummary {
-        return .{ .fields = startupHeader(.ui, null) };
-    }
-
-    pub fn json(self: *const SystemSummary) []const u8 {
-        return self.fields.json();
-    }
-};
 
 pub fn install(process: log.Process, launch: Launch) void {
     threaded = .init(std.heap.page_allocator, .{});

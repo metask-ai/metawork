@@ -241,7 +241,6 @@ const App = struct {
     /// This launch's log directory and session, when it keeps logs.
     log_launch: ?logging.Launch = null,
     log_session_hex: [2 * @sizeOf(@import("metawork_log_contract").Session)]u8 = undefined,
-    log_system: logging.SystemSummary = undefined,
     os_version: [96]u8 = undefined,
     history_restore_owner: ?*app_stores.Stores = null,
 
@@ -648,15 +647,14 @@ const App = struct {
             };
             if (self.log_launch) |launch| {
                 self.log_session_hex = std.fmt.bytesToHex(launch.session, .lower);
-                self.log_system = .read();
                 self.feedback.?.logs = .{
                     .context = self,
                     .directory = launch.directory,
                     .session = &self.log_session_hex,
-                    .system = self.log_system.json(),
                     .flush_fn = flushLogs,
                 };
             }
+            self.feedback.?.automatic_reports = product_identity.build_kind == .distribution;
             self.feedback.?.setCrash(self.crash_summary, self.crash_fault);
             self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .describe_fn = describeFeedback });
         } else if (self.automation.storage_fixture and self.automation.active()) {
@@ -787,21 +785,15 @@ const App = struct {
     }
     fn describeFeedback(context: *anyopaque) bridge_api.FeedbackDescription {
         const self: *App = @ptrCast(@alignCast(context));
-        const coordinator = if (self.feedback) |*value| value else return .{ .crash_bytes = null, .detail_logs = false };
+        const coordinator = if (self.feedback) |*value| value else return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
         const description = coordinator.describe();
-        return .{ .crash_bytes = description.crash_bytes, .detail_logs = description.detail_logs };
+        return .{ .crash_bytes = description.crash_bytes, .detail_logs = description.detail_logs, .automatic_reports = description.automatic_reports };
     }
-    /// Both processes write out their logs before a report packs them; each
-    /// stops waiting at `until`. A report's worker thread.
-    fn flushLogs(context: ?*anyopaque, until: std.Io.Clock.Timestamp) feedback_coordinator.Flushes {
-        const self: *App = @ptrCast(@alignCast(context.?));
-        const ui: product_feedback.Flushed = if (logging.flush(until)) |done| (if (done) .complete else .timed_out) else .unavailable;
-        const execution: product_feedback.Flushed = if (self.execution) |owner| switch (owner.flushLog(until)) {
-            .complete => .complete,
-            .timed_out => .timed_out,
-            .not_running => .not_running,
-        } else .not_running;
-        return .{ .ui = ui, .execution = execution };
+    /// This process writes out its log before a report packs it, until
+    /// `until`. A process that keeps no log has nothing to miss. A report's
+    /// worker thread.
+    fn flushLogs(_: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
+        return logging.flush(until) orelse true;
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));

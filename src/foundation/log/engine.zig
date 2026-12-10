@@ -333,8 +333,7 @@ fn line(buffer: []u8, e: *Engine, seq: u64, entry: *const Entry) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{{\"ts\":\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z\",\"level\":\"{s}\",\"proc\":\"{s}\",\"pid\":{d},\"tid\":{d},\"session\":\"{x}\",\"seq\":{d},\"event\":\"{s}\",\"fields\":{s}}}\n", .{ year.year, month.month.numeric(), @as(u8, month.day_index) + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(), ms % 1000, @tagName(entry.level), @tagName(process), pid(), if (process == .renderer) 0 else entry.tid, &e.session, seq, @tagName(entry.event), entry.fields.json() });
 }
 
-/// A file rotation renamed: `<process>.<timestamp>.<pid>.<n>.log`.
-pub fn isArchive(name: []const u8) bool {
+fn isArchive(name: []const u8) bool {
     var parts = std.mem.splitScalar(u8, name, '.');
     const owner = parts.next().?;
     if (!std.mem.eql(u8, owner, "ui") and !std.mem.eql(u8, owner, "execution") and !std.mem.eql(u8, owner, "launch")) return false;
