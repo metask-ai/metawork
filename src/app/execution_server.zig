@@ -247,7 +247,7 @@ const Server = struct {
             if (self.log_sink) |sink| {
                 const until = logging.deadline(self.io, 50);
                 sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
-                logging.flush(until);
+                _ = logging.flush(until);
             }
         }
         hardExit(@intFromEnum(exit));
@@ -554,7 +554,13 @@ fn deliver(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes:
                     self.forward_mutex.unlock(self.io);
                 },
                 .ping => |number| sendControl(self, .{ .pong = number }),
-                .pong, .cancel => {
+                // Bounded well inside the time a feedback report waits for
+                // the answer; frames behind it wait at most that long.
+                .log_flush => |number| {
+                    _ = logging.flush(logging.deadline(self.io, log_flush_ms));
+                    sendControl(self, .{ .log_flushed = number });
+                },
+                .pong, .cancel, .log_flushed => {
                     self.violated.store(true, .release);
                     return .stop;
                 },
@@ -1071,6 +1077,9 @@ const MemorySource = struct {
 // ---------------------------------------------------------------------------
 // Calling back
 // ---------------------------------------------------------------------------
+
+/// How long the process spends writing out its log when the UI half asks.
+const log_flush_ms = 500;
 
 /// Never waits: a control frame that does not fit now is one the UI half
 /// asks for again.

@@ -104,19 +104,23 @@ pub const Engine = struct {
         self.io.futexWake(u32, &self.progress.raw, std.math.maxInt(u32));
     }
 
-    pub fn flush(self: *Engine, deadline: std.Io.Clock.Timestamp) void {
+    /// True once every record admitted before the call is written or
+    /// counted as dropped; false when the deadline came first, so the last
+    /// of them may not be on disk yet.
+    pub fn flush(self: *Engine, deadline: std.Io.Clock.Timestamp) bool {
         self.admission.lockUncancelable(self.io);
         const target = self.admitted;
         self.flush_target = target;
         self.backoff_wake.set(self.io);
         self.admission.unlock(self.io);
-        if (self.processed.load(.acquire) >= target) return;
+        if (self.processed.load(.acquire) >= target) return true;
         _ = self.queue.putUncancelable(self.io, &.{null}, 0) catch 0;
         while (true) {
             const epoch = self.progress.load(.acquire);
-            if (self.processed.load(.acquire) >= target or
-                std.Io.Clock.Timestamp.now(self.io, deadline.clock).compare(.gte, deadline)) return;
-            self.io.futexWaitTimeout(u32, &self.progress.raw, epoch, .{ .deadline = deadline }) catch return;
+            if (self.processed.load(.acquire) >= target) return true;
+            if (std.Io.Clock.Timestamp.now(self.io, deadline.clock).compare(.gte, deadline)) return false;
+            self.io.futexWaitTimeout(u32, &self.progress.raw, epoch, .{ .deadline = deadline }) catch
+                return self.processed.load(.acquire) >= target;
         }
     }
 
@@ -329,7 +333,8 @@ fn line(buffer: []u8, e: *Engine, seq: u64, entry: *const Entry) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{{\"ts\":\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z\",\"level\":\"{s}\",\"proc\":\"{s}\",\"pid\":{d},\"tid\":{d},\"session\":\"{x}\",\"seq\":{d},\"event\":\"{s}\",\"fields\":{s}}}\n", .{ year.year, month.month.numeric(), @as(u8, month.day_index) + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(), ms % 1000, @tagName(entry.level), @tagName(process), pid(), if (process == .renderer) 0 else entry.tid, &e.session, seq, @tagName(entry.event), entry.fields.json() });
 }
 
-fn isArchive(name: []const u8) bool {
+/// A file rotation renamed: `<process>.<timestamp>.<pid>.<n>.log`.
+pub fn isArchive(name: []const u8) bool {
     var parts = std.mem.splitScalar(u8, name, '.');
     const owner = parts.next().?;
     if (!std.mem.eql(u8, owner, "ui") and !std.mem.eql(u8, owner, "execution") and !std.mem.eql(u8, owner, "launch")) return false;
@@ -516,7 +521,7 @@ test "flush promptly confirms each single admission on an idle writer" {
     for (1..65) |i| {
         const start = std.Io.Clock.Timestamp.now(io, .awake);
         engine.sink().record(.info, .@"app.started", .{ .index = i });
-        engine.flush(testDeadline(io, 5000));
+        try std.testing.expect(engine.flush(testDeadline(io, 5000)));
         try std.testing.expectEqual(i, engine.processed.load(.acquire));
         try std.testing.expect(start.durationTo(.now(io, .awake)).raw.toMilliseconds() < 1000);
         const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
@@ -527,12 +532,51 @@ test "flush promptly confirms each single admission on an idle writer" {
 
 fn expectPromptFlush(engine: *Engine) !void {
     const start = std.Io.Timestamp.now(engine.io, .awake);
-    engine.flush(testDeadline(engine.io, 5000));
+    try std.testing.expect(engine.flush(testDeadline(engine.io, 5000)));
     const ms = start.durationTo(.now(engine.io, .awake)).toMilliseconds();
     if (ms >= 500) {
         std.debug.print("flush took {d} ms (expected < 500 ms)\n", .{ms});
         return error.FlushTooSlow;
     }
+}
+
+test "flush returns at its deadline and says so while the writer is held in a write" {
+    const Disk = struct {
+        var hold = Atomic(bool).init(false);
+        var held: std.Io.Event = .unset;
+        var release: std.Io.Event = .unset;
+
+        fn write(ctx: ?*anyopaque, file: std.Io.File, prefix: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            if (hold.load(.acquire)) {
+                held.set(std.testing.io);
+                release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {};
+            }
+            return std.testing.io.vtable.fileWritePositional(ctx, file, prefix, data, splat, offset);
+        }
+    };
+    var table = std.testing.io.vtable.*;
+    table.fileWritePositional = Disk.write;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    try engine.init(io, path, .ui, @splat(1), log.Fields.init(.{}));
+    try engine.start();
+    defer std.debug.assert(engine.finish(testDeadline(io, 5000)));
+    try expectPromptFlush(engine);
+    Disk.hold.store(true, .release);
+    engine.sink().record(.info, .@"app.exited", .{});
+    try Disk.held.waitTimeout(io, .{ .deadline = testDeadline(io, 5000) });
+    const start = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expect(!engine.flush(testDeadline(io, 100)));
+    const ms = start.durationTo(.now(io, .awake)).toMilliseconds();
+    try std.testing.expect(ms >= 90 and ms < 1000);
+    Disk.hold.store(false, .release);
+    Disk.release.set(io);
+    try expectPromptFlush(engine);
 }
 
 test "flush with an unavailable directory accounts for every queued record" {

@@ -523,6 +523,9 @@ export class BridgeClient {
       );
     }
     if (report.crash) payload.crash = true;
+    if (report.automatic) payload.automatic = true;
+    if (report.taskId) payload.taskId = report.taskId;
+    if (report.runId) payload.runId = report.runId;
     const result = decodeFeedbackResult(
       await this.invoke(
         commands.feedbackSubmit,
@@ -557,7 +560,10 @@ export class BridgeClient {
     }
     return String(offset);
   }
-  /** The size of the previous launch's crash record, when there is one. */
+  /**
+   * The size of the previous launch's crash summary while no report has
+   * taken it, and whether the logs a report carries hold detailed ones.
+   */
   async describeFeedback(): Promise<FeedbackDescription> {
     return decodeFeedbackDescription(
       await this.invoke(commands.feedbackDescribe, {}),

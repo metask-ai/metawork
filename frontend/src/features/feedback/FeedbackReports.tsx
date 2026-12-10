@@ -73,7 +73,8 @@ function recentSessions(tasks: TaskSummary[]) {
 
 /**
  * The feedback controls App hands to each entry point, and the one dialog
- * they open. Silent error reports and the crash prompt start here too.
+ * they open. Silent reports of run errors and of a previous run that did not
+ * exit cleanly start here too.
  */
 export function useFeedbackReports(
   client: BridgeClient,
@@ -88,26 +89,26 @@ export function useFeedbackReports(
   const reported = useRef(readRemembered(reportedPreference));
   const crashOffered = useRef(false);
 
+  // A previous run that did not exit cleanly is reported once, silently,
+  // like a run error. The Host hands its summary to one report only.
   useEffect(() => {
     if (!connected || crashOffered.current) return;
     crashOffered.current = true;
+    if (!automatic) return;
     client
       .describeFeedback()
       .then((description) => {
-        if (description.crashBytes !== null)
-          setRequest(
-            (current) =>
-              current ?? {
-                kind: "error",
-                crash: true,
-                sessions: description.crashTaskId
-                  ? [description.crashTaskId]
-                  : [],
-              },
-          );
+        if (description.crashBytes === null) return;
+        return client.submitFeedback({
+          kind: "error",
+          description: "",
+          key: newFeedbackKey(),
+          crash: true,
+          automatic: true,
+        });
       })
       .catch(() => {});
-  }, [client, connected]);
+  }, [automatic, client, connected]);
 
   const reportRunError = useCallback(
     (task: TaskView, run: RunView) => {
@@ -125,6 +126,7 @@ export function useFeedbackReports(
             key: newFeedbackKey(),
             model: run.execution.model,
             diagnostics,
+            automatic: true,
           })
           .catch(() => {});
     },
@@ -151,7 +153,7 @@ export function useFeedbackReports(
 
   const dialog = request && (
     <FeedbackDialog
-      key={`${request.kind}-${request.sessions?.join(",") ?? ""}-${request.crash ?? false}`}
+      key={`${request.kind}-${request.sessions?.join(",") ?? ""}`}
       client={client}
       request={request}
       taskTitle={(taskId) =>
@@ -211,14 +213,27 @@ function FeedbackDialog({
   const { locale, t } = useI18n();
   const sessions = request.sessions ?? [];
   const [description, setDescription] = useState("");
-  const [session, setSession] = useState<string | null>(
-    request.attach ? (sessions[0] ?? null) : null,
-  );
+  // No session is attached unless the user chooses one.
+  const [session, setSession] = useState<string | null>(null);
+  const [detailLogs, setDetailLogs] = useState(false);
   const [step, setStep] = useState<Step>({ kind: "compose" });
   const [confirming, setConfirming] = useState(false);
   const key = useRef(newFeedbackKey());
   const descriptionRequired = request.kind !== "error";
   const ready = !descriptionRequired || description.trim().length > 0;
+
+  useEffect(() => {
+    let current = true;
+    client
+      .describeFeedback()
+      .then((description) => {
+        if (current) setDetailLogs(description.detailLogs);
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [client]);
 
   async function prepare() {
     setStep({ kind: "preparing" });
@@ -239,11 +254,10 @@ function FeedbackDialog({
         model: request.model,
         diagnostics: request.diagnostics,
         transcript: transcript ?? undefined,
-        crash: request.crash,
+        taskId: request.taskId,
+        runId: request.runId,
       };
-      const crashBytes = request.crash
-        ? (await client.describeFeedback()).crashBytes
-        : null;
+      // The Host packs the logs when it sends, so their size is not known here.
       const files = [
         ...(transcript !== null
           ? [
@@ -253,9 +267,7 @@ function FeedbackDialog({
               },
             ]
           : []),
-        ...(crashBytes !== null
-          ? [{ name: "crash.txt", bytes: crashBytes }]
-          : []),
+        { name: "logs.zip", bytes: "" },
       ];
       const preview = { report, files, transcript };
       if (transcript === null) await send(preview, "upload");
@@ -289,9 +301,7 @@ function FeedbackDialog({
         <Dialog.Backdrop />
         <Dialog.Popup className="feedback-dialog">
           <div className="flex items-center justify-between gap-3">
-            <Dialog.Title>
-              {t(request.crash ? "report.title.crash" : titles[request.kind])}
-            </Dialog.Title>
+            <Dialog.Title>{t(titles[request.kind])}</Dialog.Title>
             <Dialog.Close
               className="icon-button"
               aria-label={t("common.close")}
@@ -303,12 +313,13 @@ function FeedbackDialog({
           {(step.kind === "compose" || step.kind === "preparing") && (
             <>
               <Dialog.Description>
-                {t(
-                  request.crash
-                    ? "report.crash_description"
-                    : "report.privacy_note",
-                )}
+                {t("report.privacy_note")}
               </Dialog.Description>
+              {detailLogs && (
+                <p className="text-sm text-(--ui-content-muted)">
+                  {t("report.detail_logs_note")}
+                </p>
+              )}
               <Textarea
                 aria-label={t("report.description_label")}
                 placeholder={t(
@@ -332,12 +343,9 @@ function FeedbackDialog({
                   >
                     <Checkbox.Indicator>✓</Checkbox.Indicator>
                   </Checkbox.Root>
-                  {t(
-                    request.crash
-                      ? "report.attach_crash_session"
-                      : "report.attach_session",
-                    { title: taskTitle(sessions[0]!) },
-                  )}
+                  {t("report.attach_session", {
+                    title: taskTitle(sessions[0]!),
+                  })}
                 </label>
               )}
               {sessions.length > 1 && (

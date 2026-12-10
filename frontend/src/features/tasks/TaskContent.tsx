@@ -710,7 +710,7 @@ export function TaskContent({
   const report = useEventCallback(
     onReport && task
       ? (request: FeedbackRequest) =>
-          onReport({ ...request, sessions: [task.id] })
+          onReport({ ...request, sessions: [task.id], taskId: task.id })
       : undefined,
   );
   const onRecharge = useEventCallback(recharge?.onOpen);

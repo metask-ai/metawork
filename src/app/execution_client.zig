@@ -228,6 +228,44 @@ pub const StartHook = struct {
     call_fn: *const fn (?*anyopaque, *const std.atomic.Value(bool)) void,
 };
 
+pub const LogFlush = enum {
+    /// The process wrote out everything it had recorded when asked.
+    complete,
+    /// It did not answer in time, so its last records may not be on disk.
+    timed_out,
+    /// No process was running, so none had anything to write.
+    not_running,
+};
+
+/// The execution process's answers to log flush requests: the highest
+/// request answered, and a counter a waiter sleeps on.
+const LogFlushes = struct {
+    requested: std.atomic.Value(u64) = .init(0),
+    answered: std.atomic.Value(u64) = .init(0),
+    progress: std.atomic.Value(u32) = .init(0),
+
+    fn next(self: *LogFlushes) u64 {
+        return self.requested.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn answer(self: *LogFlushes, io: std.Io, number: u64) void {
+        _ = self.answered.fetchMax(number, .release);
+        _ = self.progress.fetchAdd(1, .release);
+        io.futexWake(u32, &self.progress.raw, std.math.maxInt(u32));
+    }
+
+    /// True once `number` is answered; false when `until` comes first.
+    fn wait(self: *LogFlushes, io: std.Io, number: u64, until: std.Io.Clock.Timestamp) bool {
+        while (true) {
+            const epoch = self.progress.load(.acquire);
+            if (self.answered.load(.acquire) >= number) return true;
+            if (std.Io.Clock.Timestamp.now(io, until.clock).compare(.gte, until)) return false;
+            io.futexWaitTimeout(u32, &self.progress.raw, epoch, .{ .deadline = until }) catch
+                return self.answered.load(.acquire) >= number;
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Owner
 // ---------------------------------------------------------------------------
@@ -265,6 +303,7 @@ pub const Owner = struct {
     mcp_applied: mcp_runtime.Servers,
     /// Its registry generation; zero until one is applied.
     mcp_generation: u64 = 0,
+    log_flushes: LogFlushes = .{},
 
     pub fn init(self: *Owner, io: std.Io, allocator: std.mem.Allocator, options: Options) !void {
         var applied = try mcp_runtime.Servers.init(allocator, &.{});
@@ -289,6 +328,23 @@ pub const Owner = struct {
         const loss = self.loss;
         self.loss = null;
         return loss;
+    }
+
+    /// Asks the running execution process to write out its log, and waits
+    /// until `until` for it to say it has. Starts no process. Any thread.
+    pub fn flushLog(self: *Owner, until: std.Io.Clock.Timestamp) LogFlush {
+        const number = self.log_flushes.next();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const generation = self.current orelse return .not_running;
+            if (generation.lost.load(.acquire)) return .not_running;
+            var bytes: [32]u8 = undefined;
+            const written = payload.encode(rpc.Control, .{ .log_flush = number }, &bytes);
+            const sent = generation.host.outbound.trySubmit(.control, 0, bytes[0..written]) catch return .timed_out;
+            if (sent != .queued) return .timed_out;
+        }
+        return if (self.log_flushes.wait(self.io, number, until)) .complete else .timed_out;
     }
 
     /// The process currently running, by the number of the start that made
@@ -992,12 +1048,13 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
             const value = try payload.decodeExact(rpc.Control, fixed.allocator(), bytes);
             switch (value) {
                 .pong => self.answered_ms.store(heartbeatNow(owner.io), .release),
+                .log_flushed => |number| owner.log_flushes.answer(owner.io, number),
                 .cancel => |target| {
                     self.calls_mutex.lockUncancelable(owner.io);
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
                     self.calls_mutex.unlock(owner.io);
                 },
-                .credit, .ping => return error.InvalidControl,
+                .credit, .ping, .log_flush => return error.InvalidControl,
             }
         },
         .event_ready => {
@@ -3083,4 +3140,33 @@ test "a gone Run is interrupted by its Session closing, with its events possibly
 test "a far side's error outside the caller's set is the gone answer" {
     try std.testing.expectEqual(error.SessionClosing, narrow(Error, error.SessionClosing));
     try std.testing.expectEqual(error.DependencyUnreachable, narrow(Error, error.OutOfMemory));
+}
+
+test "a log flush request is answered, answered while waited on, or given up at its deadline" {
+    const io = std.testing.io;
+    var flushes: LogFlushes = .{};
+    const first = flushes.next();
+    flushes.answer(io, first);
+    try std.testing.expect(flushes.wait(io, first, .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(0) })));
+
+    const second = flushes.next();
+    const Answer = struct {
+        fn run(target: *LogFlushes, number: u64) void {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+            target.answer(std.testing.io, number);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Answer.run, .{ &flushes, second });
+    defer thread.join();
+    try std.testing.expect(flushes.wait(io, second, .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) })));
+
+    // A process that never answers costs the caller its deadline and no more.
+    const third = flushes.next();
+    const start = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expect(!flushes.wait(io, third, .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(100) })));
+    const ms = start.durationTo(.now(io, .awake)).toMilliseconds();
+    try std.testing.expect(ms >= 90 and ms < 1000);
+    // An answer to an older request does not answer a newer one.
+    flushes.answer(io, second);
+    try std.testing.expect(!flushes.wait(io, third, .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(0) })));
 }

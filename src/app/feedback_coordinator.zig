@@ -1,7 +1,9 @@
-//! Feedback lifecycle coordinator. On the main thread it frames the report,
-//! copies the transcript the Renderer staged and moves one Account lease into
-//! the request; a worker uploads or writes the archive, and the main thread
-//! answers the Renderer. Jobs never hold Product state.
+//! Feedback lifecycle coordinator. On the main thread it checks the report,
+//! copies the transcript the Renderer staged and, for a report the user
+//! sends, moves one Account lease into the request; a worker packs this
+//! launch's logs into a report the user sends, frames the report, and uploads
+//! it or writes the archive, and the main thread answers the Renderer. Jobs
+//! never hold Product state.
 const std = @import("std");
 const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
@@ -9,6 +11,7 @@ const feedback = @import("metawork_product_feedback");
 const account_contract = @import("metawork_account_contract");
 const control_ports = @import("metawork_product_control_ports");
 const http = @import("feedback_http_transport.zig");
+const app_logging = @import("app_logging");
 
 pub const timer_id: u64 = 0x4d574642;
 const busy_timer_ms = 100;
@@ -25,6 +28,35 @@ pub const Host = struct {
     request_dialog_fn: *const fn (?*anyopaque, u64, u64, control_ports.NativeDialog.Options, *const control_ports.NativeDialog.Completion) anyerror!u64,
     cancel_dialog_fn: *const fn (?*anyopaque, u64) void,
     on_main_thread_fn: *const fn (?*anyopaque) bool,
+};
+
+/// How long a report waits for both processes to write out their logs. Past
+/// it the logs are packed as they are, and the report says the last records
+/// may be missing.
+pub const log_flush_ms = 1000;
+
+/// This launch's logs, which every report the user sends carries.
+pub const Logs = struct {
+    context: ?*anyopaque,
+    /// The log directory, absolute.
+    directory: []const u8,
+    /// The launch's log session, as log lines print it.
+    session: []const u8,
+    /// What the startup header records, as a JSON object.
+    system: []const u8,
+    /// Asks both processes to write out what they have recorded by `until`.
+    /// Called on a report's worker thread.
+    flush_fn: *const fn (?*anyopaque, std.Io.Clock.Timestamp) Flushes,
+};
+
+pub const Flushes = struct { ui: feedback.Flushed, execution: feedback.Flushed };
+
+/// What `metawork.feedback.describe` tells the Renderer.
+pub const Description = struct {
+    /// The previous run's crash summary, until a report has taken it.
+    crash_bytes: ?usize,
+    /// Whether the logs a report carries include detailed diagnostics.
+    detail_logs: bool,
 };
 
 /// A transcript the Renderer sends in bounded parts, keyed by its report.
@@ -109,7 +141,14 @@ const Job = struct {
     delivery: feedback.Delivery,
     reply: Reply,
     key: []u8,
-    report_json: []u8,
+    /// Holds the report's own copies of the request's text.
+    arena: std.heap.ArenaAllocator,
+    report: feedback.Report,
+    /// Framed by the worker once the logs are packed.
+    report_json: ?[]u8 = null,
+    /// Only a report the user sends carries logs.
+    pack_logs: bool = false,
+    logs: ?Logs = null,
     files: std.ArrayList(OwnedFile) = .empty,
     authorization: ?[]u8 = null,
     principal: ?[]u8 = null,
@@ -124,6 +163,19 @@ const Job = struct {
     result: Result = undefined,
     report_id: feedback.ReportId = .{},
 
+    /// The request's text lives only as long as its Bridge call; the report
+    /// keeps its own copies.
+    fn ownReport(self: *Job) std.mem.Allocator.Error!void {
+        const arena = self.arena.allocator();
+        self.report.description = try arena.dupe(u8, self.report.description);
+        if (self.report.model) |model| self.report.model = try arena.dupe(u8, model);
+        if (self.report.diagnostics) |*diagnostics| {
+            inline for (.{ "category", "code", "request_id" }) |field| if (@field(diagnostics, field)) |text| {
+                @field(diagnostics, field) = try arena.dupe(u8, text);
+            };
+        }
+    }
+
     fn spawn(self: *Job) std.Thread.SpawnError!std.Thread {
         return std.Thread.spawn(.{}, run, .{self});
     }
@@ -133,10 +185,86 @@ const Job = struct {
             self.finished.store(true, .release);
             self.wake_fn(self.wake_context) catch {};
         }
-        self.result = switch (self.delivery) {
+        self.result = self.perform();
+    }
+
+    fn perform(self: *Job) Result {
+        if (self.pack_logs) self.report.logs = self.attachLogs();
+        self.report_json = feedback.encodeReport(self.allocator, self.report) catch
+            return .failure(self.delivery, .encoding, .internal);
+        return switch (self.delivery) {
             .upload => self.upload(),
             .archive => self.save(),
         };
+    }
+
+    /// Packs this launch's logs into `logs.zip` beside the other files. Logs
+    /// never keep a report from going: whatever goes wrong, the report says
+    /// so and goes without them.
+    fn attachLogs(self: *Job) feedback.Logs {
+        const logs = self.logs orelse return .{ .omitted = .unavailable };
+        const flushes = logs.flush_fn(logs.context, .fromNow(self.io, .{ .clock = .awake, .raw = .fromMilliseconds(log_flush_ms) }));
+        var other: u64 = 0;
+        for (self.files.items) |file| other += file.bytes.len;
+        var complete = false;
+        const bytes = self.bundleLogs(logs, flushes, feedback.logRoom(other), &complete) catch |err| return .{ .omitted = switch (err) {
+            error.Unreadable => .unreadable,
+            error.TooLarge => .too_large,
+            error.OutOfMemory, error.Stopped => .failed,
+        } };
+        self.files.append(self.allocator, .{ .name = feedback.logs_name, .bytes = bytes }) catch {
+            self.allocator.free(bytes);
+            return .{ .omitted = .failed };
+        };
+        return .{ .attached = .{ .complete = complete } };
+    }
+
+    fn bundleLogs(self: *Job, logs: Logs, flushes: Flushes, room: u64, complete: *bool) (error{ Unreadable, TooLarge, Stopped } || std.mem.Allocator.Error)![]u8 {
+        var dir = std.Io.Dir.openDirAbsolute(self.io, logs.directory, .{ .iterate = true }) catch return error.Unreadable;
+        defer dir.close(self.io);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var listing: std.ArrayList(feedback.LogFile) = .empty;
+        var iterator = dir.iterate();
+        while (iterator.next(self.io) catch return error.Unreadable) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".log")) continue;
+            // Retention may remove an archive while this lists them.
+            const stat = dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            try listing.append(scratch, .{
+                .name = try scratch.dupe(u8, entry.name),
+                .bytes = stat.size,
+                .modified_ns = stat.mtime.nanoseconds,
+                .archive = app_logging.isLogArchive(entry.name),
+            });
+        }
+        const plan = (try feedback.planLogs(scratch, listing.items)) orelse return error.TooLarge;
+        var entries: std.ArrayList(feedback.LogEntry) = .empty;
+        var unread: usize = 0;
+        for (plan.files()) |index| {
+            // Closing does not wait for the rest of a large directory.
+            if (self.cancellation.isSet()) return error.Stopped;
+            const file = listing.items[index];
+            const bytes = readPrefix(self.io, dir, file.name, file.bytes, self.allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Gone since it was listed, or not readable: the rest still go.
+                else => {
+                    unread += 1;
+                    continue;
+                },
+            };
+            defer self.allocator.free(bytes);
+            try entries.append(scratch, .{ .entry = try feedback.deflate(scratch, file.name, bytes), .archive = file.archive });
+        }
+        const bundle: feedback.LogBundle = .{
+            .session = logs.session,
+            .ui = flushes.ui,
+            .execution = flushes.execution,
+            .system = logs.system,
+            .omitted = plan.omitted() + unread,
+        };
+        complete.* = bundle.complete();
+        return feedback.logBundle(self.allocator, bundle, entries.items, room);
     }
 
     fn attachments(self: *Job) ![]feedback.Attachment {
@@ -153,8 +281,9 @@ const Job = struct {
         var boundary: [48]u8 = undefined;
         const boundary_text = std.fmt.bufPrint(&boundary, "metawork-{x}", .{&boundary_bytes}) catch unreachable;
         var content_type: [80]u8 = undefined;
+        const report_json = self.report_json.?;
         const multipart = list.len != 0;
-        const body = if (multipart) feedback.multipart(self.allocator, boundary_text, self.report_json, list) catch return .failure(.upload, .encoding, .internal) else self.report_json;
+        const body = if (multipart) feedback.multipart(self.allocator, boundary_text, report_json, list) catch return .failure(.upload, .encoding, .internal) else report_json;
         defer if (multipart) self.allocator.free(body);
         var output: [feedback.Limits.response_bytes]u8 = undefined;
         var http_request: ?u64 = null;
@@ -194,7 +323,7 @@ const Job = struct {
         const path = self.path.?;
         const list = self.attachments() catch return .failure(.archive, .attachments, .internal);
         defer self.allocator.free(list);
-        const zip = feedback.archive(self.allocator, self.report_json, list) catch return .failure(.archive, .archive, .internal);
+        const zip = feedback.archive(self.allocator, self.report_json.?, list) catch return .failure(.archive, .archive, .internal);
         defer self.allocator.free(zip);
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = zip }) catch |err|
             return .failure(.archive, .write_file, log.storageFailureOrigin(err));
@@ -202,14 +331,8 @@ const Job = struct {
     }
 
     fn destroy(self: *Job) void {
-        self.allocator.free(self.report_json);
-        self.release();
-    }
-
-    /// Everything but the report, which the caller still owns while the job
-    /// is being prepared.
-    fn release(self: *Job) void {
         std.debug.assert(self.thread == null);
+        if (self.report_json) |json| self.allocator.free(json);
         for (self.files.items) |file| self.allocator.free(file.bytes);
         self.files.deinit(self.allocator);
         if (self.authorization) |value| {
@@ -218,10 +341,36 @@ const Job = struct {
         }
         if (self.principal) |value| self.allocator.free(value);
         if (self.path) |value| self.allocator.free(value);
+        self.arena.deinit();
         self.allocator.free(self.key);
         self.allocator.destroy(self);
     }
 };
+
+fn hasDetailLogs(io: std.Io, directory: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, directory, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (iterator.next(io) catch return false) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".detail.log")) return true;
+    }
+    return false;
+}
+
+/// The first `len` bytes of a log file, or fewer when it shrank since it was
+/// listed. A file still being written may have grown; what it wrote after
+/// the listing is left for a later report.
+fn readPrefix(io: std.Io, dir: std.Io.Dir, name: []const u8, len: u64, allocator: std.mem.Allocator) ![]u8 {
+    const file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    const buffer = try allocator.alloc(u8, std.math.cast(usize, len) orelse return error.OutOfMemory);
+    errdefer allocator.free(buffer);
+    const count = try file.readPositionalAll(io, buffer, 0);
+    if (count == buffer.len) return buffer;
+    const shorter = try allocator.dupe(u8, buffer[0..count]);
+    allocator.free(buffer);
+    return shorter;
+}
 
 pub const Coordinator = struct {
     log_sink: ?log.Sink = null,
@@ -231,10 +380,13 @@ pub const Coordinator = struct {
     environment: feedback.Environment,
     credentials: ?account_contract.CredentialSource,
     host: Host,
-    /// The previous launch's crash summary, offered once to this launch.
+    /// This launch's logs; null when it has no log directory.
+    logs: ?Logs = null,
+    /// The previous launch's crash summary, until one report takes it.
     crash: ?[]u8 = null,
-    /// The Task whose Run that crash interrupted.
-    crash_task: ?u64 = null,
+    /// Whether that launch ended in a recorded fault rather than ending
+    /// without a clean exit and no record.
+    crash_fault: bool = false,
     jobs: [max_jobs]?*Job = @splat(null),
     staged: [max_staged]?Staged = @splat(null),
     next_staged: usize = 0,
@@ -247,14 +399,18 @@ pub const Coordinator = struct {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
     }
 
-    pub fn setCrash(self: *Coordinator, summary: []const u8, task_id: ?u64) void {
+    pub fn setCrash(self: *Coordinator, summary: []const u8, fault: bool) void {
         if (summary.len == 0) return;
         self.crash = self.allocator.dupe(u8, summary[0..@min(summary.len, feedback.Limits.crash_bytes)]) catch null;
-        self.crash_task = if (self.crash != null) task_id else null;
+        self.crash_fault = fault;
     }
 
-    pub fn crashSummary(self: *const Coordinator) ?[]const u8 {
-        return self.crash;
+    /// Main thread; looks at the log directory for detailed logs.
+    pub fn describe(self: *const Coordinator) Description {
+        return .{
+            .crash_bytes = if (self.crash) |summary| summary.len else null,
+            .detail_logs = if (self.logs) |logs| hasDetailLogs(self.io, logs.directory) else false,
+        };
     }
 
     /// Appends one part of a report's transcript at `offset`, which must be
@@ -297,26 +453,33 @@ pub const Coordinator = struct {
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
+        if (!request.coherent()) return self.reject(responder, bridge_id, request.delivery);
         const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
-        const slot = for (&self.jobs) |*slot| {
-            if (slot.* == null) break slot;
-        } else return self.failNow(reply, request.delivery, .busy);
-        if (self.stopped) return self.failNow(reply, request.delivery, .stopped);
-        const report_json = feedback.encodeReport(self.allocator, .{
+        const report: feedback.Report = .{
             .kind = request.kind,
             .description = request.description,
             .environment = self.environment,
             .model = request.model,
-            .diagnostics = if (crash != null) .{ .source = .crash } else request.diagnostics,
-        }) catch |err| return switch (err) {
-            error.OutOfMemory => self.failNow(reply, request.delivery, .encoding),
-            error.InvalidReport => self.reject(responder, bridge_id, request.delivery),
+            .diagnostics = if (crash != null) .{ .source = if (self.crash_fault) .crash else .abnormal_exit } else request.diagnostics,
+            .subject = if (request.automatic) .{} else .{
+                .log_session = if (self.logs) |logs| logs.session else null,
+                .task_id = request.task_id,
+                .run_id = request.run_id,
+            },
         };
-        const job = self.prepare(reply, request, report_json, transcript, crash) catch {
-            self.allocator.free(report_json);
+        feedback.validate(report) catch return self.reject(responder, bridge_id, request.delivery);
+        const slot = for (&self.jobs) |*slot| {
+            if (slot.* == null) break slot;
+        } else return self.failNow(reply, request.delivery, .busy);
+        if (self.stopped) return self.failNow(reply, request.delivery, .stopped);
+        const job = self.prepare(reply, request, report, transcript, crash) catch
             return self.failNow(reply, request.delivery, .preparation);
-        };
+        // One report carries the summary; it is not offered again.
+        if (crash) |summary| {
+            self.allocator.free(summary);
+            self.crash = null;
+        }
         slot.* = job;
         switch (request.delivery) {
             .upload => self.start(slot),
@@ -350,7 +513,7 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report_json: []u8, transcript: ?[]const u8, crash: ?[]const u8) !*Job {
+    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report: feedback.Report, transcript: ?[]const u8, crash: ?[]const u8) !*Job {
         const key = try self.allocator.dupe(u8, request.key);
         const job = self.allocator.create(Job) catch |err| {
             self.allocator.free(key);
@@ -363,14 +526,19 @@ pub const Coordinator = struct {
             .delivery = request.delivery,
             .reply = reply,
             .key = key,
-            .report_json = report_json,
+            .arena = .init(self.allocator),
+            .report = report,
+            .pack_logs = !request.automatic,
+            .logs = if (request.automatic) null else self.logs,
             .wake_context = self.host.context,
             .wake_fn = self.host.wake_fn,
         };
-        errdefer job.release();
+        errdefer job.destroy();
+        try job.ownReport();
         if (transcript) |text| try self.attach(job, feedback.transcript_name, text);
         if (crash) |text| try self.attach(job, feedback.crash_name, text);
-        if (request.delivery == .upload) if (self.credentials) |source| if (try source.take()) |taken| {
+        // A report MetaWork sends on its own never names the account.
+        if (request.delivery == .upload and !request.automatic) if (self.credentials) |source| if (try source.take()) |taken| {
             var lease = taken;
             defer lease.deinit();
             job.authorization = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{lease.access_token});
@@ -470,7 +638,6 @@ pub const Coordinator = struct {
         };
         if (self.crash) |summary| self.allocator.free(summary);
         self.crash = null;
-        self.crash_task = null;
         for (&self.staged) |*slot| if (slot.*) |*staged| {
             staged.bytes.deinit(self.allocator);
             slot.* = null;
@@ -481,7 +648,7 @@ pub const Coordinator = struct {
 const TestHarness = struct {
     response: [512]u8 = undefined,
     response_len: usize = 0,
-    body: [4096]u8 = undefined,
+    body: [64 * 1024]u8 = undefined,
     body_len: usize = 0,
     content_type: [128]u8 = undefined,
     content_type_len: usize = 0,
@@ -676,7 +843,7 @@ fn submission(delivery: feedback.Delivery) feedback.Submission {
 }
 
 test "feedback submit records each direct refusal once for either delivery" {
-    const Case = enum { stopped, busy, invalid_report, encoding, preparation };
+    const Case = enum { stopped, busy, invalid_report, incoherent, preparation };
     for (std.enums.values(feedback.Delivery)) |delivery| {
         for (std.enums.values(Case)) |case| {
             var harness: TestHarness = .{};
@@ -691,15 +858,10 @@ test "feedback submit records each direct refusal once for either delivery" {
                     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.archive)));
                 },
                 .invalid_report => request.description = "",
-                .encoding => {
-                    failing.fail_index = 0;
-                    coordinator.allocator = failing.allocator();
-                },
+                // A crash summary goes only in an automatic report.
+                .incoherent => request.crash = true,
                 .preparation => {
-                    // Fail the first allocation after the report has been encoded.
-                    const report = try feedback.encodeReport(failing.allocator(), .{ .kind = request.kind, .description = request.description, .environment = coordinator.environment });
-                    failing.allocator().free(report);
-                    failing.fail_index = failing.alloc_index * 2;
+                    failing.fail_index = 0;
                     coordinator.allocator = failing.allocator();
                 },
             }
@@ -708,11 +870,12 @@ test "feedback submit records each direct refusal once for either delivery" {
             coordinator.drain();
             try std.testing.expect(accepted);
             try std.testing.expectEqual(1, harness.responses);
-            if (case == .invalid_report) try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "handler_failed") != null);
+            const refused = case == .invalid_report or case == .incoherent;
+            if (refused) try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "handler_failed") != null);
             try std.testing.expectEqual(1, records.count);
-            const reason: Reason = if (case == .invalid_report) .invalid_request else std.meta.stringToEnum(Reason, @tagName(case)).?;
+            const reason: Reason = if (refused) .invalid_request else std.meta.stringToEnum(Reason, @tagName(case)).?;
             const expected = .{
-                .outcome = if (case == .invalid_report) State.rejected else if (delivery == .upload) State.unavailable else State.failed,
+                .outcome = if (refused) State.rejected else if (delivery == .upload) State.unavailable else State.failed,
                 .reason = reason,
                 .origin = log.Origin.internal,
             };
@@ -722,7 +885,7 @@ test "feedback submit records each direct refusal once for either delivery" {
 }
 
 test "feedback archives record one result for each dialog, encoding and file outcome" {
-    const Case = enum { dialog_request, dialog_failed, button, cancelled, empty_path, relative_path, multiple_paths, copy_path, attachments, archive, write_file, saved };
+    const Case = enum { dialog_request, dialog_failed, button, cancelled, empty_path, relative_path, multiple_paths, copy_path, encoding, attachments, archive, write_file, saved };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -743,12 +906,22 @@ test "feedback archives record one result for each dialog, encoding and file out
         const transcript = "private-log-sentinel";
         request.transcript_bytes = coordinator.stage(request.key, 0, transcript).?;
         try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+        // The worker frames the same report: no logs for a launch without a
+        // log directory.
+        const framing = framing: {
+            var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            const json = try feedback.encodeReport(counter.allocator(), .{ .kind = request.kind, .description = request.description, .environment = coordinator.environment, .logs = .{ .omitted = .unavailable } });
+            counter.allocator().free(json);
+            break :framing counter.alloc_index;
+        };
         if (case != .dialog_request) {
-            // The selected path, attachment list and ZIP are allocated in order.
+            // The selected path, the report, the attachment list and the ZIP
+            // are allocated in order.
             switch (case) {
                 .copy_path => failing.fail_index = failing.alloc_index,
-                .attachments => failing.fail_index = failing.alloc_index + 1,
-                .archive => failing.fail_index = failing.alloc_index + 2,
+                .encoding => failing.fail_index = failing.alloc_index + 1,
+                .attachments => failing.fail_index = failing.alloc_index + 1 + framing,
+                .archive => failing.fail_index = failing.alloc_index + 2 + framing,
                 else => {},
             }
             harness.answerDialog(switch (case) {
@@ -776,6 +949,7 @@ test "feedback archives record one result for each dialog, encoding and file out
             .dialog_request, .dialog_failed, .button => .dialog,
             .empty_path, .relative_path, .multiple_paths => .invalid_path,
             .copy_path => .preparation,
+            .encoding => .encoding,
             .attachments => .attachments,
             .archive => .archive,
             .write_file => .write_file,
@@ -783,7 +957,7 @@ test "feedback archives record one result for each dialog, encoding and file out
         const origin: ?log.Origin = switch (case) {
             .saved => null,
             .cancelled => .user,
-            .copy_path, .attachments, .archive => .internal,
+            .copy_path, .encoding, .attachments, .archive => .internal,
             else => .environment,
         };
         try records.expect(0, .@"feedback.archive_finished", if (state == .failed) .@"error" else .info, .{ .outcome = state, .reason = reason, .origin = origin });
@@ -902,4 +1076,224 @@ test "feedback shutdown wakes and joins an in-flight upload" {
     try entered.wait(std.testing.io);
     coordinator.shutdown();
     try std.testing.expect(harness.woken);
+}
+
+/// A launch's log directory with a file being written, an archive and a
+/// secondary launch's file, and a flush that answers as told.
+const LogsFixture = struct {
+    tmp: std.testing.TmpDir,
+    directory: [:0]u8,
+    result: Flushes = .{ .ui = .complete, .execution = .not_running },
+    /// Hold the flush until its deadline, as a process that never answers.
+    hold: bool = false,
+    calls: usize = 0,
+    remaining_ms: i64 = 0,
+
+    const session = "0123456789abcdef0123456789abcdef";
+    const current = "{\"event\":\"app.started\"}\n" ** 32;
+
+    fn init() !LogsFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ui.log", .data = current });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ui.1765000000000.42.0.log", .data = "{\"event\":\"app.exited\"}\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "launch.9.log", .data = "{\"event\":\"app.launch_result\"}\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "not a log" });
+        return .{ .tmp = tmp, .directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator) };
+    }
+
+    fn deinit(self: *LogsFixture) void {
+        std.testing.allocator.free(self.directory);
+        self.tmp.cleanup();
+    }
+
+    fn logs(self: *LogsFixture) Logs {
+        return .{ .context = self, .directory = self.directory, .session = session, .system = "{\"os\":\"windows\"}", .flush_fn = flush };
+    }
+
+    fn flush(context: ?*anyopaque, until: std.Io.Clock.Timestamp) Flushes {
+        const self: *LogsFixture = @ptrCast(@alignCast(context.?));
+        self.calls += 1;
+        self.remaining_ms = until.durationFromNow(std.testing.io).raw.toMilliseconds();
+        if (self.hold) until.wait(std.testing.io) catch {};
+        return self.result;
+    }
+};
+
+const FakeAccount = struct {
+    fn take(_: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
+        return account_contract.OwnedAuthorizationLease.init(std.testing.allocator, "principal-1", "token-1", 1) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+};
+
+fn sentBody(harness: *const TestHarness) []const u8 {
+    return harness.body[0..harness.body_len];
+}
+
+test "feedback a report the user sends carries this launch's logs, and its export keeps them" {
+    var fixture = try LogsFixture.init();
+    defer fixture.deinit();
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.logs = fixture.logs();
+    defer coordinator.shutdown();
+    var request = submission(.archive);
+    request.task_id = 3;
+    request.run_id = 7;
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+    const path = try std.fs.path.join(std.testing.allocator, &.{ fixture.directory, "export.zip" });
+    defer std.testing.allocator.free(path);
+    harness.answerDialog(.{ .files = .{ .count = 1, .paths = path } });
+    settle(&coordinator);
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"saved\"") != null);
+    // The report asked both processes to write out their logs, for about a second.
+    try std.testing.expectEqual(1, fixture.calls);
+    try std.testing.expect(fixture.remaining_ms > log_flush_ms / 2 and fixture.remaining_ms <= log_flush_ms);
+
+    const io = std.testing.io;
+    try fixture.tmp.dir.createDir(io, "export", .default_dir);
+    var exported = try fixture.tmp.dir.openDir(io, "export", .{});
+    defer exported.close(io);
+    {
+        const file = try fixture.tmp.dir.openFile(io, "export.zip", .{});
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        try std.zip.extract(exported, &reader, .{});
+    }
+    var read_buffer: [4096]u8 = undefined;
+    const report = try std.json.parseFromSlice(struct { client: struct { log_session: []const u8, task_id: []const u8, run_id: []const u8, logs: struct { state: []const u8, complete: bool } } }, std.testing.allocator, try exported.readFile(io, "report.json", &read_buffer), .{ .ignore_unknown_fields = true });
+    defer report.deinit();
+    try std.testing.expectEqualStrings(LogsFixture.session, report.value.client.log_session);
+    try std.testing.expectEqualStrings("3", report.value.client.task_id);
+    try std.testing.expectEqualStrings("7", report.value.client.run_id);
+    try std.testing.expectEqualStrings("attached", report.value.client.logs.state);
+    try std.testing.expect(report.value.client.logs.complete);
+
+    try exported.createDir(io, "logs", .default_dir);
+    var logs_dir = try exported.openDir(io, "logs", .{});
+    defer logs_dir.close(io);
+    {
+        const file = try exported.openFile(io, "files/logs.zip", .{});
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        try std.zip.extract(logs_dir, &reader, .{});
+    }
+    try std.testing.expectEqualStrings(LogsFixture.current, try logs_dir.readFile(io, "ui.log", &read_buffer));
+    try logs_dir.access(io, "ui.1765000000000.42.0.log", .{});
+    try logs_dir.access(io, "launch.9.log", .{});
+    try std.testing.expectError(error.FileNotFound, logs_dir.access(io, "notes.txt", .{}));
+    try std.testing.expectEqualStrings("{\"os\":\"windows\"}", try logs_dir.readFile(io, "system.json", &read_buffer));
+    const manifest = try std.json.parseFromSlice(struct { session: []const u8, complete: bool, files: usize, omitted: usize }, std.testing.allocator, try logs_dir.readFile(io, "manifest.json", &read_buffer), .{ .ignore_unknown_fields = true });
+    defer manifest.deinit();
+    try std.testing.expect(manifest.value.complete);
+    try std.testing.expectEqual(3, manifest.value.files);
+}
+
+test "feedback a log flush that runs out of time still packs the logs and says the last records may be missing" {
+    var fixture = try LogsFixture.init();
+    defer fixture.deinit();
+    fixture.hold = true;
+    fixture.result = .{ .ui = .complete, .execution = .timed_out };
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.logs = fixture.logs();
+    defer coordinator.shutdown();
+    const start = std.Io.Timestamp.now(std.testing.io, .awake);
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    const ms = start.durationTo(.now(std.testing.io, .awake)).toMilliseconds();
+    // The report waited for the flush's deadline and not much longer.
+    try std.testing.expect(ms >= log_flush_ms - 100 and ms < log_flush_ms + 2000);
+    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "\"logs\":{\"state\":\"attached\",\"complete\":false}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "filename=\"logs.zip\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+}
+
+test "feedback logs that cannot be read are left out, and the report still goes and says why" {
+    var fixture = try LogsFixture.init();
+    defer fixture.deinit();
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    var logs = fixture.logs();
+    const missing = try std.fs.path.join(std.testing.allocator, &.{ fixture.directory, "missing" });
+    defer std.testing.allocator.free(missing);
+    logs.directory = missing;
+    coordinator.logs = logs;
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
+    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "\"logs\":{\"state\":\"omitted\",\"reason\":\"unreadable\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+}
+
+test "feedback a report MetaWork sends on its own carries no account, no logs and no launch session" {
+    var fixture = try LogsFixture.init();
+    defer fixture.deinit();
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    coordinator.logs = fixture.logs();
+    coordinator.credentials = .{ .context = &harness, .take_fn = FakeAccount.take };
+    defer coordinator.shutdown();
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{
+        .delivery = .upload,
+        .request_id = 2,
+        .kind = .@"error",
+        .description = "",
+        .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
+        .automatic = true,
+        .diagnostics = .{ .source = .run, .category = "server_error" },
+    }));
+    settle(&coordinator);
+    try std.testing.expect(!harness.authorized);
+    try std.testing.expectEqual(0, fixture.calls);
+    try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
+    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "logs") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "log_session") == null);
+    // The same account goes with a report the user sends.
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    try std.testing.expect(harness.authorized);
+}
+
+test "feedback the crash summary goes once, as a crash with a fault record and as an abnormal exit without one" {
+    for ([_]bool{ true, false }) |fault| {
+        var records: log.testing.Records = .{};
+        var harness: TestHarness = .{};
+        var coordinator = harness.coordinator();
+        coordinator.log_sink = records.sink();
+        coordinator.credentials = .{ .context = &harness, .take_fn = FakeAccount.take };
+        defer coordinator.shutdown();
+        coordinator.setCrash("The previous run did not exit cleanly.\n", fault);
+        try std.testing.expectEqual(@as(?usize, 39), coordinator.describe().crash_bytes);
+        const crash: feedback.Submission = .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true };
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", crash));
+        settle(&coordinator);
+        try std.testing.expect(!harness.authorized);
+        try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), if (fault) "\"diagnostics\":{\"source\":\"crash\"}" else "\"diagnostics\":{\"source\":\"abnormal_exit\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "filename=\"crash.txt\"") != null);
+        // Taken: not offered again, and a second report is refused.
+        try std.testing.expectEqual(@as(?usize, null), coordinator.describe().crash_bytes);
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", crash));
+        try std.testing.expectEqual(2, records.count);
+        try records.expect(1, .@"feedback.upload_finished", .@"error", .{ .outcome = "rejected", .reason = "invalid_request", .origin = "internal" });
+    }
+}
+
+test "feedback describes whether the logs a report carries include detailed diagnostics" {
+    var fixture = try LogsFixture.init();
+    defer fixture.deinit();
+    var harness: TestHarness = .{};
+    var coordinator = harness.coordinator();
+    defer coordinator.shutdown();
+    try std.testing.expect(!coordinator.describe().detail_logs);
+    coordinator.logs = fixture.logs();
+    try std.testing.expect(!coordinator.describe().detail_logs);
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ui.detail.log", .data = "{}\n" });
+    try std.testing.expect(coordinator.describe().detail_logs);
 }

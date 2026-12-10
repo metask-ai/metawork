@@ -436,11 +436,10 @@ export const enUS = {
   "report.title.suggestion": "Send feedback",
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
-  "report.title.crash": "MetaWork quit unexpectedly",
-  "report.crash_description":
-    "MetaWork did not close normally last time. Send the crash record to Metask? It holds the call stack and the Task and Run numbers that were running, not your conversation.",
   "report.privacy_note":
-    "The report includes the MetaWork version, system and AgentCore version. Your conversation is only sent if you attach it below.",
+    "The report includes the MetaWork version, system details and MetaWork's logs. The logs contain no conversation, file paths or keys. Your conversation is only sent if you attach it below.",
+  "report.detail_logs_note":
+    "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
   "report.description_label": "Description",
   "report.description_placeholder":
     "What happened, or what would you like to see?",
@@ -475,11 +474,9 @@ export const enUS = {
   "report.result.saved": "The report was saved.",
   "report.result.cancelled": "Saving was cancelled.",
   "report.result.failed": "The report could not be prepared.",
-  "report.automatic_errors": "Report run errors automatically",
+  "report.automatic_errors": "Report errors and crashes automatically",
   "report.automatic_errors_help":
-    "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
-  "report.attach_crash_session":
-    "Attach the conversation of “{title}”, which was running at the crash",
+    "When a run ends with a model error, sends the error type, code, HTTP status, request ID, attempt count and model. When MetaWork did not quit cleanly last time, sends a crash summary: the version, process ID and start time, and for a recorded crash the fault type, code addresses and the Task and Run numbers it interrupted. Each report includes the MetaWork and AgentCore versions, build type, system and processor architecture. Never the error message, your conversation, logs or account.",
   "report.attach_recent_session": "Attach a Task's conversation",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",

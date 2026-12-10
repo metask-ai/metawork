@@ -202,17 +202,54 @@ test("a report the service refused as too large is exported with the same key an
   );
 });
 
-test("a crash names the Task it interrupted only alongside its summary", () => {
+test("the description names the crash summary while untaken and whether logs hold detail", () => {
   assert.deepEqual(
-    decodeFeedbackDescription({ crashBytes: "120", crashTaskId: "7" }),
-    { crashBytes: "120", crashTaskId: "7" },
+    decodeFeedbackDescription({ crashBytes: "120", detailLogs: false }),
+    { crashBytes: "120", detailLogs: false },
   );
   assert.deepEqual(
-    decodeFeedbackDescription({ crashBytes: null, crashTaskId: null }),
-    { crashBytes: null, crashTaskId: null },
-  );
-  assert.throws(() =>
-    decodeFeedbackDescription({ crashBytes: null, crashTaskId: "7" }),
+    decodeFeedbackDescription({ crashBytes: null, detailLogs: true }),
+    { crashBytes: null, detailLogs: true },
   );
   assert.throws(() => decodeFeedbackDescription({ crashBytes: "120" }));
+  assert.throws(() =>
+    decodeFeedbackDescription({ crashBytes: null, detailLogs: "yes" }),
+  );
+  assert.throws(() =>
+    decodeFeedbackDescription({
+      crashBytes: null,
+      crashTaskId: null,
+      detailLogs: false,
+    }),
+  );
+});
+
+test("a report names its Task and Run, and an automatic one says so", async () => {
+  const calls = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push(payload);
+      return { requestId: payload.requestId, state: "sent", reportId: "FB-1" };
+    }),
+  });
+  await client.submitFeedback({
+    kind: "bug",
+    description: "wrong file",
+    key,
+    taskId: "3",
+    runId: "7",
+  });
+  await client.submitFeedback({
+    kind: "error",
+    description: "",
+    key,
+    crash: true,
+    automatic: true,
+  });
+  assert.equal(calls[0].taskId, "3");
+  assert.equal(calls[0].runId, "7");
+  assert.equal("automatic" in calls[0], false);
+  assert.equal(calls[1].automatic, true);
+  assert.equal(calls[1].crash, true);
+  assert.equal("taskId" in calls[1], false);
 });

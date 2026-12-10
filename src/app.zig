@@ -236,8 +236,12 @@ const App = struct {
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
-    /// The Task whose Run the previous launch's crash interrupted.
-    crash_task: ?u64 = null,
+    /// Whether the previous launch ended in a recorded fault.
+    crash_fault: bool = false,
+    /// This launch's log directory and session, when it keeps logs.
+    log_launch: ?logging.Launch = null,
+    log_session_hex: [2 * @sizeOf(@import("metawork_log_contract").Session)]u8 = undefined,
+    log_system: logging.SystemSummary = undefined,
     os_version: [96]u8 = undefined,
     history_restore_owner: ?*app_stores.Stores = null,
 
@@ -642,8 +646,19 @@ const App = struct {
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
             };
-            self.feedback.?.setCrash(self.crash_summary, self.crash_task);
-            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
+            if (self.log_launch) |launch| {
+                self.log_session_hex = std.fmt.bytesToHex(launch.session, .lower);
+                self.log_system = .read();
+                self.feedback.?.logs = .{
+                    .context = self,
+                    .directory = launch.directory,
+                    .session = &self.log_session_hex,
+                    .system = self.log_system.json(),
+                    .flush_fn = flushLogs,
+                };
+            }
+            self.feedback.?.setCrash(self.crash_summary, self.crash_fault);
+            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .describe_fn = describeFeedback });
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
             self.startInbox(control_storage, native_runtime.app_active);
@@ -770,11 +785,23 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
     }
-    fn feedbackCrash(context: *anyopaque) ?bridge_api.FeedbackCrash {
+    fn describeFeedback(context: *anyopaque) bridge_api.FeedbackDescription {
         const self: *App = @ptrCast(@alignCast(context));
-        const coordinator = if (self.feedback) |*value| value else return null;
-        const summary = coordinator.crashSummary() orelse return null;
-        return .{ .bytes = summary.len, .task_id = coordinator.crash_task };
+        const coordinator = if (self.feedback) |*value| value else return .{ .crash_bytes = null, .detail_logs = false };
+        const description = coordinator.describe();
+        return .{ .crash_bytes = description.crash_bytes, .detail_logs = description.detail_logs };
+    }
+    /// Both processes write out their logs before a report packs them; each
+    /// stops waiting at `until`. A report's worker thread.
+    fn flushLogs(context: ?*anyopaque, until: std.Io.Clock.Timestamp) feedback_coordinator.Flushes {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        const ui: product_feedback.Flushed = if (logging.flush(until)) |done| (if (done) .complete else .timed_out) else .unavailable;
+        const execution: product_feedback.Flushed = if (self.execution) |owner| switch (owner.flushLog(until)) {
+            .complete => .complete,
+            .timed_out => .timed_out,
+            .not_running => .not_running,
+        } else .not_running;
+        return .{ .ui = ui, .execution = execution };
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -800,7 +827,7 @@ const App = struct {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
             self.exit_logged = true;
             if (self.single_instance) |coordinator| fault.markShutdownComplete(coordinator.leaseFile());
-            logging.flush(self.log_deadline.?);
+            _ = logging.flush(self.log_deadline.?);
         }
         if (self.switch_quitting) if (self.single_instance) |coordinator| {
             app_single_instance.commitTicket(self.io, coordinator.lease.dir) catch |err| logging.warn(.@"app.instance_switch", .{ .decision = .failed, .@"error" = err, .origin = .environment });
@@ -1525,6 +1552,7 @@ pub fn run(init: std.process.Init) !void {
     }
 
     if (launch) |config| logging.install(.ui, config);
+    app.log_launch = launch;
     const quit_observer = logging.observeMenuQuit();
     defer logging.endMenuObservation(quit_observer);
     defer {
@@ -1564,7 +1592,7 @@ pub fn run(init: std.process.Init) !void {
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
     var summary_storage: [8 * 1024]u8 = undefined;
     app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
-    app.crash_task = if (previous_run.faultOfLastExit()) |record| record.crashedTask() else null;
+    app.crash_fault = previous_run.faultOfLastExit() != null;
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
@@ -2616,7 +2644,7 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     }
     // The worker can already write every first occurrence while the Bridge
     // window is open. No timer or orderly shutdown has happened.
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     var early: [16 * 1024]u8 = undefined;
     const early_log = try tmp.dir.readFile(io, "ui.log", &early);
     try std.testing.expectEqual(20, std.mem.count(u8, early_log, "\"event\":\"renderer.error\""));
@@ -2626,7 +2654,7 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     dispatcher.stopIngress();
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--renderer");
 }
 
@@ -2753,7 +2781,7 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
             .log_sink = records.sink(),
             .host = .{ .context = port.context, .wake_fn = port.wake_fn, .start_timer_fn = port.start_timer_fn, .cancel_timer_fn = port.cancel_timer_fn, .request_dialog_fn = port.request_dialog_fn, .cancel_dialog_fn = port.cancel_dialog_fn, .on_main_thread_fn = port.on_main_thread_fn },
         };
-        dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .crash_fn = App.feedbackCrash });
+        dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .describe_fn = App.describeFeedback });
         defer dispatcher.setFeedbackHost(null);
         const prefix = "{\"generation\":\"2\",\"requestId\":\"1\",\"kind\":\"bug\",\"description\":\"x\",\"delivery\":\"";
         const key = "11111111-2222-4333-8444-555555555555";
@@ -2780,7 +2808,7 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     try Host.request(native, commands.disconnect, "{\"generation\":\"2\"}", "\"detached\":true");
     dispatcher.stopIngress();
     try Host.request(native, "metawork.scheduledTasks.runNow", "{}", "\"message\":\"BridgeStopping\"");
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--bridge");
 }
 
@@ -2980,7 +3008,7 @@ test "SDK consumption WebView recovery owns the interval, delayed prompt and use
     try std.testing.expectEqual(.user_quit, host.exit_reason);
     try std.testing.expectEqual(0, harness.null_platform.webview_reload_count);
 
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     const bytes = try tmp.dir.readFileAlloc(io, "ui.log", allocator, .limited(64 * 1024));
     defer allocator.free(bytes);
     try std.testing.expectEqual(6, std.mem.count(u8, bytes, "\"event\":\"app.webview_process_gone\""));

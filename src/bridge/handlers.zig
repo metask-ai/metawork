@@ -308,7 +308,9 @@ pub const InboxSend = struct {
 /// One feedback report. `diagnostics` carries closed identifiers and
 /// numbers only; `transcriptBytes` names the session staged under `key`.
 /// Without `generation` it comes from the startup window before any
-/// Workbench connection, and then carries no session.
+/// Workbench connection, and then carries no session. `automatic` marks a
+/// report MetaWork sends on its own; `taskId` and `runId` name what the user
+/// reported from.
 pub const FeedbackSubmit = struct {
     generation: ?[]const u8 = null,
     requestId: []const u8,
@@ -320,6 +322,9 @@ pub const FeedbackSubmit = struct {
     diagnostics: ?FeedbackDiagnostics = null,
     transcriptBytes: ?[]const u8 = null,
     crash: bool = false,
+    automatic: bool = false,
+    taskId: ?[]const u8 = null,
+    runId: ?[]const u8 = null,
 };
 
 /// One part of a report's transcript, appended where the staged bytes end.
