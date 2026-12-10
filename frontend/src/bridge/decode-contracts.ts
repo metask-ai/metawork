@@ -1092,6 +1092,18 @@ function decodeSkillManagement(
     )
       fail(path, "built-in skills cannot expose file management");
     if (
+      asset.canUninstall &&
+      asset.installId === null &&
+      (availability !== "ready" ||
+        asset.sourceKind !== "external" ||
+        asset.scope.kind !== "personal" ||
+        asset.managementState !== "externally_managed" ||
+        asset.origin?.ecosystem !== "agents" ||
+        asset.origin.scope !== "personal" ||
+        !asset.skillId)
+    )
+      fail(path, "external uninstall requires a personal .agents Skill");
+    if (
       asset.managementState === "recovery_required" &&
       (asset.installId === null ||
         asset.canExport ||

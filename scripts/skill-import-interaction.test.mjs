@@ -366,7 +366,11 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   });
   const cancel = within(confirmation).getByRole("button", { name: "Cancel" });
   assert.equal(detail.contains(confirmation), false);
-  assert.ok(within(confirmation).getByText(/removed from your personal/));
+  assert.ok(
+    within(confirmation).getByText(
+      /shared \.agents\/skills directory.*Other clients/,
+    ),
+  );
   await waitFor(() =>
     assert.ok(document.activeElement === cancel, "Expected focus on Cancel"),
   );
@@ -387,6 +391,42 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   );
   await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
   assert.deepEqual(uninstall.mock.calls[0].arguments, [asset.installId]);
+});
+
+test("Personal external Skills can be uninstalled without an install record", async (ctx) => {
+  const asset = JSON.parse(
+    await readFile("src/product/skill/external_personal.fixture", "utf8"),
+  );
+  const uninstall = ctx.mock.method(
+    BridgeClient.prototype,
+    "uninstallExternalSkill",
+    async () => ({
+      accepted: true,
+      installId: "07070707070707070707070707070707",
+      verificationPending: true,
+      reason: null,
+    }),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillManagement.assets = [asset];
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /external review/i }));
+  const detail = await screen.findByRole("dialog", { name: asset.displayName });
+  await user.click(within(detail).getByRole("button", { name: "Uninstall" }));
+  const confirmation = await screen.findByRole("alertdialog");
+  assert.ok(
+    within(confirmation).getByText(
+      /shared \.agents\/skills directory.*Other clients/,
+    ),
+  );
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Uninstall" }),
+  );
+  assert.deepEqual(uninstall.mock.calls[0].arguments, [
+    asset.skillId,
+    "personal",
+  ]);
 });
 
 test("A late enablement failure stays with the Skill that initiated it", async (ctx) => {
@@ -631,7 +671,7 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
   );
 });
 
-test("Management switches between personal and directory policies using the displayed revisions", async (ctx) => {
+test("Skills management stays personal with an authorized work directory", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
@@ -644,55 +684,6 @@ test("Management switches between personal and directory policies using the disp
     async () => ({ applied: true, selectionRevision: "4", reason: null }),
   );
   await fixture(ctx, (snapshot) => {
-    snapshot.workspaces[1].skillCatalog.revision = "project-revision";
-    snapshot.skillManagement.assets = [
-      builtin,
-      {
-        ...builtin,
-        displayName: "Project Skill",
-        scope: { kind: "project", workspaceId: "99" },
-      },
-    ];
-  });
-  const selector = await screen.findByRole("combobox", { name: "Skill scope" });
-  await screen.findByRole("button", { name: /docx/ });
-  fireEvent.change(selector, { target: { value: "99" } });
-  fireEvent.click(screen.getByRole("button", { name: "System", exact: true }));
-  const projectSkill = await screen.findByRole("button", {
-    name: /Project Skill/,
-  });
-  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
-  fireEvent.click(projectSkill);
-  const detail = within(
-    await screen.findByRole("dialog", { name: "Project Skill" }),
-  );
-  assert.equal(detail.queryByRole("button", { name: "Use in chat" }), null);
-  fireEvent.click(detail.getByRole("button", { name: "Disable" }));
-  await waitFor(() =>
-    assert.deepEqual(change.mock.calls[0].arguments, [
-      { scope: "project", workspaceId: "99", expectedWorkspaceEpoch: "8" },
-      builtin.skillPolicyKey,
-      "disabled",
-      "project-revision",
-      builtin.selectionRevision,
-    ]),
-  );
-});
-
-test("Personal management keeps enablement in the detail menu and uses personal policies", async (ctx) => {
-  const builtin = JSON.parse(
-    await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
-      "utf8",
-    ),
-  );
-  const change = ctx.mock.method(
-    BridgeClient.prototype,
-    "setSkillEnabled",
-    async () => ({ applied: true, selectionRevision: "4", reason: null }),
-  );
-  await fixture(ctx, (snapshot) => {
-    snapshot.workspaces[1].skillCatalog.revision = "project-revision";
     snapshot.skillManagement.assets = [
       builtin,
       {
@@ -703,7 +694,7 @@ test("Personal management keeps enablement in the detail menu and uses personal 
     ];
   });
   const personalSkill = await screen.findByRole("button", { name: /docx/ });
-  assert.equal(screen.getByRole("combobox", { name: "Skill scope" }).value, "");
+  assert.equal(screen.queryByRole("combobox"), null);
   assert.equal(screen.queryByRole("button", { name: /Project Skill/ }), null);
   fireEvent.click(personalSkill);
   const detail = within(await screen.findByRole("dialog", { name: /docx/ }));

@@ -3181,6 +3181,26 @@ pub const Runtime = struct {
         return result;
     }
 
+    pub fn uninstallExternalSkill(
+        self: *Runtime,
+        skill_id: []const u8,
+        expected_catalog_revision: []const u8,
+    ) Error!SkillMutationResult {
+        try self.requireSkillMutationAuthority(.personal);
+        const previous_health = self.skill.managementHealth();
+        const result = self.skill.uninstallExternal(
+            skill_id,
+            expected_catalog_revision,
+            runClockUnixSeconds(self.run_clock),
+        ) catch |err| {
+            self.publishSkillManagementChanges(previous_health);
+            return err;
+        };
+        _ = self.skill.takeManagementChanged();
+        self.bumpRevision();
+        return result;
+    }
+
     pub fn retrySkillVerification(
         self: *Runtime,
         install_id: skill_runtime.InstallId,

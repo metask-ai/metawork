@@ -96,7 +96,6 @@ import { formatRunTimestamp } from "./run-presentation.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
-  latestCopyableResponseId,
   responseCopyEligible,
   runInputCopyAction,
 } from "./response-copy.ts";
@@ -791,7 +790,15 @@ export function TaskContent({
       </Fragment>
     ) : null;
   }
-  const latestCopyableId = latestCopyableResponseId(task?.runs ?? []);
+  const latestRunInfoId = task?.runs
+    .filter(
+      (run) =>
+        run.terminal &&
+        (run.execution.model ||
+          responseCopyEligible(run) ||
+          formatRunTimestamp(locale, run.finishedAtUnixMs, nowUnixMs)),
+    )
+    .at(-1)?.id;
   const latestInputId =
     task?.runs
       .filter(
@@ -1441,7 +1448,7 @@ export function TaskContent({
               taskId={task.id}
               plan={runPlan}
               isCurrent={isCurrent}
-              latestCopyable={run.id === latestCopyableId}
+              latestRunInfo={run.id === latestRunInfoId}
               latestInput={run.id === latestInputId}
               pendingUi={
                 isCurrent &&
@@ -1566,7 +1573,7 @@ type RunExchangeProps = Pick<
   outputsCount: number;
   plan: RunReadingPlan;
   isCurrent: boolean;
-  latestCopyable: boolean;
+  latestRunInfo: boolean;
   latestInput: boolean;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
@@ -1615,7 +1622,7 @@ const RunExchange = memo(function RunExchange({
   taskId,
   plan,
   isCurrent,
-  latestCopyable,
+  latestRunInfo,
   latestInput,
   pendingUi,
   reviewingPermission,
@@ -1687,6 +1694,10 @@ const RunExchange = memo(function RunExchange({
     run.finishedAtUnixMs,
     nowUnixMs,
   );
+  const finishedElapsed =
+    run.terminal && run.elapsedMs != null
+      ? formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)
+      : null;
   const videoPreviewLoader =
     synchronized && !responseDisabled ? loadFilePreview : undefined;
   const responseIndex = responseCopyable
@@ -1703,31 +1714,29 @@ const RunExchange = memo(function RunExchange({
     fileChangesEnabled && hasVisibleFileChanges(run.fileChanges)
       ? run.fileChanges.changes
       : null;
-  const changeFoldId =
-    readingFlow.find((entry) => entry.kind === "fold")?.identity ??
-    `run-changes:${run.id}`;
-  const hasChangeFold = readingFlow.some(
-    (entry) => entry.identity === changeFoldId,
-  );
+  const processFold = readingFlow.find((entry) => entry.kind === "fold");
+  const changeFoldId = processFold?.identity ?? `run-changes:${run.id}`;
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
       changes={visibleChanges}
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
-  let responseInfoAt = readingFlow[responseIndex]?.identity;
+  function isVisibleDelivery(entry: RunReadingEntry | ProcessFold) {
+    return (
+      entry.kind === "image" ||
+      (entry.kind === "files" && outputsEnabled && entry.outputs.length > 0) ||
+      (entry.kind === "video" && Boolean(videoPreviewLoader))
+    );
+  }
+  let responseInfoAt: string | undefined = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
-      if (
-        entry.kind === "image" ||
-        (entry.kind === "files" &&
-          outputsEnabled &&
-          entry.outputs.length > 0) ||
-        (entry.kind === "video" && videoPreviewLoader)
-      )
-        responseInfoAt = entry.identity;
+      if (isVisibleDelivery(entry)) responseInfoAt = entry.identity;
       else if (entry.kind !== "video" && entry.kind !== "files") break;
     }
+  } else if (!presentation.showTerminalNotice) {
+    responseInfoAt = readingFlow.filter(isVisibleDelivery).at(-1)?.identity;
   }
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
@@ -1751,17 +1760,20 @@ const RunExchange = memo(function RunExchange({
         <Icon name="chevron-right" />
       </button>
     );
-  const responseFooter = (
-    <>
+  const responseFooter = run.terminal &&
+    (responseCopyable || finishedTime || run.execution.model) && (
       <MessageInfoBar
         role="assistant"
         time={finishedTime}
         model={run.execution.model}
-        latest={latestCopyable}
-        onCopy={() => copyResponseMarkdown(run.output.response)}
+        latest={latestRunInfo}
+        onCopy={
+          responseCopyable
+            ? () => copyResponseMarkdown(run.output.response)
+            : undefined
+        }
       />
-    </>
-  );
+    );
   const runLinks = runFileReferenceLinks(run);
   const referenceLink = (reference: FileReferenceView): ReplyReference => ({
     label: t("file_preview.open", { path: reference.displayPath }),
@@ -1829,7 +1841,19 @@ const RunExchange = memo(function RunExchange({
   for (const segment of run.process.segments) {
     if (segment.running) runningTool = segment.running;
   }
-  const stopped = !presentation.active && run.phase !== "completed";
+  const completed = run.phase === "completed";
+  const terminalHeading = !presentation.active && (
+    <span className="run-terminal-heading">
+      {t(`task.phase.${run.phase}` as MessageId)}
+      {finishedElapsed !== null && (
+        <>
+          {" "}
+          <span aria-hidden="true">· </span>
+          {finishedElapsed}
+        </>
+      )}
+    </span>
+  );
   const supplement = (
     <>
       {renderRunSupplement?.({
@@ -1960,6 +1984,7 @@ const RunExchange = memo(function RunExchange({
           }
         />
       </div>
+      {!responseInfoAt && responseFooter}
       {run.conversationCoverage === "excluded" && (
         <p
           className="projection-notice run-conversation-coverage-notice"
@@ -1992,17 +2017,10 @@ const RunExchange = memo(function RunExchange({
             onClick={() => toggle(entry.identity, !open)}
           >
             <Icon name="chevron" />
-            <strong>
-              {t(
-                run.phase === "completed"
-                  ? "process.complete"
-                  : "file_changes.title",
-              )}
-            </strong>
-            {run.phase === "completed" && run.elapsedMs != null && (
-              <small>
-                {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
-              </small>
+            {completed ? (
+              terminalHeading
+            ) : (
+              <strong>{t("file_changes.title")}</strong>
             )}
           </button>
           {open && (
@@ -2252,24 +2270,18 @@ const RunExchange = memo(function RunExchange({
               synchronized={synchronized}
             />
           )}
-        {stopped && (
-          <div className="run-terminal-heading">
-            {t(`task.phase.${run.phase}` as MessageId)}
-            {run.elapsedMs != null &&
-              " · " +
-                formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
-          </div>
-        )}
+        {!completed && terminalHeading}
         {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
-            {visibleChanges &&
-              !hasChangeFold &&
+            {!processFold &&
               entry.identity === detailsBefore &&
-              renderEntry({
-                kind: "fold",
-                identity: changeFoldId,
-                entries: [],
-              })}
+              (visibleChanges
+                ? renderEntry({
+                    kind: "fold",
+                    identity: changeFoldId,
+                    entries: [],
+                  })
+                : completed && terminalHeading)}
             {renderEntry(entry)}
           </Fragment>
         ))}

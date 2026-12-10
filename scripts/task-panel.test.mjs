@@ -2903,10 +2903,98 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
   );
   assert.equal(view.container.querySelectorAll(".run-outputs-link").length, 1);
   assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 0);
-  assert.equal(
-    view.container.querySelector('.message-info-bar[data-role="assistant"]'),
-    null,
+  const outputLink = view.container.querySelector(".run-outputs-link");
+  const metadata = view.container.querySelector(
+    '.message-info-bar[data-role="assistant"]',
   );
+  assert.ok(
+    outputLink.compareDocumentPosition(metadata) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.equal(
+    metadata.querySelector(".message-info-model").textContent,
+    "fixture-model",
+  );
+  assert.equal(metadata.querySelector(".message-info-copy"), null);
+});
+
+test("failed runs without a response show recorded finish time and model below the notice", () => {
+  const finishedAt = Date.UTC(2026, 8, 11, 10, 25);
+  const failed = {
+    phase: "failed",
+    terminal: terminal("failed", "provider_failure"),
+    output: { ...run().output, response: "", responseKind: null },
+  };
+  const execution = run().execution;
+  const value = task({
+    modelIntent: {
+      modelRef: { sourceId: "metask", modelId: "next-model" },
+      selectionRevision: "1",
+      state: "committed",
+    },
+    runs: [
+      run({ id: "1" }),
+      run({
+        ...failed,
+        id: "2",
+        execution: { ...execution, model: "" },
+        finishedAtUnixMs: String(finishedAt),
+      }),
+      run({
+        ...failed,
+        id: "3",
+        execution: { ...execution, model: "older-failed-model" },
+        finishedAtUnixMs: null,
+      }),
+      run({
+        ...failed,
+        id: "4",
+        execution: { ...execution, model: "latest-failed-model" },
+        finishedAtUnixMs: String(finishedAt),
+      }),
+      run({
+        ...failed,
+        id: "5",
+        execution: { ...execution, model: "" },
+        finishedAtUnixMs: null,
+      }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const resultInfo = (id) =>
+    view.container.querySelector(
+      `[data-run-id="${id}"] .message-info-bar[data-role="assistant"]`,
+    );
+  const timeOnly = resultInfo("2");
+  const modelOnly = resultInfo("3");
+  const latest = resultInfo("4");
+  const notice = view.container.querySelector(
+    '[data-run-id="4"] .run-terminal-feedback',
+  );
+  assert.equal(latest.previousElementSibling, notice);
+  assert.ok(notice.querySelector(".ai-activity"));
+  assert.equal(latest.dataset.latest, "true");
+  assert.equal(resultInfo("1").dataset.latest, "false");
+  assert.equal(resultInfo("5"), null);
+  assert.equal(
+    latest.querySelector("time").dateTime,
+    new Date(finishedAt).toISOString(),
+  );
+  assert.equal(
+    latest.querySelector(".message-info-model").textContent,
+    "latest-failed-model",
+  );
+  assert.ok(timeOnly.querySelector("time"));
+  assert.equal(timeOnly.querySelector(".message-info-model"), null);
+  assert.equal(modelOnly.querySelector("time"), null);
+  assert.equal(
+    modelOnly.querySelector(".message-info-model").textContent,
+    "older-failed-model",
+  );
+  assert.equal(modelOnly.querySelector(".message-info-metadata").tabIndex, 0);
+  for (const footer of [timeOnly, modelOnly, latest]) {
+    assert.equal(footer.querySelector(".message-info-copy"), null);
+  }
 });
 
 test("reply footer uses the product tooltip for the finished time", async (context) => {
@@ -3733,7 +3821,7 @@ test("restored terminal notices stay silent and only observed active-to-terminal
   );
 });
 
-test("completed empty response has one compact explanation without a generic completion title", () => {
+test("completed empty response shows completion and a compact explanation", () => {
   const value = task({
     runs: [
       run({
@@ -3751,8 +3839,30 @@ test("completed empty response has one compact explanation without a generic com
     ],
   });
   const html = renderTaskContent(value, "zh-CN");
+  assert.match(html, /class="run-terminal-heading">已完成/);
   assert.match(html, />本轮未返回回复</);
   assert.doesNotMatch(html, />工作已完成</);
+});
+
+test("a plain completed reply shows the completion title and recorded time above its answer", () => {
+  const reply = run({ elapsedMs: "5085" });
+  const element = (value, revision) =>
+    taskContentElement(task({ runs: [value] }), revision, {}, "zh-CN");
+  const view = render(element(reply, "1"));
+  const heading = () => view.container.querySelector(".run-terminal-heading");
+  const answer = screen.getByText(reply.output.response);
+  assert.equal(heading().textContent, "已完成 · 0:05");
+  assert.ok(
+    heading().compareDocumentPosition(answer) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
+
+  view.rerender(element({ ...reply, elapsedMs: "0" }, "2"));
+  assert.equal(heading().textContent, "已完成 · 0:00");
+
+  view.rerender(element({ ...reply, elapsedMs: null }, "3"));
+  assert.equal(heading().textContent, "已完成");
 });
 
 test("partial output and terminal failure render one composite notice", () => {
@@ -3981,7 +4091,11 @@ test("provider failure details open for the exact historical Run", async () => {
   render(taskContentElement(value));
   const menu = screen.getByRole("button", { name: "Run actions" });
   assert.ok(screen.queryByText("View run details") === null);
-  assert.equal(screen.queryByText("historical-model"), null);
+  assert.equal(screen.queryByRole("dialog"), null);
+  const historicalInfo = screen
+    .getByText("historical-model")
+    .closest(".message-info-bar");
+  assert.equal(historicalInfo?.dataset.latest, "false");
   await user.click(menu);
   await user.click(
     await screen.findByRole("menuitem", { name: "View run details" }),
@@ -3995,7 +4109,7 @@ test("provider failure details open for the exact historical Run", async () => {
   assert.match(diagnostics.textContent, /provider_failure/);
   assert.doesNotMatch(diagnostics.textContent, /fixture-model/);
   await user.click(screen.getByRole("button", { name: "Close" }));
-  assert.equal(screen.queryByText("historical-model"), null);
+  assert.equal(screen.queryByRole("dialog"), null);
   await waitFor(() => assert.ok(document.activeElement === menu));
   assert.equal(translate("zh-CN", "inspector.diagnostic_run"), "运行 ID");
 });
@@ -12244,6 +12358,10 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
   assert.equal(folds.length, 1);
   const fold = screen.getByRole("button", { name: "已完成 2:06" });
   assert.equal(fold.getAttribute("aria-expanded"), "false");
+  assert.equal(
+    fold.querySelector(".run-terminal-heading").textContent,
+    "已完成 · 2:06",
+  );
   assert.equal(screen.queryByText("正在生成图片"), null);
   assert.equal(screen.queryByText("正在核对图片"), null);
   assert.equal(view.container.querySelector(".reply-image"), imageNode);

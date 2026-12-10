@@ -923,10 +923,8 @@ export const zhCN: Record<MessageId, string> = {
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",
   "skills.section.skills": "技能",
-  "skills.enablement.inherit": "使用个人设置",
-  "skills.scope_label": "技能范围",
   "skills.source_directory_error": "技能目录检查失败：{reason}。",
-  "skills.scope.personal": "个人",
+  "skills.import_target.personal": "安装到个人技能",
   "skills.status.pending": "等待验证",
   "skills.status.recovery_required": "需要恢复",
   "skills.restart_recovery_body":
@@ -944,7 +942,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.choose_folder_body":
     "选择根目录或唯一一层子目录含 SKILL.md 的文件夹。",
   "skills.choose_again": "重新选择",
-  "skills.import_error.invalid_scope": "请选择可用的个人或工作目录范围。",
+  "skills.import_error.invalid_scope": "当前无法导入到个人技能，请刷新后重试。",
   "skills.import_error.invalid_preview": "这次确认已失效，请重新选择来源。",
   "skills.import_error.source_unavailable":
     "无法读取所选来源，请检查文件是否存在和访问权限，再重新选择。",
@@ -976,9 +974,9 @@ export const zhCN: Record<MessageId, string> = {
   "skills.import_error.catalog_loading":
     "技能仍在查询或验证，请等待完成后再次确认。",
   "skills.import_error.workspace_changed":
-    "工作目录授权已改变，请重新选择目录并确认。",
+    "安装目录的授权已改变，请重新选择导入来源。",
   "skills.import_error.workspace_unavailable":
-    "工作目录当前不可用，请恢复目录授权后重试。",
+    "安装目录当前不可用，请检查目录访问权限后重试。",
   "skills.import_error.capacity_reached":
     "当前没有足够的处理容量，请稍后重试。",
   "skills.import_error.shutting_down": "应用正在关闭，本次操作未接纳。",
@@ -1018,7 +1016,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.detail.unavailable": "暂时无法读取技能文件。",
   "skills.uninstall_confirm_title": "卸载「{skill}」？",
   "skills.uninstall_confirm":
-    "将从个人技能目录删除由 MetaWork 管理的文件。此操作无法在 MetaWork 中撤销。",
+    ".agents\\skills 是共享目录。卸载会从该目录移除此技能，使用该目录的其他客户端也将无法再从这里加载它。",
   "skills.exported": "已导出 {file}",
   "skills.error.preview": "无法将所选来源验证为技能。",
   "skills.error.mutation": "未能完成技能变更。",
@@ -1296,7 +1294,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.terminal.partial_failed": "工作失败，回复未完整生成",
   "run.conversation_history_excluded":
     "本轮消息仍保留在任务记录中，但未包含在恢复后的模型上下文中。后续消息仍可继续。",
-  "process.complete": "已完成",
   "process.kinds": "{n} 类操作",
   "process.failed": "{n} 项失败",
   "process.unfinished": "{n} 项未完成",
@@ -1395,7 +1392,6 @@ export const zhCN: Record<MessageId, string> = {
   "process.other.count": "已调用 {n} 次",
   "process.other.one": "已调用 {n} 次",
   "run.process.title": "执行详情",
-  "run.process.elapsed": "本轮用时 {duration}",
   "run.process.toggle_tool": "展开或收起 {name} 的详情",
   "run.process.tool_detail": "{name} 的详情",
   "run.process.tools_loading": "正在读取工具调用…",

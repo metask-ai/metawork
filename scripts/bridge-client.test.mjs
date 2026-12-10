@@ -1260,6 +1260,19 @@ test("Skill import commands bind targets and revisions without source authority 
   await client.installSkill("7", "3", "replace_directory");
   await client.reimportSkill("8", "1", "update");
   await client.prepareSkillImport("9", "4", null);
+  const externalUninstall = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/bridge/skill_uninstall_external.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  await client.uninstallExternalSkill(
+    externalUninstall.skillId,
+    externalUninstall.expectedCatalogRevision,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.skills.chooseImport",
@@ -1305,6 +1318,10 @@ test("Skill import commands bind targets and revisions without source authority 
     {
       command: "metawork.skills.prepareImport",
       payload: { previewId: "9", preparationRevision: "4", target: null },
+    },
+    {
+      command: "metawork.skills.uninstallExternal",
+      payload: externalUninstall,
     },
   ]);
 });

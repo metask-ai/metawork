@@ -49,6 +49,7 @@ export const commands = {
   installSkill: "metawork.skills.install",
   reimportSkill: "metawork.skills.reimport",
   uninstallSkill: "metawork.skills.uninstall",
+  uninstallExternalSkill: "metawork.skills.uninstallExternal",
   retrySkill: "metawork.skills.retry",
   exportSkill: "metawork.skills.export",
   skillDetail: "metawork.skills.detail",

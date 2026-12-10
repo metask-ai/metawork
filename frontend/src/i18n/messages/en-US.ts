@@ -1051,11 +1051,9 @@ export const enUS = {
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
   "skills.section.skills": "Skills",
-  "skills.enablement.inherit": "Use personal setting",
-  "skills.scope_label": "Skill scope",
   "skills.source_directory_error":
     "Could not check the Skill directory: {reason}.",
-  "skills.scope.personal": "Personal",
+  "skills.import_target.personal": "Install to Personal Skills",
   "skills.status.pending": "Pending verification",
   "skills.status.recovery_required": "Recovery required",
   "skills.restart_recovery_body":
@@ -1075,7 +1073,7 @@ export const enUS = {
     "Choose a folder with SKILL.md at its root or in one wrapper folder.",
   "skills.choose_again": "Choose again",
   "skills.import_error.invalid_scope":
-    "Choose an available personal or working directory scope.",
+    "Importing to Personal Skills is unavailable. Refresh and try again.",
   "skills.import_error.invalid_preview":
     "This confirmation has expired or is no longer valid. Choose the source again.",
   "skills.import_error.source_unavailable":
@@ -1111,9 +1109,9 @@ export const enUS = {
   "skills.import_error.catalog_loading":
     "Skills are still being checked or verified. Wait, then confirm again.",
   "skills.import_error.workspace_changed":
-    "Working directory authorization has changed. Choose the directory and confirm again.",
+    "Access to the installation folder has changed. Choose the import source again.",
   "skills.import_error.workspace_unavailable":
-    "The working directory is unavailable. Restore folder authorization and try again.",
+    "The installation folder is unavailable. Check folder access and try again.",
   "skills.import_error.capacity_reached":
     "There is not enough processing capacity right now. Try again later.",
   "skills.import_error.shutting_down":
@@ -1158,7 +1156,7 @@ export const enUS = {
   "skills.detail.unavailable": "The Skill file is temporarily unavailable.",
   "skills.uninstall_confirm_title": "Uninstall “{skill}”?",
   "skills.uninstall_confirm":
-    "Its managed files will be removed from your personal Skill directory. This cannot be undone from MetaWork.",
+    "Uninstalling removes this Skill from the shared .agents/skills directory. Other clients that use this directory will no longer be able to load it from there.",
   "skills.exported": "Exported {file}",
   "skills.error.preview": "This source could not be validated as a Skill.",
   "skills.error.mutation": "The Skill change could not be completed.",
@@ -1482,7 +1480,6 @@ export const enUS = {
   "run.terminal.partial_failed": "Work failed before the response was complete",
   "run.conversation_history_excluded":
     "This message remains in the task history, but is not included in the restored model context. You can still continue with a new message.",
-  "process.complete": "Completed",
   "process.kinds": "{n} kinds of actions",
   "process.failed": "{n} failed",
   "process.unfinished": "{n} unfinished",
@@ -1581,7 +1578,6 @@ export const enUS = {
   "process.other.count": "{n} tool calls",
   "process.other.one": "{n} tool call",
   "run.process.title": "Execution details",
-  "run.process.elapsed": "Turn time {duration}",
   "run.process.toggle_tool": "Show or hide details for {name}",
   "run.process.tool_detail": "Details for {name}",
   "run.process.tools_loading": "Loading tool calls…",

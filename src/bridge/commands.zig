@@ -53,6 +53,7 @@ pub const prepare_skill_import = "metawork.skills.prepareImport";
 pub const install_skill = "metawork.skills.install";
 pub const reimport_skill = "metawork.skills.reimport";
 pub const uninstall_skill = "metawork.skills.uninstall";
+pub const uninstall_external_skill = "metawork.skills.uninstallExternal";
 pub const retry_skill = "metawork.skills.retry";
 pub const export_skill = "metawork.skills.export";
 pub const skill_detail = "metawork.skills.detail";
@@ -199,6 +200,7 @@ pub const product = [_][]const u8{
     install_skill,
     reimport_skill,
     uninstall_skill,
+    uninstall_external_skill,
     retry_skill,
     export_skill,
     skill_detail,
