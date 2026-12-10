@@ -4256,29 +4256,37 @@ pub const Runtime = struct {
         if (self.mcp) |*mcp| mcp.markTaskRunStarting(task_id);
     }
 
-    /// Before each Run the Task's Session takes the MCP membership a Task
-    /// created now would receive; the Run in progress never changes. An
-    /// unchanged membership makes no call. A replacement that only adds may
-    /// fail without stopping the Run, which keeps what the Session holds. One
-    /// that removes anything never lets the Run start on the old set: it
-    /// waits out a refresh, falls back to no MCP tool, or refuses the Run.
+    /// Before each Run the Task's Session follows the MCP membership the user
+    /// configures; the Run in progress never changes. While membership is
+    /// unchanged and no tool joins, no call is made, even if a held server
+    /// cannot be reached for now: the Session keeps its selection and
+    /// grants, and AgentCore leaves that server's tools out of each Run until
+    /// it is back. Otherwise the Session takes what a Task created now would
+    /// receive. A replacement that drops nothing the user still configures
+    /// may fail without stopping the Run, which keeps what the Session holds.
+    /// One that drops a member the user removed never lets the Run start on
+    /// the old set: it waits out a refresh, falls back to no MCP tool, or
+    /// refuses the Run.
     fn prepareTaskMcp(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
         const held = try self.task_runtime.mcpUpdateFacts(task_id, binding_epoch);
         const target = try self.taskMcpTarget();
         const authority = taskMcpAuthorityFor(target);
-        if (held.digest) |digest| if (std.mem.eql(u8, &digest, &target.digest)) {
+        // Without a digest (a restored Session) nothing says what the
+        // Session holds, so it takes the target.
+        const plan: mcp_runtime.TaskPlan = if (held.digest == null)
+            .{ .digest = target.digest, .removes = true, .carried = 0 }
+        else if (self.mcp) |*mcp|
+            try mcp.taskPlan(task_id, target)
+        else
+            .{ .digest = target.digest, .removes = false, .carried = 0 };
+        if (held.digest) |digest| if (std.mem.eql(u8, &digest, &plan.digest)) {
             if (held.authority != authority) {
-                self.task_runtime.noteTaskMcp(task_id, target.digest, authority);
+                self.task_runtime.noteTaskMcp(task_id, digest, authority);
                 self.bumpRevision();
             }
             return self.markTaskMcpRunStarting(task_id);
         };
-        const removes = if (held.digest == null)
-            true
-        else if (self.mcp) |*mcp|
-            mcp.replacementRemoves(task_id, target.selection)
-        else
-            false;
+        const removes = plan.removes;
         var prepared = if (self.mcp) |*mcp| try mcp.prepareTaskReference(task_id, target.selection) else null;
         var prepared_live = true;
         defer if (prepared_live) if (prepared) |*value| value.deinit();
@@ -4290,6 +4298,9 @@ pub const Runtime = struct {
         self.markTaskMcpRunStarting(task_id);
     }
 
+    /// `removes`: the refused replacement drops a member the user no longer
+    /// configures (`TaskPlan.removes`). Only then may the Run not start on
+    /// what the Session holds; carried members AgentCore leaves out anyway.
     fn settleTaskMcpRefusal(self: *Runtime, task_id: u64, binding_epoch: u64, removes: bool, err: anyerror) Error!void {
         switch (err) {
             // A refresh or apply is in flight, or published a generation
