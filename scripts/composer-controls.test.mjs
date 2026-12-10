@@ -5501,7 +5501,7 @@ test("Recharge displays first-top-up amounts only with explicit authenticated el
       }),
     );
   const view = render(element(true));
-  assert.ok(screen.getByText("New user first-top-up bonus"));
+  assert.ok(screen.getByText("First-top-up bonus"));
   const user = userEvent.setup({ document });
   await user.click(screen.getByRole("button", { name: "Top up ¥68" }));
   const dialog = within(
@@ -5511,9 +5511,9 @@ test("Recharge displays first-top-up amounts only with explicit authenticated el
   assert.equal(dialog.queryByText("730 U"), null);
   await user.click(dialog.getByRole("button", { name: "Cancel" }));
   view.rerender(element(false));
-  assert.equal(screen.queryByText("New user first-top-up bonus"), null);
+  assert.equal(screen.queryByText("First-top-up bonus"), null);
   view.rerender(element(true, false));
-  assert.equal(screen.queryByText("New user first-top-up bonus"), null);
+  assert.equal(screen.queryByText("First-top-up bonus"), null);
 });
 
 test("Membership compares the next tier without inventing a recharge shortfall", async () => {
@@ -5689,4 +5689,40 @@ test("Custom U purchase has no bonus even for eligible first-top-up users", asyn
   assert.deepEqual(checkout, [[]]);
   await user.click(dialog.getByRole("button", { name: "Cancel" }));
   await waitFor(() => assert.ok(document.activeElement === opener));
+});
+
+test("First-top-up eligibility is independent of registration age or VIP level", async () => {
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(RechargeMembership, {
+        authenticated: true,
+        firstTopUpEligible: true,
+        currentVipLevel: 2,
+        disabled: false,
+        loginAvailable: true,
+        onLogin() {},
+        onCheckout() {},
+      }),
+    ),
+  );
+  const user = userEvent.setup({ document });
+  assert.ok(screen.getByRole("heading", { name: "VIP2", exact: true }));
+  await user.click(screen.getByRole("button", { name: "Top up ¥68" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Top-up details" }),
+  );
+  assert.ok(dialog.getByText("1,360 U"));
+  assert.equal(Boolean(dialog.queryByText("730 U")), false);
+  assert.equal(
+    Boolean(screen.queryByText(/newly registered|new user/i)),
+    false,
+  );
 });

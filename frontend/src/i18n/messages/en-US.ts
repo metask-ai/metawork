@@ -75,8 +75,8 @@ export const enUS = {
   "membership.included_bonus": "Includes {amount} U bonus",
   "membership.bonus_label": "Bonus credits",
 
-  "membership.first_double": "New user first-top-up bonus",
-  "membership.first_short": "New user first top-up",
+  "membership.first_double": "First-top-up bonus",
+  "membership.first_short": "First-top-up total",
   "membership.repeat_short": "Repeat: {amount} U",
 
   "membership.current_tier": "Current membership tier",
@@ -92,9 +92,8 @@ export const enUS = {
   "membership.more_storage": "More room for knowledge",
   "membership.more_tasks": "Run more tasks together",
   "membership.one_time": "One-time top-up",
-  "membership.first_headline":
-    "New users get double base credits on their first top-up",
-  "membership.first_offer": "New user first-top-up offer",
+  "membership.first_headline": "Double base credits on your first top-up",
+  "membership.first_offer": "First-top-up offer",
   "membership.title": "Recharge & membership",
   "membership.subtitle": "Top up as you go. Make room for more possibilities.",
   "membership.recharge": "Choose a top-up amount",
@@ -102,11 +101,11 @@ export const enUS = {
   "membership.coin": "U credits",
   "membership.base": "Base {amount} U",
   "membership.bonus": " + {amount} U bonus",
-  "membership.first_total": "New user first top-up: {amount} U",
+  "membership.first_total": "First top-up: {amount} U",
   "membership.choose_amount": "Top up {amount}",
   "membership.recharge_action": "Top up",
   "membership.offer_note":
-    "Only newly registered users qualify on their first top-up, once per user across all amounts. This offer does not stack with the regular bonus.",
+    "Applies to the first top-up only, once per account across all amounts. It does not stack with the regular bonus. Later top-ups receive the regular bonus.",
   "membership.vip": "VIP benefits",
   "membership.vip_period": "Six-month qualification",
   "membership.benefit": "Benefit",
@@ -123,7 +122,7 @@ export const enUS = {
   "membership.checkout_description":
     "Review credit amounts and complete payment on the Metask website.",
   "membership.base_label": "Base credits",
-  "membership.first_label": "New user first-top-up total",
+  "membership.first_label": "First-top-up total",
   "membership.repeat_label": "Repeat top-up total",
   "membership.checkout_note":
     "Select the corresponding amount on the website. Eligibility, offers and final credits are confirmed at checkout.",
