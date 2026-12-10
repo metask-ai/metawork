@@ -4711,11 +4711,17 @@ test "restart recovery revalidates live authority and continues the same Convers
     const restores_before_execution_replacement = fake_core.checkpoint_restores;
     const sessions_destroyed_before_execution_replacement = fake_core.session_destroyed;
     fake_core.unlock();
+    records.only = .@"task.recovery_started";
     _ = try restored.restoreTaskConversation(
         task_id,
         try restored.taskBindingEpoch(task_id),
     );
     fake_core.waitUntilRestoreEntered();
+    // While the restore has not returned, its start is already on record.
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"task.recovery_started", .info, .{ .task_id = task_id, .attempt_seq = 2, .mode = "checkpoint" });
+    records.count = 1;
+    records.only = .@"task.recovery_finished";
     installTwoModelCatalog(&restored);
     fake_core.releaseControlledRestore();
     try waitTaskSnapshot(

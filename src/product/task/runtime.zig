@@ -247,6 +247,7 @@ pub const SkillReference = task_state.SkillReference;
 pub const HandoffLink = task_state.HandoffLink;
 pub const Submission = task_state.Submission;
 pub const InputSubmission = task_state.InputSubmission;
+pub const InputWaitReason = task_state.InputWaitReason;
 
 /// Shared bound on text kept for explicit resends, across failed
 /// submissions and batches a mutation retired.
@@ -254,7 +255,8 @@ const retry_input_budget_bytes: usize = 4 * 1024 * 1024;
 
 pub const InputAction = union(enum) {
     none,
-    wait,
+    /// Names the waiting message; a continuation that waits names none.
+    wait: ?struct { index: usize, reason: InputWaitReason },
     continuation: u64,
     submit: struct { index: usize, run_id: u64 },
     start: usize,
@@ -2887,7 +2889,7 @@ pub const Runtime = struct {
         if (task.durable.archived or task.deletion != .idle) return .none;
         if (self.inputContinuation(task_id)) |source| {
             // A continuation opens a new Run after the durable policy is settled.
-            if (task.approval_change != null or task.verifying_run_id != null) return .wait;
+            if (task.approval_change != null or task.verifying_run_id != null) return .{ .wait = null };
             return .{ .continuation = source.id };
         }
         var next: ?usize = null;
@@ -2896,15 +2898,23 @@ pub const Runtime = struct {
             break;
         };
         const index = next orelse return .none;
+        const wait = struct {
+            fn at(position: usize, reason: InputWaitReason) InputAction {
+                return .{ .wait = .{ .index = position, .reason = reason } };
+            }
+        }.at;
         if (task.runtime.close_failed) return .{ .fail = .{ .index = index, .reason = .session_close_failed, .blocking_task_id = task_id } };
-        if (task.runtime.cancel_requested or task.runtime.close_requested) return .wait;
+        if (task.runtime.close_requested) return wait(index, .session_closing);
+        if (task.runtime.cancel_requested) return wait(index, .run_stopping);
         if (task.approval_change) |change| {
-            if (task.runtime.active_operation != .run or change.phase == .outcome_unknown or change.phase == .recovering) return .wait;
+            if (task.runtime.active_operation != .run or change.phase == .outcome_unknown or change.phase == .recovering) return wait(index, .approval_mode_change);
         }
         switch (task.runtime.active_operation) {
-            .compact, .restore => return .wait,
+            .compact => return wait(index, .compacting),
+            .restore => return wait(index, .session_recovering),
             .none => {
-                if (task.runtime.worker_leases.hasLive() or task.verifying_run_id != null) return .wait;
+                if (task.verifying_run_id != null) return wait(index, .approval_mode_change);
+                if (task.runtime.worker_leases.hasLive()) return wait(index, .task_busy);
                 // An edited message has to rewind the Conversation, and that
                 // is idle-only at the Core boundary -- which is stricter than
                 // having no active operation. Its declared impact says
@@ -2912,28 +2922,29 @@ pub const Runtime = struct {
                 // event means Core has not quiesced yet, so wait exactly as a
                 // manual compaction waits.
                 if (task.input_submissions.items[index].rewind_to_position != null and
-                    task_state.hasUnfinalizedTerminalEvents(task)) return .wait;
+                    task_state.hasUnfinalizedTerminalEvents(task)) return wait(index, .run_finishing);
                 return .{ .start = index };
             },
             .run => |id| {
-                if (task.input_submissions.items[index].force_new_run) return .wait;
-                if (task.input_submissions.items[index].payload.?.input != .text) return .wait;
-                const run = task_state.findRun(task.durable.runs, id) orelse return .wait;
-                if (run.input == .skill or task_state.terminalPayload(run) != null or
-                    run.agent_handoff.load(.acquire) != .running or
-                    run.pending_termination.load(.acquire) != .none) return .wait;
+                if (task.input_submissions.items[index].force_new_run) return wait(index, .run_active);
+                if (task.input_submissions.items[index].payload.?.input != .text) return wait(index, .run_active);
+                const run = task_state.findRun(task.durable.runs, id) orelse return wait(index, .run_changed);
+                if (run.input == .skill) return wait(index, .run_active);
+                if (task_state.terminalPayload(run) != null) return wait(index, .run_finishing);
+                if (run.pending_termination.load(.acquire) != .none) return wait(index, .run_stopping);
+                if (run.agent_handoff.load(.acquire) != .running) return wait(index, .run_not_ready);
                 var has_slot = false;
                 for (run.additional_inputs) |entry| if (entry == null) {
                     has_slot = true;
                     break;
                 };
-                if (!has_slot) return .wait;
-                var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
+                if (!has_slot) return wait(index, .run_active);
+                var lease = run.execution.?.run_control.tryAcquireLease() orelse return wait(index, .run_not_ready);
                 defer lease.deinit();
                 // No answer is not readiness, which is the same choice the
                 // lease acquisition one line up already makes.
-                const observation = lease.inputObservation() orelse return .wait;
-                if (!observation.ready) return .wait;
+                const observation = lease.inputObservation() orelse return wait(index, .run_not_ready);
+                if (!observation.ready) return wait(index, .run_not_ready);
                 return .{ .submit = .{ .index = index, .run_id = id } };
             },
         }
@@ -2972,7 +2983,7 @@ pub const Runtime = struct {
             // Preserve allocation failures behind the product's capacity_reached result.
             cause: ?anyerror = null,
         };
-        pub const RunAdmission = union(enum) { admitted: u64, retry, rejected: Failure };
+        pub const RunAdmission = union(enum) { admitted: u64, retry: InputWaitReason, rejected: Failure };
 
         context: *anyopaque,
         restore_fn: *const fn (*anyopaque, u64, u64) ?Failure,
@@ -3006,7 +3017,11 @@ pub const Runtime = struct {
             }
             for (0..effects.operation.limits.max_pending_inputs_per_task + 1) |_| {
                 switch (self.inputAction(id)) {
-                    .none, .wait => break,
+                    .none => break,
+                    .wait => |waiting| {
+                        if (waiting) |input| self.recordInputWaiting(id, input.index, input.reason);
+                        break;
+                    },
                     .fail => |action| {
                         self.failWaitingInput(id, action.index, .{ .reason = action.reason, .blocking_task_id = action.blocking_task_id });
                         effects.changed_fn(context);
@@ -3020,14 +3035,33 @@ pub const Runtime = struct {
                         }
                         const receipt = self.submitWaitingInput(id, action.index, action.run_id, effects.operation) catch |err| {
                             switch (err) {
-                                error.TaskBusy, error.RunChanged, error.RunStopping, error.RunNotReady => break,
+                                error.TaskBusy, error.RunChanged, error.RunStopping, error.RunNotReady => {
+                                    self.recordInputWaiting(id, action.index, switch (err) {
+                                        error.TaskBusy => .task_busy,
+                                        error.RunChanged => .run_changed,
+                                        error.RunStopping => .run_stopping,
+                                        else => .run_not_ready,
+                                    });
+                                    break;
+                                },
                                 else => self.failWaitingInput(id, action.index, .{ .reason = effects.rejection_reason_fn(err), .cause = err }),
                             }
                             effects.changed_fn(context);
                             continue;
                         };
                         effects.changed_fn(context);
-                        if (receipt.outcome == .rejected) break;
+                        if (receipt.outcome == .rejected) {
+                            // These rejections leave the message waiting.
+                            if (receipt.reason) |reason| switch (reason) {
+                                .run_changed => self.recordInputWaiting(id, action.index, .run_changed),
+                                .run_not_ready => self.recordInputWaiting(id, action.index, .run_not_ready),
+                                .run_stopping => self.recordInputWaiting(id, action.index, .run_stopping),
+                                .too_late => self.recordInputWaiting(id, action.index, .run_finishing),
+                                .task_busy => self.recordInputWaiting(id, action.index, .task_busy),
+                                else => {},
+                            };
+                            break;
+                        }
                     },
                     .start => |index| {
                         if (!self.advanceWaitingInput(id, index, effects.projection, effects.waiting)) break;
@@ -3046,7 +3080,9 @@ pub const Runtime = struct {
         effects: WaitingInputEffects,
     ) bool {
         const task = self.find(task_id) orelse return false;
-        if (task.model_intent_prepared or task.approval_change != null or effects.history_blocked_fn(effects.context)) return false;
+        if (task.model_intent_prepared) return self.keepInputWaiting(task_id, index, .model_selection_preparing);
+        if (task.approval_change != null) return self.keepInputWaiting(task_id, index, .approval_mode_change);
+        if (effects.history_blocked_fn(effects.context)) return self.keepInputWaiting(task_id, index, .history_blocked);
         const authority = projection.authority(projectionAuthorityQuery(task));
         const continuation = self.recoveryProjectionWithAuthority(task, authority).continuation;
         if (!authority.shutting_down and task_policy.taskLifecycle(task) == .open and
@@ -3059,16 +3095,16 @@ pub const Runtime = struct {
                 false;
             if (!recovering) record.metask_recovery_epoch = null;
             if (authority.model_input_blocker) |reason| {
-                if (reason == .models_catalog_loading) return false;
+                if (reason == .models_catalog_loading) return self.keepInputWaiting(task_id, index, .models_catalog_loading);
                 if (recovering) {
                     // Wait for the one renewal attempt underway when this
                     // message reached the queue head, not every retry after.
                     const epoch = authority.metask_recovery_epoch orelse 0;
                     const waited = record.metask_recovery_epoch orelse {
                         record.metask_recovery_epoch = epoch;
-                        return false;
+                        return self.keepInputWaiting(task_id, index, .metask_authorization_recovering);
                     };
-                    if (waited == epoch) return false;
+                    if (waited == epoch) return self.keepInputWaiting(task_id, index, .metask_authorization_recovering);
                     self.failWaitingInput(task_id, index, .{ .reason = .metask_connection_unavailable });
                     return true;
                 }
@@ -3082,7 +3118,8 @@ pub const Runtime = struct {
             if (continuation == .unavailable) switch (continuation.unavailable) {
                 .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
                     if (self.beginInputPreparation(task_id, index)) {
-                        const failure = effects.restore_fn(effects.context, task_id, task.durable.binding_epoch) orelse return false;
+                        const failure = effects.restore_fn(effects.context, task_id, task.durable.binding_epoch) orelse
+                            return self.keepInputWaiting(task_id, index, .session_recovering);
                         self.failWaitingInput(task_id, index, failure);
                         return true;
                     }
@@ -3112,7 +3149,7 @@ pub const Runtime = struct {
         }
         switch (outcome) {
             .admitted => |id| self.finishWaitingInput(task_id, index, id, null, effects.release),
-            .retry => return false,
+            .retry => |reason| return self.keepInputWaiting(task_id, index, reason),
             .rejected => |failure| self.failWaitingInput(task_id, index, failure),
         }
         return true;
@@ -3378,6 +3415,24 @@ pub const Runtime = struct {
             .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
             .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
         };
+    }
+
+    /// Logs when a waiting message starts to wait and when its reason
+    /// changes; the queue rechecks often, and a repeated reason is not news.
+    fn recordInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) void {
+        const record = self.pendingInput(task_id, index) orelse return;
+        if (record.state != .waiting or record.waiting_reason == reason) return;
+        record.waiting_reason = reason;
+        if (self.log_sink) |sink| sink.record(.info, .@"input.waiting", .{
+            .task_id = task_id,
+            .input_order = record.submission.presentation_order,
+            .reason = reason,
+        });
+    }
+
+    fn keepInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) bool {
+        self.recordInputWaiting(task_id, index, reason);
+        return false;
     }
 
     fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure, terminal_run: ?*const task_state.RunRecord) void {
@@ -8283,6 +8338,13 @@ pub const Runtime = struct {
         job_owned = false;
         self.next_restore_attempt_id += 1;
         if (input.approval_revision != null) task.approval_change.?.recovery_attempt_id = attempt_id;
+        // A restore that never returns leaves no finish record; this one
+        // says when it began.
+        if (self.log_sink) |sink| sink.record(.info, .@"task.recovery_started", .{
+            .task_id = task_id,
+            .attempt_seq = attempt_id,
+            .mode = @as(RecoveryMode, if (checkpoint != null) .checkpoint else .fresh),
+        });
         return attempt_id;
     }
 
@@ -13864,7 +13926,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].payload.?.input.text);
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].input.text.value);
     try std.testing.expectEqual(@as(?u64, 1000), task.input_submissions.items[0].submission.received_at_unix_ms);
-    try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_recovering } }, runtime.inputAction(1));
     try std.testing.expect(runtime.stopInputs(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     _ = try runtime.receiveInput(1, "C", .{ .text = "after stop" }, effects);
@@ -13873,7 +13935,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqual(.waiting, task.input_submissions.items[2].state);
     task.runtime.active_operation = .none;
     var lease = try task.runtime.worker_leases.acquire();
-    try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 2, .reason = .task_busy } }, runtime.inputAction(1));
     lease.deinit();
     try std.testing.expectEqual(InputAction{ .start = 2 }, runtime.inputAction(1));
     runtime.failWaitingInput(1, 2, .{ .reason = .admission_failed });
@@ -14163,6 +14225,177 @@ test "an accepted attachment answers for its message from waiting through its Ru
     task.deletion = .idle;
 }
 
+test "Task logs every wait reason of a message once and stops when it leaves the queue" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    var records: log.testing.Records = .{ .only = .@"input.waiting" };
+    runtime.log_sink = records.sink();
+    _ = try runtime.receiveInput(1, "waiting", .{ .text = "private-log-sentinel" }, projection.effects());
+    for (std.enums.values(InputWaitReason)) |reason| {
+        records.count = 0;
+        runtime.recordInputWaiting(1, 0, reason);
+        runtime.recordInputWaiting(1, 0, reason);
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = @tagName(reason) });
+    }
+    records.count = 0;
+    runtime.recordInputWaiting(1, 0, .task_busy);
+    try records.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = "task_busy" });
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
+    runtime.recordInputWaiting(1, 0, .compacting);
+    try std.testing.expectEqual(1, records.count);
+}
+
+test "Task queue logs a message's waits as they change and nothing after its Run starts" {
+    const Harness = struct {
+        authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .runtime_admission = .available, .authority_stable = true, .model_selection_availability = .available },
+        history_blocked: bool = false,
+        admission: Runtime.WaitingInputEffects.RunAdmission = .{ .retry = .task_busy },
+        restores: usize = 0,
+        // Admission installs the restore or the real Run before it answers.
+        task: ?*task_state.Task = null,
+        runs: []?task_state.RunRecord = &.{},
+
+        fn from(context: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(context));
+        }
+        fn authorityOf(context: *anyopaque, _: ProjectionAuthorityQuery) ProjectionAuthority {
+            return from(context).authority;
+        }
+        fn restore(context: *anyopaque, _: u64, _: u64) ?Runtime.WaitingInputEffects.Failure {
+            const self = from(context);
+            self.restores += 1;
+            self.task.?.runtime.active_operation = .{ .restore = .{ .id = 8 } };
+            return null;
+        }
+        fn run(context: *anyopaque, _: u64, _: u64, _: usize) Runtime.WaitingInputEffects.RunAdmission {
+            const self = from(context);
+            if (self.admission == .admitted) self.task.?.durable.runs = self.runs;
+            return self.admission;
+        }
+        fn historyBlocked(context: *anyopaque) bool {
+            return from(context).history_blocked;
+        }
+        fn workspace(_: *anyopaque, _: u64, _: u64) ?SendInputReason {
+            return null;
+        }
+        fn proceed(_: *anyopaque, _: u64) bool {
+            return false;
+        }
+        fn rejection(_: anyerror) SendInputReason {
+            return .admission_failed;
+        }
+        fn changed(_: *anyopaque) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    var records: log.testing.Records = .{ .only = .@"input.waiting" };
+    runtime.log_sink = records.sink();
+    _ = try runtime.receiveInput(1, "queued", .{ .text = "private-log-sentinel" }, projection.effects());
+    const task = runtime.find(1).?;
+    task.runtime.attachment = .{ .attached = .{ .binding = task_agent_session.Binding.testFixture(1), .execution = undefined, .pinned_catalog = null } };
+    defer task.runtime.attachment = .{ .detached = .cold_start };
+    var harness: Harness = .{ .task = task };
+    const effects: Runtime.InputQueueEffects = .{
+        .waiting = .{ .context = &harness, .restore_fn = Harness.restore, .run_fn = Harness.run, .history_blocked_fn = Harness.historyBlocked, .release = projection.effects().release },
+        .projection = .{ .context = &harness, .authority_fn = Harness.authorityOf, .text = undefined, .catalog = undefined, .max_pending_ui_json_bytes = 0 },
+        .operation = projection.effects(),
+        .check_workspace_fn = Harness.workspace,
+        .continue_fn = Harness.proceed,
+        .rejection_reason_fn = Harness.rejection,
+        .changed_fn = Harness.changed,
+    };
+    const Check = struct {
+        fn logged(runtime_: *Runtime, records_: *log.testing.Records, effects_: Runtime.InputQueueEffects, reason: ?[]const u8) !void {
+            records_.count = 0;
+            // The queue rechecks on every wake; a reason it already logged is quiet.
+            for (0..3) |_| runtime_.advanceInputQueue(false, effects_);
+            if (reason) |name| {
+                try std.testing.expectEqual(1, records_.count);
+                try records_.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = name });
+            } else try std.testing.expectEqual(0, records_.count);
+        }
+    };
+
+    harness.history_blocked = true;
+    try Check.logged(&runtime, &records, effects, "history_blocked");
+    harness.history_blocked = false;
+    task.model_intent_prepared = true;
+    try Check.logged(&runtime, &records, effects, "model_selection_preparing");
+    task.model_intent_prepared = false;
+    harness.authority.model_input_blocker = .models_catalog_loading;
+    try Check.logged(&runtime, &records, effects, "models_catalog_loading");
+    harness.authority.model_input_blocker = .metask_authorization_recovering;
+    harness.authority.metask_recovery_epoch = 4;
+    try Check.logged(&runtime, &records, effects, "metask_authorization_recovering");
+    harness.authority.model_input_blocker = null;
+    harness.admission = .{ .retry = .catalog_loading };
+    try Check.logged(&runtime, &records, effects, "catalog_loading");
+    harness.admission = .{ .retry = .task_busy };
+    try Check.logged(&runtime, &records, effects, "task_busy");
+    task.runtime.active_operation = .{ .compact = 3 };
+    try Check.logged(&runtime, &records, effects, "compacting");
+    task.runtime.active_operation = .none;
+    // Back to an earlier reason is a change too.
+    try Check.logged(&runtime, &records, effects, "task_busy");
+
+    // The message starts a Session restore once and then waits for it.
+    harness.authority.model_rebind_required = true;
+    try Check.logged(&runtime, &records, effects, "session_recovering");
+    try std.testing.expectEqual(1, harness.restores);
+    task.runtime.active_operation = .none;
+    harness.authority.model_rebind_required = false;
+
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "")};
+    defer task.durable.runs = &.{};
+    harness.runs = &runs;
+    harness.admission = .{ .admitted = 9 };
+    try Check.logged(&runtime, &records, effects, null);
+    try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+    harness.history_blocked = true;
+    try Check.logged(&runtime, &records, effects, null);
+}
+
+test "Task names why the queue head waits behind other work" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    _ = try runtime.receiveInput(1, "head", .{ .text = "queued" }, projection.effects());
+    const task = runtime.find(1).?;
+    const expectWait = struct {
+        fn at(runtime_: *Runtime, reason: InputWaitReason) !void {
+            try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = reason } }, runtime_.inputAction(1));
+        }
+    }.at;
+    task.runtime.active_operation = .{ .compact = 3 };
+    try expectWait(&runtime, .compacting);
+    task.runtime.active_operation = .none;
+    task.verifying_run_id = 2;
+    try expectWait(&runtime, .approval_mode_change);
+    task.verifying_run_id = null;
+    task.runtime.cancel_requested = true;
+    try expectWait(&runtime, .run_stopping);
+    task.runtime.cancel_requested = false;
+    task.runtime.active_operation = .{ .run = 9 };
+    task.input_submissions.items[0].force_new_run = true;
+    try expectWait(&runtime, .run_active);
+    task.input_submissions.items[0].force_new_run = false;
+    try expectWait(&runtime, .run_changed);
+    task.runtime.active_operation = .none;
+    try std.testing.expectEqual(InputAction{ .start = 0 }, runtime.inputAction(1));
+}
+
 test "Task known Session close failure ends the message instead of waiting forever" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -14173,7 +14406,7 @@ test "Task known Session close failure ends the message instead of waiting forev
     const task = runtime.find(1).?;
     task.runtime.close_requested = true;
     _ = try runtime.receiveInput(1, "during-close", .{ .text = "new intent" }, projection.effects());
-    try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_closing } }, runtime.inputAction(1));
     task.runtime.close_failed = true;
     const failure = runtime.inputAction(1).fail;
     try std.testing.expectEqual(.session_close_failed, failure.reason);

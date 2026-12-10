@@ -693,6 +693,36 @@ pub const InputSubmission = struct {
     /// Account's attempt epoch when this message began waiting to connect to
     /// Metask; it waits for that one attempt only. Runtime-only.
     metask_recovery_epoch: ?u64 = null,
+    /// The wait last logged for this message, so each wait and each change
+    /// of reason is logged once. Runtime-only.
+    waiting_reason: ?InputWaitReason = null,
+};
+
+/// Why an accepted message has neither started a Run nor joined one yet.
+/// Diagnostic only: no decision reads it.
+pub const InputWaitReason = enum {
+    /// A Run is in progress and the message needs a Run of its own or a free
+    /// slot in it.
+    run_active,
+    /// The Run in progress cannot take another message at this moment.
+    run_not_ready,
+    run_stopping,
+    /// The Run has ended and its terminal events are still settling.
+    run_finishing,
+    run_changed,
+    /// Other work holds the Task, such as a worker or a continuation.
+    task_busy,
+    compacting,
+    session_closing,
+    /// Restoring the Session, including one this message started.
+    session_recovering,
+    approval_mode_change,
+    model_selection_preparing,
+    /// Task history cannot be written, or its last write has no known outcome.
+    history_blocked,
+    models_catalog_loading,
+    catalog_loading,
+    metask_authorization_recovering,
 };
 
 // Fixed message metadata is charged to the shared projection budget. Its
