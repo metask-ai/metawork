@@ -319,11 +319,10 @@ pub const Runtime = struct {
         };
     }
 
-    /// Rebind the original Task's exact selectors under today's Product grants.
-    /// Null original authority stays null even while unrelated MCP state moves.
-    /// What a Task's Session should hold for its next Run: exactly what a
-    /// Task created now would receive, including none while MCP admission is
-    /// unavailable. The selection is borrowed from the published admission.
+    /// What a Task created now would receive, including none while MCP
+    /// admission is unavailable: what an existing Task's Session takes when
+    /// its next Run must replace the selection (see `taskPlan`). The
+    /// selection is borrowed from the published admission.
     pub const TaskTarget = struct {
         available: bool,
         selection: ?*const agent.McpSelection,
@@ -349,25 +348,80 @@ pub const Runtime = struct {
         self.referencesChanged();
     }
 
-    /// Whether replacing the Task's Session selection with `target` drops
-    /// anything it holds: a tool, or the source version a tool was selected
-    /// under. A Task with no reference holds no MCP tool.
-    pub fn replacementRemoves(self: *const Runtime, task_id: u64, target: ?*const agent.McpSelection) bool {
-        const reference = for (self.state.task_references.items) |*value| {
-            if (value.task_id == task_id) break value;
-        } else return false;
-        const servers: []const configuration.ServerWire = if (self.state.preparation.registry) |registry| registry.value.servers else &.{};
-        const selected: []const agent.McpActivationTool = if (target) |value| value.selectedTools() else &.{};
-        held: for (reference.tools) |tool| {
-            for (selected) |candidate| {
-                if (!std.mem.eql(u8, candidate.server_id, tool.server_id) or !std.mem.eql(u8, candidate.name, tool.name)) continue;
-                const server = state_module.findMcpServer(servers, candidate.server_id) orelse return true;
-                if (!std.mem.eql(u8, &configuration.runtimeDescriptorFingerprint(server), &tool.fingerprint)) return true;
+    /// What a Task's next Run does with its Session's MCP selection.
+    pub const TaskPlan = struct {
+        /// The membership the Session should hold for the Run. When it
+        /// equals what the Session holds, the Run makes no call.
+        digest: [32]u8,
+        /// Whether replacing the selection with the target drops a tool the
+        /// user no longer configures as the Session took it, or, while the
+        /// registry cannot say what the user configures, any tool at all.
+        removes: bool,
+        /// Held tools the user still configures that the target lacks, as
+        /// their server cannot be reached, its catalog expired or its OAuth
+        /// grant is being renewed.
+        carried: usize,
+    };
+
+    /// The Task's Session follows what the user configures, not what can be
+    /// reached right now. A held tool the target lacks only because its
+    /// server is unavailable stays carried: the Session keeps its selection
+    /// and grants, and AgentCore leaves the tool out of each Run until the
+    /// server is back. So the selection is replaced only when the user
+    /// dropped something the Session holds or the target brings a tool the
+    /// Session lacks; a replacement then takes the target and lets the
+    /// carried tools go, since AgentCore refuses a selector it cannot
+    /// resolve. While the registry cannot say what the user configures,
+    /// nothing is carried and the Session takes the target, as a Task
+    /// created now would. A Task with no reference holds no MCP tool.
+    pub fn taskPlan(self: *const Runtime, task_id: u64, target: TaskTarget) std.mem.Allocator.Error!TaskPlan {
+        const held: []const state_module.McpTaskReference.Tool = for (self.state.task_references.items) |*reference| {
+            if (reference.task_id == task_id) break reference.tools;
+        } else &.{};
+        const applied: []const configuration.ServerWire = if (self.state.preparation.registry) |registry| registry.value.servers else &.{};
+        const selected: []const agent.McpActivationTool = if (target.selection) |value| value.selectedTools() else &.{};
+        const members = self.membershipRegistry();
+        const tools = try self.allocator.alloc(state_module.McpTaskReference.Tool, selected.len + held.len);
+        defer self.allocator.free(tools);
+        for (selected, tools[0..selected.len]) |tool, *entry| {
+            // `taskTarget` gives no selection whose server the applied
+            // registry cannot name.
+            const server = state_module.findMcpServer(applied, tool.server_id) orelse
+                return .{ .digest = target.digest, .removes = held.len != 0, .carried = 0 };
+            entry.* = .{ .server_id = tool.server_id, .name = tool.name, .fingerprint = configuration.runtimeDescriptorFingerprint(server) };
+        }
+        var count = selected.len;
+        var removes = false;
+        held: for (held) |tool| {
+            for (tools[0..selected.len]) |taken| {
+                if (!std.mem.eql(u8, taken.server_id, tool.server_id) or !std.mem.eql(u8, taken.name, tool.name)) continue;
+                // A new source version is a new member.
+                if (!std.mem.eql(u8, &taken.fingerprint, &tool.fingerprint)) removes = true;
                 continue :held;
             }
-            return true;
+            if (members) |registry| if (state_module.mcpMembershipKeeps(registry.servers, tool)) {
+                tools[count] = tool;
+                count += 1;
+                continue :held;
+            };
+            removes = true;
         }
-        return false;
+        const carried = count - selected.len;
+        if (carried == 0) return .{ .digest = target.digest, .removes = removes, .carried = 0 };
+        return .{ .digest = state_module.mcpMembershipDigestOf(tools[0..count]), .removes = removes, .carried = carried };
+    }
+
+    /// What the user configures, or null while the registry cannot say:
+    /// MCP startup has not committed, or the desired registry is unread or
+    /// its last write's outcome unknown. Without management the registry
+    /// the Runtime started with is all the user configured.
+    fn membershipRegistry(self: *const Runtime) ?configuration.RegistryWire {
+        if (!self.state.committed) return null;
+        if (self.state.management) |*management| {
+            if (management.inspect().health != .ready) return null;
+            return management.desiredRegistry();
+        }
+        return if (self.state.preparation.registry) |registry| registry.value else null;
     }
 
     /// Allocates everything `installTaskReference` needs, so that the
@@ -5435,4 +5489,179 @@ test "a STDIO crash shows the process cause on the lost connection and refreshes
     try t.refresh(.ready);
     try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
     try t.expectStatus("ready", null);
+}
+
+/// A Task whose Session holds `alpha/echo` and `beta/echo`, against what a
+/// Task created now would receive. Both servers are applied; the user may
+/// change what the desired registry says afterwards.
+const TaskPlanTest = struct {
+    harness: TestHarness = .{},
+    effects: OauthTestEffects = .{},
+    runtime: Runtime = undefined,
+    held: [32]u8 = undefined,
+
+    const a_id = "mcp-0123456789abcdefabcd";
+    const b_id = "mcp-fedcba9876543210fedc";
+    const task_id: u64 = 7;
+    const a_echo: agent.McpActivationTool = .{ .server_id = a_id, .name = "echo" };
+    const b_echo: agent.McpActivationTool = .{ .server_id = b_id, .name = "echo" };
+    const b_more: agent.McpActivationTool = .{ .server_id = b_id, .name = "more" };
+
+    fn server(id: []const u8, namespace: []const u8, url: []const u8, tools: []const []const u8) configuration.ServerWire {
+        return .{
+            .id = id,
+            .namespace = namespace,
+            .display_name = namespace,
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 1000,
+            .transport = .{ .kind = "streamable_http", .url = url },
+            .auth = .{ .kind = "none", .oauth = null },
+            .connection_approval = null,
+            .tools = tools,
+        };
+    }
+
+    fn init(self: *TaskPlanTest) !void {
+        const allocator = std.testing.allocator;
+        var servers = [_]configuration.ServerWire{
+            server(a_id, "alpha", "https://alpha.example.test/mcp", &.{"echo"}),
+            server(b_id, "beta", "https://beta.example.test/mcp", &.{ "echo", "more" }),
+        };
+        const a_approval = configuration.connectionFingerprint(servers[0]);
+        const b_approval = configuration.connectionFingerprint(servers[1]);
+        servers[0].connection_approval = .{ .fingerprint = &a_approval };
+        servers[1].connection_approval = .{ .fingerprint = &b_approval };
+        const registry: configuration.RegistryWire = .{ .schema_version = configuration.schema_version, .generation = 1, .oauth_operation = null, .servers = &servers };
+        var bytes: [8192]u8 = undefined;
+        const encoded = try configuration.encode(&bytes, registry, test_limits);
+        var initial = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var empty = (try configuration.RuntimeManifest.candidate(allocator, &.{ .allocator = allocator, .state = .empty })).?;
+        var startup = (try Startup.prepare(allocator, .{
+            .preparation = &initial,
+            .management = .{
+                .persistence = .{ .context = &self.effects, .available = true, .commit_journal_fn = OauthTestEffects.journal, .commit_registry_fn = OauthTestEffects.registry, .clear_journal_fn = OauthTestEffects.clear },
+                .credentials = .{ .context = &self.effects, .available = true, .probe_fn = OauthTestEffects.probe, .create_fn = OauthTestEffects.create, .delete_fn = OauthTestEffects.delete },
+                .locator_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .identity_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .limits = test_limits,
+                .runtime_manifest = &empty,
+            },
+        })).?;
+        self.runtime = startup.takeRuntime(self.harness.ports());
+        errdefer self.runtime.deinit();
+        _ = self.runtime.syncInitialHealth();
+        var preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var installed = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+        try std.testing.expect(try self.runtime.beginConfigurationApply(1));
+        try std.testing.expect(self.runtime.completeConfigurationApply(1, &preparation, &installed, null, null, false));
+
+        const selection = try agent.mcp.catalog.selectionFromWire(allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &.{ a_echo, b_echo } });
+        defer selection.deinit();
+        self.held = try state_module.mcpMembershipDigest(allocator, selection, self.applied());
+        self.runtime.installTaskReference(task_id, try self.runtime.prepareTaskReference(task_id, selection));
+    }
+
+    fn deinit(self: *TaskPlanTest) void {
+        self.runtime.deinit();
+    }
+
+    fn applied(self: *TaskPlanTest) []const configuration.ServerWire {
+        return self.runtime.state.preparation.registry.?.value.servers;
+    }
+
+    fn generation(self: *TaskPlanTest) u64 {
+        return self.runtime.state.management.?.desiredRegistry().?.generation;
+    }
+
+    /// The plan when a Task created now would receive `tools`, or nothing
+    /// at all while MCP admission is unavailable.
+    fn plan(self: *TaskPlanTest, tools: ?[]const agent.McpActivationTool, digest: ?*[32]u8) !Runtime.TaskPlan {
+        const allocator = std.testing.allocator;
+        const selection = if (tools) |value| try agent.mcp.catalog.selectionFromWire(allocator, .{ .owner_id = 1, .generation = 2, .selectors = &.{}, .published_tools = value }) else null;
+        defer if (selection) |value| value.deinit();
+        const target_digest = try state_module.mcpMembershipDigest(allocator, selection, self.applied());
+        if (digest) |out| out.* = target_digest;
+        return self.runtime.taskPlan(task_id, .{ .available = tools != null, .selection = selection, .digest = target_digest });
+    }
+};
+
+test "a Task's Session keeps a member the user still configures while its server cannot be reached" {
+    // Reverting the fix (a Session that follows what a Task created now
+    // would receive) fails here: the first narrowed plan would move off the
+    // held digest and count the missing tool as removed.
+    var t: TaskPlanTest = .{};
+    try t.init();
+    defer t.deinit();
+
+    // Nothing changed: no replacement.
+    var plan = try t.plan(&.{ TaskPlanTest.a_echo, TaskPlanTest.b_echo }, null);
+    try std.testing.expectEqualSlices(u8, &t.held, &plan.digest);
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 0), plan.carried);
+
+    // A Task created now would lack alpha: its server failed a refresh, its
+    // catalog expired, or its OAuth grant is being renewed. The Session's
+    // membership is unchanged, so its next Run makes no call and AgentCore
+    // leaves alpha's tool out until the server is back.
+    plan = try t.plan(&.{TaskPlanTest.b_echo}, null);
+    try std.testing.expectEqualSlices(u8, &t.held, &plan.digest);
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 1), plan.carried);
+
+    // MCP admission is unavailable altogether: every held member stays.
+    plan = try t.plan(null, null);
+    try std.testing.expectEqualSlices(u8, &t.held, &plan.digest);
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 2), plan.carried);
+
+    // A tool joins while alpha is away. The Session takes the target at
+    // once, which lets alpha go for now; that is no removal, since AgentCore
+    // would leave its tool out anyway.
+    var target: [32]u8 = undefined;
+    plan = try t.plan(&.{ TaskPlanTest.b_echo, TaskPlanTest.b_more }, &target);
+    try std.testing.expect(!std.mem.eql(u8, &t.held, &plan.digest));
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 1), plan.carried);
+}
+
+test "a Task's Session drops a member the user removed while its server cannot be reached" {
+    // Reverting the fix keeps this passing: it pins that carrying never
+    // holds back what the user removed (#477).
+    const Change = enum { disable, uncheck, delete, edit };
+    for ([_]Change{ .disable, .uncheck, .delete, .edit }) |change| {
+        var t: TaskPlanTest = .{};
+        try t.init();
+        defer t.deinit();
+        const generation = t.generation();
+        try std.testing.expectEqual(configuration.ManagementOutcome.saved, switch (change) {
+            .disable => try t.runtime.setServerEnabled(generation, .{ .server_id = TaskPlanTest.a_id, .enabled = false }),
+            .uncheck => try t.runtime.setAllowedTools(generation, .{ .server_id = TaskPlanTest.a_id, .tools = &.{} }),
+            .delete => try t.runtime.removeServer(generation, TaskPlanTest.a_id),
+            .edit => try t.runtime.updateHttpConnection(generation, .{ .server_id = TaskPlanTest.a_id, .display_name = "alpha", .negotiation = "automatic", .timeout_ms = 1000, .url = "https://alpha.example.test/v2/mcp", .auth_mode = .none }),
+        });
+        // Whether or not alpha can be reached, the Session takes the target
+        // before the Run, and that removes something.
+        var target: [32]u8 = undefined;
+        const plan = try t.plan(&.{TaskPlanTest.b_echo}, &target);
+        try std.testing.expectEqualSlices(u8, &target, &plan.digest);
+        try std.testing.expect(plan.removes);
+        try std.testing.expectEqual(@as(usize, 0), plan.carried);
+    }
+}
+
+test "a Task's Session takes the target while the registry cannot say what the user configures" {
+    // Reverting the fix keeps this passing: an unknown registry outcome
+    // narrows as before.
+    var t: TaskPlanTest = .{};
+    try t.init();
+    defer t.deinit();
+    t.effects.registry_effect = .outcome_unknown;
+    _ = try t.runtime.setServerEnabled(t.generation(), .{ .server_id = TaskPlanTest.b_id, .enabled = false });
+    try std.testing.expect(t.runtime.state.management.?.inspect().health != .ready);
+    var target: [32]u8 = undefined;
+    const plan = try t.plan(&.{TaskPlanTest.b_echo}, &target);
+    try std.testing.expectEqualSlices(u8, &target, &plan.digest);
+    try std.testing.expect(plan.removes);
+    try std.testing.expectEqual(@as(usize, 0), plan.carried);
 }
