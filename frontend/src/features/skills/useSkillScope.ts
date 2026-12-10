@@ -125,7 +125,6 @@ export function useSkillScope(
   }, [client, reader, audience, scopeVersion]);
   const current = result?.audience === audience ? result : null;
   return {
-    target,
     error: current?.error,
     retry: () => refresh.current?.(),
     view: current?.view ?? null,

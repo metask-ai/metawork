@@ -109,8 +109,6 @@ function render(props = {}) {
       },
       createElement(SkillsPage, {
         management: readyManagement,
-        scope: { kind: "personal" },
-        scopeLabel: "Personal",
         sourceDiscovery: null,
         catalog: {
           revision: "personal-catalog-1",
@@ -122,6 +120,9 @@ function render(props = {}) {
         disabled: false,
         onQuery() {},
         onRefresh() {},
+        onUseSkill() {
+          return "skill_unavailable";
+        },
         async onSetEnabled() {
           return { applied: true, selectionRevision: "4", reason: null };
         },

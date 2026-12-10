@@ -7,7 +7,6 @@ import type {
   SkillEnablementResult,
   SkillImportPreview,
   SkillImportTarget,
-  SkillReadScope,
   SkillSourceDiscovery,
   SkillImportEffect,
   SkillMutationReason,
@@ -244,9 +243,7 @@ export function SkillsPage({
   management,
   pluginNavigation,
   catalog,
-  scope,
-  scopeLabel,
-  scopeSelector,
+  readFailure,
   sourceDiscovery,
   query,
   refreshRequest,
@@ -267,9 +264,7 @@ export function SkillsPage({
   management: SkillManagementView;
   pluginNavigation?: ReactNode;
   catalog: SkillCatalogView;
-  scope: SkillReadScope;
-  scopeLabel: string;
-  scopeSelector: ReactNode;
+  readFailure?: ReactNode;
   sourceDiscovery: SkillSourceDiscovery;
   query: string;
   refreshRequest: { busy: boolean; error: string | null };
@@ -278,7 +273,7 @@ export function SkillsPage({
   onRefresh: () => void;
   onSetEnabled: (
     skillPolicyKey: string,
-    state: "enabled" | "disabled" | "inherit",
+    state: "enabled" | "disabled",
     expectedCatalogRevision: string,
     expectedSelectionRevision: string,
   ) => Promise<SkillEnablementResult>;
@@ -304,7 +299,7 @@ export function SkillsPage({
   onRetry: (installId: string) => Promise<SkillMutationResult>;
   onExport: (installId: string) => Promise<SkillExportResult>;
   onDetail: (installId: string) => Promise<SkillDetailResult>;
-  onUseSkill?: (asset: Asset) => SkillUseResult;
+  onUseSkill: (asset: Asset) => SkillUseResult;
 }) {
   const { t } = useI18n();
   const title = useRef<HTMLHeadingElement>(null);
@@ -334,14 +329,14 @@ export function SkillsPage({
   } | null>(null);
 
   const [source, setSource] = useState<"system" | "personal">("personal");
-  const scopeAssets = management.assets;
+  const assets = management.assets;
   const sourceAssets = useMemo(
     () =>
-      scopeAssets.filter((asset) => {
+      assets.filter((asset) => {
         const system = asset.sourceKind === "builtin";
         return source === "system" ? system : !system;
       }),
-    [scopeAssets, source],
+    [assets, source],
   );
   const visibleAssets = useMemo(
     () => filterSkills(sourceAssets, query),
@@ -362,25 +357,20 @@ export function SkillsPage({
     t("skills.error.enablement", { skill: enablementFailure.name });
   const shadowsBuiltin =
     preview?.effect === "create" &&
-    scopeAssets.some(
+    assets.some(
       (asset) =>
         asset.sourceKind === "builtin" &&
         asset.invocationName === preview.invocationName,
     );
   const showDetailMenu =
     selected &&
-    ((selected.installId && (selected.canExport || selected.canReimport)) ||
-      (onUseSkill && selected.canSetEnabled));
-  const showDetailActions =
-    selected &&
-    (onUseSkill ||
-      selected.canSetEnabled ||
-      (selected.installId && (selected.canRetry || selected.canUninstall)));
+    (selected.canSetEnabled ||
+      (selected.installId && (selected.canExport || selected.canReimport)));
   const refreshing = refreshRequest.busy || catalog.availability === "loading";
 
   async function setEnablementState(
     asset: Asset,
-    state: "enabled" | "disabled" | "inherit",
+    state: "enabled" | "disabled",
   ) {
     if (
       enablementBusy ||
@@ -436,14 +426,14 @@ export function SkillsPage({
   useEffect(() => {
     if (!selected) return;
     const selectedIdentity = skillRowIdentity(selected);
-    const current = scopeAssets.find(
+    const current = assets.find(
       (asset) => skillRowIdentity(asset) === selectedIdentity,
     );
     if (current) setSelected(current);
     else closeDialog();
-    // closeDialog deliberately follows the committed scope inventory.
+    // closeDialog deliberately follows the committed inventory.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeAssets]);
+  }, [assets]);
 
   function rememberTrigger(trigger?: HTMLElement) {
     dialogTrigger.current =
@@ -500,7 +490,7 @@ export function SkillsPage({
     const audience = ++importAudience.current;
     const intent: SkillImportTarget = target?.installId
       ? { kind: "reimport", installId: target.installId }
-      : scope;
+      : { kind: "personal" };
     setSelected(null);
     setImportOpen(false);
     setReimportTarget(target ?? null);
@@ -523,12 +513,7 @@ export function SkillsPage({
         setError(importError(chosen.reason));
         return;
       }
-      if (
-        chosen.scope.kind !== scope.kind ||
-        (scope.kind === "project" &&
-          (scope.workspaceId !== chosen.scope.workspaceId ||
-            scope.workspaceEpoch !== chosen.scope.workspaceEpoch))
-      ) {
+      if (chosen.scope.kind !== "personal") {
         void onDiscardImport(
           chosen.previewId,
           chosen.preparationRevision,
@@ -674,10 +659,7 @@ export function SkillsPage({
     operation &&
     operation.phase !== "prepared" &&
     operation.phase !== "cancelled" &&
-    operation.scope.kind === scope.kind &&
-    (scope.kind === "personal" ||
-      (operation.scope.workspaceId === scope.workspaceId &&
-        operation.scope.workspaceEpoch === scope.workspaceEpoch))
+    operation.scope.kind === "personal"
       ? operation
       : null;
 
@@ -736,7 +718,7 @@ export function SkillsPage({
             />
           </div>
         </header>
-        {scopeSelector}
+        {readFailure}
         <div className="skills-navigation-row">
           {pluginNavigation}
           <div
@@ -923,7 +905,7 @@ export function SkillsPage({
                     <Menu.Portal>
                       <Menu.Positioner align="end">
                         <Menu.Popup>
-                          {onUseSkill && selected.canSetEnabled && (
+                          {selected.canSetEnabled && (
                             <Menu.Item
                               disabled={
                                 busy ||
@@ -1034,7 +1016,7 @@ export function SkillsPage({
                       </div>
                       <div className="skill-dialog-notice" role="status">
                         <strong>{t(`skills.effect.${preview.effect}`)}</strong>
-                        <p>{scopeLabel}</p>
+                        <p>{t("skills.import_target.personal")}</p>
                         <p>
                           {t(`skills.effect_body.${preview.effect}`, {
                             skill: preview.invocationName,
@@ -1105,7 +1087,7 @@ export function SkillsPage({
                 )}
               </div>
             )}
-            {(importOpen || showDetailActions) && (
+            {(importOpen || selected) && (
               <footer data-detail={!importOpen || undefined}>
                 {importOpen ? (
                   <>
@@ -1158,72 +1140,25 @@ export function SkillsPage({
                         {t("skills.uninstall")}
                       </Button>
                     )}
-                    {onUseSkill &&
-                      (selected.managementState === "ready" ||
-                        selected.managementState === "externally_managed") && (
-                        <span className="skill-detail-installed">
-                          <Icon name="check" />
-                          {t("skills.installed")}
-                        </span>
-                      )}
-                    {!onUseSkill && <span />}
-                    {!onUseSkill && selected.canSetEnabled && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={
-                          busy ||
-                          disabled ||
-                          enablementBusy ||
-                          !catalog.revision
-                        }
-                        onClick={() =>
-                          void setEnablementState(
-                            selected,
-                            selected.enabled ? "disabled" : "enabled",
-                          )
-                        }
-                      >
-                        {t(
-                          selected.enabled
-                            ? "skills.enablement.disable"
-                            : "skills.enablement.enable",
-                        )}
-                      </Button>
+                    {(selected.managementState === "ready" ||
+                      selected.managementState === "externally_managed") && (
+                      <span className="skill-detail-installed">
+                        <Icon name="check" />
+                        {t("skills.installed")}
+                      </span>
                     )}
-                    {onUseSkill && (
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={busy || disabled || !selected.enabled}
-                        onClick={() => {
-                          const result = onUseSkill(selected);
-                          if (result === "opened") closeDialog();
-                          else setError(t(`skills.use_failed.${result}`));
-                        }}
-                      >
-                        {t("skills.use_in_chat")}
-                      </Button>
-                    )}
-                    {scope.kind === "project" &&
-                      selected.canSetEnabled &&
-                      selected.enablementState !== "inherit" && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={
-                            busy ||
-                            disabled ||
-                            enablementBusy ||
-                            !catalog.revision
-                          }
-                          onClick={() =>
-                            void setEnablementState(selected, "inherit")
-                          }
-                        >
-                          {t("skills.enablement.inherit")}
-                        </Button>
-                      )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busy || disabled || !selected.enabled}
+                      onClick={() => {
+                        const result = onUseSkill(selected);
+                        if (result === "opened") closeDialog();
+                        else setError(t(`skills.use_failed.${result}`));
+                      }}
+                    >
+                      {t("skills.use_in_chat")}
+                    </Button>
                     {selected.installId && selected.canRetry && (
                       <Button
                         variant="secondary"

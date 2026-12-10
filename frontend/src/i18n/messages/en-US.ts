@@ -1053,11 +1053,9 @@ export const enUS = {
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
   "skills.section.skills": "Skills",
-  "skills.enablement.inherit": "Use personal setting",
-  "skills.scope_label": "Skill scope",
   "skills.source_directory_error":
     "Could not check the Skill directory: {reason}.",
-  "skills.scope.personal": "Personal",
+  "skills.import_target.personal": "Install to Personal Skills",
   "skills.status.pending": "Pending verification",
   "skills.status.recovery_required": "Recovery required",
   "skills.restart_recovery_body":
@@ -1077,7 +1075,7 @@ export const enUS = {
     "Choose a folder with SKILL.md at its root or in one wrapper folder.",
   "skills.choose_again": "Choose again",
   "skills.import_error.invalid_scope":
-    "Choose an available personal or working directory scope.",
+    "Importing to Personal Skills is unavailable. Refresh and try again.",
   "skills.import_error.invalid_preview":
     "This confirmation has expired or is no longer valid. Choose the source again.",
   "skills.import_error.source_unavailable":
@@ -1113,9 +1111,9 @@ export const enUS = {
   "skills.import_error.catalog_loading":
     "Skills are still being checked or verified. Wait, then confirm again.",
   "skills.import_error.workspace_changed":
-    "Working directory authorization has changed. Choose the directory and confirm again.",
+    "Access to the installation folder has changed. Choose the import source again.",
   "skills.import_error.workspace_unavailable":
-    "The working directory is unavailable. Restore folder authorization and try again.",
+    "The installation folder is unavailable. Check folder access and try again.",
   "skills.import_error.capacity_reached":
     "There is not enough processing capacity right now. Try again later.",
   "skills.import_error.shutting_down":
