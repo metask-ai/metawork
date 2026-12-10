@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createConversationRechargeReturn } from "../frontend/src/app/conversation-recharge-return.ts";
+const source = { taskId: "task-1", accountId: "account-1", securityEpoch: "1" };
+test("recharge return requires a conversation source, accepted checkout and actual away/return", () => {
+  const flow = createConversationRechargeReturn();
+  assert.equal(flow.startCheckout(), null);
+  flow.observeAttention(false);
+  assert.equal(flow.observeAttention(true), null);
+  flow.begin(source);
+  const token = flow.startCheckout();
+  assert.equal(flow.settle(token, true), null);
+  assert.equal(flow.observeAttention(true), null);
+  assert.equal(flow.observeAttention(false), null);
+  assert.deepEqual(flow.observeAttention(true), source);
+  assert.equal(flow.observeAttention(true), null);
+});
+test("cancelled, rejected and superseded checkout cannot return to an old conversation", () => {
+  const flow = createConversationRechargeReturn();
+  flow.begin(source);
+  const rejected = flow.startCheckout();
+  flow.observeAttention(false);
+  assert.equal(flow.settle(rejected, false), null);
+  assert.equal(flow.observeAttention(true), null);
+  const cancelled = flow.startCheckout();
+  flow.cancel();
+  assert.equal(flow.settle(cancelled, true), null);
+  assert.equal(flow.observeAttention(true), null);
+  flow.begin(source);
+  const superseded = flow.startCheckout();
+  flow.begin({ ...source, taskId: "task-2" });
+  assert.equal(flow.settle(superseded, true), null);
+  assert.equal(flow.observeAttention(false), null);
+  assert.equal(flow.observeAttention(true), null);
+});
+test("focus can return before the external opening acknowledgement without losing the destination", () => {
+  const flow = createConversationRechargeReturn();
+  flow.begin(source);
+  const token = flow.startCheckout();
+  flow.observeAttention(false);
+  assert.equal(flow.observeAttention(true), null);
+  assert.deepEqual(flow.settle(token, true), source);
+  assert.equal(flow.settle(token, true), null);
+});

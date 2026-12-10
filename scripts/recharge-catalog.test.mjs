@@ -37,14 +37,6 @@ test("VIP displays the six-month thresholds and confirmed resource entitlements"
     [0.1, 1, 5, 20, 30, 50],
   );
   assert.deepEqual(
-    vipTiers.map((tier) => tier.skills),
-    [3, 10, 30, 100, 300, 1000],
-  );
-  assert.deepEqual(
-    vipTiers.map((tier) => tier.connectors),
-    [1, 3, 5, 10, 20, 50],
-  );
-  assert.deepEqual(
     vipTiers.filter((tier) => tier.advanced).map((tier) => tier.level),
     [3, 4, 5],
   );

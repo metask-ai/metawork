@@ -15,8 +15,6 @@ export const vipTiers = [
     thresholdCny: 0,
     concurrency: 1,
     storageGb: 0.1,
-    skills: 3,
-    connectors: 1,
     advanced: false,
   },
   {
@@ -24,8 +22,6 @@ export const vipTiers = [
     thresholdCny: 600,
     concurrency: 2,
     storageGb: 1,
-    skills: 10,
-    connectors: 3,
     advanced: false,
   },
   {
@@ -33,8 +29,6 @@ export const vipTiers = [
     thresholdCny: 1080,
     concurrency: 3,
     storageGb: 5,
-    skills: 30,
-    connectors: 5,
     advanced: false,
   },
   {
@@ -42,8 +36,6 @@ export const vipTiers = [
     thresholdCny: 3000,
     concurrency: 5,
     storageGb: 20,
-    skills: 100,
-    connectors: 10,
     advanced: true,
   },
   {
@@ -51,8 +43,6 @@ export const vipTiers = [
     thresholdCny: 12000,
     concurrency: 10,
     storageGb: 30,
-    skills: 300,
-    connectors: 20,
     advanced: true,
   },
   {
@@ -60,8 +50,6 @@ export const vipTiers = [
     thresholdCny: 60000,
     concurrency: 50,
     storageGb: 50,
-    skills: 1000,
-    connectors: 50,
     advanced: true,
   },
 ] as const;

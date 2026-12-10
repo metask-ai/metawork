@@ -1,22 +1,8 @@
 export const enUS = {
-  "marketing.label": "Offers",
-  "marketing.close": "Dismiss offers",
-  "marketing.reopen": "Show offers",
-  "marketing.choose": "Choose offer",
-  "marketing.new_title": "Double your first top-up",
-  "marketing.new_body":
-    "First top-up ¥{price}, receive {amount} U. More room for your first idea.",
-  "marketing.repeat_title": "A little extra with your top-up",
-  "marketing.repeat_body":
-    "Top up ¥{price}, receive {amount} U, including {bonus} U bonus credit.",
-  "marketing.upgrade_title": "More room for your knowledge",
-  "marketing.upgrade_body":
-    "VIP{level}: {storage} GB knowledge space and {tasks} concurrent tasks.",
-  "marketing.invite_title": "Invite a friend, earn {reward} U",
-  "marketing.invite_body":
-    "Earn {reward} U bonus credit when a new user registers through your invitation.",
-  "marketing.top_up_now": "Top up now",
-  "marketing.invite": "Invite friends",
+  "membership.insufficient_title": "Insufficient U credit balance",
+  "membership.insufficient_description":
+    "Your balance is insufficient to continue this task. After topping up, return to this conversation to retry.",
+  "membership.insufficient_later": "Not now",
 
   "membership.custom_buy": "Buy U credits",
   "membership.custom_description":
@@ -29,8 +15,6 @@ export const enUS = {
   "membership.custom_checkout_note":
     "Enter this amount again at the website checkout. Available options and final payment are determined by the website.",
 
-  "account.invite_reward": "Earn {reward} U",
-  "account.invite": "Invite",
   "account.membership.view_tier": "View benefits",
   "account.membership.u_balance": "U credit balance",
   "account.membership.top_up": "Top up",
@@ -38,45 +22,6 @@ export const enUS = {
   "account.membership.current_tier": "Current VIP tier",
   "account.membership.tier_unsynced": "Tier not synced",
   "account.membership.balance": "Balance",
-
-  "invitation.title": "Invite & rewards",
-  "invitation.eyebrow": "Share MetaWork",
-  "invitation.headline": "Invite friends. Earn rewards.",
-  "invitation.description":
-    "Earn {reward} U in bonus credit for every new user who registers through your invitation.",
-  "invitation.reward_value": "{reward} U bonus credit",
-  "invitation.bonus": "Bonus credit",
-  "invitation.share_title": "My invitation",
-  "invitation.code": "My referral code",
-  "invitation.copy_code": "Copy code",
-  "invitation.link": "Invitation link",
-  "invitation.copy_link": "Copy invitation link",
-  "invitation.unsynced": "Invitation link not synced",
-  "invitation.login_hint": "Sign in to get your invitation link",
-  "invitation.login": "Sign in to invite",
-  "invitation.copy_failed": "Copy failed. Select the field to copy manually.",
-  "invitation.link_copied": "Invitation link copied",
-  "invitation.code_copied": "Referral code copied",
-  "invitation.rules": "How it works",
-  "invitation.step_share": "Share your invitation",
-  "invitation.step_share_body":
-    "Send your invitation link or referral code to a friend.",
-  "invitation.step_register": "A friend registers",
-  "invitation.step_register_body":
-    "Your friend registers as a new user through your invitation.",
-  "invitation.step_reward": "Get {reward} U",
-  "invitation.step_reward_body": "Receive bonus credit to use with MetaWork.",
-  "invitation.summary": "Invitation summary",
-  "invitation.invited": "Friends invited",
-  "invitation.total_reward": "Rewards received",
-  "invitation.people": "people",
-  "invitation.records": "Reward history",
-  "invitation.time": "Date",
-  "invitation.reward_column": "Reward (bonus credit)",
-  "invitation.status": "Status",
-  "invitation.credited": "Credited",
-  "invitation.empty": "No rewards yet. Invite a friend to get started.",
-  "invitation.records_unsynced": "Reward history not synced",
 
   "membership.next_tier": "Next tier",
   "membership.next_capacity": "{tasks} concurrent tasks · {storage} GB storage",
