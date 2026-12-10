@@ -26,6 +26,7 @@ export function AccountIdentity({
   onOpenSettings,
   onOpenMembership,
   onOpenInvitation,
+  invitationRewardU,
   membership,
   onBeginLogin,
   onRetryRefresh,
@@ -44,8 +45,9 @@ export function AccountIdentity({
   onOpenSettings: () => void;
   onOpenMembership?: () => void;
   onOpenInvitation?: () => void;
+  invitationRewardU?: number;
   membership?: {
-    vipLevel: number | "standard" | null;
+    vipLevel: number | null;
     balanceU: number | null;
     example?: boolean;
   };
@@ -128,11 +130,9 @@ export function AccountIdentity({
                               {t("account.membership.current_tier")}
                             </span>
                             <strong>
-                              {membership?.vipLevel === "standard"
-                                ? t("membership.standard_user")
-                                : typeof membership?.vipLevel === "number"
-                                  ? `VIP${membership.vipLevel}`
-                                  : t("account.membership.tier_unsynced")}
+                              {typeof membership?.vipLevel === "number"
+                                ? `VIP${membership.vipLevel}`
+                                : t("account.membership.tier_unsynced")}
                             </strong>
                             <span
                               className="account-menu-membership-action"
@@ -217,6 +217,13 @@ export function AccountIdentity({
                   <Menu.Item onClick={() => choose(onOpenInvitation)}>
                     <Icon name="gift" />
                     {t("account.invite")}
+                    {invitationRewardU !== undefined && (
+                      <span className="ml-auto text-(--metask-primary)">
+                        {t("account.invite_reward", {
+                          reward: invitationRewardU,
+                        })}
+                      </span>
+                    )}
                   </Menu.Item>
                 )}
                 <Menu.Item onClick={() => choose(onOpenSettings)}>

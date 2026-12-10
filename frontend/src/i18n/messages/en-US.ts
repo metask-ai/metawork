@@ -29,6 +29,7 @@ export const enUS = {
   "membership.custom_checkout_note":
     "Enter this amount again at the website checkout. Available options and final payment are determined by the website.",
 
+  "account.invite_reward": "Earn {reward} U",
   "account.invite": "Invite",
   "account.membership.view_tier": "View benefits",
   "account.membership.u_balance": "U credit balance",
@@ -76,10 +77,6 @@ export const enUS = {
   "invitation.credited": "Credited",
   "invitation.empty": "No rewards yet. Invite a friend to get started.",
   "invitation.records_unsynced": "Reward history not synced",
-
-  "membership.standard_user": "Standard user",
-  "membership.growth_hint": "Discover more capacity as your membership grows",
-  "membership.view_membership": "Explore membership benefits",
 
   "membership.next_tier": "Next tier",
   "membership.next_capacity": "{tasks} concurrent tasks · {storage} GB storage",

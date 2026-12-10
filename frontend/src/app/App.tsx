@@ -1,3 +1,4 @@
+import { invitationRewardU } from "../features/settings/invitation-terms.ts";
 import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
@@ -6435,6 +6436,7 @@ export default function App() {
             onOpenSettings={openSettings}
             onOpenMembership={() => openSettings("billing")}
             onOpenInvitation={() => openSettings("invitations")}
+            invitationRewardU={invitationRewardU}
             onBeginLogin={() =>
               void runAccountCommand(() => client.beginLogin())
             }

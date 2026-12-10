@@ -27,6 +27,7 @@ export const zhCN: Record<MessageId, string> = {
   "membership.custom_checkout_note":
     "需在官网收银台重新输入金额，实际可用选项与支付结果以官网为准。",
 
+  "account.invite_reward": "赠送 {reward} U",
   "account.invite": "邀请",
   "account.membership.view_tier": "查看权益",
   "account.membership.u_balance": "U 币余额",
@@ -38,9 +39,9 @@ export const zhCN: Record<MessageId, string> = {
 
   "invitation.title": "邀请与奖励",
   "invitation.eyebrow": "与好友一起使用 MetaWork",
-  "invitation.headline": "邀请好友，灵感加倍",
+  "invitation.headline": "邀请好友，获得奖励",
   "invitation.description":
-    "每成功邀请一位新用户注册，即可获得 {reward} U 赠送额度。",
+    "每邀请一位新用户完成注册，获得 {reward} U 赠送额度。",
   "invitation.reward_value": "{reward} U 赠送额度",
   "invitation.bonus": "赠送额度",
   "invitation.share_title": "我的邀请",
@@ -55,7 +56,7 @@ export const zhCN: Record<MessageId, string> = {
   "invitation.link_copied": "邀请链接已复制",
   "invitation.code_copied": "推荐码已复制",
   "invitation.rules": "奖励规则",
-  "invitation.step_share": "分享专属邀请",
+  "invitation.step_share": "分享邀请",
   "invitation.step_share_body": "把邀请链接或推荐码分享给好友。",
   "invitation.step_register": "好友完成注册",
   "invitation.step_register_body": "好友通过你的邀请完成新用户注册。",
@@ -70,12 +71,8 @@ export const zhCN: Record<MessageId, string> = {
   "invitation.reward_column": "奖励（赠送额度）",
   "invitation.status": "状态",
   "invitation.credited": "已入账",
-  "invitation.empty": "暂无奖励入账，邀请好友一起开始吧。",
+  "invitation.empty": "暂无奖励记录",
   "invitation.records_unsynced": "奖励记录暂未同步",
-
-  "membership.standard_user": "普通用户",
-  "membership.growth_hint": "会员成长，解锁更多工作能力",
-  "membership.view_membership": "查看会员权益",
 
   "membership.next_tier": "下一档",
   "membership.next_capacity": "{tasks} 项任务并行 · {storage} GB 知识空间",

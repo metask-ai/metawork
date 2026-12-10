@@ -1187,6 +1187,26 @@ test("account membership summary shows VIP and balance and navigates to recharge
   assert.equal(opened, 2);
 });
 
+test("account membership summary displays the registered VIP0 account", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  renderIdentity({
+    onOpenMembership() {},
+    membership: { vipLevel: 0, balanceU: 0 },
+  });
+  screen.getByRole("button", { name: "Account and application menu" }).focus();
+  await user.keyboard("{ArrowDown}");
+  assert.ok(
+    await screen.findByRole("menuitem", {
+      name: /Current VIP tier.*VIP0.*View benefits/,
+    }),
+  );
+  assert.ok(
+    screen.getByRole("menuitem", {
+      name: /U credit balance.*0 U.*Top up/,
+    }),
+  );
+});
+
 test("account membership summary does not invent a tier or zero balance", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   renderIdentity({ onOpenMembership() {} });
@@ -1212,11 +1232,12 @@ test("account menu offers invitation instead of a duplicate membership entry", a
     onOpenInvitation() {
       invitations += 1;
     },
+    invitationRewardU: 20,
   });
   screen.getByRole("button", { name: "Account and application menu" }).focus();
   await user.keyboard("{ArrowDown}");
   const invite = await screen.findByRole("menuitem", {
-    name: "Invite",
+    name: "Invite Earn 20 U",
     exact: true,
   });
   assert.equal(

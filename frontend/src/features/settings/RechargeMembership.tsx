@@ -31,7 +31,7 @@ export function RechargeMembership({
   onCheckout: () => void;
   headingRef?: Ref<HTMLHeadingElement>;
   feedback?: ReactNode;
-  currentVipLevel?: number | "standard" | null;
+  currentVipLevel?: number | null;
   membershipExample?: boolean;
   firstTopUpEligible?: boolean;
 }) {
@@ -43,7 +43,6 @@ export function RechargeMembership({
   const [selected, setSelected] = useState<
     (typeof rechargePackages)[number] | null
   >(null);
-  const isStandard = authenticated && currentVipLevel === "standard";
   const currentTier = authenticated
     ? vipTiers.find((tier) => tier.level === currentVipLevel)
     : undefined;
@@ -105,11 +104,7 @@ export function RechargeMembership({
               <h3>
                 {currentTier
                   ? `VIP${currentTier.level}`
-                  : t(
-                      isStandard
-                        ? "membership.standard_user"
-                        : "membership.tier_unknown",
-                    )}
+                  : t("membership.tier_unknown")}
               </h3>
             </div>
             {membershipExample && (
@@ -118,102 +113,85 @@ export function RechargeMembership({
               </span>
             )}
           </div>
-          {isStandard && showFirstOffer && (
-            <span className="membership-new-offer">
-              {t("membership.first_double")}
-            </span>
-          )}
-          {(!isStandard || browsedLevel !== null) && (
-            <div
-              className="membership-levels"
-              role="group"
-              aria-label={t("membership.levels")}
-            >
-              {vipTiers.map((tier) => (
-                <button
-                  key={tier.level}
-                  type="button"
-                  aria-pressed={viewedTier.level === tier.level}
-                  data-current={currentTier?.level === tier.level || undefined}
-                  onClick={() => setBrowsedLevel(tier.level)}
-                >
-                  <strong>VIP{tier.level}</strong>
-                  {currentTier?.level === tier.level && (
-                    <span>{t("membership.current")}</span>
-                  )}
-                </button>
-              ))}
+          <div
+            className="membership-levels"
+            role="group"
+            aria-label={t("membership.levels")}
+          >
+            {vipTiers.map((tier) => (
+              <button
+                key={tier.level}
+                type="button"
+                aria-pressed={viewedTier.level === tier.level}
+                data-current={currentTier?.level === tier.level || undefined}
+                onClick={() => setBrowsedLevel(tier.level)}
+              >
+                <strong>VIP{tier.level}</strong>
+                {currentTier?.level === tier.level && (
+                  <span>{t("membership.current")}</span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="membership-benefit-panel" key={viewedTier.level}>
+          <div className="membership-tier-heading">
+            <strong>
+              {currentTier?.level === viewedTier.level
+                ? t("membership.current_benefits")
+                : t("membership.tier_benefits", {
+                    level: `VIP${viewedTier.level}`,
+                  })}
+            </strong>
+            {viewedTier.level !== currentTier?.level && (
+              <span>
+                {t("membership.threshold")}{" "}
+                {price(viewedTier.thresholdCny * 100)}
+              </span>
+            )}
+          </div>
+          <dl className="membership-tier-benefits">
+            {benefitFields.map((field) => (
+              <div key={field.label}>
+                <dt>{t(field.label)}</dt>
+                <dd>
+                  {number(field.value)}
+                  {field.unit && <small> {field.unit}</small>}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          {nextTier && (
+            <div className="membership-next-tier">
+              <div>
+                <span>{t("membership.next_tier")}</span>
+                <strong>VIP{nextTier.level}</strong>
+              </div>
+              <p>
+                {t("membership.next_capacity", {
+                  tasks: number(nextTier.concurrency),
+                  storage: number(nextTier.storageGb),
+                })}
+              </p>
+              <button
+                type="button"
+                aria-label={t("membership.view_tier", {
+                  level: `VIP${nextTier.level}`,
+                })}
+                onClick={() => setBrowsedLevel(nextTier.level)}
+              >
+                {t("membership.view_benefits")}
+                <span aria-hidden="true"> →</span>
+              </button>
             </div>
+          )}
+          {viewedTier.advanced && (
+            <p className="membership-tier-advanced">
+              <Icon name="check" />
+              {t("membership.advanced")} · {t("membership.advanced_note")}
+            </p>
           )}
         </div>
-        {isStandard && browsedLevel === null ? (
-          <div className="membership-standard-intro">
-            <span>{t("membership.growth_hint")}</span>
-            <button type="button" onClick={() => setBrowsedLevel(0)}>
-              {t("membership.view_membership")}
-              <span aria-hidden="true"> →</span>
-            </button>
-          </div>
-        ) : (
-          <div className="membership-benefit-panel" key={viewedTier.level}>
-            <div className="membership-tier-heading">
-              <strong>
-                {currentTier?.level === viewedTier.level
-                  ? t("membership.current_benefits")
-                  : t("membership.tier_benefits", {
-                      level: `VIP${viewedTier.level}`,
-                    })}
-              </strong>
-              {viewedTier.level !== currentTier?.level && (
-                <span>
-                  {t("membership.threshold")}{" "}
-                  {price(viewedTier.thresholdCny * 100)}
-                </span>
-              )}
-            </div>
-            <dl className="membership-tier-benefits">
-              {benefitFields.map((field) => (
-                <div key={field.label}>
-                  <dt>{t(field.label)}</dt>
-                  <dd>
-                    {number(field.value)}
-                    {field.unit && <small> {field.unit}</small>}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-            {nextTier && (
-              <div className="membership-next-tier">
-                <div>
-                  <span>{t("membership.next_tier")}</span>
-                  <strong>VIP{nextTier.level}</strong>
-                </div>
-                <p>
-                  {t("membership.next_capacity", {
-                    tasks: number(nextTier.concurrency),
-                    storage: number(nextTier.storageGb),
-                  })}
-                </p>
-                <button
-                  type="button"
-                  aria-label={t("membership.view_tier", {
-                    level: `VIP${nextTier.level}`,
-                  })}
-                  onClick={() => setBrowsedLevel(nextTier.level)}
-                >
-                  {t("membership.view_benefits")}
-                  <span aria-hidden="true"> →</span>
-                </button>
-              </div>
-            )}
-            {viewedTier.advanced && (
-              <p className="membership-tier-advanced">
-                <Icon name="check" />
-                {t("membership.advanced")} · {t("membership.advanced_note")}
-              </p>
-            )}
-          </div>
-        )}
       </section>
       <section aria-labelledby="membership-recharge-title">
         <div className="membership-section-heading">
