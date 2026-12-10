@@ -27,7 +27,7 @@ import { Icon } from "../../components/ui/Icon.tsx";
 import { SelectField } from "../../components/ui/select.tsx";
 import { Textarea } from "../../components/ui/textarea.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
-import { formatFileSize } from "../../i18n/formatters.ts";
+import { formatFileSize, formatInteger } from "../../i18n/formatters.ts";
 import { writePlainClipboard } from "../../platform/clipboard.ts";
 import {
   readLocalPreference,
@@ -485,12 +485,7 @@ function FeedbackDialog({
                   ))}
                 </ul>
                 {preview.transcript !== null && (
-                  <details>
-                    <summary>{t("report.preview_transcript")}</summary>
-                    <pre className="feedback-transcript">
-                      {preview.transcript.slice(0, 200_000)}
-                    </pre>
-                  </details>
+                  <TranscriptPreview transcript={preview.transcript} />
                 )}
                 <div className="flex justify-end gap-2">
                   <Button
@@ -571,6 +566,35 @@ function FeedbackDialog({
         </AlertDialog.Portal>
       </AlertDialog.Root>
     </Dialog.Root>
+  );
+}
+
+/** How much of a session the preview shows; the upload carries all of it. */
+export const transcriptPreviewCharacters = 200_000;
+
+/** The session as it will be uploaded, and, when the preview cuts it, how much it shows. */
+export function TranscriptPreview({ transcript }: { transcript: string }) {
+  const { locale, t } = useI18n();
+  const truncated = transcript.length > transcriptPreviewCharacters;
+  return (
+    <>
+      {truncated && (
+        <p className="text-sm text-(--ui-content-muted)">
+          {t("report.preview_truncated", {
+            shown: formatInteger(locale, transcriptPreviewCharacters),
+            total: formatInteger(locale, transcript.length),
+          })}
+        </p>
+      )}
+      <details>
+        <summary>{t("report.preview_transcript")}</summary>
+        <pre className="feedback-transcript">
+          {truncated
+            ? transcript.slice(0, transcriptPreviewCharacters)
+            : transcript}
+        </pre>
+      </details>
+    </>
   );
 }
 

@@ -399,7 +399,7 @@ Product MCP 的自动刷新共享单一作业并合并重复请求；极短 TTL 
 AgentCore 在一次 MCP exchange 得到 `MCP_EXCHANGE_FATAL` 后永久退休该客户端，只有之后的目录刷新才会为该服务打开替代连接。Agent connector 在 `actual` 连接上返回 FATAL 时向该成员的 transport 报告一次连接丢失（执行进程经执行链路回调 `mcp_connection_lost` 交给窗口进程），Application 把它记为该成员的连接观测；transport 自己持有这份观测，直到 transport 释放，所以替换、结果未知的 apply 或先于 Agent 停止的 Host 都不会让报告落空。Product MCP 只接受当前 Runtime 仍以同一来源加载、且用户仍以同一来源启用的成员：
 
 - 该服务显示为 `disconnected`，`connectionRecovery` 为 `reconnecting` 或 `stopped`，直到之后的刷新证明它已恢复，或该成员不再可恢复（停用、删除、编辑导致来源变化，或离开 Runtime）；在证明恢复之前，同一成员的后续报告都属于这次丢失，不重新计数；
-- 恢复使用普通目录刷新（重连全部服务），不使 Admission 失效、不替换任何 Task 的 Selection：恢复后新 Task 拿到的工具集合不变，既有 Task 不调用 `update_selection`、保留会话授权；
+- 恢复使用普通目录刷新（重连全部服务），刷新期间不使 Admission 失效。新目录取决于刷新时该服务的状态：已恢复的，它的工具与丢失前相同，新 Task 拿到的工具集合不变，既有 Task 的成员不变、不调用 `update_selection`，会话授权保留；仍不可用的，新目录里没有它的工具，Admission 随之缩小，新 Task 拿不到这些工具，既有 Task 在下一轮 Run 准入时按上文的成员替换规则移除它们，相关会话授权随之丢失，服务恢复后再用要重新询问。服务暂时不可用时保留既有 Task 的工具与会话授权是已知的后续问题，尚未解决；
 - 任何在丢失之后才开始打开连接的刷新（其 request generation 不小于记录的 generation），只要显示该服务 ready 且目录新鲜，就清除记录，不论是谁发起的、记录正在等待、退避还是已停止；
 - 每次重连尝试是记录所依托的一次刷新：自己排的，或已在路上、且在丢失之后才开始的那次；只有这次刷新结束时服务仍未 ready 才计一次尝试，目录为自身原因（如 TTL）做的刷新不消耗次数。失败后按 5 s、30 s、2 min、5 min 再试，共 5 次后停止自动重连，由用户的显式刷新重新开始；
 - 整个目录刷新暂停时不自动重连，显示为 `stopped`，记录保留已有次数；刷新或 apply 解除暂停后自动重连继续；

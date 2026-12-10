@@ -22,6 +22,17 @@ pub const EnvironmentFault = struct {
         return .{ .tool = .init(tool), .code = .init(code), .count = count, .limit = limit };
     }
 
+    /// A fault AgentCore reported, or null when it names no tool or no code
+    /// once bounded. Such a fault says nothing MetaWork can show or point
+    /// at, so the Run is treated as if it had not been observed: AgentCore's
+    /// `tool_loop` then ends the Run as any other controlled breaker does.
+    /// The event itself stays valid; refusing it would poison the Session.
+    pub fn observed(tool: []const u8, code: []const u8, count: u32, limit: u32) ?EnvironmentFault {
+        const fault = init(tool, code, count, limit);
+        if (fault.tool.len == 0 or fault.code.len == 0) return null;
+        return fault;
+    }
+
     /// AgentCore stopped the Run for this fault.
     pub fn tripped(self: *const EnvironmentFault) bool {
         return self.limit != 0 and self.count >= self.limit;
@@ -71,6 +82,13 @@ test "environment fault keeps tool and code, bounded at a character boundary" {
     const cut = EnvironmentFault.init(long, "", 1, 3);
     try std.testing.expectEqual(@as(usize, 63), cut.toolName().len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut.toolName()));
+}
+
+test "a fault without a tool or a code is not observed" {
+    try std.testing.expectEqualStrings("Bash", EnvironmentFault.observed("Bash", "spawn_failed", 3, 3).?.toolName());
+    try std.testing.expectEqual(@as(?EnvironmentFault, null), EnvironmentFault.observed("", "spawn_failed", 3, 3));
+    try std.testing.expectEqual(@as(?EnvironmentFault, null), EnvironmentFault.observed("Bash", "", 3, 3));
+    try std.testing.expectEqual(@as(?EnvironmentFault, null), EnvironmentFault.observed("", "", 3, 3));
 }
 
 test "environment fault keeps the highest count of a Run" {

@@ -369,8 +369,10 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
     const payload = task_state.terminalPayload(run).?;
     const detail = payload.model_error;
     try writeModelError(writer, text, detail);
-    const environment_fault: ?*const agent.EnvironmentFault = if (payload.environment_fault) |*fault| fault else null;
-    try writeEnvironmentFault(writer, text, environment_fault);
+    // The fault the view shows is the one the guidance follows: a hidden
+    // fault points nowhere, so its Run asks for a retry.
+    const environment_fault = shownEnvironmentFault(text, payload);
+    try writeEnvironmentFault(writer, environment_fault);
     const feedback = task_policy.runFeedback(terminal.outcome, terminal.cause, detail, environment_fault);
     writer.print(",\"recordingIncomplete\":{},\"feedback\":{{\"guidance\":\"{s}\",\"reason\":", .{
         run.event_projection_failure != null, @tagName(feedback.guidance),
@@ -383,14 +385,20 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
     }) catch return error.SnapshotTooLarge;
 }
 
+/// The breaker fault the view may show: none when its tool or code holds a
+/// credential.
+fn shownEnvironmentFault(text: TextProjection, payload: *const task_state.TerminalPayload) ?*const agent.EnvironmentFault {
+    const value = if (payload.environment_fault) |*fault| fault else return null;
+    if (text.containsSensitive(value.toolName()) or text.containsSensitive(value.codeName())) return null;
+    return value;
+}
+
 /// The breaker fault as AgentCore named it, plus what it is about. A
 /// connector is named by its namespace; the Renderer shows the server's
 /// display name when it still knows that namespace.
-fn writeEnvironmentFault(writer: *std.Io.Writer, text: TextProjection, fault: ?*const agent.EnvironmentFault) Error!void {
+fn writeEnvironmentFault(writer: *std.Io.Writer, fault: ?*const agent.EnvironmentFault) Error!void {
     writer.writeAll(",\"environmentFault\":") catch return error.SnapshotTooLarge;
     const value = fault orelse return writer.writeAll("null") catch error.SnapshotTooLarge;
-    if (text.containsSensitive(value.toolName()) or text.containsSensitive(value.codeName()))
-        return writer.writeAll("null") catch error.SnapshotTooLarge;
     const subject = task_policy.environmentFaultSubject(value);
     writer.print("{{\"kind\":\"{s}\",\"connectorNamespace\":", .{@tagName(subject.kind)}) catch return error.SnapshotTooLarge;
     if (subject.connector_namespace) |namespace| jsonValue(writer, namespace) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;

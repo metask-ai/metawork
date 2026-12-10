@@ -386,7 +386,9 @@ export const zhCN: Record<MessageId, string> = {
   "report.send": "发送",
   "report.sending": "正在发送…",
   "report.preview_description":
-    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，凭据已隐藏；不会发送原始会话检查点。发送前请检查。",
+    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，发送前请检查。不会发送原始会话检查点。",
+  "report.preview_truncated":
+    "预览只显示前 {shown} 个字符（共 {total} 个），上传的是完整内容。",
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
   "report.upload_session": "上传",
