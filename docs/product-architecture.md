@@ -254,7 +254,7 @@ Composer 的下一轮候选来自 owning Workspace current authority。个人 Sk
 
 每条待执行输入只登记一次有界准备，按 Task/binding、Workspace epoch、来源与 policy 代次接纳查询完成；过期结果只释放。查询失败不能把 last-good 绑定当成更新成功：显式 Skill 输入（含带所选 Skill 的 multimodal）失败并保留安全展示，普通 Text/multimodal 只有在可靠撤去 Skill grants 后才可继续；Session mutation 的合同失败按其真实生命周期收口。空 grants 是授权收缩，不伪造查询成功的空 catalog。停止、删除与 shutdown 撤销准备意图并收口 jobs/leases，不分配虚假 Run identity。
 
-本地资产 import、reimport、uninstall 与 retry 使用同一 staged transaction：preview capability 绑定 source、内容摘要、目标 scope 与有效期；commit 重新校验 capability、目标 Workspace authority、冲突 generation 和相关 Task quiescence；publish 后必须完成 Agent catalog reconciliation。明确且可归因于候选的失败回滚 candidate/backup；catalog 暂时不可验证时保留可恢复 transaction 并发布 `pending_verification`，不能声称 ready。恢复只能完成或回滚已登记 transaction，不扫描、接管或删除 canonical root 外的目录。
+本地资产 import、reimport、uninstall 与 retry 使用同一 staged transaction：preview capability 绑定 source、内容摘要、目标 scope 与有效期；commit 重新校验 capability、目标 Workspace authority、冲突 generation 和相关 Task quiescence；publish 后必须完成 Agent catalog reconciliation。卸载备份保留在同一管理根中、技能发现层级之外，由事务记录定位。明确且可归因于候选的失败回滚 candidate/backup；catalog 暂时不可验证时保留可恢复 transaction 并发布 `pending_verification`，不能声称 ready。恢复只能完成或回滚已登记 transaction，不扫描、接管或删除 canonical root 外的目录。
 
 恢复 durable `prepared` transaction 时，只有 transaction 记录了 backup 才检查 target/backup 物理状态：target 存在且 backup 不存在表示 rename 尚未发生或回滚已恢复；target 不存在且 backup 存在时必须先原子恢复 backup，再幂等删除未发布 candidate；两者同时存在或同时缺失必须保留全部 artifact 与 transaction 并 fail closed。fresh install 没有 backup，target 与 backup 同时缺失是正常的未发布状态。恢复磁盘事实后才能清除 transaction 或临时 inventory owner；任一步持久化结果不确定必须将 management health 置为 `outcome_unknown`，明确写失败置为 `write_failed`，两者都阻止后续 management mutation，直到重启严格加载 canonical 后重新尝试恢复；不得用当前领先于磁盘的内存 phase 开放普通 mutation。状态/phase 或 health 的变化均通过 Product revision 发布，即使原操作仍返回错误、或资产已从内存清除。
 

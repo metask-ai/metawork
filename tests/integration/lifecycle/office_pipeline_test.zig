@@ -572,7 +572,7 @@ test "Skill resource context reads a managed import through tool and typed input
         try awaitPersonalCatalog(&control);
         const preparation = try control.prepareSkillImport(source, .local_directory, .{ .scope = .personal });
         try control.preflightSkillImport(preparation.id, preparation.revision, preparation.effect);
-        _ = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
+        const installed = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
         try awaitPersonalCatalog(&control);
         const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(&control));
         const task = control.testTask(task_id).?;
@@ -607,6 +607,12 @@ test "Skill resource context reads a managed import through tool and typed input
         defer std.testing.allocator.free(trace);
         try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
         try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
+
+        _ = try control.uninstallSkill(installed.install_id);
+        try awaitPersonalCatalog(&control);
+        const after_uninstall = control.skillCatalog();
+        try std.testing.expectEqual(@as(usize, 0), after_uninstall.skills.len);
+        try std.testing.expectEqual(@as(usize, 0), after_uninstall.issues.len);
     }
 }
 

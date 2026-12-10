@@ -479,9 +479,14 @@ pub const CanonicalRoot = struct {
     }
 };
 
+const backup_prefix = ".skill-backup-";
+const uninstall_backup_directory = ".metawork-skill-uninstall";
+const uninstall_backup_path_prefix = uninstall_backup_directory ++ "/";
+const UninstallBackupPath = [uninstall_backup_path_prefix.len + backup_prefix.len + 2 * install_id_bytes]u8;
+
 const TransactionNames = struct {
     candidate: [49]u8,
-    backup: [46]u8,
+    backup: [backup_prefix.len + 2 * install_id_bytes]u8,
 
     fn candidateSlice(self: *const TransactionNames) []const u8 {
         return &self.candidate;
@@ -497,10 +502,44 @@ fn transactionNames(install_id: InstallId) TransactionNames {
     var result: TransactionNames = undefined;
     @memcpy(result.candidate[0..17], ".skill-candidate-");
     @memcpy(result.candidate[17..], &hex);
-    @memcpy(result.backup[0..14], ".skill-backup-");
-    @memcpy(result.backup[14..], &hex);
+    @memcpy(result.backup[0..backup_prefix.len], backup_prefix);
+    @memcpy(result.backup[backup_prefix.len..], &hex);
     return result;
 }
+
+fn uninstallBackupPath(install_id: InstallId) UninstallBackupPath {
+    const names = transactionNames(install_id);
+    var path: UninstallBackupPath = undefined;
+    @memcpy(path[0..uninstall_backup_path_prefix.len], uninstall_backup_path_prefix);
+    @memcpy(path[uninstall_backup_path_prefix.len..], names.backupSlice());
+    return path;
+}
+
+const BackupLocation = struct {
+    parent: std.Io.Dir,
+    entry: []const u8,
+    owns_parent: bool = false,
+
+    fn open(root: *const CanonicalRoot, path: []const u8) Error!BackupLocation {
+        if (!std.mem.startsWith(u8, path, uninstall_backup_path_prefix))
+            return .{ .parent = root.dir, .entry = path };
+        const parent = root.dir.openDir(root.io, uninstall_backup_directory, .{
+            .follow_symlinks = false,
+        }) catch return error.FileTransactionFailed;
+        errdefer parent.close(root.io);
+        if ((parent.stat(root.io) catch return error.FileTransactionFailed).kind != .directory)
+            return error.FileTransactionFailed;
+        return .{
+            .parent = parent,
+            .entry = path[uninstall_backup_path_prefix.len..],
+            .owns_parent = true,
+        };
+    }
+
+    fn close(self: BackupLocation, io: std.Io) void {
+        if (self.owns_parent) self.parent.close(io);
+    }
+};
 
 fn scopeMatchesRoot(owner: Owner, root: *const CanonicalRoot) bool {
     return owner.owns(root.scope);
@@ -509,7 +548,11 @@ fn scopeMatchesRoot(owner: Owner, root: *const CanonicalRoot) bool {
 fn directDirectoryExists(root: *const CanonicalRoot, entry: []const u8) !bool {
     if (!validTargetEntry(entry) and !validTransactionEntry(entry))
         return error.InvalidAsset;
-    const stat = root.dir.statFile(root.io, entry, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    return directoryEntryExists(root.dir, root.io, entry);
+}
+
+fn directoryEntryExists(dir: std.Io.Dir, io: std.Io, entry: []const u8) !bool {
+    const stat = dir.statFile(io, entry, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
@@ -738,16 +781,25 @@ pub const Transactions = struct {
             return error.InvalidAsset;
         if (!(directDirectoryExists(root, asset.target_entry) catch false))
             return error.TargetUnavailable;
-        const names = transactionNames(install_id);
-        try ensureTransactionEntryAbsent(root, names.backupSlice());
+        // AgentCore scans Skill definitions one level below this root.
+        // Keep the recoverable backup one level deeper on the same volume.
+        root.dir.createDir(root.io, uninstall_backup_directory, directoryPermissions()) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return error.FileTransactionFailed,
+        };
+        const backup_path = uninstallBackupPath(install_id);
+        const backup = try BackupLocation.open(root, &backup_path);
+        defer backup.close(root.io);
+        if (directoryEntryExists(backup.parent, root.io, backup.entry) catch
+            return error.FileTransactionFailed) return error.FileTransactionFailed;
         try self.inventory.beginTransaction(install_id, .{
             .operation = .uninstall,
-            .backup_entry = names.backupSlice(),
+            .backup_entry = &backup_path,
         });
         try self.persist();
         if (builtin.is_test and self.rename_fault == .target_to_backup)
             return error.FileTransactionFailed;
-        root.dir.rename(asset.target_entry, root.dir, names.backupSlice(), root.io) catch
+        root.dir.rename(asset.target_entry, backup.parent, backup.entry, root.io) catch
             return error.FileTransactionFailed;
         try self.inventory.advanceTransaction(install_id, .backup_renamed);
         self.persist() catch return error.PersistenceOutcomeUnknown;
@@ -777,13 +829,14 @@ pub const Transactions = struct {
         }
         if (builtin.is_test and self.recovery_fault == .backup_cleanup)
             return error.FileTransactionFailed;
+        if (recovery.backup_entry) |path| {
+            const backup = try BackupLocation.open(root, path);
+            defer backup.close(root.io);
+            backup.parent.deleteTree(root.io, backup.entry) catch return error.FileTransactionFailed;
+        }
         if (recovery.operation == .uninstall) {
-            const backup = recovery.backup_entry orelse return error.InvalidTransaction;
-            root.dir.deleteTree(root.io, backup) catch return error.FileTransactionFailed;
             try self.inventory.finishUninstall(install_id);
         } else {
-            if (recovery.backup_entry) |backup|
-                root.dir.deleteTree(root.io, backup) catch return error.FileTransactionFailed;
             try self.inventory.finishTransaction(
                 install_id,
                 new_hash orelse recovery.candidate_hash,
@@ -832,14 +885,16 @@ pub const Transactions = struct {
                     try self.inventory.clearTransaction(install_id);
             },
             .uninstall => {
-                const backup = recovery.backup_entry orelse return error.InvalidTransaction;
-                const backup_exists = directDirectoryExists(root, backup) catch
+                const path = recovery.backup_entry orelse return error.InvalidTransaction;
+                const backup = try BackupLocation.open(root, path);
+                defer backup.close(root.io);
+                const backup_exists = directoryEntryExists(backup.parent, root.io, backup.entry) catch
                     return error.FileTransactionFailed;
                 const target_exists = directDirectoryExists(root, asset.target_entry) catch
                     return error.FileTransactionFailed;
                 if (backup_exists) {
                     if (target_exists) return error.FileTransactionFailed;
-                    root.dir.rename(backup, root.dir, asset.target_entry, root.io) catch
+                    backup.parent.rename(backup.entry, root.dir, asset.target_entry, root.io) catch
                         return error.FileTransactionFailed;
                 } else if (!target_exists) return error.FileTransactionFailed;
                 try self.inventory.clearTransaction(install_id);
@@ -864,14 +919,17 @@ pub const Transactions = struct {
             return error.FileTransactionFailed;
         switch (recovery.phase) {
             .prepared => {
-                if (recovery.backup_entry) |backup| {
+                if (recovery.backup_entry) |path| {
+                    const backup = try BackupLocation.open(root, path);
+                    defer backup.close(root.io);
                     const target_exists = directDirectoryExists(
                         root,
                         asset.target_entry,
                     ) catch return error.FileTransactionFailed;
-                    const backup_exists = directDirectoryExists(
-                        root,
-                        backup,
+                    const backup_exists = directoryEntryExists(
+                        backup.parent,
+                        root.io,
+                        backup.entry,
                     ) catch return error.FileTransactionFailed;
                     if (target_exists == backup_exists)
                         return error.FileTransactionFailed;
@@ -879,8 +937,8 @@ pub const Transactions = struct {
                         if (builtin.is_test and
                             self.recovery_fault == .backup_restore_rename)
                             return error.FileTransactionFailed;
-                        root.dir.rename(
-                            backup,
+                        backup.parent.rename(
+                            backup.entry,
                             root.dir,
                             asset.target_entry,
                             root.io,
@@ -1282,7 +1340,12 @@ fn validAssetFields(input: AssetInput) bool {
 fn validRecovery(asset: *const Asset, input: RecoveryInput) bool {
     if (asset.state == .externally_managed) return false;
     if (input.candidate_entry) |entry| if (!validTransactionEntry(entry)) return false;
-    if (input.backup_entry) |entry| if (!validTransactionEntry(entry)) return false;
+    if (input.backup_entry) |entry| {
+        if (!validTransactionEntry(entry)) {
+            const expected = uninstallBackupPath(asset.install_id);
+            if (input.operation != .uninstall or !std.mem.eql(u8, entry, &expected)) return false;
+        }
+    }
     if (input.candidate_entry != null and input.backup_entry != null and
         targetEntryEqual(input.candidate_entry.?, input.backup_entry.?))
         return false;
@@ -1365,6 +1428,7 @@ const PreparedRecoveryCase = enum {
     fresh_install,
     reimport_backup_only,
     uninstall_backup_only,
+    uninstall_staged_backup_only,
     allow_replace_backup_only,
     target_and_backup_present,
     target_and_backup_absent,
@@ -1403,10 +1467,11 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
         @as(u8, @intFromEnum(case)) + 1,
     );
     const candidate = ".demo.candidate-test";
-    const backup = ".demo.backup-test";
+    const staged_backup = uninstallBackupPath(id);
+    const backup: []const u8 = if (case == .uninstall_staged_backup_only) &staged_backup else ".demo.backup-test";
     const operation: Operation = switch (case) {
         .fresh_install => .install,
-        .uninstall_backup_only => .uninstall,
+        .uninstall_backup_only, .uninstall_staged_backup_only => .uninstall,
         else => .replace,
     };
     const remove_asset = case == .fresh_install or case == .allow_replace_backup_only;
@@ -1426,7 +1491,7 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
     });
 
     const candidate_exists = switch (case) {
-        .uninstall_backup_only, .candidate_already_missing => false,
+        .uninstall_backup_only, .uninstall_staged_backup_only, .candidate_already_missing => false,
         else => true,
     };
     const target_exists = switch (case) {
@@ -1436,6 +1501,7 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
     const backup_exists = switch (case) {
         .reimport_backup_only,
         .uninstall_backup_only,
+        .uninstall_staged_backup_only,
         .allow_replace_backup_only,
         .target_and_backup_present,
         .backup_restore_rename_fails,
@@ -1451,12 +1517,21 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
         });
     }
     if (backup_exists) {
-        try target.dir.createDir(std.testing.io, backup, .default_dir);
+        try target.dir.createDirPath(std.testing.io, backup);
+        const backup_file = try std.fs.path.join(std.testing.allocator, &.{ backup, "original.txt" });
+        defer std.testing.allocator.free(backup_file);
         try target.dir.writeFile(std.testing.io, .{
-            .sub_path = ".demo.backup-test/original.txt",
+            .sub_path = backup_file,
             .data = "backup",
         });
     }
+    try transactions.persist();
+    const persisted = (try persistence.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(persisted);
+    const restored = try decode(std.testing.allocator, persisted, .{});
+    transactions.inventory.deinit();
+    transactions.inventory = restored;
+
     if (case == .backup_restore_rename_fails)
         transactions.recovery_fault = .backup_restore_rename;
 
@@ -1479,14 +1554,14 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
         );
         try std.testing.expectEqual(
             backup_exists,
-            try directDirectoryExists(&root, backup),
+            try directoryEntryExists(target.dir, std.testing.io, backup),
         );
         return;
     }
 
     try transactions.recover(&root, id, 101);
     try std.testing.expect(!(try directDirectoryExists(&root, candidate)));
-    try std.testing.expect(!(try directDirectoryExists(&root, backup)));
+    try std.testing.expect(!(try directoryEntryExists(target.dir, std.testing.io, backup)));
     if (case == .fresh_install) {
         try std.testing.expect(transactions.inventory.find(id) == null);
         return;
@@ -1513,6 +1588,10 @@ test "prepared recovery restores a reimport backup before clearing inventory" {
 
 test "prepared recovery restores an uninstall backup before clearing inventory" {
     try exercisePreparedRecovery(.uninstall_backup_only);
+}
+
+test "prepared recovery restores an uninstall backup from the staging directory" {
+    try exercisePreparedRecovery(.uninstall_staged_backup_only);
 }
 
 test "prepared recovery restores an unmanaged replacement and removes its temporary owner" {
