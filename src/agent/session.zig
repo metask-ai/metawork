@@ -47,6 +47,7 @@ pub const RewindOutcome = surface.RewindOutcome;
 pub const InstructionDocument = surface.InstructionDocument;
 pub const Instructions = surface.Instructions;
 pub const InstructionsApplied = surface.InstructionsApplied;
+pub const ReasoningEffort = surface.ReasoningEffort;
 pub const max_instruction_text_bytes = surface.max_instruction_text_bytes;
 pub const max_instruction_path_bytes = surface.max_instruction_path_bytes;
 pub const PermissionInteraction = surface.PermissionInteraction;
@@ -1181,6 +1182,49 @@ pub const Session = struct {
         return switch (status) {
             .ok => {},
             .busy => error.SessionNotIdle,
+            .invalid_argument => error.CoreCallFailed,
+            .invalid_state => self.failModelUpdateContract(),
+            else => error.CoreCallFailed,
+        };
+    }
+
+    /// Sets the effort every later provider request of this idle Session
+    /// carries; null returns the provider to its default. Core refuses a
+    /// provider that takes no effort, and keeps the effort across `setModel`
+    /// but not across a checkpoint: a restored Session starts at the default.
+    pub fn setReasoningEffort(self: *Session, effort: ?ReasoningEffort) Error!void {
+        var request_storage: [64]u8 = undefined;
+        const request: []const u8 = if (effort) |value|
+            std.fmt.bufPrint(&request_storage, "{{\"reasoning_effort\":\"{s}\"}}", .{@tagName(value)}) catch unreachable
+        else
+            "{\"reasoning_effort\":null}";
+        self.lock();
+        defer self.unlock();
+        if (self.credential_updates_in_progress != 0) return error.SessionNotIdle;
+        if (self.agent_runtime.shutting_down.load(.acquire))
+            return error.RuntimeShuttingDown;
+        switch (self.state) {
+            .idle => {},
+            .queued, .running, .waiting_ui, .compact_queued, .compacting, .checkpointing => return error.SessionNotIdle,
+            .poisoned => return error.SessionPoisoned,
+            .closing, .closed => return error.SessionClosing,
+        }
+        var result = emptyOwnedBytes();
+        var diagnostic = emptyOwnedBytes();
+        const status_code = self.agent_runtime.api.sessionControl().setReasoningEffort()(
+            self.raw,
+            sdk.bytesView(request),
+            &result,
+            &diagnostic,
+        );
+        releaseOwned(self.agent_runtime.api, &result);
+        releaseOwned(self.agent_runtime.api, &diagnostic);
+        const status = sdk.Status.fromCode(status_code) catch
+            return self.failModelUpdateContract();
+        return switch (status) {
+            .ok => {},
+            .busy => error.SessionNotIdle,
+            // `effort_unsupported` among others: the effort stays as it was.
             .invalid_argument => error.CoreCallFailed,
             .invalid_state => self.failModelUpdateContract(),
             else => error.CoreCallFailed,

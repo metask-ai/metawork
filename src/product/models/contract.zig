@@ -168,6 +168,141 @@ pub const ModelMetadata = struct {
     capabilities: ModelCapabilities = .{},
 };
 
+/// A reasoning effort the person may choose for a model. AgentCore also takes
+/// `none`; MetaWork never offers turning reasoning off.
+pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
+
+/// The efforts a Metask dialogue model offers, in the catalog's order, as
+/// `capabilities.reasoning` declares them. A model offers a choice only with
+/// two distinct efforts or more; otherwise `len` is 0 and nothing is offered.
+pub const ReasoningEffortChoices = struct {
+    pub const capacity = std.enums.values(ReasoningEffort).len;
+
+    /// Unused places stay filled, so two equal declarations compare equal.
+    efforts: [capacity]ReasoningEffort = @splat(.minimal),
+    len: u8 = 0,
+    /// The model's own default, kept only when it is one of `efforts`.
+    default_effort: ?ReasoningEffort = null,
+
+    /// `none`, efforts this version does not know and repeats are left out.
+    pub fn fromDeclaration(supported: ?bool, efforts: []const []const u8, default_effort: ?[]const u8) ReasoningEffortChoices {
+        if (supported != true) return .{};
+        var result: ReasoningEffortChoices = .{};
+        for (efforts) |name| {
+            const effort = std.meta.stringToEnum(ReasoningEffort, name) orelse continue;
+            if (result.offers(effort)) continue;
+            result.efforts[result.len] = effort;
+            result.len += 1;
+        }
+        if (result.len < 2) return .{};
+        if (default_effort) |name| if (std.meta.stringToEnum(ReasoningEffort, name)) |effort| {
+            if (result.offers(effort)) result.default_effort = effort;
+        };
+        return result;
+    }
+
+    pub fn slice(self: *const ReasoningEffortChoices) []const ReasoningEffort {
+        return self.efforts[0..self.len];
+    }
+
+    pub fn offers(self: *const ReasoningEffortChoices, effort: ReasoningEffort) bool {
+        return std.mem.indexOfScalar(ReasoningEffort, self.slice(), effort) != null;
+    }
+
+    /// What the menu shows chosen: the effort remembered for the model while
+    /// it is offered, else the model's default, else nothing.
+    pub fn selected(self: *const ReasoningEffortChoices, remembered: ?ReasoningEffort) ?ReasoningEffort {
+        if (remembered) |effort| if (self.offers(effort)) return effort;
+        return self.default_effort;
+    }
+
+    /// What a Run asks AgentCore for: the remembered effort while it is
+    /// offered; otherwise none, leaving the model's own default.
+    pub fn toApply(self: *const ReasoningEffortChoices, remembered: ?ReasoningEffort) ?ReasoningEffort {
+        const effort = remembered orelse return null;
+        return if (self.offers(effort)) effort else null;
+    }
+};
+
+/// The effort last chosen for one Metask model, shared by every Task.
+pub const RememberedReasoningEffort = struct {
+    model_id: []const u8,
+    effort: ReasoningEffort,
+};
+
+pub fn rememberedReasoningEffort(entries: []const RememberedReasoningEffort, model_id: []const u8) ?ReasoningEffort {
+    for (entries) |entry| if (std.mem.eql(u8, entry.model_id, model_id)) return entry.effort;
+    return null;
+}
+
+/// A model's effort choice as the menu shows it. `efforts` is borrowed like
+/// the rest of the view.
+pub const ReasoningEffortView = struct {
+    efforts: []const ReasoningEffort,
+    selected: ?ReasoningEffort,
+};
+
+/// How setting a model's effort ended: it is not offered now, or it was
+/// offered and could not be saved.
+pub const ReasoningEffortResult = enum { accepted, unavailable, persistence_failed };
+
+test "a model offers only its declared efforts, in order, with two distinct ones at least" {
+    const Case = struct { supported: ?bool, efforts: []const []const u8, default_effort: ?[]const u8, offered: []const ReasoningEffort, default: ?ReasoningEffort };
+    const cases = [_]Case{
+        // 12-10 catalog: Hy4 flash and hy4.
+        .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = "high", .offered = &.{ .low, .high }, .default = .high },
+        // DeepSeek-V4.1-Flash-1017.
+        .{ .supported = true, .efforts = &.{ "low", "high", "max" }, .default_effort = "high", .offered = &.{ .low, .high, .max }, .default = .high },
+        // kimi-k3.1-pro, glm-5.3 and glm-5.3-flash.
+        .{ .supported = true, .efforts = &.{ "low", "high", "max" }, .default_effort = "max", .offered = &.{ .low, .high, .max }, .default = .max },
+        // Turning reasoning off, unknown efforts and repeats are no choices.
+        .{ .supported = true, .efforts = &.{ "none", "low", "turbo", "low", "high" }, .default_effort = "none", .offered = &.{ .low, .high }, .default = null },
+        // A default the model does not offer is not preselected.
+        .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = "medium", .offered = &.{ .low, .high }, .default = null },
+        .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = null, .offered = &.{ .low, .high }, .default = null },
+        // Fewer than two distinct efforts, or no reasoning: nothing to choose.
+        .{ .supported = true, .efforts = &.{ "high", "high", "none" }, .default_effort = "high", .offered = &.{}, .default = null },
+        .{ .supported = true, .efforts = &.{}, .default_effort = null, .offered = &.{}, .default = null },
+        .{ .supported = false, .efforts = &.{ "low", "high" }, .default_effort = "high", .offered = &.{}, .default = null },
+        .{ .supported = null, .efforts = &.{ "low", "high" }, .default_effort = "high", .offered = &.{}, .default = null },
+    };
+    for (cases) |case| {
+        const choices = ReasoningEffortChoices.fromDeclaration(case.supported, case.efforts, case.default_effort);
+        try std.testing.expectEqualSlices(ReasoningEffort, case.offered, choices.slice());
+        try std.testing.expectEqual(case.default, choices.default_effort);
+    }
+    // Equal declarations are equal choices, whatever came before them.
+    try std.testing.expect(std.meta.eql(
+        ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high" }, "high"),
+        ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "turbo", "high" }, "high"),
+    ));
+}
+
+test "the menu shows the remembered effort while offered, and a Run asks for nothing else" {
+    const with_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high", "max" }, "max");
+    const without_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high" }, null);
+    const none: ReasoningEffortChoices = .{};
+    const Case = struct { choices: ReasoningEffortChoices, remembered: ?ReasoningEffort, selected: ?ReasoningEffort, apply: ?ReasoningEffort };
+    const cases = [_]Case{
+        .{ .choices = with_default, .remembered = .low, .selected = .low, .apply = .low },
+        // Never chosen: the default shows, and AgentCore is told nothing.
+        .{ .choices = with_default, .remembered = null, .selected = .max, .apply = null },
+        // Remembered, but no longer offered: as if never chosen.
+        .{ .choices = with_default, .remembered = .medium, .selected = .max, .apply = null },
+        .{ .choices = without_default, .remembered = null, .selected = null, .apply = null },
+        .{ .choices = without_default, .remembered = .max, .selected = null, .apply = null },
+        .{ .choices = without_default, .remembered = .high, .selected = .high, .apply = .high },
+        .{ .choices = none, .remembered = .high, .selected = null, .apply = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.selected, case.choices.selected(case.remembered));
+        try std.testing.expectEqual(case.apply, case.choices.toApply(case.remembered));
+    }
+    const remembered = [_]RememberedReasoningEffort{ .{ .model_id = "kimi", .effort = .max }, .{ .model_id = "hy4", .effort = .low } };
+    try std.testing.expectEqual(@as(?ReasoningEffort, .low), rememberedReasoningEffort(&remembered, "hy4"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), rememberedReasoningEffort(&remembered, "glm"));
+}
+
 pub const ModelMetadataProvenance = enum {
     unknown,
     user_declared,
@@ -180,6 +315,8 @@ pub const ModelView = struct {
     display_name: []const u8,
     metadata: ModelMetadata = .{},
     metadata_provenance: ModelMetadataProvenance = .provider_declared,
+    /// Null when the model offers no effort to choose.
+    reasoning_effort: ?ReasoningEffortView = null,
 };
 
 pub const ProviderView = struct {

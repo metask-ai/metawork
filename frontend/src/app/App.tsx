@@ -266,6 +266,7 @@ import type {
   ApprovalMode,
   WorkbenchSnapshot,
   UiResponsePayload,
+  ReasoningEffort,
 } from "../bridge/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
@@ -628,6 +629,7 @@ export default function App() {
   );
   const latestSnapshotRef = useRef<WorkbenchSnapshot | null>(null);
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
+  const [reasoningEffortPending, setReasoningEffortPending] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
   const [accountCancelBusy, setAccountCancelBusy] = useState(false);
   const [bridgeReady, setBridgeReady] = useState(false);
@@ -2174,6 +2176,12 @@ export default function App() {
   const composerModelMetadata = newTaskDraftActive
     ? newTaskModelState.selectedMetadata
     : (taskModelOption?.metadata ?? null);
+  // The effort choice belongs to the model, so a draft and a Task read the same.
+  const composerModelOption = newTaskDraftActive
+    ? newTaskModelState.options.find(
+        (option) => option.selectionId === newTaskModelState.selectedModelId,
+      )
+    : taskModelOption;
   const imageDeclaredUnsupported =
     composerDraft.kind === "multimodal" &&
     composerModelMetadata?.capabilities.imageInput === false &&
@@ -3238,6 +3246,46 @@ export default function App() {
       }
     } catch {
       /* The connection owns failed observation. */
+    }
+  }
+  async function setModelReasoningEffort(effort: ReasoningEffort) {
+    const option = composerModelOption;
+    if (!option?.reasoningEffort || bridgeUnavailable || reasoningEffortPending)
+      return;
+    const audience = { scope: "execution" } as const;
+    const feedbackToken = beginOperationFeedback(
+      `model-effort:${option.selectionId}`,
+      audience,
+    );
+    setReasoningEffortPending(true);
+    try {
+      const result = await client.setModelReasoningEffort(
+        option.modelRef,
+        effort,
+      );
+      await refreshCommittedView();
+      settleOperationFeedback(
+        feedbackToken,
+        result.accepted
+          ? null
+          : attentionStatus(
+              result.errorCode === "unavailable"
+                ? "model_picker.effort_unavailable"
+                : "model_picker.effort_not_saved",
+              audience,
+            ),
+      );
+    } catch (error) {
+      await refreshSnapshot().catch(() => undefined);
+      settleOperationFeedback(
+        feedbackToken,
+        attentionStatus("model_picker.effort_not_saved", audience, {
+          diagnostic: errorText(error),
+        }),
+        snapshot.securityEpoch,
+      );
+    } finally {
+      setReasoningEffortPending(false);
     }
   }
   async function selectModelForTask(selectionId: string) {
@@ -6046,6 +6094,11 @@ export default function App() {
           }
           void selectModelForTask(id);
         }}
+        reasoningEffort={composerModelOption?.reasoningEffort ?? null}
+        reasoningEffortPending={reasoningEffortPending}
+        onSelectReasoningEffort={(effort) =>
+          void setModelReasoningEffort(effort)
+        }
       />
     </>
   );

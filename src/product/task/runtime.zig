@@ -521,6 +521,10 @@ pub const OperationEffects = struct {
     mcp_installation: ?agent.McpInstallationInput = null,
     /// Borrowed only during prepareRun; never retained by PreparedRun or a worker.
     model_target: ?models_contract.SourceCandidateInput = null,
+    /// The effort Models remembers for the model this Run uses, while the
+    /// catalog offers it; null asks for the model's default. Every Run sets
+    /// it on the Session, since a restored Session carries none.
+    reasoning_effort: ?models_contract.ReasoningEffort = null,
     /// The user instruction files as this turn's start found them. Borrowed
     /// only during prepareRun; null when the caller prepared none.
     instructions: ?*const product_instructions.Preparation = null,
@@ -3912,6 +3916,7 @@ pub const Runtime = struct {
         var access_live = true;
         errdefer if (access_live) access.deinit();
         try applyModelIntent(self, task, &access, effects);
+        try applyReasoningEffort(self.log_sink, task, &access, effects.reasoning_effort);
         // The Session is idle and stays so until the Run is prepared: the one
         // place a changed instruction file reaches this Run and not a later one.
         const instructions_used = try applyInstructions(self.log_sink, task, &access, effects);
@@ -11664,6 +11669,33 @@ fn projectInstructionsPath(
     const path = preparation.project_path orelse return null;
     if (path.len > product_instructions.max_path_bytes) return null;
     return (try effects.text.project(path, product_instructions.max_path_bytes, &.{}, 0)).value;
+}
+
+/// A Session refusing the effort never keeps the message from running: the
+/// Run goes on at whatever effort the Session had.
+fn applyReasoningEffort(
+    log_sink: ?log.Sink,
+    task: *task_state.Task,
+    access: *task_agent_session.Access,
+    effort: ?models_contract.ReasoningEffort,
+) RunError!void {
+    const value: ?agent.ReasoningEffort = if (effort) |chosen| switch (chosen) {
+        inline else => |tag| @field(agent.ReasoningEffort, @tagName(tag)),
+    } else null;
+    access.setReasoningEffort(value) catch |err| switch (err) {
+        error.SessionNotIdle => return error.TaskBusy,
+        // The Session itself is lost; the ordinary close and the next
+        // message's recovery deal with it, as for the instructions.
+        error.SessionPoisoned => {
+            if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
+            return error.SessionPoisoned;
+        },
+        else => if (log_sink) |sink| sink.record(.warn, .@"task.reasoning_effort_update_failed", .{
+            .task_id = task.durable.id,
+            .@"error" = err,
+            .origin = log.Origin.internal,
+        }),
+    };
 }
 
 fn applyModelIntent(

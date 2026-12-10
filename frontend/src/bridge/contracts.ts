@@ -266,11 +266,30 @@ export type ModelsErrorCode =
   | "operation_in_progress"
   | "local_resource_exhausted"
   | "credentials_retained";
+export const reasoningEfforts = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type ReasoningEffort = (typeof reasoningEfforts)[number];
+/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+export type ReasoningEffortChoice = {
+  efforts: ReasoningEffort[];
+  selected: ReasoningEffort | null;
+};
+export type ReasoningEffortResult = {
+  accepted: boolean;
+  errorCode: "none" | "unavailable" | "persistence_failed";
+};
 export type CatalogModelView = {
   id: string;
   displayName: string;
   metadata: ModelMetadata;
   metadataProvenance: ModelMetadataProvenance;
+  reasoningEffort: ReasoningEffortChoice | null;
 };
 export type ModelsView = {
   availability: ModelsCatalogState;

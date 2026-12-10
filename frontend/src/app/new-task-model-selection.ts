@@ -3,6 +3,7 @@ import type {
   ModelRef,
   ModelsView,
   NewTaskModelSelectionIntent,
+  ReasoningEffortChoice,
 } from "../bridge/contracts.ts";
 import type { Brand } from "../components/ui/BrandIcon.tsx";
 
@@ -16,6 +17,8 @@ export type NewTaskModelOption = {
   vendor: Brand;
   group?: "custom";
   metadata: ModelMetadata | null;
+  /** Host's effort choice for a Metask model; null for any other. */
+  reasoningEffort: ReasoningEffortChoice | null;
 };
 
 export type NewTaskModelSelectionState = {
@@ -176,6 +179,7 @@ function resolveAuthority(models: ModelsView, sourceId: string) {
         selectionId: model.id,
         displayName: model.displayName || model.id,
         metadata: model.metadata,
+        reasoningEffort: model.reasoningEffort,
         vendor: catalogModelVendor(model.id),
       })),
     };
@@ -203,6 +207,7 @@ function resolveAuthority(models: ModelsView, sourceId: string) {
         selectionId: model.id,
         displayName: model.displayName || model.id,
         metadata: model.metadata,
+        reasoningEffort: null,
         vendor: provider.builtinProviderId ?? ("custom" as const),
       })),
   };

@@ -170,6 +170,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).setModel(model);
         }
     }.call,
+    .set_reasoning_effort = struct {
+        fn call(context: ?*anyopaque, effort: ?surface.ReasoningEffort) surface.Error!void {
+            return sessionOf(context).setReasoningEffort(effort);
+        }
+    }.call,
     .clear_skill_policy = struct {
         fn call(context: ?*anyopaque) (surface.Error || std.mem.Allocator.Error)!void {
             return sessionOf(context).clearSkillPolicy();

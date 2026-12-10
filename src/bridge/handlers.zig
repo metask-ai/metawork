@@ -18,6 +18,13 @@ pub const RendererBridgeConnect = struct {
 };
 pub const EventDisconnect = struct { generation: []const u8 };
 pub const ModelsResetStore = struct { expectedRevision: []const u8 };
+pub const ModelsSetReasoningEffort = struct {
+    modelRef: struct {
+        sourceId: []const u8,
+        modelId: []const u8,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
+};
 pub const UpdateDownload = struct { expectedVersion: []const u8 };
 
 pub const WireText = struct {

@@ -1276,16 +1276,23 @@ pub const CommitFault = enum {
 pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    /// The one file this store reads and replaces in `dir`.
+    file_name: []const u8 = store_file_name,
     commit_fault: if (builtin.is_test) CommitFault else void =
         if (builtin.is_test) .none else {},
 
     pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
+        return initNamed(io, absolute_directory, store_file_name);
+    }
+
+    /// Another Models file beside models.json, read and replaced the same way.
+    pub fn initNamed(io: std.Io, absolute_directory: []const u8, file_name: []const u8) FileStoreError!FileStore {
         if (!std.fs.path.isAbsolute(absolute_directory)) return error.OpenFailed;
         const dir = std.Io.Dir.cwd().createDirPathOpen(io, absolute_directory, .{
             .open_options = .{ .follow_symlinks = false },
             .permissions = directoryPermissions(),
         }) catch return error.OpenFailed;
-        return .{ .io = io, .dir = dir };
+        return .{ .io = io, .dir = dir, .file_name = file_name };
     }
 
     pub fn deinit(self: *FileStore) void {
@@ -1308,7 +1315,7 @@ pub const FileStore = struct {
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) !?[]u8 {
-        const file = no_follow_file.open(self.dir, self.io, store_file_name, .{
+        const file = no_follow_file.open(self.dir, self.io, self.file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
@@ -1344,7 +1351,7 @@ pub const FileStore = struct {
     /// there is no canonical: `restoreQuarantined` puts it back.
     pub fn quarantineFile(self: *FileStore, storage: *[80]u8) ![]const u8 {
         const name = try self.quarantineName(storage);
-        try std.Io.Dir.rename(self.dir, store_file_name, self.dir, name, self.io);
+        try std.Io.Dir.rename(self.dir, self.file_name, self.dir, name, self.io);
         self.syncDirectory() catch |err| {
             self.restoreQuarantined(name);
             return err;
@@ -1355,7 +1362,7 @@ pub const FileStore = struct {
     /// Best effort: the file `quarantineFile` set aside is the canonical
     /// again, over whatever a failed replacement left.
     pub fn restoreQuarantined(self: *FileStore, name: []const u8) void {
-        std.Io.Dir.rename(self.dir, name, self.dir, store_file_name, self.io) catch return;
+        std.Io.Dir.rename(self.dir, name, self.dir, self.file_name, self.io) catch return;
         self.syncDirectory() catch {};
     }
 
@@ -1406,14 +1413,14 @@ pub const FileStore = struct {
         try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        try self.dir.rename(temp_name, self.dir, store_file_name, self.io);
+        try self.dir.rename(temp_name, self.dir, self.file_name, self.io);
         temp_exists = false;
         if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
     }
 
     fn syncCommit(self: *FileStore) bool {
         if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(self.io, store_file_name, .{
+            const file = self.dir.openFile(self.io, self.file_name, .{
                 .mode = .read_write,
                 .follow_symlinks = false,
                 .resolve_beneath = true,

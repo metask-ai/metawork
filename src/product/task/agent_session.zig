@@ -218,6 +218,10 @@ pub const Access = struct {
         return self.get().setModel(model);
     }
 
+    pub fn setReasoningEffort(self: *Access, effort: ?agent.ReasoningEffort) !void {
+        return self.get().setReasoningEffort(effort);
+    }
+
     pub fn clearSkillPolicy(self: *Access) !void {
         return self.get().clearSkillPolicy();
     }

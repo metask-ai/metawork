@@ -1608,6 +1608,35 @@ test("model metadata preserves nullable declarations and exact positive u64 limi
   }
 });
 
+test("a catalog model's reasoning effort is Host's offered efforts and its choice, or nothing", () => {
+  for (const reasoningEffort of [
+    null,
+    { efforts: ["low", "high"], selected: null },
+    { efforts: ["low", "high", "max"], selected: "max" },
+    { efforts: ["minimal", "medium", "xhigh"], selected: "medium" },
+  ]) {
+    const candidate = clone(fixture);
+    candidate.models.providers[0].models[0].reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  }
+  for (const reasoningEffort of [
+    undefined,
+    { efforts: ["high"], selected: "high" },
+    { efforts: ["low", "low"], selected: null },
+    { efforts: ["none", "high"], selected: null },
+    { efforts: ["low", "turbo"], selected: null },
+    { efforts: ["low", "high"], selected: "max" },
+    { efforts: ["low", "high"] },
+    { efforts: ["low", "high"], selected: null, default: "high" },
+  ]) {
+    const candidate = clone(fixture);
+    const model = candidate.models.providers[0].models[0];
+    if (reasoningEffort === undefined) delete model.reasoningEffort;
+    else model.reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeWorkbenchSnapshot(candidate));
+  }
+});
+
 test("model metadata rejects missing fields, coercion and overflowing limits", () => {
   const changes = [
     (model) => {

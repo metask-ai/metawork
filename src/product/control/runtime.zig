@@ -4984,6 +4984,7 @@ pub const Runtime = struct {
         run_effects.file_delivery = &delivery;
         run_effects.file_readers = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         run_effects.model_target = binding.modelTarget();
+        run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
         // A scheduled Task always runs in its own Automatic Workspace, so only
         // the global file applies.
         var instructions = try self.prepareRunInstructions(task.id(), image_workspace);
@@ -5802,6 +5803,31 @@ pub const Runtime = struct {
         return revision;
     }
 
+    /// Remembers the effort a Metask model is chosen at. Every Task's next
+    /// Run on that model uses it; a Run underway keeps its own.
+    pub fn setModelReasoningEffort(
+        self: *Runtime,
+        target: models_contract.ModelRef,
+        effort: models_contract.ReasoningEffort,
+    ) models_contract.ReasoningEffortResult {
+        if (self.shutting_down) return .unavailable;
+        const result = self.custom_providers.setReasoningEffort(target, effort);
+        if (result == .accepted) self.bumpRevision();
+        return result;
+    }
+
+    /// The effort Models remembers for the model a Task's next Run uses.
+    fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
+        const facts = self.task_runtime.modelFacts(task_id) orelse return null;
+        const target = if (facts.intent) |intent|
+            intent.target
+        else if (facts.installed) |installed|
+            installed.target orelse return null
+        else
+            return null;
+        return self.custom_providers.reasoningEffortToApply(target);
+    }
+
     fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
         const model_ref = self.task_runtime.committedModelRef(task_id) orelse return;
         _ = self.custom_providers.rememberPreference(model_ref);
@@ -6012,6 +6038,7 @@ pub const Runtime = struct {
         operation_effects.file_delivery = &delivery;
         operation_effects.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
+        operation_effects.reasoning_effort = self.taskReasoningEffort(task_id);
         var instructions = try self.prepareRunInstructions(task_id, workspace);
         defer instructions.deinit();
         operation_effects.instructions = &instructions;
@@ -8301,9 +8328,23 @@ pub const Runtime = struct {
             try text.writeJson(writer, model.display_name);
             writer.writeAll(",\"metadata\":") catch return error.SnapshotTooLarge;
             try writeModelMetadata(writer, model.metadata);
-            writer.print(",\"metadataProvenance\":\"{s}\"}}", .{@tagName(model.metadata_provenance)}) catch return error.SnapshotTooLarge;
+            writer.print(",\"metadataProvenance\":\"{s}\",\"reasoningEffort\":", .{@tagName(model.metadata_provenance)}) catch return error.SnapshotTooLarge;
+            writeReasoningEffort(writer, model.reasoning_effort) catch return error.SnapshotTooLarge;
+            writer.writeByte('}') catch return error.SnapshotTooLarge;
         }
         writer.writeByte(']') catch return error.SnapshotTooLarge;
+    }
+
+    fn writeReasoningEffort(writer: *std.Io.Writer, value: ?models_contract.ReasoningEffortView) std.Io.Writer.Error!void {
+        const view = value orelse return writer.writeAll("null");
+        try writer.writeAll("{\"efforts\":[");
+        for (view.efforts, 0..) |effort, index| {
+            if (index != 0) try writer.writeByte(',');
+            try writer.print("\"{s}\"", .{@tagName(effort)});
+        }
+        try writer.writeAll("],\"selected\":");
+        if (view.selected) |effort| try writer.print("\"{s}\"", .{@tagName(effort)}) else try writer.writeAll("null");
+        try writer.writeByte('}');
     }
 
     fn writeCustomProviders(

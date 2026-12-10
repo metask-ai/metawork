@@ -1,5 +1,9 @@
 import { useEffect, useState, type Ref } from "react";
-import type { ModelMetadata } from "../../bridge/contracts.ts";
+import type {
+  ModelMetadata,
+  ReasoningEffort,
+  ReasoningEffortChoice,
+} from "../../bridge/contracts.ts";
 import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
@@ -25,6 +29,9 @@ export function ModelSelector({
   pending,
   contextTitle,
   onSelect,
+  reasoningEffort = null,
+  reasoningEffortPending = false,
+  onSelectReasoningEffort,
 }: {
   label: string;
   triggerRef?: Ref<HTMLButtonElement>;
@@ -35,6 +42,10 @@ export function ModelSelector({
   pending: boolean;
   contextTitle?: string;
   onSelect: (id: string) => void;
+  /** The selected model's efforts as Host offers them; null offers none. */
+  reasoningEffort?: ReasoningEffortChoice | null;
+  reasoningEffortPending?: boolean;
+  onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -185,6 +196,33 @@ export function ModelSelector({
                     </Select.Group>
                   ))}
                 </Select.List>
+                {reasoningEffort && onSelectReasoningEffort && (
+                  <div
+                    className="model-picker-effort"
+                    role="radiogroup"
+                    aria-label={t("model_picker.reasoning_effort")}
+                  >
+                    <p className="model-picker-group">
+                      {t("model_picker.reasoning_effort")}
+                    </p>
+                    {reasoningEffort.efforts.map((effort) => (
+                      <button
+                        key={effort}
+                        type="button"
+                        role="radio"
+                        className="model-picker-effort-option"
+                        aria-checked={effort === reasoningEffort.selected}
+                        data-selected={
+                          effort === reasoningEffort.selected || undefined
+                        }
+                        disabled={disabled || reasoningEffortPending}
+                        onClick={() => onSelectReasoningEffort(effort)}
+                      >
+                        {t(`model_picker.effort.${effort}`)}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <button
                   className="model-picker-details-toggle"
                   type="button"
