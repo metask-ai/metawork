@@ -769,9 +769,7 @@ summary::-webkit-details-marker {
 }
 
 .settings-page {
-  --settings-navigation-track: calc(
-    var(--left-column-width) + var(--docked-navigation-width)
-  );
+  --settings-navigation-track: var(--navigation-sidebar-width);
   --settings-content-max-width: 960px;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
@@ -805,7 +803,7 @@ summary::-webkit-details-marker {
 
 .settings-header {
   display: grid;
-  grid-template-columns: var(--settings-navigation-track);
+  grid-template-columns: var(--settings-navigation-track) minmax(0, 1fr);
   min-height: 52px;
   padding: 0;
   align-items: center;
@@ -4006,7 +4004,8 @@ button.run-process-tool:hover {
 
 .app-window {
   --left-column: 0px;
-  --left-column-width: 320px;
+  --navigation-sidebar-width: 240px;
+  --left-column-width: var(--navigation-sidebar-width);
   --primary-navigation-width: 0px;
   --docked-navigation-width: 0px;
   --right-panel-width: 0px;
@@ -12535,7 +12534,7 @@ button.run-output-file,
 .plugin-sidebar {
   position: absolute;
   inset: 0 auto 0 0;
-  width: 180px;
+  width: var(--navigation-sidebar-width);
   padding: 32px 14px;
   border-right: 1px solid var(--ui-border);
   background: var(--ui-surface-canvas);
@@ -12585,8 +12584,8 @@ button.run-output-file,
   }
 }
 [data-plugins="true"] :is(.skills-page-inner, .mcp-page-inner) {
-  width: min(calc(100% - 180px), 1040px);
-  margin-left: 180px;
+  width: min(calc(100% - var(--navigation-sidebar-width)), 1040px);
+  margin-left: var(--navigation-sidebar-width);
   margin-right: auto;
   padding: 36px 32px 52px;
 }

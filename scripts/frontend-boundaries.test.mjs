@@ -357,7 +357,7 @@ test("Settings is a full content overlay that preserves the Workbench mount", as
   );
   assert.match(
     css,
-    /\.settings-page\s*\{[\s\S]*--settings-navigation-track: calc\(\s*var\(--left-column-width\) \+ var\(--docked-navigation-width\)\s*\);/,
+    /\.settings-page\s*\{[\s\S]*--settings-navigation-track: var\(--navigation-sidebar-width\);/,
   );
   assert.match(
     css,

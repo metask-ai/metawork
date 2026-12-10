@@ -24,7 +24,7 @@ import {
 } from "../platform/local-preferences.ts";
 
 const leftPreference = "metawork.panel.workspaces";
-const leftWidthPreference = "metawork.panel.workspaces.width";
+const leftWidthPreference = "metawork.panel.navigation.width";
 const minimumLeftWidth = 240;
 const defaultLeftWidth = minimumLeftWidth;
 const maximumLeftWidth = 480;
@@ -462,6 +462,7 @@ export function AppShell({
       data-resizing-right={resizingRight}
       style={
         {
+          "--navigation-sidebar-width": `${Math.min(leftWidth, columns.leftMaximum)}px`,
           "--left-column-width": `${Math.min(leftWidth, columns.leftMaximum)}px`,
           "--left-column": `${columns.dockedLeftWidth}px`,
           "--primary-navigation-width": `${navigationWidth}px`,
