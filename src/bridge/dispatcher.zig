@@ -564,6 +564,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.install_skill, .function = installSkill },
             .{ .name = commands.reimport_skill, .function = reimportSkill },
             .{ .name = commands.uninstall_skill, .function = uninstallSkill },
+            .{ .name = commands.uninstall_external_skill, .function = uninstallExternalSkill },
             .{ .name = commands.retry_skill, .function = retrySkill },
             .{ .name = commands.skill_detail, .function = skillDetail },
             .{ .name = commands.mcp_cancel_installation, .function = cancelMcpInstallation },
@@ -5200,7 +5201,15 @@ pub const Dispatcher = struct {
         return mutateExistingSkill(context, invocation, output, .retry);
     }
 
-    const ExistingSkillMutation = enum { uninstall, retry };
+    fn uninstallExternalSkill(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        return mutateExistingSkill(context, invocation, output, .uninstall_external);
+    }
+
+    const ExistingSkillMutation = enum { uninstall, uninstall_external, retry };
 
     fn mutateExistingSkill(
         context: *anyopaque,
@@ -5212,23 +5221,25 @@ pub const Dispatcher = struct {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(
-            handlers.SkillIdentity,
-            invocation.request.payload,
-        );
-        defer parsed.deinit();
-        const install_id = parseSkillInstallId(parsed.value.installId) catch
-            return encodeSkillMutationResult(
-                output,
-                false,
-                null,
-                false,
-                "asset_unavailable",
-            );
         const workbench = try self.requireProductControl();
         const result = switch (operation) {
-            .uninstall => workbench.uninstallSkill(install_id),
-            .retry => workbench.retrySkillVerification(install_id),
+            .uninstall_external => external: {
+                var parsed = try handlers.parsePayload(handlers.ExternalSkillUninstall, invocation.request.payload);
+                defer parsed.deinit();
+                if (parsed.value.skillId.len == 0 or parsed.value.expectedCatalogRevision.len == 0)
+                    return error.InvalidBridgePayload;
+                break :external workbench.uninstallExternalSkill(parsed.value.skillId, parsed.value.expectedCatalogRevision);
+            },
+            .uninstall, .retry => managed: {
+                var parsed = try handlers.parsePayload(handlers.SkillIdentity, invocation.request.payload);
+                defer parsed.deinit();
+                const install_id = parseSkillInstallId(parsed.value.installId) catch
+                    return encodeSkillMutationResult(output, false, null, false, "asset_unavailable");
+                break :managed if (operation == .uninstall)
+                    workbench.uninstallSkill(install_id)
+                else
+                    workbench.retrySkillVerification(install_id);
+            },
         } catch |err| {
             if (skillMutationRejection(err)) |reason| {
                 if (skillMutationMayHaveCommitted(err)) self.notifyCommitted();
@@ -6960,6 +6971,7 @@ fn skillMutationRejection(err: anyerror) ?[]const u8 {
         error.InvalidTransaction,
         error.RevisionMismatch,
         error.StaleCatalog,
+        error.CatalogUnavailable,
         => "state_changed",
         error.TargetAlreadyExists, error.DuplicateTarget => "target_exists",
         error.TaskBusy => "busy",
@@ -11314,6 +11326,16 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     const choose = "{\"kind\":\"directory\",\"target\":{\"kind\":\"personal\",\"workspaceId\":null,\"expectedWorkspaceEpoch\":null,\"installId\":null}}";
     const native = boundary.register(@import("policy.zig").product(.release));
     const chooser = native.async_registry.find(commands.choose_skill_import).?;
+    const external_uninstall = native.registry.find(commands.uninstall_external_skill).?;
+    const removal = try external_uninstall.invoke_fn(external_uninstall.context, Host.invocation(
+        commands.uninstall_external_skill,
+        std.mem.trim(u8, @embedFile("skill_uninstall_external.fixture"), "\r\n"),
+    ), &output);
+    try std.testing.expect(std.mem.indexOf(u8, removal, "\"reason\":\"busy\"") != null);
+    try std.testing.expectError(error.InvalidBridgePayload, external_uninstall.invoke_fn(external_uninstall.context, Host.invocation(
+        commands.uninstall_external_skill,
+        "{\"skillId\":\"external-review\",\"expectedCatalogRevision\":\"personal-catalog\",\"path\":\"outside\"}",
+    ), &output));
     try chooser.invoke_fn(chooser.context, Host.invocation(commands.choose_skill_import, choose), host.responder());
     try std.testing.expectEqual(@as(usize, 0), host.response_len);
     host.finish();

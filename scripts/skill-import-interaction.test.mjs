@@ -366,7 +366,11 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   });
   const cancel = within(confirmation).getByRole("button", { name: "Cancel" });
   assert.equal(detail.contains(confirmation), false);
-  assert.ok(within(confirmation).getByText(/removed from your personal/));
+  assert.ok(
+    within(confirmation).getByText(
+      /shared \.agents\/skills directory.*Other clients/,
+    ),
+  );
   await waitFor(() =>
     assert.ok(document.activeElement === cancel, "Expected focus on Cancel"),
   );
@@ -387,6 +391,45 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   );
   await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
   assert.deepEqual(uninstall.mock.calls[0].arguments, [asset.installId]);
+});
+
+test("Personal external Skills can be uninstalled without an install record", async (ctx) => {
+  const asset = JSON.parse(
+    await readFile(
+      "src/product/skill/external_personal.fixture",
+      "utf8",
+    ),
+  );
+  const uninstall = ctx.mock.method(
+    BridgeClient.prototype,
+    "uninstallExternalSkill",
+    async () => ({
+      accepted: true,
+      installId: "07070707070707070707070707070707",
+      verificationPending: true,
+      reason: null,
+    }),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillManagement.assets = [asset];
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /external review/i }));
+  const detail = await screen.findByRole("dialog", { name: asset.displayName });
+  await user.click(within(detail).getByRole("button", { name: "Uninstall" }));
+  const confirmation = await screen.findByRole("alertdialog");
+  assert.ok(
+    within(confirmation).getByText(
+      /shared \.agents\/skills directory.*Other clients/,
+    ),
+  );
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Uninstall" }),
+  );
+  assert.deepEqual(uninstall.mock.calls[0].arguments, [
+    asset.skillId,
+    "personal",
+  ]);
 });
 
 test("A late enablement failure stays with the Skill that initiated it", async (ctx) => {

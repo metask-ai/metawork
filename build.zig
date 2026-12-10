@@ -473,6 +473,7 @@ pub fn build(b: *std.Build) void {
     };
     const schedule_tests = b.step("test-product-schedule", "Run Schedule state, persistence and timer authority tests");
     const product_control_step = b.step("test-product-control", "Run the complete Product Control test root");
+    const skill_runtime_step = b.step("test-product-skill-runtime", "Run Product Skill runtime and view tests");
     for (module_tests) |spec| {
         spec.root_module.link_libc = bundle.link_libc;
         const tests = b.addTest(.{ .name = spec.name, .root_module = spec.root_module });
@@ -485,8 +486,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-instructions", "Run the user instruction file reading and editing tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.agent_link)
             b.step("test-agent-link", "Run the execution link frame, registry and channel tests").dependOn(&b.addRunArtifact(tests).step);
-        if (spec.root_module == test_modules.product_skill_runtime)
-            b.step("test-product-skill-runtime", "Run Product Skill runtime tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_skill_runtime or spec.root_module == test_modules.product_skill_view)
+            skill_runtime_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_policy)
             b.step("test-product-skill-policy", "Run Product Skill authority policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_persistence)

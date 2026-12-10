@@ -591,15 +591,17 @@ cancel 释放本批 Product 接收资源或本批已发布但未消费的 grant�
 
 `management.assets[].sourceKind` 为 `local_package | local_directory | builtin | external`。`builtin` 仅用于管理投影，须由 Host 核验内置目录的精确 Core 来源、查询范围与贡献身份。内置项无 `installId`，`managementState` 为 `externally_managed`，导出、重新导入、卸载与重试权限为 false。启停继续按现有 catalog 与用户策略授权。
 
-`management.assets[].origin` 为 null 或 `{ ecosystem: agents | claude | codex, scope: personal | project }`；由 Product 通过精确来源关联提供，不代替 asset 的 policy context 或 sourceKind 导入方式。未知 origin 不允许猜测，外部来源不能因 origin 获得文件管理 authority。
+`management.assets[].origin` 为 null 或 `{ ecosystem: agents | claude | codex, scope: personal | project }`；由 Product 通过精确来源关联提供，不代替 asset 的 policy context 或 sourceKind 导入方式。未知 origin 不允许猜测。未登记的个人 `agents` 来源可由 Host 另行授予 `canUninstall`。其他文件操作权限仍由受管资产提供。
 
 `management.assets[].scope` 精确为 `{ kind: personal | project | external, workspaceId }`，project 时 `workspaceId` 非空，其余为 null；asset 不携带 Workspace epoch。Renderer 只按 `workspaceId` 把 project asset 归入 `workspaces[]` 中的 Workspace；所有携带 `expectedWorkspaceEpoch` 的 command 必须取同一 snapshot 中该 Workspace 的当前 `epoch`。
 
-### 启停、导入与恢复
+### 启停、导入、卸载与恢复
 
-`metawork.skills.setEnabled` 是 revision 1 内的原地 hard cut command。payload 精确为 `{ scope, workspaceId, expectedWorkspaceEpoch, skillPolicyKey, state, expectedCatalogRevision, expectedSelectionRevision }`：`scope = personal` 时两个 Workspace 字段必须为 null 且 `state = enabled | disabled`；`scope = project` 时两个 Workspace 字段必须是已授权 Manual Workspace 的 canonical identity，且 `state = inherit | enabled | disabled`。`skillPolicyKey` 必须属于对应 current catalog，不能用易随内容变化的 concrete `skillId` 代替。成功返回 `{ applied: true, selectionRevision, reason: null }`，业务拒绝返回 `{ applied: false, selectionRevision: null, reason }`；非法 shape、越权或非 canonical identity 仍 fail closed。按范围读取的 catalog 与 Task pinned catalog 均 含 nullable `selectionRevision`，每个 descriptor 含 effective `enabled`；ready/degraded catalog 的两份 revision 均非空，其他状态均为 null。`skillManagement` 含 `enablementAvailability`，asset 含 nullable `skillPolicyKey`、nullable effective `enabled`、nullable `enablementState`、`canSetEnabled` 与 nullable `selectionRevision`；Personal 的 state 只取 enabled/disabled，Project 的 state 可以 inherit。管理 authority 与 enablement authority 分离，能够精确映射当前 catalog member 的 external asset 也可启停，但仍不可因此获得导出、重新导入或卸载 authority。
+`metawork.skills.setEnabled` 是 revision 1 内的原地 hard cut command。payload 精确为 `{ scope, workspaceId, expectedWorkspaceEpoch, skillPolicyKey, state, expectedCatalogRevision, expectedSelectionRevision }`：`scope = personal` 时两个 Workspace 字段必须为 null 且 `state = enabled | disabled`；`scope = project` 时两个 Workspace 字段必须是已授权 Manual Workspace 的 canonical identity，且 `state = inherit | enabled | disabled`。`skillPolicyKey` 必须属于对应 current catalog，不能用易随内容变化的 concrete `skillId` 代替。成功返回 `{ applied: true, selectionRevision, reason: null }`，业务拒绝返回 `{ applied: false, selectionRevision: null, reason }`；非法 shape、越权或非 canonical identity 仍 fail closed。按范围读取的 catalog 与 Task pinned catalog 均 含 nullable `selectionRevision`，每个 descriptor 含 effective `enabled`；ready/degraded catalog 的两份 revision 均非空，其他状态均为 null。`skillManagement` 含 `enablementAvailability`，asset 含 nullable `skillPolicyKey`、nullable effective `enabled`、nullable `enablementState`、`canSetEnabled` 与 nullable `selectionRevision`；Personal 的 state 只取 enabled/disabled，Project 的 state 可以 inherit。管理 authority 与 enablement authority 分离，能够精确映射当前 catalog member 的 external asset 也可启停，文件操作权限仍须通过独立的管理授权。
 
 Skill management 使用同一 revision 1 数据面发布 bounded preview/detail/projection 与 typed import/export/reimport/uninstall mutation；command catalog、Zig DTO、TypeScript runtime decoder、snapshot fixture 和 automation 必须完全一致，不建立第二 transport 或局部 revision。
+
+`skills.uninstall` 精确接收 `{ installId }`；`skills.uninstallExternal` 精确接收 `{ skillId, expectedCatalogRevision }`。两者沿用同一 mutation 响应。未登记项需要 `canUninstall`、个人共享目录的来源证明及当前个人 catalog 中的精确身份。Host 拒绝过期 revision、已登记目标、内置与其他来源；payload 不接收路径。
 
 `skills.detail` 成功响应的 `definition` 是只读展示用的作者正文。Host 去掉文件头部元数据和由 MetaWork 写入的精确资源定位说明。导入预览继续呈现源定义，已安装文件与导出包继续遵循 Product artifact 合同。
 

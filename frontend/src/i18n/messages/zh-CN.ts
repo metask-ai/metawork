@@ -1018,7 +1018,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.detail.unavailable": "暂时无法读取技能文件。",
   "skills.uninstall_confirm_title": "卸载「{skill}」？",
   "skills.uninstall_confirm":
-    "将从个人技能目录删除由 MetaWork 管理的文件。此操作无法在 MetaWork 中撤销。",
+    ".agents\\skills 是共享目录。卸载会从该目录移除此技能，使用该目录的其他客户端也将无法再从这里加载它。",
   "skills.exported": "已导出 {file}",
   "skills.error.preview": "无法将所选来源验证为技能。",
   "skills.error.mutation": "未能完成技能变更。",

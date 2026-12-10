@@ -383,6 +383,10 @@ pub const SkillInstall = struct {
 };
 pub const SkillReimport = SkillInstall;
 pub const SkillIdentity = struct { installId: []const u8 };
+pub const ExternalSkillUninstall = struct {
+    skillId: []const u8,
+    expectedCatalogRevision: []const u8,
+};
 pub const McpCreateStdioServer = struct {
     expectedDesiredGeneration: []const u8,
     displayName: []const u8,

@@ -499,6 +499,32 @@ test("Built-in Skill provenance does not grant file management", () => {
   }
 });
 
+test("External uninstall requires a current personal .agents Skill", () => {
+  const candidate = personalSkillView();
+  candidate.management.availability = "ready";
+  candidate.management.assets = [
+    JSON.parse(
+      readFileSync(
+        new URL(
+          "../src/product/skill/external_personal.fixture",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    ),
+  ];
+  assert.deepEqual(decodePersonal(candidate), candidate);
+  for (const overrides of [
+    { origin: null },
+    { origin: { ecosystem: "claude", scope: "personal" } },
+    { skillId: null },
+  ]) {
+    const invalid = clone(candidate);
+    Object.assign(invalid.management.assets[0], overrides);
+    assert.throws(() => decodePersonal(invalid), /external uninstall requires/);
+  }
+});
+
 test("Skill reads validate source checks and inventory against the requested scope", () => {
   const project = { kind: "project", workspaceId: "1", workspaceEpoch: "1" };
   const view = personalSkillView();

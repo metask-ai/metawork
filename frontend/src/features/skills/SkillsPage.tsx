@@ -29,6 +29,8 @@ type ImportKind = "package" | "directory";
 export type SkillUseResult =
   "opened" | "skill_unavailable" | "draft_too_large" | "connection_unavailable";
 type PreparedImport = Extract<SkillImportPreview, { status: "prepared" }>;
+type UninstallTarget =
+  { installId: string } | { skillId: string; expectedCatalogRevision: string };
 
 function ImportChoices({ onChoose }: { onChoose: (kind: ImportKind) => void }) {
   const { t } = useI18n();
@@ -295,7 +297,7 @@ export function SkillsPage({
     revision: string,
     confirmation: SkillImportEffect,
   ) => Promise<SkillMutationResult>;
-  onUninstall: (installId: string) => Promise<SkillMutationResult>;
+  onUninstall: (target: UninstallTarget) => Promise<SkillMutationResult>;
   onRetry: (installId: string) => Promise<SkillMutationResult>;
   onExport: (installId: string) => Promise<SkillExportResult>;
   onDetail: (installId: string) => Promise<SkillDetailResult>;
@@ -319,7 +321,8 @@ export function SkillsPage({
   const discardRef = useRef(onDiscardImport);
   discardRef.current = onDiscardImport;
   const [busy, setBusy] = useState(false);
-  const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] =
+    useState<UninstallTarget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [enablementBusy, setEnablementBusy] = useState(false);
@@ -350,6 +353,16 @@ export function SkillsPage({
   const regular = visibleAssets.filter((asset) => !attention.includes(asset));
   const dialogOpen = selected !== null || importOpen;
   const selectedAttention = selected && skillAttention(selected);
+  const uninstallTarget: UninstallTarget | null = selected?.canUninstall
+    ? selected.installId
+      ? { installId: selected.installId }
+      : selected.skillId && catalog.revision
+        ? {
+            skillId: selected.skillId,
+            expectedCatalogRevision: catalog.revision,
+          }
+        : null
+    : null;
   const detailEnablementFailed =
     selected && enablementFailure?.identity === skillRowIdentity(selected);
   const enablementError =
@@ -409,7 +422,7 @@ export function SkillsPage({
     discardPreview();
     setImportOpen(false);
     setBusy(false);
-    setConfirmUninstall(false);
+    setConfirmUninstall(null);
   }, [disabled]);
   useEffect(
     () => () => {
@@ -462,7 +475,7 @@ export function SkillsPage({
     setBusy(false);
     setReimportTarget(null);
 
-    setConfirmUninstall(false);
+    setConfirmUninstall(null);
     setNotice(null);
     setError(null);
   }
@@ -1128,14 +1141,14 @@ export function SkillsPage({
                   </>
                 ) : selected ? (
                   <>
-                    {selected.installId && selected.canUninstall && (
+                    {uninstallTarget && (
                       <Button
                         ref={uninstallTrigger}
                         variant="ghost"
                         className="skill-detail-uninstall"
                         size="sm"
                         disabled={busy || disabled}
-                        onClick={() => setConfirmUninstall(true)}
+                        onClick={() => setConfirmUninstall(uninstallTarget)}
                       >
                         {t("skills.uninstall")}
                       </Button>
@@ -1177,10 +1190,12 @@ export function SkillsPage({
             )}
           </Dialog.Popup>
         </Dialog.Portal>
-        {selected?.installId && selected.canUninstall && !disabled && (
+        {selected && uninstallTarget && !disabled && (
           <AlertDialog.Root
-            open={confirmUninstall}
-            onOpenChange={setConfirmUninstall}
+            open={confirmUninstall !== null}
+            onOpenChange={(open) => {
+              if (!open) setConfirmUninstall(null);
+            }}
           >
             <AlertDialog.Portal>
               <AlertDialog.Backdrop />
@@ -1202,7 +1217,7 @@ export function SkillsPage({
                     ref={cancelUninstall}
                     variant="secondary"
                     size="sm"
-                    onClick={() => setConfirmUninstall(false)}
+                    onClick={() => setConfirmUninstall(null)}
                   >
                     {t("common.cancel")}
                   </Button>
@@ -1210,9 +1225,10 @@ export function SkillsPage({
                     variant="danger"
                     size="sm"
                     onClick={() => {
-                      setConfirmUninstall(false);
+                      if (!confirmUninstall) return;
+                      setConfirmUninstall(null);
                       void runMutation(
-                        () => onUninstall(selected.installId!),
+                        () => onUninstall(confirmUninstall),
                         true,
                       );
                     }}

@@ -160,6 +160,13 @@ pub const Asset = struct {
         return self.state != .pending_verification or recovery.phase != .reconciliation_pending;
     }
 
+    fn isUnregisteredUninstall(self: Asset) bool {
+        // An unregistered Skill has no MetaWork package hash. Preserve the
+        // existing uninstall journal shape, including its rollback flag.
+        return self.source_kind == .external and self.owner == .personal and allZero(&self.content_hash) and
+            self.recovery != null and self.recovery.?.operation == .uninstall;
+    }
+
     fn deinit(self: *Asset, allocator: std.mem.Allocator) void {
         allocator.free(self.target_entry);
         if (self.recovery) |*recovery| recovery.deinit(allocator);
@@ -452,6 +459,16 @@ pub const CanonicalRoot = struct {
             .permissions = directoryPermissions(),
         }) catch return error.RootUnavailable;
         errdefer dir.close(io);
+        return fromDirectory(io, allocator, scope, dir);
+    }
+
+    /// Takes ownership of dir on success.
+    pub fn fromDirectory(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        scope: Scope,
+        dir: std.Io.Dir,
+    ) Error!CanonicalRoot {
         var canonical_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const canonical_len = dir.realPath(io, &canonical_storage) catch
             return error.RootUnavailable;
@@ -775,6 +792,48 @@ pub const Transactions = struct {
         root: *CanonicalRoot,
         install_id: InstallId,
     ) Error!void {
+        try self.beginUninstall(root, install_id, null);
+    }
+
+    pub fn uninstallExternal(
+        self: *Transactions,
+        root: *CanonicalRoot,
+        install_id: InstallId,
+        target_entry: []const u8,
+        now_unix_seconds: u64,
+    ) Error!void {
+        if (root.scope != .personal or !validTargetEntry(target_entry)) return error.InvalidAsset;
+        const stat = root.dir.statFile(root.io, target_entry, .{ .follow_symlinks = false }) catch
+            return error.TargetUnavailable;
+        if (stat.kind != .directory) return error.TargetUnavailable;
+        const target = root.dir.openDir(root.io, target_entry, .{ .follow_symlinks = false }) catch
+            return error.TargetUnavailable;
+        defer target.close(root.io);
+        const opened = target.stat(root.io) catch return error.TargetUnavailable;
+        const definition = target.statFile(root.io, "SKILL.md", .{ .follow_symlinks = false }) catch
+            return error.TargetUnavailable;
+        if (opened.inode != stat.inode or definition.kind != .file) return error.TargetUnavailable;
+
+        _ = try self.inventory.add(.{
+            .install_id = install_id,
+            .source_kind = .external,
+            .scope = .personal,
+            .target_entry = target_entry,
+            .content_hash = @splat(0),
+            .installed_at_unix_seconds = now_unix_seconds,
+        });
+        errdefer if (self.inventory.findConst(install_id)) |asset| {
+            if (asset.recovery == null) self.inventory.remove(install_id) catch unreachable;
+        };
+        try self.beginUninstall(root, install_id, stat.inode);
+    }
+
+    fn beginUninstall(
+        self: *Transactions,
+        root: *CanonicalRoot,
+        install_id: InstallId,
+        external_inode: ?std.Io.File.INode,
+    ) Error!void {
         const asset = self.inventory.find(install_id) orelse return error.AssetNotFound;
         if (asset.state != .ready or asset.recovery != null or
             !scopeMatchesRoot(asset.owner, root))
@@ -801,6 +860,11 @@ pub const Transactions = struct {
             return error.FileTransactionFailed;
         root.dir.rename(asset.target_entry, backup.parent, backup.entry, root.io) catch
             return error.FileTransactionFailed;
+        if (external_inode) |inode| {
+            const moved = backup.parent.statFile(root.io, backup.entry, .{ .follow_symlinks = false }) catch
+                return error.FileTransactionFailed;
+            if (moved.kind != .directory or moved.inode != inode) return error.FileTransactionFailed;
+        }
         try self.inventory.advanceTransaction(install_id, .backup_renamed);
         self.persist() catch return error.PersistenceOutcomeUnknown;
     }
@@ -897,7 +961,10 @@ pub const Transactions = struct {
                     backup.parent.rename(backup.entry, root.dir, asset.target_entry, root.io) catch
                         return error.FileTransactionFailed;
                 } else if (!target_exists) return error.FileTransactionFailed;
-                try self.inventory.clearTransaction(install_id);
+                if (asset.isUnregisteredUninstall())
+                    try self.inventory.remove(install_id)
+                else
+                    try self.inventory.clearTransaction(install_id);
             },
         }
         try self.persist();
@@ -947,7 +1014,7 @@ pub const Transactions = struct {
                 }
                 if (recovery.candidate_entry) |candidate|
                     try deleteTransactionTreeIfPresent(root, candidate);
-                if (recovery.operation == .install or recovery.remove_asset_on_rollback)
+                if (recovery.operation == .install or recovery.remove_asset_on_rollback or asset.isUnregisteredUninstall())
                     try self.inventory.remove(install_id)
                 else
                     try self.inventory.clearTransaction(install_id);
@@ -1358,7 +1425,7 @@ fn validRecovery(asset: *const Asset, input: RecoveryInput) bool {
     };
 }
 
-fn validTargetEntry(value: []const u8) bool {
+pub fn validTargetEntry(value: []const u8) bool {
     if (value.len == 0 or value.len > max_target_entry_bytes or
         std.mem.findScalar(u8, value, '/') != null or
         std.mem.findScalar(u8, value, '\\') != null)
@@ -1429,6 +1496,7 @@ const PreparedRecoveryCase = enum {
     reimport_backup_only,
     uninstall_backup_only,
     uninstall_staged_backup_only,
+    uninstall_external_backup_only,
     allow_replace_backup_only,
     target_and_backup_present,
     target_and_backup_absent,
@@ -1468,30 +1536,33 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
     );
     const candidate = ".demo.candidate-test";
     const staged_backup = uninstallBackupPath(id);
-    const backup: []const u8 = if (case == .uninstall_staged_backup_only) &staged_backup else ".demo.backup-test";
+    const backup: []const u8 = switch (case) {
+        .uninstall_staged_backup_only, .uninstall_external_backup_only => &staged_backup,
+        else => ".demo.backup-test",
+    };
     const operation: Operation = switch (case) {
         .fresh_install => .install,
-        .uninstall_backup_only, .uninstall_staged_backup_only => .uninstall,
+        .uninstall_backup_only, .uninstall_staged_backup_only, .uninstall_external_backup_only => .uninstall,
         else => .replace,
     };
-    const remove_asset = case == .fresh_install or case == .allow_replace_backup_only;
+    const remove_asset = case == .fresh_install or case == .allow_replace_backup_only or case == .uninstall_external_backup_only;
     _ = try transactions.inventory.add(.{
         .install_id = id,
-        .source_kind = .local_directory,
+        .source_kind = if (case == .uninstall_external_backup_only) .external else .local_directory,
         .scope = .personal,
         .target_entry = "demo",
-        .content_hash = repeatedByte(hash_bytes, 0x22),
+        .content_hash = if (case == .uninstall_external_backup_only) @splat(0) else repeatedByte(hash_bytes, 0x22),
         .installed_at_unix_seconds = 100,
     });
     try transactions.inventory.beginTransaction(id, .{
         .operation = operation,
-        .remove_asset_on_rollback = remove_asset,
+        .remove_asset_on_rollback = remove_asset and case != .uninstall_external_backup_only,
         .candidate_entry = if (operation == .uninstall) null else candidate,
         .backup_entry = if (operation == .install) null else backup,
     });
 
     const candidate_exists = switch (case) {
-        .uninstall_backup_only, .uninstall_staged_backup_only, .candidate_already_missing => false,
+        .uninstall_backup_only, .uninstall_staged_backup_only, .uninstall_external_backup_only, .candidate_already_missing => false,
         else => true,
     };
     const target_exists = switch (case) {
@@ -1502,6 +1573,7 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
         .reimport_backup_only,
         .uninstall_backup_only,
         .uninstall_staged_backup_only,
+        .uninstall_external_backup_only,
         .allow_replace_backup_only,
         .target_and_backup_present,
         .backup_restore_rename_fails,
@@ -1592,6 +1664,10 @@ test "prepared recovery restores an uninstall backup before clearing inventory" 
 
 test "prepared recovery restores an uninstall backup from the staging directory" {
     try exercisePreparedRecovery(.uninstall_staged_backup_only);
+}
+
+test "prepared recovery restores an external uninstall without adopting the Skill" {
+    try exercisePreparedRecovery(.uninstall_external_backup_only);
 }
 
 test "prepared recovery restores an unmanaged replacement and removes its temporary owner" {

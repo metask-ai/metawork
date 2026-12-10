@@ -1158,7 +1158,7 @@ export const enUS = {
   "skills.detail.unavailable": "The Skill file is temporarily unavailable.",
   "skills.uninstall_confirm_title": "Uninstall “{skill}”?",
   "skills.uninstall_confirm":
-    "Its managed files will be removed from your personal Skill directory. This cannot be undone from MetaWork.",
+    "Uninstalling removes this Skill from the shared .agents/skills directory. Other clients that use this directory will no longer be able to load it from there.",
   "skills.exported": "Exported {file}",
   "skills.error.preview": "This source could not be validated as a Skill.",
   "skills.error.mutation": "The Skill change could not be completed.",

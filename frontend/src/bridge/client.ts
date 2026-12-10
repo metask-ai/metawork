@@ -983,6 +983,17 @@ export class BridgeClient {
       await this.invoke(commands.uninstallSkill, { installId }),
     );
   }
+  async uninstallExternalSkill(
+    skillId: string,
+    expectedCatalogRevision: string,
+  ) {
+    return decodeSkillMutationResult(
+      await this.invoke(commands.uninstallExternalSkill, {
+        skillId,
+        expectedCatalogRevision,
+      }),
+    );
+  }
   async retrySkillVerification(installId: string) {
     return decodeSkillMutationResult(
       await this.invoke(commands.retrySkill, { installId }),

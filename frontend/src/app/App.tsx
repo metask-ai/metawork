@@ -7048,8 +7048,15 @@ export default function App() {
                 client.reimportSkill(previewId, revision, confirmation),
               )
             }
-            onUninstall={(installId) =>
-              commitSkillMutation(() => client.uninstallSkill(installId))
+            onUninstall={(target) =>
+              commitSkillMutation(() =>
+                "installId" in target
+                  ? client.uninstallSkill(target.installId)
+                  : client.uninstallExternalSkill(
+                      target.skillId,
+                      target.expectedCatalogRevision,
+                    ),
+              )
             }
             onRetry={(installId) =>
               commitSkillMutation(() =>
