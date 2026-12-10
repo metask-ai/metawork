@@ -206,7 +206,7 @@ test("Task sidebar defaults to its 240px minimum with the 240–480px contract",
 });
 
 test("Task sidebar clamps a legacy stored width to the new minimum", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "208");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "208");
   const { root } = renderTaskPanelShell(1400);
   const separator = screen.getByRole("separator", {
     name: "Resize task sidebar",
@@ -216,8 +216,18 @@ test("Task sidebar clamps a legacy stored width to the new minimum", () => {
   assert.equal(separator.getAttribute("aria-valuenow"), "240");
 });
 
+test("unified sidebar starts at plugin width despite an old wider task preference", () => {
+  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "400");
+  const { root } = renderTaskPanelShell(1400);
+  assert.equal(root?.style.getPropertyValue("--left-column-width"), "240px");
+  assert.equal(
+    root?.style.getPropertyValue("--navigation-sidebar-width"),
+    "240px",
+  );
+});
+
 test("left resizing recomputes the middle and right allocation without changing share", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   const { root } = renderTaskPanelShell(1536);
   const leftSeparator = screen.getByRole("separator", {
     name: "Resize task sidebar",
@@ -227,6 +237,10 @@ test("left resizing recomputes the middle and right allocation without changing 
   fireEvent.keyDown(leftSeparator, { key: "ArrowRight" });
 
   assert.equal(root?.style.getPropertyValue("--left-column-width"), "336px");
+  assert.equal(
+    root?.style.getPropertyValue("--navigation-sidebar-width"),
+    "336px",
+  );
   assert.equal(
     screen
       .getByRole("separator", { name: "Resize side panel" })
@@ -440,7 +454,7 @@ test("lost pointer capture commits and closes the active resize transaction", ()
 });
 
 test("an overlay Task Panel is not resizable and restores its saved share", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   dom.window.localStorage.setItem("metawork.panel.task.share", "0.4");
   const { root, resizeViewport } = renderTaskPanelShell(1039);
   assert.equal(root?.getAttribute("data-right-panel-docked"), "false");
@@ -460,7 +474,7 @@ test("an overlay Task Panel is not resizable and restores its saved share", () =
 });
 
 test("docked Task Panel resizing persists a proportional share", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   const { root } = renderTaskPanelShell(1400);
   assert.equal(root?.getAttribute("data-right-panel-docked"), "true");
   // The 64px navigation and 320px sidebar leave 1016px for the Task and panel.
@@ -480,7 +494,7 @@ test("docked Task Panel resizing persists a proportional share", () => {
 });
 
 test("docked Task Panel exposes dynamic keyboard bounds", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   const { root } = renderTaskPanelShell(1200);
   const separator = screen.getByRole("separator", {
     name: "Resize side panel",
@@ -498,7 +512,7 @@ test("docked Task Panel exposes dynamic keyboard bounds", () => {
 });
 
 test("wide docked layouts have no fixed maximum or proportional range", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   const { root } = renderTaskPanelShell(1920);
   const separator = screen.getByRole("separator", {
     name: "Resize side panel",
@@ -537,7 +551,7 @@ test("overlay width is independent from legacy absolute-width preferences", () =
 });
 
 test("closing the Task Panel finalizes an active proportional resize", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   const { root, rerenderOpen } = renderTaskPanelShell(1400);
   const separator = screen.getByRole("separator", {
     name: "Resize side panel",
@@ -560,7 +574,7 @@ test("closing the Task Panel finalizes an active proportional resize", () => {
 });
 
 test("a closed Task Panel preserves its target placement for exit motion", () => {
-  dom.window.localStorage.setItem("metawork.panel.workspaces.width", "320");
+  dom.window.localStorage.setItem("metawork.panel.navigation.width", "320");
   const { root, rerenderOpen, resizeViewport } = renderTaskPanelShell(1400);
   const openWidth = root?.style.getPropertyValue("--right-panel-width");
 
