@@ -1739,6 +1739,10 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   await waitFor(() => assert.match(selector.textContent, /kimi-k3.1-pro/));
   const user = userEvent.setup({ document });
   await user.click(selector);
+  // A narrow window reaches the selected model's details through the entry.
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
   const group = await screen.findByRole("radiogroup", {
     name: "Reasoning effort",
   });
@@ -1775,11 +1779,18 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   );
   // A model that offers no choice shows none.
   await user.click(
+    await screen.findByRole("button", { name: "Back to models" }),
+  );
+  await user.click(
     await screen.findByRole("option", { name: /glm-5.3-flash/ }),
   );
   await waitFor(() => assert.match(selector.textContent, /glm-5.3-flash/));
   await user.click(selector);
   await screen.findByRole("option", { name: /kimi-k3.1-pro/ });
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
+  await screen.findByRole("complementary", { name: "Model details" });
   assert.equal(screen.queryByRole("radiogroup"), null);
 });
 
