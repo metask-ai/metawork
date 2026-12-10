@@ -12803,14 +12803,7 @@ button.run-output-file,
 .model-picker-effort {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 10px 8px;
-  border-top: 1px solid var(--ui-border);
-}
-.model-picker-effort .model-picker-group {
-  width: 100%;
-  margin: 0 0 2px;
+  gap: 5px;
 }
 .model-picker-effort-option {
   padding: 2px 10px;
