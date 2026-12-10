@@ -5598,7 +5598,6 @@ export default function App() {
   }
   const composerFooter = (
     <>
-      {activeTask && feedback.sessionPrompt(activeTask.id)}
       {activeTask?.sessionCloseRetryAvailable && (
         <div>
           <p className="projection-note" role="status">
@@ -6755,10 +6754,6 @@ export default function App() {
                 automaticErrorReports={{
                   enabled: feedback.automaticErrorReports,
                   set: feedback.setAutomaticErrorReports,
-                }}
-                sessionPrompts={{
-                  enabled: feedback.sessionPrompts,
-                  set: feedback.setSessionPrompts,
                 }}
               />
             }

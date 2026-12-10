@@ -426,15 +426,6 @@ export const zhCN: Record<MessageId, string> = {
   "report.attach_recent_session": "附上一个任务的会话",
   "report.no_session": "不附会话",
   "report.session_task": "任务 {id}",
-  "report.session_prompt.title":
-    "要不要把这次任务的会话也发给我们，帮助改进产品？",
-  "report.session_prompt.message": "上传前会先让你预览内容，并再次确认。",
-  "report.session_prompt.attach": "附上会话发送",
-  "report.session_prompt.dismiss": "不用了",
-  "report.session_prompt.never": "不再提示",
-  "report.ask_sessions": "出错后询问是否附上会话",
-  "report.ask_sessions_help":
-    "Run 因模型错误结束时，询问是否把这个任务的会话也发给我们。每个任务最多询问一次。",
   "about.developer": "开发者",
   "about.developer_name": "Metask",
   "about.version": "版本",
