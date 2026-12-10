@@ -3051,7 +3051,7 @@ test("Task model trigger keeps the model name when the selection leaves the cata
   }
 });
 
-test("the model menu offers the selected model's efforts as Host chose them", async () => {
+test("the narrow model menu offers the selected model's efforts inside details", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const chosen = [];
   const menu = {
@@ -3062,11 +3062,27 @@ test("the model menu offers the selected model's efforts as Host chose them", as
     reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
     onSelectReasoningEffort: (effort) => chosen.push(effort),
   };
+  const openDetails = async () => {
+    act(() => screen.getByRole("combobox", { name: "Model" }).focus());
+    await user.keyboard("{ArrowDown}");
+    const detailsToggle = await screen.findByRole("button", {
+      name: "Model details",
+    });
+    assert.equal(screen.queryByRole("radiogroup"), null);
+    await user.click(detailsToggle);
+    return screen.findByRole("complementary", { name: "Model details" });
+  };
   renderComposer(menu);
-  await user.click(screen.getByRole("combobox", { name: "Model" }));
-  const group = await screen.findByRole("radiogroup", {
+  const details = await openDetails();
+  const group = within(details).getByRole("radiogroup", {
     name: "Reasoning effort",
   });
+  assert.deepEqual(
+    within(details)
+      .getAllByRole("heading", { level: 4 })
+      .map((h) => h.textContent),
+    ["Capabilities", "Reasoning effort"],
+  );
   const radios = within(group).getAllByRole("radio");
   // Only the declared efforts, in order: no Default and no reasoning off.
   assert.deepEqual(
@@ -3079,10 +3095,6 @@ test("the model menu offers the selected model's efforts as Host chose them", as
   );
   await user.click(within(group).getByRole("radio", { name: "Low" }));
   assert.deepEqual(chosen, ["low"]);
-  // The model details never mention it.
-  await user.click(screen.getByRole("button", { name: "Model details" }));
-  const details = screen.getByRole("complementary", { name: "Model details" });
-  assert.equal(within(details).queryByText("Reasoning effort"), null);
   cleanup();
 
   // Nothing preselected without a remembered effort or a default.
@@ -3090,28 +3102,62 @@ test("the model menu offers the selected model's efforts as Host chose them", as
     ...menu,
     reasoningEffort: { efforts: ["low", "high"], selected: null },
   });
-  await user.click(screen.getByRole("combobox", { name: "Model" }));
-  for (const radio of within(
-    await screen.findByRole("radiogroup", { name: "Reasoning effort" }),
-  ).getAllByRole("radio"))
+  for (const radio of within(await openDetails()).getAllByRole("radio"))
     assert.equal(radio.getAttribute("aria-checked"), "false");
   cleanup();
 
   // Busy while the choice is being saved.
   renderComposer({ ...menu, reasoningEffortPending: true });
-  await user.click(screen.getByRole("combobox", { name: "Model" }));
-  for (const radio of within(
-    await screen.findByRole("radiogroup", { name: "Reasoning effort" }),
-  ).getAllByRole("radio"))
+  for (const radio of within(await openDetails()).getAllByRole("radio"))
     assert.equal(radio.disabled, true);
   cleanup();
 
   // A model with no choice offers none.
   renderComposer({ ...menu, reasoningEffort: null });
+  assert.equal(within(await openDetails()).queryByRole("radiogroup"), null);
+});
+
+test("the wide model menu shows effort only in the selected model's details", async (ctx) => {
+  const originalMatchMedia = dom.window.matchMedia;
+  ctx.mock.method(dom.window, "matchMedia", (query) => ({
+    ...originalMatchMedia(query),
+    matches: query === "(min-width: 1101px)",
+  }));
+  const chosen = [];
+  const user = userEvent.setup({ document });
+  const metadata = emptyModelMetadata();
+  metadata.capabilities.pdfInput = true;
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha" },
+      { selectionId: "beta", displayName: "Beta", metadata },
+    ],
+    reasoningEffort: { efforts: ["low", "high"], selected: "high" },
+    onSelectReasoningEffort: (effort) => chosen.push(effort),
+  });
   await user.click(screen.getByRole("combobox", { name: "Model" }));
-  await screen.findByRole("option", { name: "kimi-k3.1-pro" });
+  const details = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
+  assert.ok(
+    within(details).getByRole("radiogroup", { name: "Reasoning effort" }),
+  );
+
+  const beta = screen.getByRole("option", { name: "Beta" });
+  await user.hover(beta);
+  assert.ok(within(details).getByRole("heading", { name: "Beta" }));
+  assert.ok(within(details).getByText("PDF"));
   assert.equal(screen.queryByRole("radiogroup"), null);
-  cleanup();
+  assert.equal(beta.getAttribute("aria-selected"), "false");
+
+  await user.unhover(beta);
+  assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
+  await user.click(within(details).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(chosen, ["low"]);
 });
 
 test("detached Conversation uses the ordinary send action", async () => {

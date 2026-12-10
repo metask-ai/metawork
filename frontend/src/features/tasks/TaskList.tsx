@@ -144,6 +144,10 @@ export function TaskList({
   const visibleTasks = orderedTasks(tasks);
   const visibleTaskCount = visibleTasks.length;
   const projects = orderedProjects(workspaces);
+  const pinnedTasks = visibleTasks.filter((task) => task.pinned);
+  const pinnedProjects = projects.filter(
+    (workspace) => workspace.projectPinned,
+  );
 
   const menuTask =
     menuTaskId === null
@@ -379,44 +383,42 @@ export function TaskList({
 
   return (
     <nav className="task-list" aria-label={t("task.list")}>
-      <section
-        className="task-projects task-pinned-projects"
-        aria-label={t("task.pinned")}
-      >
-        <div className="task-list-heading task-projects-heading">
-          <p className="section-label">{t("task.pinned")}</p>
-          <button
-            type="button"
-            className="icon-button focus-ring"
-            aria-label={t(
-              pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
-            )}
-            title={t(
-              pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
-            )}
-            aria-expanded={!pinnedCollapsed}
-            aria-controls={pinnedListId}
-            onClick={() => {
-              const next = !pinnedCollapsed;
-              setPinnedCollapsed(next);
-              writeLocalPreference(
-                "metawork.panel.workspaces.pinnedCollapsed",
-                String(next),
-              );
-            }}
-          >
-            <Icon name="chevron" />
-          </button>
-        </div>
-        <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
-          {visibleTasks
-            .filter((task) => task.pinned)
-            .map((task) => renderTask(task, true))}
-          {projects
-            .filter((workspace) => workspace.projectPinned)
-            .map(renderProject)}
-        </SidebarGroup>
-      </section>
+      {(pinnedTasks.length > 0 || pinnedProjects.length > 0) && (
+        <section
+          className="task-projects task-pinned-projects"
+          aria-label={t("task.pinned")}
+        >
+          <div className="task-list-heading task-projects-heading">
+            <p className="section-label">{t("task.pinned")}</p>
+            <button
+              type="button"
+              className="icon-button focus-ring"
+              aria-label={t(
+                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
+              )}
+              title={t(
+                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
+              )}
+              aria-expanded={!pinnedCollapsed}
+              aria-controls={pinnedListId}
+              onClick={() => {
+                const next = !pinnedCollapsed;
+                setPinnedCollapsed(next);
+                writeLocalPreference(
+                  "metawork.panel.workspaces.pinnedCollapsed",
+                  String(next),
+                );
+              }}
+            >
+              <Icon name="chevron" />
+            </button>
+          </div>
+          <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
+            {pinnedTasks.map((task) => renderTask(task, true))}
+            {pinnedProjects.map(renderProject)}
+          </SidebarGroup>
+        </section>
+      )}
       {(projects.length > 0 || onAddProject) && (
         <section className="task-projects" aria-label={t("task.projects")}>
           <div className="task-list-heading task-projects-heading">

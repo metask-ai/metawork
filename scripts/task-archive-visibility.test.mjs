@@ -2732,7 +2732,14 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
   );
 });
 
-function pinGroups() {
+function assertPinnedGroupHidden() {
+  assert.equal(
+    screen.queryByRole("region", { name: "Pinned" })?.textContent,
+    undefined,
+  );
+}
+
+function taskGroups() {
   const recentToggle = screen.getByRole("button", {
     name: "Collapse recent conversations",
     exact: true,
@@ -2742,7 +2749,6 @@ function pinGroups() {
     exact: true,
   });
   return {
-    pinned: document.querySelector(".task-pinned-projects"),
     projects: document.getElementById(
       projectsToggle.getAttribute("aria-controls"),
     ),
@@ -2773,9 +2779,8 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   fireEvent.change(editor, {
     target: { value: "Keep this draft while pinning" },
   });
-  const { pinned, recent } = pinGroups();
-  const taskIn = (group, id = "3") =>
-    group.querySelector(`[data-task-id="${id}"]`);
+  const { recent } = taskGroups();
+  const taskIn = (group) => group.querySelector('[data-task-id="3"]');
   const recentRows = () =>
     [...recent.querySelectorAll("[data-task-id]")].map(
       (row) => row.dataset.taskId,
@@ -2783,13 +2788,11 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   const originalOrder = recentRows();
   const project = document.querySelector(".task-project[data-workspace-id]");
   assert.ok(taskIn(project));
+  assertPinnedGroupHidden();
 
-  // An archived Task keeps its pin but stays out of the pinned group.
+  // An archived Task's pin alone cannot make the group appear.
   await app.publishTask("4", { pinned: true });
-  assert.ok(
-    taskIn(pinned, "4") === null,
-    "taskIn(pinned, '4') should be absent",
-  );
+  assertPinnedGroupHidden();
 
   fireEvent.contextMenu(taskIn(recent));
   await app.user.click(
@@ -2800,9 +2803,10 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   );
   await waitFor(() => assert.deepEqual(pins, [{ taskId: "3", pinned: true }]));
   // Nothing moves until the Host publishes the pin.
-  assert.ok(taskIn(pinned) === null, "taskIn(pinned) should be absent");
+  assertPinnedGroupHidden();
   await app.publishTask("3", { pinned: true });
-  await waitFor(() => assert.ok(taskIn(pinned)));
+  const pinned = await screen.findByRole("region", { name: "Pinned" });
+  assert.ok(taskIn(pinned));
   assert.ok(taskIn(recent));
   assert.ok(taskIn(project));
   assert.deepEqual(recentRows(), originalOrder);
@@ -2820,9 +2824,7 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
     assert.deepEqual(pins.at(-1), { taskId: "3", pinned: false }),
   );
   await app.publishTask("3", { pinned: false });
-  await waitFor(() =>
-    assert.ok(taskIn(pinned) === null, "taskIn(pinned) should be absent"),
-  );
+  await waitFor(assertPinnedGroupHidden);
   assert.ok(taskIn(recent));
   assert.equal(editor.value, "Keep this draft while pinning");
   assertNoLocalPins();
@@ -2839,7 +2841,7 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
       return { accepted: true, workspaceId, reason: null };
     },
   );
-  const { pinned, projects } = pinGroups();
+  const { projects } = taskGroups();
   const workspace = app.snapshot.workspaces[0];
   const projectIn = (group) =>
     group.querySelector(`.task-project[data-workspace-id="${workspace.id}"]`);
@@ -2857,10 +2859,11 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
       },
     ]),
   );
-  assert.ok(projectIn(pinned) === null, "projectIn(pinned) should be absent");
+  assertPinnedGroupHidden();
   workspace.projectPinned = true;
   await app.publishTask("3", {});
-  await waitFor(() => assert.ok(projectIn(pinned)));
+  const pinned = await screen.findByRole("region", { name: "Pinned" });
+  assert.ok(projectIn(pinned));
   assert.ok(
     projectIn(projects) === null,
     "projectIn(projects) should be absent",
@@ -2878,7 +2881,7 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
   workspace.projectPinned = false;
   await app.publishTask("3", {});
   await waitFor(() => assert.ok(projectIn(projects)));
-  assert.ok(projectIn(pinned) === null, "projectIn(pinned) should be absent");
+  assertPinnedGroupHidden();
 });
 
 test("pin rejections and unconfirmed timeouts explain themselves without retrying", async (ctx) => {
@@ -2895,7 +2898,6 @@ test("pin rejections and unconfirmed timeouts explain themselves without retryin
     if (outcome instanceof Error) throw outcome;
     return outcome;
   });
-  const { pinned } = pinGroups();
   const pin = async () => {
     fireEvent.contextMenu(taskRows("3")[0]);
     await app.user.click(
@@ -2907,18 +2909,12 @@ test("pin rejections and unconfirmed timeouts explain themselves without retryin
   };
   await pin();
   await screen.findByText("Could not update the pin. Refresh and try again.");
-  assert.ok(
-    pinned.querySelector('[data-task-id="3"]') === null,
-    "pinned.querySelector('[data-task-id='3']') should be absent",
-  );
+  assertPinnedGroupHidden();
   outcome = new BridgeCommandTimeoutError("metawork.tasks.setPinned", 10000);
   await pin();
   await screen.findByText(
     "The pin change is not confirmed. Refresh to check whether it is pinned.",
   );
   assert.equal(calls, 2);
-  assert.ok(
-    pinned.querySelector('[data-task-id="3"]') === null,
-    "pinned.querySelector('[data-task-id='3']') should be absent",
-  );
+  assertPinnedGroupHidden();
 });

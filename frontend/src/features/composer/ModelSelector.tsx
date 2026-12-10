@@ -1,4 +1,4 @@
-import { useEffect, useState, type Ref } from "react";
+import { useEffect, useState, type CSSProperties, type Ref } from "react";
 import type {
   ModelMetadata,
   ReasoningEffort,
@@ -8,6 +8,8 @@ import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
 import { useI18n } from "../../i18n/context.ts";
+
+const MODEL_PICKER_CATALOG_WIDTH = 320;
 
 export type ModelSelectorOption = {
   selectionId: string;
@@ -67,6 +69,7 @@ export function ModelSelector({
     options.find((model) => model.selectionId === previewId) ??
     selected ??
     options[0];
+  const showDetails = detailsActive || (sideDetails && selected !== undefined);
   const inputCapabilities = (model: ModelSelectorOption) => {
     const caps = model.metadata?.capabilities;
     return (
@@ -135,14 +138,21 @@ export function ModelSelector({
           side="top"
           align="end"
           // Align the catalog, rather than the reserved right-hand detail area.
-          alignOffset={({ positioner }) => -Math.max(0, positioner.width - 400)}
+          alignOffset={({ positioner }) =>
+            -Math.max(0, positioner.width - MODEL_PICKER_CATALOG_WIDTH)
+          }
           collisionAvoidance={{ side: "flip", align: "shift" }}
           sideOffset={8}
           collisionPadding={12}
         >
           <Select.Popup
             className="composer-model-menu model-picker-popup"
-            data-details-active={detailsActive || undefined}
+            style={
+              {
+                "--model-picker-catalog-width": `${MODEL_PICKER_CATALOG_WIDTH}px`,
+              } as CSSProperties
+            }
+            data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (
                 sideDetails &&
@@ -152,7 +162,12 @@ export function ModelSelector({
             }}
           >
             <div className="model-picker-layout">
-              <div className="model-picker-catalog">
+              <div
+                className="model-picker-catalog"
+                onPointerLeave={() => {
+                  if (sideDetails && selected) setPreviewId(null);
+                }}
+              >
                 {contextTitle && (
                   <p className="model-picker-context">{contextTitle}</p>
                 )}
@@ -196,33 +211,6 @@ export function ModelSelector({
                     </Select.Group>
                   ))}
                 </Select.List>
-                {reasoningEffort && onSelectReasoningEffort && (
-                  <div
-                    className="model-picker-effort"
-                    role="radiogroup"
-                    aria-label={t("model_picker.reasoning_effort")}
-                  >
-                    <p className="model-picker-group">
-                      {t("model_picker.reasoning_effort")}
-                    </p>
-                    {reasoningEffort.efforts.map((effort) => (
-                      <button
-                        key={effort}
-                        type="button"
-                        role="radio"
-                        className="model-picker-effort-option"
-                        aria-checked={effort === reasoningEffort.selected}
-                        data-selected={
-                          effort === reasoningEffort.selected || undefined
-                        }
-                        disabled={disabled || reasoningEffortPending}
-                        onClick={() => onSelectReasoningEffort(effort)}
-                      >
-                        {t(`model_picker.effort.${effort}`)}
-                      </button>
-                    ))}
-                  </div>
-                )}
                 <button
                   className="model-picker-details-toggle"
                   type="button"
@@ -231,7 +219,7 @@ export function ModelSelector({
                   {t("model_picker.details")}
                 </button>
               </div>
-              {preview && detailsActive && (
+              {preview && showDetails && (
                 <aside
                   className="model-picker-detail"
                   aria-label={t("model_picker.details")}
@@ -270,6 +258,35 @@ export function ModelSelector({
                       )}
                     </div>
                   </section>
+                  {preview.selectionId === selectedId &&
+                    reasoningEffort &&
+                    onSelectReasoningEffort && (
+                      <section className="model-picker-detail-section">
+                        <h4>{t("model_picker.reasoning_effort")}</h4>
+                        <div
+                          className="model-picker-effort"
+                          role="radiogroup"
+                          aria-label={t("model_picker.reasoning_effort")}
+                        >
+                          {reasoningEffort.efforts.map((effort) => (
+                            <button
+                              key={effort}
+                              type="button"
+                              role="radio"
+                              className="model-picker-effort-option"
+                              aria-checked={effort === reasoningEffort.selected}
+                              data-selected={
+                                effort === reasoningEffort.selected || undefined
+                              }
+                              disabled={disabled || reasoningEffortPending}
+                              onClick={() => onSelectReasoningEffort(effort)}
+                            >
+                              {t(`model_picker.effort.${effort}`)}
+                            </button>
+                          ))}
+                        </div>
+                      </section>
+                    )}
                 </aside>
               )}
             </div>
