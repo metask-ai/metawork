@@ -1,5 +1,10 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "membership.insufficient_title": "U 币余额不足",
+  "membership.insufficient_description":
+    "当前余额不足以继续任务。充值后可返回当前对话重试。",
+  "membership.insufficient_later": "稍后再说",
+
   "membership.custom_buy": "购买 U 币",
   "membership.custom_description":
     "自定义充值金额，按基础比例到账，不参与赠送。",
@@ -10,8 +15,6 @@ export const zhCN: Record<MessageId, string> = {
   "membership.custom_checkout_note":
     "需在官网收银台重新输入金额，实际可用选项与支付结果以官网为准。",
 
-  "account.invite_reward": "赠送 {reward} U",
-  "account.invite": "邀请",
   "account.membership.view_tier": "查看权益",
   "account.membership.u_balance": "U 币余额",
   "account.membership.top_up": "去充值",
@@ -19,43 +22,6 @@ export const zhCN: Record<MessageId, string> = {
   "account.membership.current_tier": "当前VIP等级",
   "account.membership.tier_unsynced": "等级未同步",
   "account.membership.balance": "余额",
-
-  "invitation.title": "邀请与奖励",
-  "invitation.eyebrow": "与好友一起使用 MetaWork",
-  "invitation.headline": "邀请好友，获得奖励",
-  "invitation.description":
-    "每邀请一位新用户完成注册，获得 {reward} U 赠送额度。",
-  "invitation.reward_value": "{reward} U 赠送额度",
-  "invitation.bonus": "赠送额度",
-  "invitation.share_title": "我的邀请",
-  "invitation.code": "我的推荐码",
-  "invitation.copy_code": "复制推荐码",
-  "invitation.link": "邀请链接",
-  "invitation.copy_link": "复制邀请链接",
-  "invitation.unsynced": "邀请链接暂未同步",
-  "invitation.login_hint": "登录后获取专属邀请链接",
-  "invitation.login": "登录后邀请",
-  "invitation.copy_failed": "复制失败，请选中文字手动复制。",
-  "invitation.link_copied": "邀请链接已复制",
-  "invitation.code_copied": "推荐码已复制",
-  "invitation.rules": "奖励规则",
-  "invitation.step_share": "分享邀请",
-  "invitation.step_share_body": "把邀请链接或推荐码分享给好友。",
-  "invitation.step_register": "好友完成注册",
-  "invitation.step_register_body": "好友通过你的邀请完成新用户注册。",
-  "invitation.step_reward": "获得 {reward} U 奖励",
-  "invitation.step_reward_body": "赠送额度可用于 MetaWork 消费。",
-  "invitation.summary": "邀请统计",
-  "invitation.invited": "已邀请好友",
-  "invitation.total_reward": "累计获得奖励",
-  "invitation.people": "人",
-  "invitation.records": "奖励入账记录",
-  "invitation.time": "时间",
-  "invitation.reward_column": "奖励（赠送额度）",
-  "invitation.status": "状态",
-  "invitation.credited": "已入账",
-  "invitation.empty": "暂无奖励记录",
-  "invitation.records_unsynced": "奖励记录暂未同步",
 
   "membership.next_tier": "下一档",
   "membership.next_capacity": "{tasks} 项任务并行 · {storage} GB 知识空间",

@@ -66,8 +66,6 @@ export function RechargeMembership({
       value: viewedTier.storageGb,
       unit: "GB",
     },
-    { label: "membership.skills", value: viewedTier.skills, unit: "" },
-    { label: "membership.connectors", value: viewedTier.connectors, unit: "" },
   ] as const;
   const opener = useRef<HTMLButtonElement | null>(null);
   const number = (value: number) =>
@@ -302,18 +300,6 @@ export function RechargeMembership({
                   <th scope="row">{t("membership.storage")}</th>
                   {vipTiers.map((tier) => (
                     <td key={tier.level}>{number(tier.storageGb)} GB</td>
-                  ))}
-                </tr>
-                <tr>
-                  <th scope="row">{t("membership.skills")}</th>
-                  {vipTiers.map((tier) => (
-                    <td key={tier.level}>{number(tier.skills)}</td>
-                  ))}
-                </tr>
-                <tr>
-                  <th scope="row">{t("membership.connectors")}</th>
-                  {vipTiers.map((tier) => (
-                    <td key={tier.level}>{number(tier.connectors)}</td>
                   ))}
                 </tr>
                 <tr>

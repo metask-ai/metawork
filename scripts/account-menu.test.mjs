@@ -1220,37 +1220,3 @@ test("account membership summary does not invent a tier or zero balance", async 
   );
   assert.equal(Boolean(screen.queryByText("VIP0")), false);
 });
-
-test("account menu offers invitation instead of a duplicate membership entry", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  let invitations = 0;
-  let membership = 0;
-  renderIdentity({
-    onOpenMembership() {
-      membership += 1;
-    },
-    onOpenInvitation() {
-      invitations += 1;
-    },
-    invitationRewardU: 20,
-  });
-  screen.getByRole("button", { name: "Account and application menu" }).focus();
-  await user.keyboard("{ArrowDown}");
-  const invite = await screen.findByRole("menuitem", {
-    name: "Invite Earn 20 U",
-    exact: true,
-  });
-  assert.equal(
-    Boolean(
-      screen.queryByRole("menuitem", {
-        name: "Recharge & membership",
-        exact: true,
-      }),
-    ),
-    false,
-  );
-  await user.click(invite);
-  assert.equal(invitations, 1);
-  assert.equal(membership, 0);
-  await waitFor(() => assert.equal(Boolean(screen.queryByRole("menu")), false));
-});
