@@ -16,11 +16,9 @@ export function AboutSettingsContent({
   onOpenExternalLink,
   onFeedback,
   automaticErrorReports,
-  sessionPrompts,
 }: {
   onFeedback?: () => void;
   automaticErrorReports?: Preference;
-  sessionPrompts?: Preference;
   updates: UpdateView;
   updateControls: UpdateControls;
   onOpenExternalLink: (url: string) => Promise<boolean>;
@@ -110,14 +108,6 @@ export function AboutSettingsContent({
             title={t("report.automatic_errors")}
             help={t("report.automatic_errors_help")}
             preference={automaticErrorReports}
-          />
-        )}
-        {sessionPrompts && (
-          <PreferenceRow
-            id="error-session-prompts"
-            title={t("report.ask_sessions")}
-            help={t("report.ask_sessions_help")}
-            preference={sessionPrompts}
           />
         )}
       </div>

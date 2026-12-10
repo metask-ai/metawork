@@ -1,18 +1,10 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { BridgeClient } from "../../bridge/client.ts";
 import type { RunView, TaskSummary, TaskView } from "../../bridge/contracts.ts";
 import {
   newFeedbackKey,
   runDiagnostics,
-  type FeedbackDiagnostics,
   type FeedbackKind,
   type FeedbackRequest,
   type FeedbackReport,
@@ -22,7 +14,6 @@ import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
-import { FeedbackNotice } from "../../components/ui/FeedbackNotice.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { SelectField } from "../../components/ui/select.tsx";
 import { Textarea } from "../../components/ui/textarea.tsx";
@@ -39,23 +30,14 @@ export type FeedbackControls = {
   open: (request: FeedbackRequest) => void;
   /** Opens "send feedback" with the recent Tasks to attach a session from. */
   suggest: () => void;
-  /**
-   * Sends a Run's model error without asking, unless turned off, and offers
-   * once per Task to send its session too.
-   */
+  /** Sends a Run's model error without asking, unless turned off. */
   reportRunError: (task: TaskView, run: RunView) => void;
   automaticErrorReports: boolean;
   setAutomaticErrorReports: (enabled: boolean) => void;
-  sessionPrompts: boolean;
-  setSessionPrompts: (enabled: boolean) => void;
-  /** The offer to send this Task's session, while it stands. */
-  sessionPrompt: (taskId: string) => ReactNode;
 };
 
 const automaticPreference = "metawork.feedback.automatic-error-reports";
-const promptsPreference = "metawork.feedback.session-prompts";
 const reportedPreference = "metawork.feedback.reported-runs";
-const promptedPreference = "metawork.feedback.prompted-tasks";
 const rememberedLimit = 200;
 const recentSessionLimit = 10;
 const launchedAt = Date.now();
@@ -89,12 +71,6 @@ function recentSessions(tasks: TaskSummary[]) {
     .map((task) => task.id);
 }
 
-type SessionPrompt = {
-  taskId: string;
-  model: string;
-  diagnostics: FeedbackDiagnostics;
-};
-
 /**
  * The feedback controls App hands to each entry point, and the one dialog
  * they open. Silent error reports and the crash prompt start here too.
@@ -109,12 +85,7 @@ export function useFeedbackReports(
   const [automatic, setAutomatic] = useState(
     () => readLocalPreference(automaticPreference) !== "false",
   );
-  const [prompts, setPrompts] = useState(
-    () => readLocalPreference(promptsPreference) !== "false",
-  );
-  const [prompt, setPrompt] = useState<SessionPrompt | null>(null);
   const reported = useRef(readRemembered(reportedPreference));
-  const prompted = useRef(readRemembered(promptedPreference));
   const crashOffered = useRef(false);
 
   useEffect(() => {
@@ -156,60 +127,8 @@ export function useFeedbackReports(
             diagnostics,
           })
           .catch(() => {});
-      if (!prompts || prompted.current.has(task.id)) return;
-      remember(promptedPreference, prompted.current, task.id);
-      setPrompt({ taskId: task.id, model: run.execution.model, diagnostics });
     },
-    [automatic, prompts, client],
-  );
-
-  const setSessionPrompts = useCallback((enabled: boolean) => {
-    setPrompts(enabled);
-    writeLocalPreference(promptsPreference, String(enabled));
-    if (!enabled) setPrompt(null);
-  }, []);
-
-  const sessionPrompt = useCallback(
-    (taskId: string) =>
-      prompt?.taskId === taskId ? (
-        <FeedbackNotice
-          key={taskId}
-          title={t("report.session_prompt.title")}
-          message={t("report.session_prompt.message")}
-          detailsLabel={t("feedback.details")}
-          dismissLabel={t("report.session_prompt.dismiss")}
-          onDismiss={() => setPrompt(null)}
-          actions={
-            <>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => {
-                  setPrompt(null);
-                  setRequest({
-                    kind: "error",
-                    model: prompt.model,
-                    diagnostics: prompt.diagnostics,
-                    sessions: [taskId],
-                    attach: true,
-                  });
-                }}
-              >
-                {t("report.session_prompt.attach")}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => setSessionPrompts(false)}
-              >
-                {t("report.session_prompt.never")}
-              </Button>
-            </>
-          }
-        />
-      ) : null,
-    [prompt, setSessionPrompts, t],
+    [automatic, client],
   );
 
   const controls = useMemo<FeedbackControls>(
@@ -226,18 +145,8 @@ export function useFeedbackReports(
         setAutomatic(enabled);
         writeLocalPreference(automaticPreference, String(enabled));
       },
-      sessionPrompts: prompts,
-      setSessionPrompts,
-      sessionPrompt,
     }),
-    [
-      automatic,
-      prompts,
-      reportRunError,
-      setSessionPrompts,
-      sessionPrompt,
-      tasks,
-    ],
+    [automatic, reportRunError, tasks],
   );
 
   const dialog = request && (

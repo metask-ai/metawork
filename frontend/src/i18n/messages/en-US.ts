@@ -483,16 +483,6 @@ export const enUS = {
   "report.attach_recent_session": "Attach a Task's conversation",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",
-  "report.session_prompt.title":
-    "Send us this Task's conversation too, to help improve MetaWork?",
-  "report.session_prompt.message":
-    "You can preview it and confirm before anything is uploaded.",
-  "report.session_prompt.attach": "Attach and send",
-  "report.session_prompt.dismiss": "Not now",
-  "report.session_prompt.never": "Don't ask again",
-  "report.ask_sessions": "Ask to attach the conversation after an error",
-  "report.ask_sessions_help":
-    "When a Run ends with a model error, asks whether to send that Task's conversation too. At most once per Task.",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
