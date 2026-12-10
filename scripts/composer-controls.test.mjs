@@ -367,7 +367,20 @@ test("SelectionMenu labels the custom group without adding a selectable item or 
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customGroup.querySelectorAll('[role="option"]').length, 2);
   assert.equal(screen.getAllByRole("option").length, 3);
-  await user.keyboard("{ArrowDown}{Enter}");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Official model" }),
+    ),
+  );
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Custom one" }),
+    ),
+  );
+  await user.keyboard("{Enter}");
   assert.deepEqual(selected, ["custom-one"]);
 });
 
@@ -5591,6 +5604,41 @@ test("Membership keeps an uncharged standard user separate from VIP0 benefits", 
   assert.equal(
     screen.getByRole("heading", { name: "Standard user" }).textContent,
     "Standard user",
+  );
+});
+
+test("Invitation settings follow membership and never invent referral data", async () => {
+  renderSettings(readySettingsAccount, { focusTarget: "invitations" });
+  const heading = await screen.findByRole("heading", {
+    name: "Invite & rewards",
+  });
+  const links = screen.getAllByRole("link");
+  const billingIndex = links.findIndex((link) =>
+    link.textContent.includes("Recharge & membership"),
+  );
+  assert.equal(
+    links[billingIndex + 1].getAttribute("href"),
+    "#settings-invitations",
+  );
+  assert.equal(
+    links[billingIndex + 1].getAttribute("aria-current"),
+    "location",
+  );
+  await waitFor(() => assert.ok(document.activeElement === heading));
+  assert.equal(
+    screen.getByRole("button", { name: "Copy invitation link" }).disabled,
+    true,
+  );
+  assert.equal(
+    screen.getByRole("button", { name: "Copy code" }).disabled,
+    true,
+  );
+  assert.equal(screen.getByLabelText("My referral code").value, "");
+  assert.ok(screen.getByText("Reward history not synced"));
+  assert.ok(
+    screen.getByText(
+      "Earn 20 U in bonus credit for every new user who registers through your invitation.",
+    ),
   );
 });
 

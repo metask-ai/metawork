@@ -25,6 +25,7 @@ export function AccountIdentity({
   cancelDisabled,
   onOpenSettings,
   onOpenMembership,
+  onOpenInvitation,
   membership,
   onBeginLogin,
   onRetryRefresh,
@@ -42,6 +43,7 @@ export function AccountIdentity({
   cancelDisabled: boolean;
   onOpenSettings: () => void;
   onOpenMembership?: () => void;
+  onOpenInvitation?: () => void;
   membership?: {
     vipLevel: number | "standard" | null;
     balanceU: number | null;
@@ -211,6 +213,12 @@ export function AccountIdentity({
                   </Menu.Item>
                 )}
                 {recovery && <Menu.Separator />}
+                {onOpenInvitation && (
+                  <Menu.Item onClick={() => choose(onOpenInvitation)}>
+                    <Icon name="gift" />
+                    {t("account.invite")}
+                  </Menu.Item>
+                )}
                 <Menu.Item onClick={() => choose(onOpenSettings)}>
                   <Icon name="settings" />
                   {t("settings.title")}

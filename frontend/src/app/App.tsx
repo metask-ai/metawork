@@ -6426,6 +6426,7 @@ export default function App() {
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
             onOpenSettings={openSettings}
             onOpenMembership={() => openSettings("billing")}
+            onOpenInvitation={() => openSettings("invitations")}
             onBeginLogin={() =>
               void runAccountCommand(() => client.beginLogin())
             }

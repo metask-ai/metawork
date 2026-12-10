@@ -9,6 +9,7 @@ import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
 import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
+import { InvitationPage } from "./InvitationPage.tsx";
 import { RechargeMembership } from "./RechargeMembership.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import {
@@ -35,7 +36,7 @@ import {
   type GlobalInstructionsActions,
 } from "./GlobalInstructionsSettings.tsx";
 export type SettingsFocusTarget =
-  "title" | "account" | "models" | "archived" | "billing";
+  "title" | "account" | "models" | "archived" | "billing" | "invitations";
 
 type SettingsSection =
   | "general"
@@ -44,7 +45,8 @@ type SettingsSection =
   | "instructions"
   | "archived"
   | "about"
-  | "billing";
+  | "billing"
+  | "invitations";
 type AutomaticWorkspaceRootAction = "choose" | "reset" | "retry";
 type AutomaticWorkspaceRootMutationOutcome = "applied" | "cancelled" | false;
 export function SettingsPage({
@@ -138,6 +140,7 @@ export function SettingsPage({
   const title = useRef<HTMLHeadingElement>(null);
   const generalHeading = useRef<HTMLHeadingElement>(null);
   const accountHeading = useRef<HTMLHeadingElement>(null);
+  const invitationHeading = useRef<HTMLHeadingElement>(null);
   const billingHeading = useRef<HTMLHeadingElement>(null);
   const modelsHeading = useRef<HTMLHeadingElement>(null);
   const instructionsHeading = useRef<HTMLHeadingElement>(null);
@@ -173,7 +176,9 @@ export function SettingsPage({
     [t],
   );
   useEffect(() => {
-    if (focusTarget === "billing") {
+    if (focusTarget === "invitations") {
+      setActiveSection("invitations");
+    } else if (focusTarget === "billing") {
       setActiveSection("billing");
     } else if (focusTarget === "archived") {
       setActiveSection("archived");
@@ -189,6 +194,8 @@ export function SettingsPage({
         generalHeading.current?.focus();
       } else if (activeSection === "account") {
         accountHeading.current?.focus();
+      } else if (activeSection === "invitations") {
+        invitationHeading.current?.focus();
       } else if (activeSection === "billing") {
         billingHeading.current?.focus();
       } else if (activeSection === "models") {
@@ -342,6 +349,22 @@ export function SettingsPage({
           </a>
           <a
             className="focus-ring"
+            href="#settings-invitations"
+            aria-current={
+              activeSection === "invitations" ? "location" : undefined
+            }
+            onClick={(event) => {
+              event.preventDefault();
+              setActiveSection("invitations");
+            }}
+          >
+            <span className="settings-nav-icon" aria-hidden="true">
+              <Icon name="gift" />
+            </span>
+            <span>{t("invitation.title")}</span>
+          </a>
+          <a
+            className="focus-ring"
             href="#settings-models"
             aria-current={activeSection === "models" ? "location" : undefined}
             onClick={(event) => {
@@ -418,6 +441,15 @@ export function SettingsPage({
           >
             {t("settings.title")}
           </h1>
+          {activeSection === "invitations" && (
+            <InvitationPage
+              authenticated={authenticated}
+              disabled={disabled || accountDisabled}
+              loginAvailable={account.actions.login}
+              onLogin={onBeginLogin}
+              headingRef={invitationHeading}
+            />
+          )}
           {activeSection === "billing" && (
             <RechargeMembership
               authenticated={authenticated}

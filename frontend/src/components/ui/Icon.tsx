@@ -14,6 +14,7 @@ import {
   Clock3,
   ClipboardList,
   Copy,
+  Gift,
   Folder,
   FolderOpen,
   FolderMinus,
@@ -97,6 +98,7 @@ type IconName =
   | "arrow-down"
   | "close"
   | "warning"
+  | "gift"
   | "account"
   | "model"
   | "box"
@@ -166,6 +168,7 @@ const icons: Record<IconName, LucideIcon> = {
   "arrow-down": ArrowDown,
   close: X,
   warning: TriangleAlert,
+  gift: Gift,
   account: UserRound,
   model: Layers3,
   box: Box,
