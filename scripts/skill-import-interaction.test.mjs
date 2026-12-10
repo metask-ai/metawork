@@ -395,10 +395,7 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
 
 test("Personal external Skills can be uninstalled without an install record", async (ctx) => {
   const asset = JSON.parse(
-    await readFile(
-      "src/product/skill/external_personal.fixture",
-      "utf8",
-    ),
+    await readFile("src/product/skill/external_personal.fixture", "utf8"),
   );
   const uninstall = ctx.mock.method(
     BridgeClient.prototype,
