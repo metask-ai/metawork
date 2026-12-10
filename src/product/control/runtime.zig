@@ -6931,7 +6931,10 @@ pub const Runtime = struct {
     fn admitWaitingInput(context: *anyopaque, task_id: u64, binding_epoch: u64, index: usize) task_runtime.Runtime.WaitingInputEffects.RunAdmission {
         const self: *Runtime = @ptrCast(@alignCast(context));
         const id = self.admitTaskRunInternal(task_id, binding_epoch, .{ .queued = index }, null) catch |err| return switch (err) {
-            error.TaskBusy, error.CatalogLoading, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown => .retry,
+            error.TaskBusy => .{ .retry = .task_busy },
+            error.CatalogLoading => .{ .retry = .catalog_loading },
+            error.RestoreBusy => .{ .retry = .session_recovering },
+            error.TaskPersistenceOutcomeUnknown => .{ .retry = .history_blocked },
             else => .{ .rejected = .{
                 .reason = sendInputRejection(err),
                 .cause = err,
