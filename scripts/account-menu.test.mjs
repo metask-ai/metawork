@@ -1232,11 +1232,12 @@ test("account menu offers invitation instead of a duplicate membership entry", a
     onOpenInvitation() {
       invitations += 1;
     },
+    invitationRewardU: 20,
   });
   screen.getByRole("button", { name: "Account and application menu" }).focus();
   await user.keyboard("{ArrowDown}");
   const invite = await screen.findByRole("menuitem", {
-    name: "Invite",
+    name: "Invite Earn 20 U",
     exact: true,
   });
   assert.equal(

@@ -13426,11 +13426,6 @@ button.run-output-file,
   max-width: 960px;
   margin-inline: auto;
 }
-.invitation-page > h2 {
-  margin: 0 0 4px;
-  font-size: 24px;
-  font-weight: 500;
-}
 .invitation-hero {
   position: relative;
   overflow: hidden;
@@ -13452,8 +13447,10 @@ button.run-output-file,
 }
 .invitation-hero h3 {
   margin: 16px 0 10px;
-  font-size: 27px;
-  font-weight: 500;
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: -0.02em;
 }
 .invitation-hero p {
   max-width: 440px;
@@ -13500,7 +13497,7 @@ button.run-output-file,
   padding: 24px;
 }
 .invitation-page h3 {
-  font-weight: 500;
+  font-weight: 400;
 }
 .invitation-top h3,
 .invitation-records h3 {
@@ -13575,7 +13572,7 @@ button.run-output-file,
 .invitation-rules h4 {
   margin: 2px 0 5px;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 400;
 }
 .invitation-rules p {
   margin: 0;

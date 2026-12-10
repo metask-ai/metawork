@@ -50,9 +50,11 @@ export function InvitationPage({
       id="settings-invitations"
       aria-labelledby="invitation-title"
     >
-      <h2 id="invitation-title" ref={headingRef} tabIndex={-1}>
-        {t("invitation.title")}
-      </h2>
+      <div className="settings-section-heading">
+        <h2 id="invitation-title" ref={headingRef} tabIndex={-1}>
+          {t("invitation.title")}
+        </h2>
+      </div>
       <div className="invitation-hero">
         <div>
           <span className="invitation-eyebrow">
