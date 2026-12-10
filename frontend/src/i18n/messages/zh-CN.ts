@@ -1,5 +1,91 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "membership.custom_buy": "购买 U 币",
+  "membership.custom_description":
+    "自定义充值金额，按基础比例到账，不参与赠送。",
+  "membership.custom_amount": "充值金额（元）",
+  "membership.custom_placeholder": "请输入充值金额",
+  "membership.custom_rate": "1 元 = 10 U · 无赠送额度",
+  "membership.custom_invalid": "请输入大于 0 的金额，最多保留两位小数。",
+  "membership.custom_checkout_note":
+    "需在官网收银台重新输入金额，实际可用选项与支付结果以官网为准。",
+
+  "account.membership.view_tier": "查看权益",
+  "account.membership.u_balance": "U 币余额",
+  "account.membership.top_up": "去充值",
+
+  "account.membership.current_tier": "当前VIP等级",
+  "account.membership.tier_unsynced": "等级未同步",
+  "account.membership.balance": "余额",
+
+  "membership.standard_user": "普通用户",
+  "membership.growth_hint": "会员成长，解锁更多工作能力",
+  "membership.view_membership": "查看会员权益",
+
+  "membership.next_tier": "下一档",
+  "membership.next_capacity": "{tasks} 项任务并行 · {storage} GB 知识空间",
+  "membership.view_benefits": "查看权益",
+
+  "membership.upgrade_to": "升级至 {level}，享更多权益",
+  "membership.unlock_advanced": "同时开放高级模型权限 · 调用另计费",
+  "membership.view_tier": "查看 {level} 权益",
+
+  "membership.arrival": "到账额度",
+  "membership.included_bonus": "含赠送 {amount} U",
+  "membership.bonus_label": "赠送额度",
+
+  "membership.first_double": "新用户首充翻倍",
+  "membership.first_short": "新用户首充可得",
+  "membership.repeat_short": "续充 {amount} U",
+
+  "membership.current_tier": "当前会员档位",
+  "membership.tier_unknown": "暂未同步会员等级",
+  "membership.example": "示例",
+  "membership.levels": "会员等级",
+  "membership.current": "当前档位",
+  "membership.current_benefits": "当前档位权益",
+  "membership.tier_benefits": "{level} 档位权益",
+
+  "membership.first_offer": "新用户首充礼遇",
+  "membership.first_headline": "新注册用户首次充值，基础额度翻倍",
+  "membership.one_time": "一次性充值",
+  "membership.more_tasks": "更多任务同时进行",
+  "membership.more_storage": "更大的知识空间",
+  "membership.more_tools": "更多技能与连接器",
+  "membership.compare": "查看完整等级权益",
+
+  "membership.title": "充值与会员",
+  "membership.subtitle": "按需充值，开启更多工作可能。",
+  "membership.recharge": "选择充值档位",
+  "membership.conversion": "¥1 = 10 U 币",
+  "membership.coin": "U 币",
+  "membership.base": "基础 {amount} U",
+  "membership.bonus": " + 赠送 {amount} U",
+  "membership.first_total": "新用户首充可得 {amount} U",
+  "membership.choose_amount": "充值 {amount}",
+  "membership.recharge_action": "充值",
+  "membership.offer_note":
+    "仅限新注册用户首次充值，每位用户仅享一次，不按档位重复享受，且不与常态赠送叠加。",
+  "membership.vip": "VIP 权益",
+  "membership.vip_period": "6 个月达标体系",
+  "membership.benefit": "权益",
+  "membership.threshold": "6 个月达标金额",
+  "membership.concurrency": "并发任务数",
+  "membership.storage": "知识空间容量",
+  "membership.skills": "技能数量",
+  "membership.connectors": "连接器数量",
+  "membership.advanced": "高级模型权限",
+  "membership.available": "开放",
+  "membership.advanced_note": "高级模型开放权限后，调用仍按实际用量计费。",
+  "membership.checkout_title": "充值详情",
+  "membership.checkout_description": "查看充值额度，前往 Metask 官网完成付款。",
+  "membership.base_label": "基础到账",
+  "membership.first_label": "新用户首次充值到账",
+  "membership.repeat_label": "再次充值到账",
+  "membership.checkout_note":
+    "请在官网选择对应充值金额，活动和最终到账额度以官网结算为准。",
+  "membership.open_checkout": "前往官网充值",
+  "membership.login": "登录后充值",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
   "task.project_change_not_confirmed":
     "项目归属变更尚未确认，请刷新查看当前归属。",

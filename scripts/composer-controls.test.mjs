@@ -129,6 +129,9 @@ const { suggestChatCompletionsEndpoint } = await vite.ssrLoadModule(
 const { GlobalSearch } = await vite.ssrLoadModule(
   "/src/features/search/GlobalSearch.tsx",
 );
+const { RechargeMembership } = await vite.ssrLoadModule(
+  "/src/features/settings/RechargeMembership.tsx",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -218,7 +221,18 @@ test("SelectionMenu portals above Settings and supports keyboard selection", asy
   assert.equal(positioner.classList.contains("z-[120]"), true);
   assert.equal(positioner.classList.contains("z-50"), false);
 
-  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement === screen.getByRole("option", { name: /Alpha/ }),
+    ),
+  );
+  await user.keyboard("{ArrowDown}{ArrowDown}");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement === screen.getByRole("option", { name: /Bravo/ }),
+    ),
+  );
+  await user.keyboard("{Enter}");
   assert.deepEqual(selected, ["bravo"]);
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, trigger);
@@ -4775,6 +4789,12 @@ test("existing conversation approval selection is Host-controlled and restores k
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
     /Takes effect right away\. Operations already in progress continue\./,
   );
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: /Manual approval/ }),
+    ),
+  );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
   assert.match(trigger.textContent, /Manual approval/);
@@ -5334,4 +5354,291 @@ test("Global search distinguishes a pending work page and exposes bounded contin
   assert.equal(more, 1);
   assert.equal(first, 1);
   view.unmount();
+});
+
+function renderMembership(props = {}) {
+  const account = structuredClone(readySettingsAccount);
+  account.state =
+    props.authenticated === false ? "signed_out" : "authenticated";
+  account.actions = {
+    ...account.actions,
+    login: props.loginAvailable ?? false,
+  };
+  return renderSettings(account, {
+    initialSection: "billing",
+    focusTarget: "billing",
+    disabled: props.disabled ?? false,
+    onBeginLogin: props.onLogin ?? (() => {}),
+    onOpenRecharge: props.onCheckout ?? (() => {}),
+  });
+}
+
+test("Recharge shows regular credits without comparing new-user offers before website handoff", async () => {
+  let checkout = 0;
+  renderMembership({
+    onCheckout: (...args) => {
+      assert.deepEqual(args, []);
+      checkout += 1;
+    },
+  });
+  const user = userEvent.setup({ document });
+  const opener = screen.getByRole("button", { name: "Top up ¥68" });
+  await user.click(opener);
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Top-up details" }),
+  );
+  assert.equal(checkout, 0);
+  assert.equal(dialog.queryByText("1,360 U"), null);
+  assert.ok(dialog.getByText("50 U"));
+  assert.ok(dialog.getByText("730 U"));
+  assert.equal(dialog.queryByRole("img"), null);
+  await user.click(
+    dialog.getByRole("button", { name: "Open website checkout" }),
+  );
+  assert.equal(checkout, 1);
+  assert.equal(screen.queryByText("Payment successful"), null);
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    assert.equal(
+      screen.queryByRole("dialog", { name: "Top-up details" }),
+      null,
+    ),
+  );
+  await waitFor(() => assert.ok(document.activeElement === opener));
+});
+test("Recharge requires Host-allowed sign-in and blocks checkout while account is busy", async () => {
+  let login = 0;
+  let checkout = 0;
+  const view = renderMembership({
+    authenticated: false,
+    loginAvailable: true,
+    onLogin: () => login++,
+    onCheckout: () => checkout++,
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Top up ¥9.9" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Sign in to top up" }),
+  );
+  assert.equal(login, 1);
+  assert.equal(checkout, 0);
+  view.unmount();
+  renderMembership({
+    authenticated: true,
+    disabled: true,
+    onCheckout: () => checkout++,
+  });
+  await user.click(screen.getByRole("button", { name: "Top up ¥99" }));
+  assert.equal(
+    (await screen.findByRole("button", { name: "Open website checkout" }))
+      .disabled,
+    true,
+  );
+  assert.equal(checkout, 0);
+});
+test("Membership settings have an independent entry without inventing current account tier", async () => {
+  renderSettings(readySettingsAccount, { focusTarget: "billing" });
+  const heading = await screen.findByRole("heading", {
+    name: "Recharge & membership",
+  });
+  assert.equal(
+    screen
+      .getByRole("link", { name: "Recharge & membership" })
+      .getAttribute("aria-current"),
+    "location",
+  );
+  assert.equal(
+    document.querySelector(".membership-comparison").hasAttribute("open"),
+    false,
+  );
+  assert.equal(screen.getAllByRole("columnheader", { hidden: true }).length, 7);
+  assert.equal(screen.queryByText("Current VIP"), null);
+  await waitFor(() => assert.ok(document.activeElement === heading));
+  assert.ok(screen.getByText("Membership tier unavailable"));
+  const tiers = within(
+    screen.getByRole("group", { name: "Membership levels" }),
+  );
+  assert.equal(tiers.getAllByRole("button").length, 6);
+  fireEvent.click(tiers.getByRole("button", { name: "VIP3" }));
+  assert.equal(
+    tiers.getByRole("button", { name: "VIP3" }).getAttribute("aria-pressed"),
+    "true",
+  );
+  assert.ok(screen.getByText("VIP3 benefits"));
+});
+
+test("Recharge displays first-top-up amounts only with explicit authenticated eligibility", async () => {
+  const element = (firstTopUpEligible, authenticated = true) =>
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(RechargeMembership, {
+        authenticated,
+        firstTopUpEligible,
+        disabled: false,
+        loginAvailable: true,
+        onLogin() {},
+        onCheckout() {},
+      }),
+    );
+  const view = render(element(true));
+  assert.ok(screen.getByText("New user first-top-up bonus"));
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Top up ¥68" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Top-up details" }),
+  );
+  assert.ok(dialog.getByText("1,360 U"));
+  assert.equal(dialog.queryByText("730 U"), null);
+  await user.click(dialog.getByRole("button", { name: "Cancel" }));
+  view.rerender(element(false));
+  assert.equal(screen.queryByText("New user first-top-up bonus"), null);
+  view.rerender(element(true, false));
+  assert.equal(screen.queryByText("New user first-top-up bonus"), null);
+});
+
+test("Membership compares the next tier without inventing a recharge shortfall", async () => {
+  const element = (level) =>
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(RechargeMembership, {
+        authenticated: true,
+        currentVipLevel: level,
+        disabled: false,
+        loginAvailable: false,
+        onLogin() {},
+        onCheckout() {},
+      }),
+    );
+  const view = render(element(2));
+  assert.ok(screen.getByText("Your current benefits"));
+  assert.ok(screen.getAllByText("Skills").length > 0);
+  assert.ok(screen.getAllByText("Connectors").length > 0);
+  assert.ok(screen.getByText("Next tier"));
+  assert.ok(screen.getByText("5 concurrent tasks · 20 GB storage"));
+  assert.deepEqual(
+    [...document.querySelectorAll(".membership-tier-benefits dd")].map((el) =>
+      el.textContent.replace(/\s/g, ""),
+    ),
+    ["3", "5GB", "30", "5"],
+  );
+  assert.equal(screen.queryByText(/Recharge.*to upgrade/), null);
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "View VIP3 benefits" }));
+  assert.ok(screen.getByText("VIP3 benefits"));
+  assert.equal(
+    screen.getByRole("heading", { name: "VIP2" }).textContent,
+    "VIP2",
+  );
+  view.unmount();
+  render(element(5));
+  assert.equal(
+    document
+      .querySelector(".membership-tier-benefits")
+      .hasAttribute("data-upgrade"),
+    false,
+  );
+  assert.ok(screen.getByText("Your current benefits"));
+});
+
+test("Membership keeps an uncharged standard user separate from VIP0 benefits", async () => {
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(RechargeMembership, {
+        authenticated: true,
+        currentVipLevel: "standard",
+        firstTopUpEligible: true,
+        disabled: false,
+        loginAvailable: false,
+        onLogin() {},
+        onCheckout() {},
+      }),
+    ),
+  );
+  assert.ok(screen.getByRole("heading", { name: "Standard user" }));
+  assert.equal(
+    screen.queryByRole("group", { name: "Membership levels" }),
+    null,
+  );
+  assert.equal(screen.queryByText("Your current benefits"), null);
+  assert.equal(document.querySelector(".membership-tier-benefits"), null);
+  const user = userEvent.setup({ document });
+  await user.click(
+    screen.getByRole("button", { name: "Explore membership benefits" }),
+  );
+  assert.ok(screen.getByText("VIP0 benefits"));
+  assert.equal(
+    screen.getByRole("heading", { name: "Standard user" }).textContent,
+    "Standard user",
+  );
+});
+
+test("Custom U purchase has no bonus even for eligible first-top-up users", async () => {
+  const checkout = [];
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(RechargeMembership, {
+        authenticated: true,
+        firstTopUpEligible: true,
+        disabled: false,
+        loginAvailable: true,
+        onLogin() {},
+        onCheckout(...args) {
+          checkout.push(args);
+        },
+      }),
+    ),
+  );
+  const user = userEvent.setup({ document });
+  const opener = screen.getByRole("button", { name: "Buy U credits" });
+  await user.click(opener);
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Buy U credits" }),
+  );
+  const input = dialog.getByLabelText("Amount (CNY)");
+  const pay = dialog.getByRole("button", { name: "Open website checkout" });
+  assert.equal(pay.disabled, true);
+  fireEvent.change(input, { target: { value: "68" } });
+  assert.ok(dialog.getByText("680 U"));
+  assert.ok(dialog.getByText("0 U"));
+  assert.equal(Boolean(dialog.queryByText("1,360 U")), false);
+  assert.equal(pay.disabled, false);
+  fireEvent.change(input, { target: { value: "1.234" } });
+  assert.equal(pay.disabled, true);
+  assert.equal(input.getAttribute("aria-invalid"), "true");
+  fireEvent.change(input, { target: { value: "12.34" } });
+  assert.ok(dialog.getByText("123.4 U"));
+  await user.click(pay);
+  assert.deepEqual(checkout, [[]]);
+  await user.click(dialog.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => assert.ok(document.activeElement === opener));
 });
