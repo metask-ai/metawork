@@ -12,7 +12,7 @@ export const rechargePackages = [
 export const vipTiers = [
   {
     level: 0,
-    thresholdCny: 60,
+    thresholdCny: 0,
     concurrency: 1,
     storageGb: 0.1,
     skills: 3,

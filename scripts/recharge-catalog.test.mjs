@@ -26,7 +26,7 @@ test("Recharge quotes match the approved 2026-12-08 customer-facing workbook row
 test("VIP displays the six-month thresholds and confirmed resource entitlements", () => {
   assert.deepEqual(
     vipTiers.map((tier) => tier.thresholdCny),
-    [60, 600, 1080, 3000, 12000, 60000],
+    [0, 600, 1080, 3000, 12000, 60000],
   );
   assert.deepEqual(
     vipTiers.map((tier) => tier.concurrency),
