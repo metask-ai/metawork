@@ -247,7 +247,7 @@ const Server = struct {
             if (self.log_sink) |sink| {
                 const until = logging.deadline(self.io, 50);
                 sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
-                logging.flush(until);
+                _ = logging.flush(until);
             }
         }
         hardExit(@intFromEnum(exit));

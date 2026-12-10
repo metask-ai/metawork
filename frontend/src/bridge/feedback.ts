@@ -1,5 +1,6 @@
 import type { RunView } from "./contracts.ts";
 import {
+  booleanValue,
   enumValue,
   fail,
   object,
@@ -28,7 +29,16 @@ export type FeedbackReport = {
   diagnostics?: FeedbackDiagnostics;
   /** The redacted conversation the user chose to attach. */
   transcript?: string;
+  /** The previous run's crash summary, sent only automatically. */
   crash?: boolean;
+  /**
+   * Sent by MetaWork on its own under the automatic reporting setting: the
+   * Host adds no account and no logs, and it carries nothing the user wrote.
+   */
+  automatic?: true;
+  /** The Task, and Run, the user reported from. */
+  taskId?: string;
+  runId?: string;
 };
 
 export const feedbackStates = [
@@ -50,9 +60,12 @@ export type FeedbackResult = {
 };
 
 export type FeedbackDescription = {
+  /** The previous run's crash summary, until a report has taken it. */
   crashBytes: string | null;
-  /** The Task whose Run the crash interrupted. */
-  crashTaskId: string | null;
+  /** Whether the logs a report carries include detailed diagnostics. */
+  detailLogs: boolean;
+  /** Whether this build sends automatic reports; a development build does not. */
+  automaticReports: boolean;
 };
 
 const reportIdPattern = /^[A-Za-z0-9._:+@/-]{1,64}$/;
@@ -74,18 +87,20 @@ export function decodeFeedbackResult(value: unknown): FeedbackResult {
 }
 
 export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
-  const item = object(value, "$", ["crashBytes", "crashTaskId"]);
+  const item = object(value, "$", [
+    "crashBytes",
+    "detailLogs",
+    "automaticReports",
+  ]);
   const crashBytes =
     item.crashBytes === null
       ? null
       : u64WireInteger(item.crashBytes, "$.crashBytes");
-  const crashTaskId =
-    item.crashTaskId === null
-      ? null
-      : u64WireInteger(item.crashTaskId, "$.crashTaskId");
-  if (crashBytes === null && crashTaskId !== null)
-    fail("$.crashTaskId", "a crash Task needs a crash summary");
-  return { crashBytes, crashTaskId };
+  return {
+    crashBytes,
+    detailLogs: booleanValue(item.detailLogs, "$.detailLogs"),
+    automaticReports: booleanValue(item.automaticReports, "$.automaticReports"),
+  };
 }
 
 /** Bytes per staged part: escaped, the largest still fits one Bridge message. */
@@ -117,15 +132,16 @@ export function newFeedbackKey() {
 
 /**
  * What the user asked to report. `sessions` are the Tasks whose conversation
- * the user may attach; `attach` starts with the first one chosen.
+ * the user may attach, none of them chosen to begin with; `taskId` and
+ * `runId` name what the user reported from.
  */
 export type FeedbackRequest = {
   kind: FeedbackKind;
   diagnostics?: FeedbackDiagnostics;
   model?: string;
   sessions?: string[];
-  attach?: boolean;
-  crash?: boolean;
+  taskId?: string;
+  runId?: string;
 };
 
 export function runDiagnostics(run: RunView): FeedbackDiagnostics | undefined {

@@ -220,14 +220,16 @@ pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
     stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
-    /// The previous launch's crash summary, when there is one.
-    crash_fn: *const fn (*anyopaque) ?FeedbackCrash,
+    describe_fn: *const fn (*anyopaque) FeedbackDescription,
 };
 
-pub const FeedbackCrash = struct {
-    bytes: usize,
-    /// The Task whose Run the crash interrupted, when the record names one.
-    task_id: ?u64,
+pub const FeedbackDescription = struct {
+    /// The previous launch's crash summary, until a report has taken it.
+    crash_bytes: ?usize,
+    /// Whether the logs a report carries include detailed diagnostics.
+    detail_logs: bool,
+    /// Whether this build sends automatic reports at all.
+    automatic_reports: bool,
 };
 
 pub const ModelsHost = struct {
@@ -1150,7 +1152,11 @@ pub const Dispatcher = struct {
         if (request_id == 0) return error.InvalidBridgePayload;
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
         const diagnostics: ?feedback.Diagnostics = if (value.diagnostics) |input| .{
-            .source = std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload,
+            // A crash or an abnormal exit is the Host's own report, never the Renderer's.
+            .source = switch (std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload) {
+                .run, .connection => |source| source,
+                .crash, .abnormal_exit => return error.InvalidBridgePayload,
+            },
             .category = input.category,
             .code = input.code,
             .http_status = input.httpStatus,
@@ -1167,6 +1173,9 @@ pub const Dispatcher = struct {
             .key = value.key,
             .transcript_bytes = if (value.transcriptBytes) |text| try handlers.parseWireId(text) else null,
             .crash = value.crash,
+            .automatic = value.automatic,
+            .task_id = if (value.taskId) |text| try handlers.parseWireId(text) else null,
+            .run_id = if (value.runId) |text| try handlers.parseWireId(text) else null,
         };
         if (!host.submit_fn(host.context, responder, invocation.request.id, submission)) return error.InvalidBridgePayload;
     }
@@ -1179,12 +1188,11 @@ pub const Dispatcher = struct {
         if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
-        const crash = if (self.feedback_host) |host| host.crash_fn(host.context) else null;
-        const summary = crash orelse return std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"crashTaskId\":null}}", .{});
-        return if (summary.task_id) |task_id|
-            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"crashTaskId\":\"{d}\"}}", .{ summary.bytes, task_id })
+        const description: FeedbackDescription = if (self.feedback_host) |host| host.describe_fn(host.context) else .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
+        return if (description.crash_bytes) |bytes|
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"detailLogs\":{},\"automaticReports\":{}}}", .{ bytes, description.detail_logs, description.automatic_reports })
         else
-            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"crashTaskId\":null}}", .{summary.bytes});
+            std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"detailLogs\":{},\"automaticReports\":{}}}", .{ description.detail_logs, description.automatic_reports });
     }
 
     fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -8942,14 +8950,17 @@ test "Dispatcher validates authority before domain calls and preserves committed
         }
         fn submitFeedback(_: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, submission: feedback.Submission) bool {
             if (!std.mem.eql(u8, submission.key, "11111111-2222-4333-8444-555555555555")) return false;
+            // The wire's Task, Run and automatic marks reach the Host as sent.
+            if (submission.task_id) |task| if (task != 3 or submission.run_id != 7) return false;
+            if (submission.automatic and submission.diagnostics == null) return false;
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
         fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
             return offset + text.len;
         }
-        fn feedbackCrash(_: *anyopaque) ?FeedbackCrash {
-            return null;
+        fn describeFeedback(_: *anyopaque) FeedbackDescription {
+            return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = true };
         }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -9188,7 +9199,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .cancel_install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
-    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
+    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .describe_fn = Harness.describeFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
@@ -9562,6 +9573,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"archive\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, true },
             .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 3, false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcript\":\"raw\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"3\",\"runId\":\"7\"}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"three\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"automatic\":true,\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"automatic\":true,\"diagnostics\":{\"source\":\"crash\"}}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"diagnostics\":{\"source\":\"abnormal_exit\"}}", 3, false },
         }) |case| {
             const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
             defer std.testing.allocator.free(payload);
@@ -9574,7 +9590,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         defer std.testing.allocator.free(staged_request);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
-        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"crashTaskId\":null}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"detailLogs\":false,\"automaticReports\":true}") != null);
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

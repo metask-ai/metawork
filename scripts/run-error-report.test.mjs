@@ -72,7 +72,7 @@ for (const method of [
 HTMLElement.prototype.hasPointerCapture ??= () => false;
 globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 
-const { act, cleanup, render, screen, waitFor } =
+const { act, cleanup, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const { default: userEvent } = await import("@testing-library/user-event");
 
@@ -97,7 +97,15 @@ test.after(async () => {
   dom.window.close();
 });
 
-test("a model error is reported once without asking to attach the session", async (ctx) => {
+/**
+ * The whole app with "Failed task", whose Run ended with a refused request,
+ * and "Other task". `describe` is what the Host says about a crash summary
+ * and detailed logs.
+ */
+async function renderApp(
+  ctx,
+  describe = { crashBytes: null, detailLogs: false, automaticReports: true },
+) {
   window.localStorage.setItem("metawork.model-setup-handled", "true");
   const snapshot = structuredClone(fixture);
   const run = structuredClone(fixture.tasks[0].runs[0]);
@@ -119,7 +127,7 @@ test("a model error is reported once without asking to attach the session", asyn
   Object.assign(failed, {
     title: "Failed task",
     activeOperation: null,
-    currentRunId: null,
+    currentRunId: "0",
     currentRunPhase: null,
     runs: [run],
   });
@@ -129,6 +137,7 @@ test("a model error is reported once without asking to attach the session", asyn
   other.runs = [];
   snapshot.tasks = [failed, other];
   let revision;
+  let described = 0;
   const sent = [];
   for (const [name, fn] of Object.entries({
     available: () => true,
@@ -146,9 +155,12 @@ test("a model error is reported once without asking to attach the session", asyn
     readSkillScope: async () => null,
     submitFeedback: async (report) => {
       sent.push(report);
-      return { requestId: "1", state: "sent", reportId: "report-1" };
+      return { requestId: "1", state: "sent", reportId: "FB-1" };
     },
-    describeFeedback: async () => ({ crashBytes: null, crashTaskId: null }),
+    describeFeedback: async () => {
+      described += 1;
+      return describe;
+    },
   }))
     ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
@@ -166,16 +178,32 @@ test("a model error is reported once without asking to attach the session", asyn
   );
   await waitFor(() => assert.ok(revision));
   const user = userEvent.setup({ document: dom.window.document });
-  const open = async (title) =>
-    user.click(
-      (await screen.findAllByRole("button", { name: new RegExp(title) }))[0],
-    );
+  return {
+    user,
+    sent,
+    described: () => described,
+    open: async (title) =>
+      user.click(
+        (await screen.findAllByRole("button", { name: new RegExp(title) }))[0],
+      ),
+    publish: async () => {
+      snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+      await act(async () =>
+        revision(snapshot.revision, snapshot.securityEpoch ?? "1"),
+      );
+    },
+  };
+}
 
-  await open("Failed task");
-  await waitFor(() => assert.equal(sent.length, 1));
-  assert.equal(sent[0].kind, "error");
-  assert.equal(sent[0].diagnostics.category, "invalid_request");
-  assert.equal(sent[0].transcript, undefined);
+test("a model error is reported once without asking to attach the session", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.open("Failed task");
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  assert.equal(app.sent[0].kind, "error");
+  assert.equal(app.sent[0].automatic, true);
+  assert.equal(app.sent[0].diagnostics.category, "invalid_request");
+  assert.equal(app.sent[0].transcript, undefined);
+  assert.equal(app.sent[0].taskId, undefined);
   // No notice offers to attach the session, above the composer or anywhere.
   assert.equal(document.querySelectorAll(".feedback-notice").length, 0);
   // A boolean: a failed assertion on a jsdom node would print the window.
@@ -185,13 +213,120 @@ test("a model error is reported once without asking to attach the session", asyn
   );
 
   // A new revision, another Task and back again report the Run no more.
-  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
-  await act(async () =>
-    revision(snapshot.revision, snapshot.securityEpoch ?? "1"),
-  );
-  await open("Other task");
-  await open("Failed task");
+  await app.publish();
+  await app.open("Other task");
+  await app.open("Failed task");
   await screen.findAllByRole("button", { name: /Failed task/ });
-  assert.equal(sent.length, 1);
+  assert.equal(app.sent.length, 1);
   assert.equal(document.querySelectorAll(".feedback-notice").length, 0);
+});
+
+test("a previous run that did not exit cleanly is reported once, silently, while automatic reports are on", async (ctx) => {
+  const app = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: true,
+  });
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  assert.deepEqual(
+    { ...app.sent[0], key: undefined },
+    {
+      kind: "error",
+      description: "",
+      key: undefined,
+      crash: true,
+      automatic: true,
+    },
+  );
+  // Nothing asks the user about it.
+  assert.equal(screen.queryByRole("dialog") !== null, false);
+  cleanup();
+
+  window.localStorage.setItem(
+    "metawork.feedback.automatic-error-reports",
+    "false",
+  );
+  const quiet = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: true,
+  });
+  await quiet.open("Other task");
+  assert.equal(quiet.sent.length, 0);
+});
+
+test("a problem reported from the title bar starts with no session attached and names the Task and its Run", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.open("Failed task");
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  await app.user.click(
+    screen.getByRole("button", {
+      name: translate("en-US", "report.report_problem"),
+    }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  assert.equal(
+    dialog.textContent.includes(translate("en-US", "report.privacy_note")),
+    true,
+  );
+  assert.equal(
+    dialog.textContent.includes(translate("en-US", "report.detail_logs_note")),
+    false,
+  );
+  assert.equal(
+    within(dialog).getByRole("checkbox").getAttribute("aria-checked"),
+    "false",
+  );
+  await app.user.type(
+    within(dialog).getByRole("textbox"),
+    "It edited the wrong file",
+  );
+  await app.user.click(
+    within(dialog).getByRole("button", {
+      name: translate("en-US", "report.send"),
+    }),
+  );
+  await waitFor(() => assert.equal(app.sent.length, 2));
+  assert.equal(app.sent[1].kind, "bug");
+  assert.equal(app.sent[1].taskId, "3");
+  assert.equal(app.sent[1].runId, "7");
+  assert.equal(app.sent[1].transcript, undefined);
+  assert.equal(app.sent[1].automatic, undefined);
+});
+
+test("the report dialog says when the logs hold detailed diagnostics", async (ctx) => {
+  const app = await renderApp(ctx, {
+    crashBytes: null,
+    detailLogs: true,
+    automaticReports: true,
+  });
+  await app.open("Failed task");
+  await app.user.click(
+    screen.getByRole("button", {
+      name: translate("en-US", "report.report_problem"),
+    }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    assert.equal(
+      dialog.textContent.includes(
+        translate("en-US", "report.detail_logs_note"),
+      ),
+      true,
+    ),
+  );
+});
+
+test("a development build sends no automatic reports", async (ctx) => {
+  const app = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: false,
+  });
+  await waitFor(() => assert.ok(app.described() >= 1));
+  await app.open("Failed task");
+  await screen.findAllByRole("button", { name: /Failed task/ });
+  await app.publish();
+  // Neither the crash summary nor the Run's model error went out.
+  assert.equal(app.sent.length, 0);
 });

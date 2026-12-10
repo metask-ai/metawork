@@ -6165,7 +6165,12 @@ export default function App() {
                     kind: "bug",
                     model: activeTask.binding.model,
                     sessions: [activeTask.id],
-                    attach: true,
+                    taskId: activeTask.id,
+                    // The Run going now, or else the latest one shown.
+                    runId:
+                      activeTask.currentRunId !== "0"
+                        ? activeTask.currentRunId
+                        : activeTask.runs.at(-1)?.id,
                   })
                 }
               >

@@ -97,6 +97,7 @@ export function RunDiagnostics({
                       kind: "error",
                       model: run.execution.model,
                       diagnostics: runDiagnostics(run),
+                      runId: run.id,
                     });
                   }}
                 >
