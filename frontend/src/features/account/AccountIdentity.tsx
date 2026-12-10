@@ -24,6 +24,8 @@ export function AccountIdentity({
   disabled,
   cancelDisabled,
   onOpenSettings,
+  onOpenMembership,
+  membership,
   onBeginLogin,
   onRetryRefresh,
   onCancel,
@@ -39,6 +41,12 @@ export function AccountIdentity({
   disabled: boolean;
   cancelDisabled: boolean;
   onOpenSettings: () => void;
+  onOpenMembership?: () => void;
+  membership?: {
+    vipLevel: number | "standard" | null;
+    balanceU: number | null;
+    example?: boolean;
+  };
   onBeginLogin: () => void;
   onRetryRefresh: () => void;
   onCancel: () => void;
@@ -46,7 +54,7 @@ export function AccountIdentity({
   updates: UpdateView;
   updateControls: UpdateControls;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -88,16 +96,77 @@ export function AccountIdentity({
           <Menu.Portal>
             <Menu.Positioner side="right" align="end" sideOffset={8}>
               <Menu.Popup
-                className="account-menu"
+                className={`account-menu${authenticated && onOpenMembership ? " account-menu-rich" : ""}`}
                 aria-label={t("app.account_and_application_menu")}
               >
                 {(authenticated || pending) && (
                   <>
-                    <div className="account-menu-heading">
-                      <strong title={identityName}>
-                        {identityStatus ?? identityName}
-                      </strong>
-                    </div>
+                    {authenticated && onOpenMembership ? (
+                      <>
+                        <div className="account-menu-profile">
+                          <span
+                            className="account-menu-profile-avatar"
+                            aria-hidden="true"
+                          >
+                            <AccountAvatarIcon />
+                          </span>
+                          <strong title={identityName}>{identityName}</strong>
+                          {membership?.example && (
+                            <small className="account-menu-membership-example">
+                              {t("membership.example")}
+                            </small>
+                          )}
+                        </div>
+                        <div className="account-menu-membership-card">
+                          <Menu.Item
+                            className="account-menu-membership-column"
+                            onClick={() => choose(onOpenMembership)}
+                          >
+                            <span className="account-menu-membership-label">
+                              {t("account.membership.current_tier")}
+                            </span>
+                            <strong>
+                              {membership?.vipLevel === "standard"
+                                ? t("membership.standard_user")
+                                : typeof membership?.vipLevel === "number"
+                                  ? `VIP${membership.vipLevel}`
+                                  : t("account.membership.tier_unsynced")}
+                            </strong>
+                            <span
+                              className="account-menu-membership-action"
+                              data-primary="true"
+                            >
+                              {t("account.membership.view_tier")}
+                            </span>
+                          </Menu.Item>
+                          <Menu.Item
+                            className="account-menu-membership-column"
+                            onClick={() => choose(onOpenMembership)}
+                          >
+                            <span className="account-menu-membership-label">
+                              {t("account.membership.u_balance")}
+                            </span>
+                            <strong>
+                              {typeof membership?.balanceU === "number"
+                                ? membership.balanceU.toLocaleString(locale, {
+                                    maximumFractionDigits: 2,
+                                  })
+                                : "—"}
+                              <small> U</small>
+                            </strong>
+                            <span className="account-menu-membership-action">
+                              {t("account.membership.top_up")}
+                            </span>
+                          </Menu.Item>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="account-menu-heading">
+                        <strong title={identityName}>
+                          {identityStatus ?? identityName}
+                        </strong>
+                      </div>
+                    )}
                     <Menu.Separator />
                   </>
                 )}

@@ -1,4 +1,94 @@
 export const enUS = {
+  "membership.custom_buy": "Buy U credits",
+  "membership.custom_description":
+    "Choose your amount. Custom top-ups do not include bonus credit.",
+  "membership.custom_amount": "Amount (CNY)",
+  "membership.custom_placeholder": "Enter an amount",
+  "membership.custom_rate": "¥1 = 10 U · No bonus credit",
+  "membership.custom_invalid":
+    "Enter a positive amount with up to two decimal places.",
+  "membership.custom_checkout_note":
+    "Enter this amount again at the website checkout. Available options and final payment are determined by the website.",
+
+  "account.membership.view_tier": "View benefits",
+  "account.membership.u_balance": "U credit balance",
+  "account.membership.top_up": "Top up",
+
+  "account.membership.current_tier": "Current VIP tier",
+  "account.membership.tier_unsynced": "Tier not synced",
+  "account.membership.balance": "Balance",
+
+  "membership.standard_user": "Standard user",
+  "membership.growth_hint": "Discover more capacity as your membership grows",
+  "membership.view_membership": "Explore membership benefits",
+
+  "membership.next_tier": "Next tier",
+  "membership.next_capacity": "{tasks} concurrent tasks · {storage} GB storage",
+  "membership.view_benefits": "View benefits",
+
+  "membership.upgrade_to": "Unlock more with {level}",
+  "membership.unlock_advanced":
+    "Also unlock advanced models · Usage billed separately",
+  "membership.view_tier": "View {level} benefits",
+
+  "membership.arrival": "Credits received",
+  "membership.included_bonus": "Includes {amount} U bonus",
+  "membership.bonus_label": "Bonus credits",
+
+  "membership.first_double": "New user first-top-up bonus",
+  "membership.first_short": "New user first top-up",
+  "membership.repeat_short": "Repeat: {amount} U",
+
+  "membership.current_tier": "Current membership tier",
+  "membership.tier_unknown": "Membership tier unavailable",
+  "membership.example": "Example",
+  "membership.levels": "Membership levels",
+  "membership.current": "Current tier",
+  "membership.current_benefits": "Your current benefits",
+  "membership.tier_benefits": "{level} benefits",
+
+  "membership.compare": "Compare all VIP benefits",
+  "membership.more_tools": "More skills and connectors",
+  "membership.more_storage": "More room for knowledge",
+  "membership.more_tasks": "Run more tasks together",
+  "membership.one_time": "One-time top-up",
+  "membership.first_headline":
+    "New users get double base credits on their first top-up",
+  "membership.first_offer": "New user first-top-up offer",
+  "membership.title": "Recharge & membership",
+  "membership.subtitle": "Top up as you go. Make room for more possibilities.",
+  "membership.recharge": "Choose a top-up amount",
+  "membership.conversion": "¥1 = 10 U credits",
+  "membership.coin": "U credits",
+  "membership.base": "Base {amount} U",
+  "membership.bonus": " + {amount} U bonus",
+  "membership.first_total": "New user first top-up: {amount} U",
+  "membership.choose_amount": "Top up {amount}",
+  "membership.recharge_action": "Top up",
+  "membership.offer_note":
+    "Only newly registered users qualify on their first top-up, once per user across all amounts. This offer does not stack with the regular bonus.",
+  "membership.vip": "VIP benefits",
+  "membership.vip_period": "Six-month qualification",
+  "membership.benefit": "Benefit",
+  "membership.threshold": "Six-month qualifying amount",
+  "membership.concurrency": "Concurrent tasks",
+  "membership.storage": "Knowledge storage",
+  "membership.skills": "Skills",
+  "membership.connectors": "Connectors",
+  "membership.advanced": "Advanced model access",
+  "membership.available": "Available",
+  "membership.advanced_note":
+    "Advanced model usage is billed separately when access is available.",
+  "membership.checkout_title": "Top-up details",
+  "membership.checkout_description":
+    "Review credit amounts and complete payment on the Metask website.",
+  "membership.base_label": "Base credits",
+  "membership.first_label": "New user first-top-up total",
+  "membership.repeat_label": "Repeat top-up total",
+  "membership.checkout_note":
+    "Select the corresponding amount on the website. Eligibility, offers and final credits are confirmed at checkout.",
+  "membership.open_checkout": "Open website checkout",
+  "membership.login": "Sign in to top up",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":

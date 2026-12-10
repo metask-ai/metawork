@@ -1159,3 +1159,44 @@ test("a check that did not fail shows no diagnostics entry at all", async () => 
   assert.equal(dialog.querySelector("details.feedback-diagnostics"), null);
   assert.doesNotMatch(dialog.textContent, /Check details/u);
 });
+
+test("account membership summary shows VIP and balance and navigates to recharge", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  let opened = 0;
+  renderIdentity({
+    onOpenMembership() {
+      opened += 1;
+    },
+    membership: { vipLevel: 2, balanceU: 1280.5 },
+  });
+  screen.getByRole("button", { name: "Account and application menu" }).focus();
+  await user.keyboard("{ArrowDown}");
+  await screen.findByRole("menu");
+  const summary = await screen.findByRole("menuitem", {
+    name: /Current VIP tier.*VIP2.*View benefits/,
+  });
+  await user.click(summary);
+  assert.equal(opened, 1);
+  await waitFor(() => assert.equal(Boolean(screen.queryByRole("menu")), false));
+  screen.getByRole("button", { name: "Account and application menu" }).focus();
+  await user.keyboard("{ArrowDown}");
+  const balance = await screen.findByRole("menuitem", {
+    name: /U credit balance.*1,280.5 U.*Top up/,
+  });
+  await user.click(balance);
+  assert.equal(opened, 2);
+});
+
+test("account membership summary does not invent a tier or zero balance", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  renderIdentity({ onOpenMembership() {} });
+  screen.getByRole("button", { name: "Account and application menu" }).focus();
+  await user.keyboard("{ArrowDown}");
+  await screen.findByRole("menu");
+  assert.ok(screen.getByText("Tier not synced"));
+  assert.match(
+    document.querySelectorAll(".account-menu-membership-column")[1].textContent,
+    /—\s*U/,
+  );
+  assert.equal(Boolean(screen.queryByText("VIP0")), false);
+});
