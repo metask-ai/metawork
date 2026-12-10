@@ -458,6 +458,10 @@ pub const McpTaskReference = struct {
         server_id: []const u8,
         name: []const u8,
         fingerprint: [32]u8,
+        /// Set when a Run starts while the user still configures this tool's
+        /// member but it cannot be loaded: AgentCore leaves the tool out of
+        /// that Run, so the Run keeps nothing loaded for it.
+        unloadable_at_run_start: bool = false,
     };
     arena: std.heap.ArenaAllocator,
     task_id: u64,

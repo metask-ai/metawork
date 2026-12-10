@@ -471,9 +471,28 @@ pub const Runtime = struct {
     pub fn markTaskRunStarting(self: *Runtime, task_id: u64) void {
         for (self.state.task_references.items) |*reference| {
             if (reference.task_id != task_id or reference.in_flight) continue;
-            reference.in_flight = true;
+            self.claimTaskRun(reference);
             self.referencesChanged();
             return;
+        }
+    }
+
+    /// The Run starting holds what its Task's Session holds, except a member
+    /// the Session only carries and that cannot be loaded now: AgentCore
+    /// leaves its tools out of the Run, so holding it would only keep it
+    /// loaded for nothing. A member that stops being loadable once the Run
+    /// has started stays held until the Run ends.
+    fn claimTaskRun(self: *const Runtime, reference: *state_module.McpTaskReference) void {
+        reference.in_flight = true;
+        const management = if (self.state.management) |*value| value else null;
+        const members = if (management != null) self.membershipRegistry() else null;
+        for (reference.tools) |*tool| {
+            const registry = members orelse {
+                tool.unloadable_at_run_start = false;
+                continue;
+            };
+            tool.unloadable_at_run_start = state_module.mcpMembershipKeeps(registry.servers, tool.*) and
+                !configuration.runtimeLoadEligible(state_module.findMcpServer(registry.servers, tool.server_id).?, management.?.limits);
         }
     }
 
@@ -489,7 +508,7 @@ pub const Runtime = struct {
         for (self.state.task_references.items) |*reference| {
             const running = probe.running_fn(probe.context, reference.task_id);
             if (reference.in_flight == running) continue;
-            reference.in_flight = running;
+            if (running) self.claimTaskRun(reference) else reference.in_flight = false;
             changed = true;
         }
         if (changed) self.referencesChanged();
@@ -516,6 +535,7 @@ pub const Runtime = struct {
             for (self.state.task_references.items) |reference| {
                 if (!reference.in_flight) continue;
                 for (reference.tools) |tool| {
+                    if (tool.unloadable_at_run_start) continue;
                     if (std.mem.eql(u8, tool.server_id, entry.id)) {
                         entry.task_references += 1;
                         break;
@@ -5664,4 +5684,58 @@ test "a Task's Session takes the target while the registry cannot say what the u
     try std.testing.expectEqualSlices(u8, &target, &plan.digest);
     try std.testing.expect(plan.removes);
     try std.testing.expectEqual(@as(usize, 0), plan.carried);
+}
+
+test "a Run keeps loaded only the members it could load when it started" {
+    // Reverting the fix (every member an in-flight reference holds counts)
+    // fails here: the second Run keeps the member it cannot load, and
+    // convergence never unloads it while the Task keeps running.
+    var effects = OauthTestEffects{};
+    var harness = TestHarness{};
+    var runtime = try testGrantedOauthRuntime(&effects, &harness, true, 90_000);
+    defer runtime.deinit();
+    var step = (try runtime.prepareConfigurationStep(3, .automatic)).?;
+    defer step.deinit();
+    var manifest = (try configuration.RuntimeManifest.candidate(std.testing.allocator, &step.preparation)).?;
+    try std.testing.expect(runtime.completeConfigurationApply(3, &step.preparation, &manifest, null, null, false));
+    step.preparation = .{ .allocator = std.testing.allocator, .state = .empty };
+    try std.testing.expectEqual(.saved, try runtime.setAllowedTools(3, .{ .server_id = "oauth", .tools = &.{"echo"} }));
+    const selection = try agent.mcp.catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &.{.{ .server_id = "oauth", .name = "echo" }} });
+    defer selection.deinit();
+    runtime.installTaskReference(7, try runtime.prepareTaskReference(7, selection));
+    const Expect = struct {
+        fn held(rt: *Runtime, count: u32) !void {
+            try std.testing.expectEqual(count, rt.state.management.?.runtime_manifest.?.entries[0].task_references);
+        }
+        fn generation(rt: *Runtime) u64 {
+            return rt.state.management.?.desiredRegistry().?.generation;
+        }
+        fn idle(_: *const anyopaque, _: u64) bool {
+            return false;
+        }
+    };
+    try Expect.held(&runtime, 0);
+
+    // A Run starts while the member can be loaded. The server then refuses
+    // its grant: the Run still holds the member until it ends.
+    runtime.markTaskRunStarting(7);
+    try Expect.held(&runtime, 1);
+    const source = configuration.runtimeDescriptorFingerprint(runtime.state.management.?.desiredRegistry().?.servers[0]);
+    try std.testing.expectEqual(.applied, try runtime.requireOauthReauthorization(.{ .server_id = "oauth", .source_fingerprint = source, .reason = .challenge, .consent_epoch = 1, .token_revision = 1, .challenge_scopes = &.{}, .challenge_scopes_complete = false }));
+    try std.testing.expectEqualStrings("reauth_required", runtime.state.management.?.desiredRegistry().?.servers[0].auth.oauth.?.status);
+    try Expect.held(&runtime, 1);
+    try std.testing.expect((try runtime.prepareConfigurationStep(Expect.generation(&runtime), .automatic)) == null);
+
+    // The Run ends. The Task's Session still carries the member, which the
+    // user still configures. The next Run starts while it cannot be loaded:
+    // AgentCore leaves its tool out of that Run, so it keeps nothing loaded
+    // and convergence removes the member.
+    try std.testing.expect(runtime.syncTaskRuns(.{ .context = &harness, .running_fn = Expect.idle }));
+    try Expect.held(&runtime, 0);
+    runtime.markTaskRunStarting(7);
+    try std.testing.expect(runtime.state.task_references.items[0].in_flight);
+    try Expect.held(&runtime, 0);
+    var removal = (try runtime.prepareConfigurationStep(Expect.generation(&runtime), .automatic)).?;
+    defer removal.deinit();
+    try std.testing.expectEqual(.remove, removal.target.kind);
 }
