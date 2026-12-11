@@ -109,6 +109,15 @@ const { SelectionMenu } = await vite.ssrLoadModule(
 const { useNewTaskDrafts, useTaskDrafts } = await vite.ssrLoadModule(
   "/src/features/composer/useTaskDrafts.ts",
 );
+const { HostDraftStore } = await vite.ssrLoadModule(
+  "/src/features/composer/host-drafts.ts",
+);
+/** Drafts kept in memory only, as without a Host that keeps them. */
+function memoryDrafts() {
+  const store = new HostDraftStore({});
+  store.state = "memory";
+  return store;
+}
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
@@ -2416,10 +2425,11 @@ function renderComposer(overrides = {}, afterDraftCommit) {
   let setSlashCommandsFromTest;
   let setStopStateFromTest;
   let setSecurityEpochFromTest;
+  const draftStore = overrides.taskDraftId ? memoryDrafts() : null;
   function ComposerHarness() {
     const [localDraft, setDraft] = useState(initialDraft);
-    const owner = overrides.taskDraftId
-      ? useTaskDrafts(overrides.taskDraftId)
+    const owner = draftStore
+      ? useTaskDrafts(draftStore, overrides.taskDraftId)
       : null;
     const draft = owner?.draft ?? localDraft;
     useLayoutEffect(() => {
@@ -4798,8 +4808,9 @@ test("cancelling keeps one disabled action and the existing text editable", () =
 });
 test("attachment draft handoff is synchronous and rejects changed or missing targets", () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness({ id }) {
-    drafts = useNewTaskDrafts(id);
+    drafts = useNewTaskDrafts(store, id);
     return null;
   }
   const view = render(createElement(Harness, { id: "attachment-handoff-one" }));
@@ -5392,8 +5403,9 @@ test("Composer draft kind changes do not reclaim focus from another control", as
 
 test("send acknowledgement preserves newer text and unsubmitted attachments", () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness() {
-    drafts = useNewTaskDrafts("send-acknowledgement");
+    drafts = useNewTaskDrafts(store, "send-acknowledgement");
     return null;
   }
   render(createElement(Harness));

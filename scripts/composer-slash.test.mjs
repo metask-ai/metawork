@@ -321,20 +321,17 @@ test("logical Skill drafts automatically follow compatible winners and preserve 
   assert.equal(skillDraftProblem(draft, next), "missing");
 });
 
-test("legacy drafts acquire a logical key only from their exact valid selection", () => {
+test("a selection without its logical key is never matched by name, even at its exact revisions", () => {
   const candidate = resolveSlashCandidates({
     input: parseSlashInput("/review src"),
     commands: [],
     catalog,
   })[0];
-  const { skillPolicyKey, ...legacy } = skillDraftFromCandidate(candidate);
-  assert.equal(
-    reconcileSkillDraft(legacy, catalog).skillPolicyKey,
-    skillPolicyKey,
-  );
-  const changed = { ...catalog, revision: "changed" };
-  assert.equal(reconcileSkillDraft(legacy, changed), legacy);
-  assert.equal(isSkillDraftCurrent(legacy, changed), false);
+  const { skillPolicyKey: _key, ...keyless } =
+    skillDraftFromCandidate(candidate);
+  assert.equal(reconcileSkillDraft(keyless, catalog), keyless);
+  assert.equal(skillDraftProblem(keyless, catalog), "missing");
+  assert.equal(isSkillDraftCurrent(keyless, catalog), false);
 });
 
 test("ordinary text uses a UTF-8 byte budget independent of Skill arguments", () => {
