@@ -545,9 +545,11 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&skill_import_measurement_tests.step);
     b.step("test-skill-import-performance", "Measure Skill file lifecycle apart from presentation and Run execution").dependOn(&b.addRunArtifact(skill_import_measurement_tests).step);
     const attachments_step = b.step("test-attachments", "Run attachment resources, staging and Bridge admission tests");
-    const png_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(test_modules.product_attachment, "metawork_image_png") }));
-    attachments_step.dependOn(&png_tests.step);
-    artifacts.tests.step.dependOn(&png_tests.step);
+    for ([_][]const u8{ "metawork_image_png", "metawork_image_scale" }) |name| {
+        const family_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(test_modules.product_attachment, name) }));
+        attachments_step.dependOn(&family_tests.step);
+        artifacts.tests.step.dependOn(&family_tests.step);
+    }
     for ([_]*std.Build.Module{ test_modules.product_attachment, test_modules.product_attachment_staging }) |module|
         attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_control_runtime }) |module|
@@ -2427,6 +2429,8 @@ fn wireAgentCore(
     const metawork_image_png = b.createModule(.{ .root_source_file = b.path("src/foundation/image/png.zig"), .target = target, .optimize = root_module.optimize });
     metawork_image_png.addImport("metawork_image_container", metawork_image_container);
     product_attachment.addImport("metawork_image_png", metawork_image_png);
+    const metawork_image_scale = b.createModule(.{ .root_source_file = b.path("src/foundation/image/scale.zig"), .target = target, .optimize = root_module.optimize });
+    product_attachment.addImport("metawork_image_scale", metawork_image_scale);
     product_attachment.addImport("metawork_image_container", metawork_image_container);
     const attachment_staging = b.createModule(.{
         .root_source_file = b.path("src/product/attachment/staging.zig"),
