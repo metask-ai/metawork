@@ -19,6 +19,13 @@ import {
   type FeedbackResult,
 } from "./feedback.ts";
 import {
+  decodeHostSettings,
+  decodeSettingsResult,
+  type HostSettings,
+  type SettingsChange,
+  type SettingsResult,
+} from "./settings.ts";
+import {
   decodeSkillScope,
   decodeRunProcessPage,
   decodeFileActionResult,
@@ -569,6 +576,31 @@ export class BridgeClient {
   async describeFeedback(): Promise<FeedbackDescription> {
     return decodeFeedbackDescription(
       await this.invoke(commands.feedbackDescribe, {}),
+    );
+  }
+  /** The settings the user decides, as the Host keeps them. */
+  async describeSettings(): Promise<HostSettings> {
+    return decodeHostSettings(await this.invoke(commands.settingsDescribe, {}));
+  }
+  /** Records one change; the reply carries the settings as recorded. */
+  async updateSettings(change: SettingsChange): Promise<SettingsResult> {
+    return decodeSettingsResult(
+      await this.invoke(commands.settingsUpdate, { ...change }),
+    );
+  }
+  /**
+   * Transition T6: hands the Host the values an older release kept in this
+   * WebView's storage. The Host fills only what the user has not decided.
+   */
+  async importLegacySettings(
+    values: Partial<{
+      displayLanguage: Locale;
+      automaticErrorReports: boolean;
+      modelSetupIntroduced: boolean;
+    }>,
+  ): Promise<SettingsResult> {
+    return decodeSettingsResult(
+      await this.invoke(commands.settingsImportLegacy, { ...values }),
     );
   }
   /** The members a new conversation can start with; read on request only. */

@@ -128,8 +128,8 @@ pub fn build(b: *std.Build) void {
         log_step.dependOn(check);
         artifacts.tests.step.dependOn(check);
     }
-    // The Foundation fs family. No owner composes the engine yet, so its
-    // modules exist here for their own tests only.
+    // The Foundation fs family's own tests. Application composes its own
+    // engine in wireAgentCore, without fault points.
     const metawork_fs_contract = b.createModule(.{
         .root_source_file = b.path("src/foundation/fs/contract.zig"),
         .target = test_modules.app.resolved_target,
@@ -195,6 +195,9 @@ pub fn build(b: *std.Build) void {
     feedback_step.dependOn(&run_feedback_tests.step);
     feedback_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-feedback", .root_module = test_modules.app, .filters = &.{"feedback"} })).step);
     artifacts.tests.step.dependOn(&run_feedback_tests.step);
+    const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
+    settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
+    settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
     const inbox_tests = b.addTest(.{ .name = "metawork-inbox", .root_module = test_modules.product_inbox });
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
@@ -3358,6 +3361,27 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     app.addImport("no_follow_file", no_follow_file);
+    // The fs engine Application composes and injects (docs/filesystem.md).
+    // It never has step-boundary fault points; only the family's own tests
+    // and fixture link an engine that does.
+    const app_fs_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/fs/contract.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    const app_fs_engine = b.createModule(.{
+        .root_source_file = b.path("src/foundation/fs/engine.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+        // renameatx_np and fcntl(F_FULLFSYNC) come from libSystem.
+        .link_libc = if (target.result.os.tag == .macos) true else null,
+    });
+    app_fs_engine.addImport("metawork_fs_contract", app_fs_contract);
+    const app_fs_options = b.addOptions();
+    app_fs_options.addOption(bool, "fault_points", false);
+    app_fs_engine.addOptions("metawork_fs_options", app_fs_options);
+    app.addImport("metawork_fs_contract", app_fs_contract);
+    app.addImport("metawork_fs_engine", app_fs_engine);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);

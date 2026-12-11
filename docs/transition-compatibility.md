@@ -64,6 +64,7 @@
 | [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
 | [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
+| [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0 至 `<R0>` 的前一个版本 |
 | [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
 | [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
 | [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
@@ -139,6 +140,21 @@
 - **为什么需要**：0.1.7–0.2.11 的记录没有这个字段，0.2.12 起写入。
 - **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本；删除前先核实补建结果在哪一次提交中落盘。
 - **删除后旧版本用户怎么升级**：先在任一 0.2.12–0.3.x 版本中让每个启用的定时任务至少完成一次提交（推断）。
+
+### 用户设置的一次性导入
+
+- **做什么**：显示语言、自动上报开关和「模型设置引导已处理」由 Host 保存以前，这三项存在 WebView 的 localStorage 里。Renderer 每次连上 Host 时先看这三个旧键：有能用的值，就交给 Host 一次，Host 只填补用户还没决定的项，记录成功后 Renderer 删除旧键；旧键里没有能用的值，直接删除。导入在读取 Host 的设置之前完成，所以用户在旧版本关掉的自动上报不会先被当作开启。行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#用户设置)和[产品需求](requirements.md#58-桌面能力)。
+- **代码**：
+  - Renderer：`frontend/src/app/legacy-preferences-import.ts` 的 `importLegacyPreferences`，入口是 `frontend/src/app/host-settings.ts` 的 `useHostSettings`。三个旧键名只出现在这个模块里。
+  - Host：`src/app/legacy_preferences_import.zig` 的 `import`，入口是 `src/app.zig` 的 `App.importLegacySettings`，经 `SettingsHost.import_legacy_fn` 接到 `metawork.settings.importLegacy`。这条命令登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/bridge/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `importLegacySettings` 处理，Renderer 经 `frontend/src/bridge/client.ts` 的 `importLegacySettings` 调用。
+  - guard：`scripts/frontend-boundaries.test.mjs` 的 `transition T6 keeps the old preference keys and their import in one module`，以及 `scripts/architecture-boundaries.test.mjs` 的 `transition T6 is imported only by the Application composition`，都用违规样本证明生效。
+  - 测试：`scripts/host-settings.test.mjs`；`scripts/run-error-report.test.mjs` 里旧版本关掉自动上报的用例；`src/app/legacy_preferences_import.zig` 的单元测试；`src/bridge/dispatcher.zig` 里 `metawork.settings.importLegacy` 的断言。
+- **owner**：Application（用户设置，`src/app/settings.zig`）。
+- **为什么需要**：
+  - 显示语言 `metawork.locale` 从 0.1.0 起写在 localStorage，模型设置引导 `metawork.model-setup-handled` 从 0.2.7 起，自动上报开关 `metawork.feedback.automatic-error-reports` 从 0.3.3 起。从 `<R0>` 起，这三项由 Host 保存。
+  - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 `<R0>` 直接装上切换后版本的用户，也要靠这一项把旧值带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 `<R0>` 及以后版本的用户能带过来。
+- **删除条件**：`<V>` 之后再发出两个对外版本。`<V>` 是正式版身份切换所在的对外版本。`<R0>` 和 `<V>` 在各自发布时填入。
+- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，并打开一次，再升级。直接升级会失去这三项旧值：语言回到跟随系统；自动上报回到默认开启，用户以前关掉的会重新打开；模型设置引导会再出现一次。三个旧的 localStorage 键留在 WebView profile 里。
 
 ### MCP 静态请求头旧值
 

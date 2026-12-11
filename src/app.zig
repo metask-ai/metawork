@@ -60,6 +60,10 @@ pub fn testDecodeAttachmentImage(io: std.Io, services: native_sdk.platform.Platf
 const update_http = @import("app/update_http_transport.zig");
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
+const app_settings = @import("app/settings.zig");
+const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
+const fs_clients = @import("app/fs_clients.zig");
+const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
@@ -242,6 +246,8 @@ const App = struct {
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
+    /// The settings the user decides; null only before run() opens them.
+    settings: ?*app_settings.Store = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     /// Whether the previous launch ended in a recorded fault.
@@ -615,6 +621,12 @@ const App = struct {
             .refresh_catalog_fn = refreshModelsCatalog,
             .reset_store_fn = resetModelsStore,
         });
+        self.dispatcher.?.setSettingsHost(.{
+            .context = self,
+            .describe_fn = describeSettings,
+            .update_fn = updateSettings,
+            .import_legacy_fn = importLegacySettings,
+        });
 
         if (app_identity.artifact_kind != .automation) {
             const host = self.platform.dispatcherPlatform();
@@ -652,6 +664,7 @@ const App = struct {
                 },
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
+                .consent = .{ .context = self, .allowed_fn = automaticReportsAllowed },
             };
             if (self.log_launch) |launch| {
                 self.log_session_hex = std.fmt.bytesToHex(launch.session, .lower);
@@ -790,6 +803,53 @@ const App = struct {
     fn stageFeedback(context: *anyopaque, key: []const u8, offset: u64, text: []const u8) ?u64 {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
+    }
+    fn automaticReportsAllowed(context: *const anyopaque) bool {
+        const self: *const App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        return store.automaticReportsAllowed();
+    }
+    fn describeSettings(context: *anyopaque) bridge_api.SettingsView {
+        const self: *App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return .{ .display_language = null, .automatic_error_reports = false, .model_setup_introduced = false, .available = false };
+        const view = store.view();
+        return .{
+            .display_language = if (view.display_language) |language| bridgeLanguage(language) else null,
+            .automatic_error_reports = view.automatic_error_reports,
+            .model_setup_introduced = view.model_setup_introduced,
+            .available = view.available,
+        };
+    }
+    fn updateSettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        var candidate = store.values;
+        if (change.display_language) |language| candidate.display_language = settingsLanguage(language);
+        if (change.automatic_error_reports) |value| candidate.automatic_error_reports = value;
+        if (change.model_setup_introduced) |value| candidate.model_setup_introduced = value;
+        store.commit(candidate) catch return false;
+        return true;
+    }
+    fn importLegacySettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        legacy_preferences_import.import(store, .{
+            .display_language = if (change.display_language) |language| settingsLanguage(language) else null,
+            .automatic_error_reports = change.automatic_error_reports,
+            .model_setup_introduced = change.model_setup_introduced,
+        }) catch return false;
+        return true;
+    }
+    const BridgeLanguage = @typeInfo(@FieldType(bridge_api.SettingsView, "display_language")).optional.child;
+    fn bridgeLanguage(language: app_settings.Language) BridgeLanguage {
+        return switch (language) {
+            inline else => |tag| @field(BridgeLanguage, @tagName(tag)),
+        };
+    }
+    fn settingsLanguage(language: BridgeLanguage) app_settings.Language {
+        return switch (language) {
+            inline else => |tag| @field(app_settings.Language, @tagName(tag)),
+        };
     }
     fn describeFeedback(context: *anyopaque) bridge_api.FeedbackDescription {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1629,10 +1689,26 @@ pub fn run(init: std.process.Init) !void {
     defer std.heap.c_allocator.free(frontend_asset_root);
     app.frontend_asset_root = frontend_asset_root;
 
+    // Application's one fs engine (docs/filesystem.md). Owners receive its
+    // Files port under their client number (src/app/fs_clients.zig).
+    var fs_engine_state: fs_engine.Engine = undefined;
+    fs_engine_state.init(init.io);
+    defer if (fs_engine_state.close(.fromNow(init.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) }))) fs_engine_state.deinit();
+
     var stores_state: app_stores.Stores = undefined;
     const log_sink = logging.sink();
     stores_state.init(init.io, std.heap.c_allocator, &paths_state, log_sink);
     defer stores_state.deinit();
+    const settings_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.settings));
+    var settings_state = if (std.Io.Dir.openDirAbsolute(init.io, paths_state.dataDir(), .{ .follow_symlinks = false })) |data_root| opened: {
+        defer data_root.close(init.io);
+        break :opened app_settings.Store.open(std.heap.c_allocator, init.io, settings_files, data_root, log_sink);
+    } else |err| unavailable: {
+        log.storageOpenFailed(log_sink, .settings, err);
+        break :unavailable app_settings.Store{ .allocator = std.heap.c_allocator, .io = init.io, .files = settings_files, .log_sink = log_sink };
+    };
+    defer settings_state.deinit();
+    app.settings = &settings_state;
     app.inbox_directory = paths_state.dataDir();
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
@@ -2173,6 +2249,9 @@ test "MCP Application composition imports the startup owner" {
 }
 
 test {
+    std.testing.refAllDecls(app_settings);
+    std.testing.refAllDecls(legacy_preferences_import);
+    std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(office_skills);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
@@ -2773,6 +2852,8 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
         dispatcher.log_sink = records.sink();
         defer dispatcher.log_sink = logging.sink();
         var app: App = undefined;
+        // No settings store: any automatic report is refused.
+        app.settings = null;
         app.feedback = .{
             .allocator = std.testing.allocator,
             .io = io,
@@ -2781,6 +2862,7 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
             .credentials = null,
             .log_sink = records.sink(),
             .host = .{ .context = port.context, .wake_fn = port.wake_fn, .start_timer_fn = port.start_timer_fn, .cancel_timer_fn = port.cancel_timer_fn, .request_dialog_fn = port.request_dialog_fn, .cancel_dialog_fn = port.cancel_dialog_fn, .on_main_thread_fn = port.on_main_thread_fn },
+            .consent = .{ .context = &app, .allowed_fn = App.automaticReportsAllowed },
         };
         dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .describe_fn = App.describeFeedback });
         defer dispatcher.setFeedbackHost(null);

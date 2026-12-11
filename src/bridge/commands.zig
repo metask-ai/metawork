@@ -33,6 +33,9 @@ pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
 pub const feedback_stage = "metawork.feedback.stage";
+pub const settings_describe = "metawork.settings.describe";
+pub const settings_update = "metawork.settings.update";
+pub const settings_import_legacy = "metawork.settings.importLegacy";
 pub const add_project = "metawork.workspaces.addProject";
 pub const choose_workspace = "metawork.workspaces.choose";
 pub const open_workspace = "metawork.workspaces.open";
@@ -179,6 +182,9 @@ pub const product = [_][]const u8{
     feedback_submit,
     feedback_describe,
     feedback_stage,
+    settings_describe,
+    settings_update,
+    settings_import_legacy,
     inbox_list_people,
     choose_workspace,
     add_project,
