@@ -1989,7 +1989,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.custom_model_image_input.unsupported": "不支持",
   "settings.custom_model_image_input.unknown": "不确定",
   "settings.custom_model_image_input_help":
-    "选“不确定”时按模型名称自动判断，判断不了的按不支持处理。",
+    "选“不确定”时由模型名称自动判断；判断不了时，带图片的消息会提示无法接收图片，可改为“支持”后重试。",
   "settings.custom_model_remove_confirm": "删除模型？",
   "settings.custom_model_remove_description":
     "删除“{model}”后，新任务将无法再选择它。已有任务和历史记录会保留。",
