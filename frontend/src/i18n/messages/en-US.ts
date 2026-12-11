@@ -1888,13 +1888,13 @@ export const enUS = {
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
   "approval.partial_preview":
-    "Only part of this operation is shown. Open operation details to see it in full.",
+    "Only part of this operation is shown. Open Request information to see it in full.",
   "approval.command_effects":
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
-    "The command is unavailable. View operation details.",
-  "approval.full_request": "View operation details",
-  "approval.hide_request": "Hide operation details",
+    "The command is unavailable. Open Request information to review its arguments.",
+  "approval.full_request": "Request information",
+  "approval.hide_request": "Hide request information",
   "approval.handoff.rejection_limit":
     "Repeated review denials require your decision for this operation. Automatic review resumes afterward.",
   "approval.handoff.unavailable":
@@ -1913,7 +1913,7 @@ export const enUS = {
     "Automatic review has not considered your new instructions. Please confirm.",
   "approval.handoff.state_changed":
     "Permission settings changed. Please confirm again.",
-  "approval.allow_tool": "Allow {tool}?",
+  "approval.allow_tool": "Allow using {tool}?",
   "approval.arguments": "Arguments",
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
