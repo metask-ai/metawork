@@ -128,6 +128,27 @@ pub fn build(b: *std.Build) void {
         log_step.dependOn(check);
         artifacts.tests.step.dependOn(check);
     }
+    // The Foundation fs family. No owner composes the engine yet, so its
+    // modules exist here for their own tests only.
+    const metawork_fs_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/fs/contract.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    const metawork_fs_engine = b.createModule(.{
+        .root_source_file = b.path("src/foundation/fs/engine.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        // renameatx_np and fcntl(F_FULLFSYNC) come from libSystem.
+        .link_libc = if (test_modules.app.resolved_target.?.result.os.tag == .macos) true else null,
+    });
+    metawork_fs_engine.addImport("metawork_fs_contract", metawork_fs_contract);
+    const fs_step = b.step("test-foundation-fs", "Run the Foundation fs contract and engine tests");
+    for ([_]*std.Build.Module{ metawork_fs_contract, metawork_fs_engine }) |module| {
+        const fs_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+        fs_step.dependOn(&fs_tests.step);
+        artifacts.tests.step.dependOn(&fs_tests.step);
+    }
     const installed_host = b.addRunArtifact(b.addTest(.{
         .name = "metawork-installed-host",
         .root_module = test_modules.app,

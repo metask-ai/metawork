@@ -13,6 +13,7 @@
 | 已开放能力的 UI、交互、视觉、响应式与呈现 gate | [UI 设计规范](docs/ui-design.md) |
 | 顶层 owner、依赖原则、进程、故障域与安全边界 | [高层架构](docs/architecture.md) |
 | 运行日志格式、隐私、保留与进程关联 | [日志合同](docs/logging.md) |
+| Foundation `fs` 族的落盘、独占、清扫、不跟随链接与名字规则 | [文件系统合同](docs/filesystem.md) |
 | Product 跨对象事务、并发、恢复及其与 Agent 的协作 | [Product 架构](docs/product-architecture.md) |
 | Account 状态、事务、Metask 合同、持久化、并发与恢复 | [Account 架构](docs/account-architecture.md) |
 | Renderer Bridge wire、command、event、Snapshot 与 transport 语义 | [Renderer Bridge 合同](docs/renderer-bridge-contract.md) |

@@ -310,6 +310,7 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  "metawork_fs_contract",
   "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
@@ -322,6 +323,7 @@ const foundationContracts = [
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "metawork_fs_engine",
   "metawork_log_engine",
   "metawork_http_memory",
   "metawork_http_transport",
@@ -455,6 +457,95 @@ function foundationForwardingViolations(source) {
 }
 
 /**
+ * The operating-system entry points each Foundation file may declare itself,
+ * by file and library. Every other file reaches the OS through std only, and
+ * a contract never appears here: a system call is an external effect.
+ */
+const foundationSystemSymbols = new Map([
+  ["src/foundation/fs/macos.zig", { c: ["renameatx_np"] }],
+  [
+    "src/foundation/http/resolver.zig",
+    {
+      c: ["pthread_get_stacksize_np"],
+      kernel32: ["CreateThread", "GetCurrentThreadStackLimits"],
+    },
+  ],
+  ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+]);
+
+/** `extern "<library>" fn <name>` declarations, grouped and sorted. */
+function declaredSystemSymbols(source) {
+  const declared = {};
+  for (const [, library, name] of source.matchAll(
+    /\bextern\s+"(\w+)"\s+fn\s+(\w+)/g,
+  ))
+    (declared[library] ??= []).push(name);
+  for (const names of Object.values(declared)) names.sort();
+  return declared;
+}
+
+/** Declarations a file makes beyond, or short of, its registration. */
+function foundationSystemSymbolViolations(file, source, registry) {
+  const declared = declaredSystemSymbols(source);
+  const registered = registry.get(file) ?? {};
+  const violations = [];
+  for (const library of new Set([
+    ...Object.keys(declared),
+    ...Object.keys(registered),
+  ])) {
+    const have = declared[library] ?? [];
+    const allowed = [...(registered[library] ?? [])].sort();
+    for (const name of have)
+      if (!allowed.includes(name)) violations.push(`${library}.${name}`);
+    for (const name of allowed)
+      if (!have.includes(name)) violations.push(`missing ${library}.${name}`);
+  }
+  return violations;
+}
+
+/**
+ * The fs family keeps platform code in its two platform files. Each may use
+ * only the std bindings registered here; the contract and the engine root use
+ * none, so their flow cannot reach the OS around those files.
+ */
+const fsPlatformBindings = new Map([
+  [
+    "src/foundation/fs/windows.zig",
+    [
+      "ntdll.NtCreateFile",
+      "ntdll.NtFlushBuffersFile",
+      "ntdll.NtFsControlFile",
+      "ntdll.NtQueryInformationFile",
+      "ntdll.NtSetInformationFile",
+    ],
+  ],
+  ["src/foundation/fs/macos.zig", ["c.errno", "c.fcntl"]],
+]);
+
+const fsPlatformCode =
+  /std\.os\.windows|\bntdll\b|std\.c\b|std\.posix\.system|\bextern\s+"/;
+
+function fsPlatformBindingViolations(file, source) {
+  const allowed = fsPlatformBindings.get(file);
+  if (!allowed) {
+    // The engine root selects a platform file; the contract may not.
+    const importsPlatform =
+      file.endsWith("/contract.zig") &&
+      /@import\("(?:windows|macos)\.zig"\)/.test(source);
+    return fsPlatformCode.test(source) || importsPlatform ? [file] : [];
+  }
+  const used = [
+    ...[...source.matchAll(/\bntdll\.(\w+)/g)].map(
+      ([, name]) => `ntdll.${name}`,
+    ),
+    ...[...source.matchAll(/(?<![\w.])c\.([a-z]\w*)\(/g)].map(
+      ([, name]) => `c.${name}`,
+    ),
+  ];
+  return [...new Set(used)].filter((name) => !allowed.includes(name)).sort();
+}
+
+/**
  * Only Application composes an engine: every build edge to an engine starts
  * at a module rooted in src/app.zig or src/app/, or at another Foundation
  * engine. A contract therefore never depends on an engine.
@@ -473,6 +564,100 @@ function foundationEngineImportViolations(buildSource, engines) {
     })
     .map((edge) => `${edge.owner} -> ${edge.target}`);
 }
+
+test("Foundation files declare only their registered system calls", () => {
+  const files = zigFiles(foundationRoot);
+  for (const file of files)
+    assert.deepEqual(
+      foundationSystemSymbolViolations(
+        file,
+        read(file),
+        foundationSystemSymbols,
+      ),
+      [],
+      `${file} must declare exactly its registered system calls`,
+    );
+  for (const file of foundationSystemSymbols.keys())
+    assert.ok(files.includes(file), `${file} is registered but missing`);
+  const sources = moduleRootSources(read("build.zig"));
+  for (const contract of foundationContracts)
+    assert.ok(
+      !foundationSystemSymbols.has(sources.get(contract)),
+      `${contract} is a contract and may not call the system`,
+    );
+});
+
+test("the fs family keeps the operating system in its platform files", () => {
+  const files = zigFiles("src/foundation/fs/");
+  assert.deepEqual(files.sort(), [
+    "src/foundation/fs/contract.zig",
+    "src/foundation/fs/engine.zig",
+    "src/foundation/fs/macos.zig",
+    "src/foundation/fs/windows.zig",
+  ]);
+  for (const file of files)
+    assert.deepEqual(fsPlatformBindingViolations(file, read(file)), [], file);
+  // The engine picks its platform file at compile time and refuses others.
+  assert.match(
+    read("src/foundation/fs/engine.zig"),
+    /else => @compileError\("metawork_fs_engine supports Windows and macOS only"\)/,
+  );
+});
+
+test("the system call and fs platform rules reject synthetic violations", () => {
+  const registry = new Map([
+    ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+  ]);
+  for (const [file, source] of [
+    [
+      "src/foundation/http/transport.zig",
+      'extern "kernel32" fn Sleep(u32) void;',
+    ],
+    [
+      "src/foundation/log/engine.zig",
+      'extern "kernel32" fn OpenProcess() void;\nextern "kernel32" fn TerminateProcess() void;',
+    ],
+    ["src/foundation/log/engine.zig", "const nothing = 0;"],
+    ["src/foundation/log/engine.zig", 'extern "c" fn OpenProcess() void;'],
+  ])
+    assert.notDeepEqual(
+      foundationSystemSymbolViolations(file, source, registry),
+      [],
+      `the registry must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    foundationSystemSymbolViolations(
+      "src/foundation/log/engine.zig",
+      'const Win = struct { extern "kernel32" fn OpenProcess(u32) callconv(.winapi) ?*anyopaque; };',
+      registry,
+    ),
+    [],
+  );
+  for (const [file, source] of [
+    ["src/foundation/fs/contract.zig", "const w = std.os.windows;"],
+    ["src/foundation/fs/contract.zig", 'const p = @import("windows.zig");'],
+    ["src/foundation/fs/engine.zig", "_ = std.c.fcntl(fd, 51);"],
+    ["src/foundation/fs/engine.zig", 'extern "c" fn unlinkat(c_int) c_int;'],
+    ["src/foundation/fs/windows.zig", "_ = w.ntdll.NtDeleteFile(&attributes);"],
+    ["src/foundation/fs/macos.zig", "_ = c.unlinkat(fd, name, 0);"],
+  ])
+    assert.notDeepEqual(
+      fsPlatformBindingViolations(file, source),
+      [],
+      `the fs rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    foundationEngineImportViolations(
+      [
+        'const metawork_fs_engine = b.createModule(.{ .root_source_file = b.path("src/foundation/fs/engine.zig") });',
+        'const product_store = b.createModule(.{ .root_source_file = b.path("src/product/store.zig") });',
+        'product_store.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ].join("\n"),
+      foundationEngines,
+    ),
+    ["product_store -> metawork_fs_engine"],
+  );
+});
 
 test("permission reviewer is an isolated Completion consumer without approval authority", () => {
   const build = read("build.zig");
