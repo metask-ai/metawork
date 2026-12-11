@@ -4990,14 +4990,33 @@ function legacyIdentityScanFiles() {
  * Zig is checked in its string literals outside `test` blocks, so comments
  * may name the old directory; every other file is checked whole.
  */
+/**
+ * The text of a Zig source's literals outside `test` blocks: each quoted
+ * string, each `\\` multiline literal line, and the strings that `++` joins
+ * from literals alone. A join with a name (`release_bundle_id ++ ".dev"`,
+ * which is how today's development identity is derived) cannot be resolved
+ * here; neither can values built at comptime by other means. The rule
+ * catches literals, not every way to build the value.
+ */
+function zigLiteralText(source) {
+  const code = zigWithoutTests(source);
+  const quoted = /"(?:[^"\\\n]|\\.)*"/gu;
+  const strings = [...code.matchAll(quoted)].map(([literal]) => literal);
+  const multiline = [...code.matchAll(/^[ \t]*\\\\(.*)$/gmu)].map(
+    ([, line]) => line,
+  );
+  const joined = [
+    ...code.matchAll(/"(?:[^"\\\n]|\\.)*"(?:\s*\+\+\s*"(?:[^"\\\n]|\\.)*")+/gu),
+  ].map(([join]) =>
+    [...join.matchAll(quoted)].map(([part]) => part.slice(1, -1)).join(""),
+  );
+  return [...strings, ...multiline, ...joined].join("\n");
+}
+
 function legacyIdentityViolations(file, source) {
   if (file === legacyIdentityModule || legacyIdentityTemporary.has(file))
     return [];
-  const text = file.endsWith(".zig")
-    ? [...zigWithoutTests(source).matchAll(/"(?:[^"\\\n]|\\.)*"/gu)]
-        .map(([literal]) => literal)
-        .join("\n")
-    : source;
+  const text = file.endsWith(".zig") ? zigLiteralText(source) : source;
   return [...text.matchAll(legacyIdentityValue())].map(
     ([value]) => `${file}: ${value}`,
   );
@@ -5038,6 +5057,9 @@ test("transition T3 spells the retired identity only in its legacy module", () =
       "frontend/src/app/App.tsx",
       'const folder = "Application Support/MetaWork Dev";',
     ],
+    ["src/app/paths.zig", "const id =\n    \\\\com.metask.metawork.dev\n;"],
+    ["src/app/paths.zig", 'const id = "com.metask.metawork" ++ ".dev";'],
+    ["src/app/paths.zig", 'const name = "MetaWork" ++ " " ++ "Dev";'],
   ])
     assert.notDeepEqual(
       legacyIdentityViolations(file, source),
@@ -5060,6 +5082,11 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     [legacyIdentityModule, 'pub const bundle_id = "com.metask.metawork.dev";'],
     ["scripts/dev.mjs", 'const name = "MetaWork Devices";'],
     ["app.zon", '.id = "com.metask.metawork.dev",'],
+    // A join through a name is out of the rule's reach (zigLiteralText).
+    [
+      "src/app/identity.zig",
+      'pub const development_bundle_id = release_bundle_id ++ ".dev";',
+    ],
   ])
     assert.deepEqual(
       legacyIdentityViolations(file, source),
@@ -5083,8 +5110,13 @@ test("transition T3 is reached only from one row of Application's startup migrat
   );
   assert.match(
     startup,
-    /const startup_migrations: \[\]const startup_migration\.Migration = if \(app_identity\.artifact_kind == \.release\) &\.\{[^}]*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
+    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind, app_identity\.switched_to_release_identity\);/u,
   );
+  assert.match(
+    startup,
+    /return if \(kind == \.release and switched\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
+  );
+
   assert.doesNotMatch(read("build.zig"), /identity_migration\//u);
   for (const [file, source] of [
     [

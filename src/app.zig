@@ -40,10 +40,17 @@ const startup_migration = @import("app/startup_migration.zig");
 /// One-time startup migrations, in the order they run at each point of
 /// startup (app/startup_migration.zig). The storage layout migration joins
 /// this list.
-const startup_migrations: []const startup_migration.Migration = if (app_identity.artifact_kind == .release) &.{
-    // Transition T3, release builds only (docs/transition-compatibility.md).
-    @import("app/identity_migration/root.zig").migration,
-} else &.{};
+const startup_migrations = startupMigrationsFor(app_identity.artifact_kind, app_identity.switched_to_release_identity);
+
+fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind, comptime switched: bool) []const startup_migration.Migration {
+    // Transition T3 (docs/transition-compatibility.md): only a release build
+    // of the switched identity migrates. Before the switch a release build
+    // compiles and runs its tests, but a local run must not move the data
+    // and credentials of the installed 0.3.x or mark them migrated.
+    return if (kind == .release and switched) &.{
+        @import("app/identity_migration/root.zig").migration,
+    } else &.{};
+}
 const fault = @import("app_fault");
 const execution_host = @import("app_execution_host");
 const execution_mode = @import("app_execution_mode");
@@ -1699,8 +1706,10 @@ pub fn run(init: std.process.Init) !void {
         .files = fs_engine_state.files(@intFromEnum(migration.fs_client)),
     })) {
         .proceed => {},
-        .stop => |failure| {
-            if (interactive) app_single_instance.showEarlyFailure(failure, systemChinese());
+        .stop => |stop| {
+            // Logging is not installed yet; the launch line records why.
+            app_single_instance.stopBeforeArbitration(&launch_report, stop.failure, stop.detail);
+            if (interactive) launch_report.showFailure(systemChinese());
             return error.StartupMigrationDeferred;
         },
     };
@@ -2109,6 +2118,17 @@ test "Application canonical paths test roots" {
 test "identity migration Application test roots" {
     // Startup reaches it only in release builds; its tests run in every one.
     _ = @import("app/identity_migration/root.zig");
+}
+
+test "identity migration runs only in a release build of the switched identity" {
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.release, false).len);
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.development, true).len);
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.automation, true).len);
+    try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release, true).len);
+    // This build's own list follows the same rule; until app.zon switches,
+    // every build's list is empty.
+    try std.testing.expectEqual(app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, startup_migrations.len == 1);
+    if (!app_identity.switched_to_release_identity) try std.testing.expectEqual(@as(usize, 0), startup_migrations.len);
 }
 
 test "Windows window chrome Application test roots" {

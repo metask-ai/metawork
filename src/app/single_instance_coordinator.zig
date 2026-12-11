@@ -191,7 +191,7 @@ const handoff_attempts = 60;
 const handoff_retry_interval_ms = 50;
 
 pub const LaunchReport = struct {
-    stage: enum { startup, lease, encode, connect, reply, after_exit } = .startup,
+    stage: enum { startup, startup_migration, lease, encode, connect, reply, after_exit } = .startup,
     result: enum { activated, switch_prompted, legacy_unsupported, primary_unresponsive, failed } = .failed,
     attempts: usize = 0,
     failure: ?compat.Failure = null,
@@ -242,13 +242,17 @@ pub fn tryLeaseDirectory(io: std.Io, canonical_root: []const u8) !?DirectoryLeas
 }
 
 /// Why a launch stopped before single-instance arbitration.
-pub const EarlyFailure = enum { older_version_running, startup_failed };
+pub const EarlyFailure = enum { older_version_running, data_move_failed };
 
-pub fn showEarlyFailure(failure: EarlyFailure, chinese: bool) void {
-    compat.reportFailure(switch (failure) {
+/// Records a launch a startup migration stopped, for its log line and its
+/// prompt (`LaunchReport.showFailure`).
+pub fn stopBeforeArbitration(report: *LaunchReport, failure: EarlyFailure, detail: ?anyerror) void {
+    report.stage = .startup_migration;
+    report.failure = switch (failure) {
         .older_version_running => .legacy,
-        .startup_failed => .startup_failed,
-    }, chinese);
+        .data_move_failed => .data_move_failed,
+    };
+    report.detail = detail;
 }
 
 pub const CoordinateError = error{

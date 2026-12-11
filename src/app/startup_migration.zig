@@ -29,7 +29,12 @@ pub const Migration = struct {
 
 pub const Decision = union(enum) {
     proceed,
-    stop: single_instance.EarlyFailure,
+    stop: Stop,
+};
+
+pub const Stop = struct {
+    failure: single_instance.EarlyFailure,
+    detail: ?anyerror = null,
 };
 
 pub const BeforeDataRoot = struct {

@@ -178,14 +178,16 @@
 - **做什么**：`<V>` 以前的正式版以开发身份 `com.metask.metawork.dev` 运行。正式版构建第一次启动时，把这些数据和凭据一次性迁到正式版身份 `com.metask.metawork`，此后不再迁移：
   - macOS 的数据根从 `~/Library/Application Support/MetaWork Dev` 整体改名为 `~/Library/Application Support/MetaWork/Data`。改名在建出新数据根之前、持有旧数据根的单实例租约时完成，同一卷上一次改名，从不复制。旧数据根被另一个进程占着时（旧版还开着），这次启动停下，提示先退出旧版，不在新位置建任何东西。Windows 的数据根不变。
   - 数据根改名以后，Task 历史在加载时把它自己记下的绝对路径（Workspace 和 Task 的根、按绝对路径定位的文件引用、原样保留的记录里的同样路径）从旧根改到新根，并在同一个事务里写下一条数据根搬迁记录（历史库的 `data_root_relocations`，见 [Product 架构](product-architecture.md#43-workbench-历史存储)）。对话和 AgentCore checkpoint 里的旧路径不改写。
-  - 凭据在各 owner 读凭据之前，从旧服务名 `com.metask.metawork.dev.account`、`….account.custom-providers`、`….mcp` 搬到 `com.metask.metawork.account`、`….models`、`….mcp`。要搬的账户名由 Account、Models、MCP 只读地列出；每一项读旧、写新、读回核对，相同才删旧；新旧都有而值不同时，以新的为准，旧的保留。macOS 上旧值只经包里签名为旧身份的助手读取，没有助手或助手拒绝时，这些值留在原处，记为待用户处理。
-  - 每一步做完或者留给下次启动，崩溃以后从中断处续做。进度记在数据根的 `.metawork-identity.json`，旧数据根的路径只记在这里，改名前写进旧根，随目录一起搬走。
+  - 凭据在各 owner 读凭据之前，从旧服务名 `com.metask.metawork.dev.account`、`….account.custom-providers`、`….mcp` 搬到 `com.metask.metawork.account`、`….models`、`….mcp`。要搬的账户名由 Account、Models、MCP 只读地列出；每一项读旧、写新、读回核对，相同才删旧；新服务名下已经有值时，以新的为准，读回以后删旧（不同只会出现在上一次失败、owner 随后运行并写了自己的值的时候）。Account 的 refresh token 和与它绑定的进行中标记作为一个单元：新服务名下任何一个有了自己的值，新的一对保留，旧的一对一起删。Models 排队等删除的槽位先删，不搬。macOS 上旧值只经包里签名为旧身份的助手读取，没有助手或助手明确拒绝时，这些值留在原处，记为待用户处理；助手启动失败、回答读不懂或 5 秒内没有回答时，结束它，下次启动重试。
+  - 新旧数据根并存时，新根就是数据根，旧根原样留着、不读。Account 的凭据照样搬：它的两个账户名不来自数据根里的任何文件，搬了用户就不用重新登录。Models、MCP 的账户名按新根里的文件列出，只被旧根里的文件引用的条目留在旧服务名下，和引用它们的数据在一起。
+  - 每一步做完或者留给下次启动，崩溃以后从中断处续做。进度记在数据根的 `.metawork-identity.json`，旧数据根的路径记在这里，改名前写进旧根，随目录一起搬走；改名以后记录读不出来时，按 macOS 的目录布局推出旧根，历史照样跟随。
+  - 没有旧数据根时，这一步从不挡住启动，交给原来的数据根解析；旧版占着旧根时，等待期间反复尝试它的租约；同版本的另一个实例先改了名，就跟着用新根。改名失败时提示数据没能移到新位置、仍在原处。这一步的结果在日志装好以后补记，停下的启动记在启动结果那一行里。
 - **代码**：
-  - 模块：`src/app/identity_migration/`。`root.zig` 的 `migration` 是唯一入口，只有 `src/app.zig` 的 `startup_migrations` 引用一行，并且只在 release 构建里列入。旧身份的值只写在 `legacy.zig` 里；`record.zig` 是进度记录，`data_root.zig` 是 macOS 数据根改名，`credentials.zig` 是凭据搬迁，`credentials_macos.zig` 是调用 macOS 助手的一侧和协议（助手程序本身另行加入），`faults.zig` 是测试用的崩溃注入。
+  - 模块：`src/app/identity_migration/`。`root.zig` 的 `migration` 是唯一入口，只有 `src/app.zig` 的 `startupMigrationsFor` 引用一行，并且只在切换到正式版身份以后的 release 构建里列入：切换之前在本机编出的 release 构建不迁移，不会动已安装的 0.3.x 的数据和凭据，也不会把它们记为已迁移。`src/app.zig` 的单元测试钉住这一条。旧身份的值只写在 `legacy.zig` 里；`record.zig` 是进度记录，`data_root.zig` 是 macOS 数据根改名，`credentials.zig` 是凭据搬迁，`credentials_macos.zig` 是调用 macOS 助手的一侧和协议（助手程序本身另行加入），`faults.zig` 是测试用的崩溃注入。
   - 启动点：`src/app/startup_migration.zig` 定义一次性启动迁移在启动中的四个位置，不是过渡代码。
   - 用到的 owner 能力不是过渡代码，也不认识任何身份：Task 历史的数据根搬迁（`src/product/task/history_relocation.zig`、`Repository.relocate`、`history_store.Store.relocation`），Models 的 `providers.readCredentialAccounts`，MCP 的 `configuration.readCredentialLocators`。
   - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T3 spells the retired identity only in its legacy module` 和 `transition T3 is reached only from one row of Application's startup migrations`，都用违规样本证明生效。字面量规则里有临时条目：`app.zon` 在正式版身份切换时删除；`packaging/windows/migration.nsh`、`packaging/windows/migration.ps1`、`scripts/ci/windows-migration.ps1` 在安装器改为正式版 id 时删除。
-  - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根、同版本另一个实例已经改名、新旧数据根并存、凭据新旧并存、读回不一致、owner 文件解不开、改名失败、迁移完成后旧数据再次出现、macOS 没有助手几种情况。
+  - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根（等待期间反复尝试租约）、同版本另一个实例已经改名（包括旧根在取租约时消失）、没有旧根而数据根的位置被文件占着、新旧数据根并存、凭据新旧并存（包括 Account 一对里只有一个冲突、上次失败后 owner 写了自己的值）、读回不一致、owner 文件解不开、改名失败、改名后记录读不出来、迁移完成后旧数据再次出现、macOS 没有助手几种情况；`src/app/identity_migration/credentials_macos.zig` 的测试覆盖助手拒绝、回答读不懂和超时。
 - **owner**：Application（启动顺序、数据根、凭据搬迁的机制）。路径改写和搬迁记录归 Product Control；要搬的账户名由 Account、Models、MCP 各自列出。
 - **为什么需要**：0.1.0 至 `<V>` 的前一个版本以开发身份发布，数据和凭据都在开发身份的位置和服务名下；从 `<V>` 起正式版用自己的身份。
 - **和存储布局迁移的约定**：同一次启动里先改名数据根，再做布局迁移，然后历史跟随搬迁、搬凭据。身份迁移只决定数据根在哪，不读布局；后两步通过 owner 当前的代码读文件，布局迁移做没做过都一样。两边不读写对方的进度。后合入的一方带上组合测试：用 0.3.7 的数据一次跨过两次迁移，每两步之间注入崩溃。

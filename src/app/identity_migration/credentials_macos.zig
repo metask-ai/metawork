@@ -17,7 +17,11 @@
 //! Without a helper, or when it refuses, the values stay where they are and
 //! the owner is left for the user (credentials.ReadError.NeedsUser): the
 //! migration never reads them itself, which would ask the user mid-startup.
+//! A helper that fails to start, answers what this side cannot read, or does
+//! not answer within `response_timeout_ms` is ended, and the next launch
+//! tries again (credentials.ReadError.StoreFailed).
 const std = @import("std");
+const builtin = @import("builtin");
 const native_sdk = @import("native_sdk");
 const process_spawn = @import("app_process_spawn");
 const account_store = @import("account_credential_store");
@@ -110,23 +114,27 @@ pub const HelperReader = struct {
         if (!allowed(key)) return error.NeedsUser;
         const request = encodeRequest(self.allocator, key) catch return error.StoreFailed;
         defer self.allocator.free(request);
-        const line = transport.exchange_fn(transport.context, request) catch return error.NeedsUser;
+        const line = transport.exchange_fn(transport.context, request) catch return error.StoreFailed;
         return decodeResponse(self.allocator, line, buffer) catch |err| switch (err) {
+            // Only an answer that it will not read leaves the value to the user.
             error.Refused => error.NeedsUser,
-            else => error.NeedsUser,
+            else => error.StoreFailed,
         };
     }
 };
 
+pub const response_timeout_ms: i64 = 5000;
+
 /// The helper as a child process, started on first use and ended by
-/// `deinit`.
+/// `deinit`, or as soon as it fails or stops answering: startup runs on the
+/// main thread and never waits on it longer than `timeout_ms` per entry.
 pub const ProcessTransport = struct {
     io: std.Io,
     path: []const u8,
+    timeout_ms: i64 = response_timeout_ms,
     child: ?std.process.Child = null,
     failed: bool = false,
-    read_buffer: [max_line_bytes + 1]u8 = undefined,
-    reader: ?std.Io.File.Reader = null,
+    line: [max_line_bytes + 1]u8 = undefined,
 
     pub fn transport(self: *ProcessTransport) Transport {
         return .{ .context = self, .exchange_fn = exchange };
@@ -141,9 +149,8 @@ pub const ProcessTransport = struct {
             child.kill(self.io);
         }
         self.child = null;
-        self.reader = null;
         // Responses carry the old values.
-        std.crypto.secureZero(u8, &self.read_buffer);
+        std.crypto.secureZero(u8, &self.line);
     }
 
     fn exchange(context: *anyopaque, request: []const u8) anyerror![]const u8 {
@@ -153,18 +160,36 @@ pub const ProcessTransport = struct {
             self.failed = true;
             self.deinit();
         }
-        if (self.child == null) {
-            self.child = try process_spawn.spawn(self.io, .{
-                .argv = &.{self.path},
-                .stdin = .pipe,
-                .stdout = .pipe,
-                .stderr = .ignore,
-                .create_no_window = true,
-            });
-            self.reader = self.child.?.stdout.?.reader(self.io, &self.read_buffer);
-        }
+        if (self.child == null) self.child = try process_spawn.spawn(self.io, .{
+            .argv = &.{self.path},
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .create_no_window = true,
+        });
         try self.child.?.stdin.?.writeStreamingAll(self.io, request);
-        return self.reader.?.interface.takeDelimiterExclusive('\n');
+        return self.readLine();
+    }
+
+    /// One response line, within the timeout.
+    fn readLine(self: *ProcessTransport) ![]const u8 {
+        // The helper exists only in the macOS bundle.
+        if (builtin.os.tag == .windows) return error.Unsupported;
+        const fd = self.child.?.stdout.?.handle;
+        const started = std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;
+        var length: usize = 0;
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.line[0..length], '\n')) |end| return self.line[0..end];
+            if (length == self.line.len) return error.ResponseTooLong;
+            const elapsed_ns = std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds - started;
+            const left_ms = self.timeout_ms - @as(i64, @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)));
+            if (left_ms <= 0) return error.Timeout;
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, @intCast(left_ms)) == 0) return error.Timeout;
+            const count = try std.posix.read(fd, self.line[length..]);
+            if (count == 0) return error.EndOfStream;
+            length += count;
+        }
     }
 };
 
@@ -207,7 +232,7 @@ test "identity migration helper protocol round trips a request and every respons
     try testing.expectError(error.InvalidResponse, decodeResponse(a, "{\"version\":1,\"status\":\"found\"}", &buffer));
 }
 
-test "identity migration helper reader leaves every value for the user without a helper or on refusal" {
+test "identity migration helper reader leaves a value for the user only without a helper or on refusal" {
     var missing: HelperReader = .{ .allocator = testing.allocator, .transport = null };
     var buffer: [64]u8 = undefined;
     const key: credentials.Key = .{ .service = legacy.account_credential_service, .account = "metask-refresh-token" };
@@ -223,4 +248,39 @@ test "identity migration helper reader leaves every value for the user without a
     try testing.expectError(error.NeedsUser, refusing.reader().read_fn(&refusing, key, &buffer));
     // A name the helper would refuse is never sent.
     try testing.expectError(error.NeedsUser, refusing.reader().read_fn(&refusing, .{ .service = legacy.mcp_credential_service, .account = "files/token" }, &buffer));
+}
+
+test "identity migration helper reader leaves a failed or unreadable answer to the next launch" {
+    var buffer: [64]u8 = undefined;
+    const key: credentials.Key = .{ .service = legacy.account_credential_service, .account = "metask-refresh-token" };
+    const Failing = struct {
+        fn exchange(_: *anyopaque, _: []const u8) anyerror![]const u8 {
+            return error.BrokenPipe;
+        }
+        fn garbled(_: *anyopaque, _: []const u8) anyerror![]const u8 {
+            return "{\"version\":1,\"status\":\"found\"}";
+        }
+    };
+    var context: u8 = 0;
+    var failing: HelperReader = .{ .allocator = testing.allocator, .transport = .{ .context = &context, .exchange_fn = Failing.exchange } };
+    try testing.expectError(error.StoreFailed, failing.reader().read_fn(&failing, key, &buffer));
+    var garbled: HelperReader = .{ .allocator = testing.allocator, .transport = .{ .context = &context, .exchange_fn = Failing.garbled } };
+    try testing.expectError(error.StoreFailed, garbled.reader().read_fn(&garbled, key, &buffer));
+}
+
+test "identity migration helper that stops answering is ended within the timeout" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // A shell reads the request as a command and writes nothing back.
+    var process: ProcessTransport = .{ .io = testing.io, .path = "/bin/sh", .timeout_ms = 200 };
+    defer process.deinit();
+    var helper: HelperReader = .{ .allocator = testing.allocator, .transport = process.transport() };
+    var buffer: [64]u8 = undefined;
+    const key: credentials.Key = .{ .service = legacy.account_credential_service, .account = "metask-refresh-token" };
+    const started = std.Io.Clock.Timestamp.now(testing.io, .awake).raw.nanoseconds;
+    try testing.expectError(error.StoreFailed, helper.reader().read_fn(&helper, key, &buffer));
+    const elapsed_ms = @divTrunc(std.Io.Clock.Timestamp.now(testing.io, .awake).raw.nanoseconds - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 5000);
+    try testing.expect(process.child == null);
+    // Later entries fail at once instead of waiting again.
+    try testing.expectError(error.StoreFailed, helper.reader().read_fn(&helper, key, &buffer));
 }

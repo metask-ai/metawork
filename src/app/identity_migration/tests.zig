@@ -3,6 +3,7 @@
 //! root and never the system credential store.
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("metawork_log_contract");
 const fs_engine = @import("metawork_fs_engine");
 const models_providers = @import("product_models_providers");
 const models_ports = @import("product_models_ports");
@@ -38,8 +39,8 @@ const mcp_registry =
 /// An in-memory credential store, keyed by service and account.
 const FakeStore = struct {
     entries: std.StringHashMapUnmanaged([]u8) = .empty,
-    /// The next `count` writes read back something else.
-    corrupt_readbacks: usize = 0,
+    /// The next write of this account reads back something else, once.
+    corrupt_readback_of: ?[]const u8 = null,
     corrupted: ?[]const u8 = null,
     /// Deletes under this service fail, as macOS refuses a program not at
     /// the path that created the entry.
@@ -108,10 +109,10 @@ const FakeStore = struct {
     fn set(context: *anyopaque, key: credentials.Key, secret: []const u8) credentials.StoreError!void {
         const self: *FakeStore = @ptrCast(@alignCast(context));
         self.put(key.service, key.account, secret) catch return error.StoreFailed;
-        if (self.corrupt_readbacks != 0) {
-            self.corrupt_readbacks -= 1;
+        if (self.corrupt_readback_of) |account| if (std.mem.eql(u8, account, key.account)) {
+            self.corrupt_readback_of = null;
             self.corrupted = key.account;
-        }
+        };
     }
 
     fn delete(context: *anyopaque, key: credentials.Key) credentials.StoreError!bool {
@@ -130,9 +131,13 @@ const FakeStore = struct {
 const FakeLeases = struct {
     /// Another process holds the old root.
     foreign: bool = false,
+    /// It lets the old root go after refusing this many times.
+    refusals: usize = 0,
     held: bool = false,
     /// What that process does while this one is refused.
     meanwhile: ?*Env = null,
+    /// The old root vanishes under the lease: that process moved it.
+    vanish: bool = false,
 
     fn leases(self: *FakeLeases) data_root.Leases {
         return .{ .context = self, .acquire_fn = acquire, .release_fn = release };
@@ -140,13 +145,19 @@ const FakeLeases = struct {
 
     fn acquire(context: *anyopaque, _: std.Io, _: []const u8) anyerror!bool {
         const self: *FakeLeases = @ptrCast(@alignCast(context));
-        if (self.foreign) {
+        if (self.foreign or self.vanish) {
             if (self.meanwhile) |other| {
                 self.meanwhile = null;
                 // The other instance of this version moves the root.
                 var free: FakeLeases = .{};
-                _ = try data_root.prepareSteps(testing.allocator, io, other.files(), other.layout(), free.leases(), .{ .attempts = 0 }, null);
+                var unexamined: ?anyerror = null;
+                _ = try data_root.prepareSteps(testing.allocator, io, other.files(), other.layout(), free.leases(), .{ .attempts = 0 }, &unexamined, null);
             }
+            if (self.vanish) return error.FileNotFound;
+            return false;
+        }
+        if (self.refusals != 0) {
+            self.refusals -= 1;
             return false;
         }
         try testing.expect(!self.held);
@@ -217,17 +228,21 @@ const Env = struct {
     /// what Paths and Task history do between them.
     fn launch(self: *Env, platform: enum { macos, windows }, faults: ?*faults_api.Faults) !void {
         if (platform == .macos) {
-            switch (try data_root.prepareSteps(testing.allocator, io, self.files(), self.layout(), self.leases.leases(), .{ .attempts = 0 }, faults)) {
+            var unexamined: ?anyerror = null;
+            switch (try data_root.prepareSteps(testing.allocator, io, self.files(), self.layout(), self.leases.leases(), .{ .attempts = 0 }, &unexamined, faults)) {
                 .deferred => return error.Deferred,
                 else => {},
             }
+            try testing.expect(unexamined == null);
         }
         const data_dir = try self.dataDir();
         defer testing.allocator.free(data_dir);
         try std.Io.Dir.cwd().createDirPath(io, data_dir);
         const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(io, data_dir, testing.allocator);
         defer testing.allocator.free(canonical);
-        if (try root.afterLeaseSteps(.{ .io = io, .allocator = testing.allocator, .files = self.files(), .data_dir = canonical, .sink = null }, faults)) |relocation| {
+        var legacy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const legacy_root = if (platform == .macos) root.legacyRootOf(&legacy_buffer, canonical) else null;
+        if (try root.afterLeaseSteps(.{ .io = io, .allocator = testing.allocator, .files = self.files(), .data_dir = canonical, .sink = null }, legacy_root, faults)) |relocation| {
             try testing.expectEqualStrings(canonical, relocation.new_root);
             try testing.expect(std.mem.endsWith(u8, relocation.old_root, legacy.macos_data_directory_name));
             // History's own load, relocation and commit (history_store.zig).
@@ -264,6 +279,17 @@ const Env = struct {
         return true;
     }
 
+    fn expectCompleted(self: *Env) !void {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try testing.expect((try self.record(arena.allocator())).?.completed);
+    }
+
+    fn expectOldAccountGone(self: *Env) !void {
+        try testing.expect(self.store.value(test_services.account.old, token_account) == null);
+        try testing.expect(self.store.value(test_services.account.old, marker_account) == null);
+    }
+
     fn expectMigrated(self: *Env, moved_root: bool) !void {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -284,6 +310,12 @@ const Env = struct {
         try expectMoved(&self.store);
     }
 };
+
+fn prepare(env: *Env, leases: data_root.Leases) !data_root.Outcome {
+    var unexamined: ?anyerror = null;
+    defer testing.expect(unexamined == null) catch @panic("the directories could not be examined");
+    return data_root.prepareSteps(testing.allocator, io, env.files(), env.layout(), leases, .{ .attempts = 0 }, &unexamined, null);
+}
 
 fn expectMoved(store: *FakeStore) !void {
     try testing.expectEqualStrings("token-one", store.value(test_services.account.new, token_account).?);
@@ -400,7 +432,7 @@ test "identity migration follows another instance of this version that moved the
     defer env.deinit();
     env.leases.foreign = true;
     env.leases.meanwhile = &env;
-    try testing.expectEqual(data_root.Outcome.moved_by_another, try data_root.prepareSteps(testing.allocator, io, env.files(), env.layout(), env.leases.leases(), .{ .attempts = 0 }, null));
+    try testing.expectEqual(data_root.Outcome.moved_by_another, try prepare(&env, env.leases.leases()));
     env.leases.foreign = false;
     try env.launch(.macos, null);
     try env.expectMigrated(true);
@@ -413,7 +445,7 @@ test "identity migration leaves the old root alone when the new root already is 
     const data_dir = try env.dataDir();
     defer testing.allocator.free(data_dir);
     try std.Io.Dir.cwd().createDirPath(io, data_dir);
-    try testing.expectEqual(data_root.Outcome.ready_beside_legacy, try data_root.prepareSteps(testing.allocator, io, env.files(), env.layout(), env.leases.leases(), .{ .attempts = 0 }, null));
+    try testing.expectEqual(data_root.Outcome.ready_beside_legacy, try prepare(&env, env.leases.leases()));
     try env.launch(.macos, null);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -427,26 +459,75 @@ test "identity migration leaves the old root alone when the new root already is 
     try testing.expectEqualStrings("live-key", env.store.value(test_services.models.old, live_slot).?);
 }
 
-test "identity migration removes an old credential the new one equals and keeps one it differs from" {
+test "identity migration removes the old credential whether the new one equals it or holds the owner's own" {
     var env: Env = undefined;
     try env.init(.windows);
     defer env.deinit();
-    try env.store.put(test_services.account.new, token_account, "token-one");
-    try env.store.put(test_services.account.new, marker_account, "v1:newer");
+    try env.store.put(test_services.models.new, live_slot, "live-key-newer");
+    try env.store.put(test_services.mcp.new, mcp_locator, "mcp-secret");
     try env.launch(.windows, null);
-    try testing.expect(env.store.value(test_services.account.old, token_account) == null);
-    try testing.expectEqualStrings("v1:newer", env.store.value(test_services.account.new, marker_account).?);
-    try testing.expectEqualStrings("v1:marker", env.store.value(test_services.account.old, marker_account).?);
+    try env.expectCompleted();
+    try testing.expectEqualStrings("live-key-newer", env.store.value(test_services.models.new, live_slot).?);
+    try testing.expectEqualStrings("mcp-secret", env.store.value(test_services.mcp.new, mcp_locator).?);
+    try testing.expect(env.store.value(test_services.models.old, live_slot) == null);
+    try testing.expect(env.store.value(test_services.mcp.old, mcp_locator) == null);
+}
+
+test "identity migration keeps Account's new pair and removes the old one when the token conflicts" {
+    var env: Env = undefined;
+    try env.init(.windows);
+    defer env.deinit();
+    // The marker already moved; the token under the new service is newer.
+    try env.store.put(test_services.account.new, marker_account, "v1:marker");
+    try env.store.put(test_services.account.new, token_account, "token-newer");
+    try env.launch(.windows, null);
+    try env.expectCompleted();
+    try testing.expectEqualStrings("token-newer", env.store.value(test_services.account.new, token_account).?);
+    try testing.expectEqualStrings("v1:marker", env.store.value(test_services.account.new, marker_account).?);
+    try env.expectOldAccountGone();
+}
+
+test "identity migration keeps Account's new pair and removes the old one when the marker conflicts" {
+    var env: Env = undefined;
+    try env.init(.windows);
+    defer env.deinit();
+    // The token already moved; the marker under the new service is another.
+    try env.store.put(test_services.account.new, token_account, "token-one");
+    try env.store.put(test_services.account.new, marker_account, "v1:other");
+    try env.launch(.windows, null);
+    try env.expectCompleted();
+    try testing.expectEqualStrings("token-one", env.store.value(test_services.account.new, token_account).?);
+    try testing.expectEqualStrings("v1:other", env.store.value(test_services.account.new, marker_account).?);
+    try env.expectOldAccountGone();
+}
+
+test "identity migration keeps what Account wrote after a failed attempt and removes the old pair" {
+    var env: Env = undefined;
+    try env.init(.windows);
+    defer env.deinit();
+    // The token's copy does not read back: this run undoes both copies.
+    env.store.corrupt_readback_of = token_account;
+    try env.launch(.windows, null);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expect((try env.record(arena.allocator())).?.completed);
+    try testing.expectEqual(record_api.Credentials.pending, (try env.record(arena.allocator())).?.account);
+    try testing.expect(env.store.value(test_services.account.new, token_account) == null);
+    try testing.expect(env.store.value(test_services.account.new, marker_account) == null);
+    try testing.expectEqualStrings("token-one", env.store.value(test_services.account.old, token_account).?);
+    // Account then ran under the new service: the user signed in again.
+    try env.store.put(test_services.account.new, token_account, "token-signed-in-again");
+    try env.launch(.windows, null);
+    try env.expectCompleted();
+    try testing.expectEqualStrings("token-signed-in-again", env.store.value(test_services.account.new, token_account).?);
+    try testing.expect(env.store.value(test_services.account.new, marker_account) == null);
+    try env.expectOldAccountGone();
 }
 
 test "identity migration undoes a copy that does not read back and moves it at the next launch" {
     var env: Env = undefined;
     try env.init(.windows);
     defer env.deinit();
-    env.store.corrupt_readbacks = 1;
+    env.store.corrupt_readback_of = marker_account;
     try env.launch(.windows, null);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -511,7 +592,19 @@ test "identity migration defers a root it cannot rename and copies nothing" {
     const release = try std.fs.path.join(testing.allocator, &.{ env.parent, "MetaWork" });
     defer testing.allocator.free(release);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = release, .data = "" });
-    try testing.expectEqual(data_root.Outcome{ .deferred = .failed }, data_root.prepareWith(testing.allocator, io, env.files(), env.layout(), env.leases.leases(), .{ .attempts = 0 }));
+    const report = data_root.prepareWith(testing.allocator, io, env.files(), env.layout(), env.leases.leases(), .{ .attempts = 0 });
+    switch (report.outcome) {
+        .deferred => |deferral| {
+            try testing.expect(deferral.reason == .failed);
+            try testing.expect(deferral.detail != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    // The prompt says the data could not be moved and stayed where it was.
+    switch (root.decide(report)) {
+        .stop => |stop| try testing.expectEqual(@import("../single_instance_coordinator.zig").EarlyFailure.data_move_failed, stop.failure),
+        .proceed => return error.TestUnexpectedResult,
+    }
     try testing.expect(Env.exists(env.seeded));
     try testing.expect(!env.leases.held);
     // Fixed, the next launch moves it.
@@ -555,6 +648,9 @@ test "identity migration on macOS leaves for the user what only the helper could
     try testing.expectEqual(record_api.Credentials.user_action, record.mcp);
     try testing.expectEqualStrings("token-one", env.store.value(test_services.account.old, token_account).?);
     try testing.expect(env.store.value(test_services.account.new, token_account) == null);
+    // Queued deletions need no old value: they go even here.
+    try testing.expect(env.store.value(test_services.models.old, queued_slot) == null);
+    try testing.expectEqualStrings("live-key", env.store.value(test_services.models.old, live_slot).?);
 }
 
 test "identity migration overwrites an old entry it may not delete" {
@@ -610,8 +706,92 @@ test "identity migration holds the real data-root lease of the old root on macOS
     var older: data_root.SystemLeases = .{};
     try testing.expect(try older.leases().acquire_fn(&older, io, env.seeded));
     var system: data_root.SystemLeases = .{};
-    try testing.expectEqual(data_root.Outcome{ .deferred = .legacy_running }, try data_root.prepareSteps(testing.allocator, io, env.files(), env.layout(), system.leases(), .{ .attempts = 0 }, null));
+    switch (try prepare(&env, system.leases())) {
+        .deferred => |deferral| try testing.expect(deferral.reason == .legacy_running),
+        else => return error.TestUnexpectedResult,
+    }
     older.leases().release_fn(&older);
-    try testing.expectEqual(data_root.Outcome.moved, try data_root.prepareSteps(testing.allocator, io, env.files(), env.layout(), system.leases(), .{ .attempts = 0 }, null));
+    try testing.expectEqual(data_root.Outcome.moved, try prepare(&env, system.leases()));
     try testing.expect(system.held == null);
+}
+
+test "identity migration keeps trying the old root's lease while an older MetaWork quits" {
+    var env: Env = undefined;
+    try env.init(.macos);
+    defer env.deinit();
+    env.leases.refusals = 2;
+    var unexamined: ?anyerror = null;
+    try testing.expectEqual(data_root.Outcome.moved, try data_root.prepareSteps(testing.allocator, io, env.files(), env.layout(), env.leases.leases(), .{ .attempts = 3, .interval_ms = 1 }, &unexamined, null));
+    try env.launch(.macos, null);
+    try env.expectMigrated(true);
+}
+
+test "identity migration follows another instance when the old root vanishes under the lease" {
+    var env: Env = undefined;
+    try env.init(.macos);
+    defer env.deinit();
+    env.leases.vanish = true;
+    env.leases.meanwhile = &env;
+    try testing.expectEqual(data_root.Outcome.moved_by_another, try prepare(&env, env.leases.leases()));
+    env.leases.vanish = false;
+    try env.launch(.macos, null);
+    try env.expectMigrated(true);
+}
+
+test "identity migration steps aside without an old root, whatever stands where the release directory goes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine: fs_engine.Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    try tmp.dir.writeFile(io, .{ .sub_path = "MetaWork", .data = "" });
+    var leases: FakeLeases = .{};
+    const report = data_root.prepareWith(testing.allocator, io, engine.files(@intFromEnum(fs_clients.Client.identity_migration)), root.macosLayout(base), leases.leases(), .{ .attempts = 0 });
+    try testing.expectEqual(data_root.Outcome.fresh, report.outcome);
+    try testing.expect(root.decide(report) == .proceed);
+    // No parent at all is a first launch too.
+    const missing = try std.fs.path.join(testing.allocator, &.{ base, "absent" });
+    defer testing.allocator.free(missing);
+    try testing.expectEqual(data_root.Outcome.fresh, data_root.prepareWith(testing.allocator, io, engine.files(@intFromEnum(fs_clients.Client.identity_migration)), root.macosLayout(missing), leases.leases(), .{ .attempts = 0 }).outcome);
+}
+
+test "identity migration logs what the data root step did once the log is installed" {
+    var records: log.testing.Records = .{};
+    root.logDataRoot(records.sink(), .{ .outcome = .moved });
+    root.logDataRoot(records.sink(), .{ .outcome = .ready_beside_legacy, .unexamined = error.AccessDenied });
+    root.logDataRoot(records.sink(), .{ .outcome = .fresh });
+    try testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"app.identity_migration", .info, .{ .step = "data_root", .outcome = "moved", .origin = "internal" });
+    try records.expect(1, .@"app.identity_migration", .info, .{ .step = "data_root", .outcome = "beside_legacy", .origin = "internal" });
+    try records.expect(2, .@"app.identity_migration", .warn, .{ .step = "data_root", .outcome = "skipped", .@"error" = "AccessDenied", .origin = "environment" });
+}
+
+test "identity migration follows a moved root whose record cannot be read" {
+    var env: Env = undefined;
+    try env.init(.macos);
+    defer env.deinit();
+    try testing.expectEqual(data_root.Outcome.moved, try prepare(&env, env.leases.leases()));
+    const data_dir = try env.dataDir();
+    defer testing.allocator.free(data_dir);
+    const record_path = try std.fs.path.join(testing.allocator, &.{ data_dir, record_api.file_name });
+    defer testing.allocator.free(record_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = record_path, .data = "lost" });
+    try env.launch(.macos, null);
+    try env.expectMigrated(true);
+    try testing.expectEqual(@as(usize, 1), env.relocations);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const progress = (try env.record(arena.allocator())).?;
+    try testing.expect(std.mem.endsWith(u8, progress.old_root.?, legacy.macos_data_directory_name));
+}
+
+test "identity migration derives the old root only from the release layout" {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const sep = std.fs.path.sep_str;
+    const derived = root.legacyRootOf(&buffer, "base" ++ sep ++ "MetaWork" ++ sep ++ "Data").?;
+    try testing.expectEqualStrings("base" ++ sep ++ "MetaWork Dev", derived);
+    try testing.expect(root.legacyRootOf(&buffer, "base" ++ sep ++ "MetaWork Dev") == null);
+    try testing.expect(root.legacyRootOf(&buffer, "base" ++ sep ++ "Other" ++ sep ++ "Data") == null);
 }

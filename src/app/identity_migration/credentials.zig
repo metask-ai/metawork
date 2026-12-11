@@ -7,13 +7,16 @@
 //! - only under the old service: write it under the new one, read it back,
 //!   compare, and only then remove the old one. A write that does not read
 //!   back the same is undone and tried again at the next launch;
-//! - under both, the same: the earlier move got as far as writing; remove
-//!   the old one;
-//! - under both, different: the new one is what the owner uses; the old one
-//!   is kept, never removed, as evidence.
+//! - under both: the new one is what the owner uses now (it was just read
+//!   back); remove the old one. Values differ only when the owner ran after
+//!   an earlier attempt failed, and wrote its own.
 //!
-//! Nothing is moved by copy alone: a credential left under the old service
-//! after a move is one nobody looks after.
+//! Nothing is moved by copy alone, and nothing is left under the old
+//! service: a credential left there is a usable secret nobody looks after.
+//!
+//! Account's refresh token and the in-flight marker bound to it move as one
+//! unit: either the old pair moves, or, once the new service holds either
+//! of them with a value of its own, the new pair stands and both old ones go.
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const faults_api = @import("faults.zig");
@@ -74,13 +77,20 @@ pub const Retire = enum {
 pub const retired_value = "retired";
 
 pub const Op = union(enum) {
-    /// Write the old value under the new service and verify it.
-    copy: []const u8,
-    /// Remove the old entry of an account copied and verified in this run.
-    retire: []const u8,
+    /// Copy the old value under the new service if it has none, then remove
+    /// the old one.
+    move: []const u8,
+    /// Account's token and marker, as one unit.
+    pair: Pair,
     /// Remove the old entry without moving it: the owner had queued it for
     /// deletion.
     discard: []const u8,
+};
+
+pub const Pair = struct {
+    token: []const u8,
+    /// Present wherever the token it binds is, while a refresh is in flight.
+    marker: []const u8,
 };
 
 pub const Services = struct {
@@ -99,7 +109,7 @@ pub const Result = enum {
 pub const Report = struct {
     result: Result,
     moved: usize = 0,
-    /// Accounts found under both services with different values.
+    /// Old values the new service already held something else for.
     conflicts: usize = 0,
 
     fn end(self: Report, result: Result) Report {
@@ -109,100 +119,164 @@ pub const Report = struct {
     }
 };
 
-/// Account's two names: the in-flight marker must exist wherever the token
-/// it binds exists, so it is copied before the token and removed after it.
-pub fn accountOps(token: []const u8, marker: []const u8) [4]Op {
-    return .{ .{ .copy = marker }, .{ .copy = token }, .{ .retire = token }, .{ .retire = marker } };
+pub fn accountOps(token: []const u8, marker: []const u8) [1]Op {
+    return .{.{ .pair = .{ .token = token, .marker = marker } }};
 }
 
-/// Copy, then retire, each account; discard each queued one.
+/// The queued ones first: removing them needs no old value, so they go even
+/// where the old values can be read only with the user's consent.
 pub fn moveOps(allocator: std.mem.Allocator, accounts: []const []const u8, queued_for_deletion: []const []const u8) ![]Op {
     var ops: std.ArrayList(Op) = .empty;
     errdefer ops.deinit(allocator);
-    for (accounts) |account| {
-        try ops.append(allocator, .{ .copy = account });
-        try ops.append(allocator, .{ .retire = account });
-    }
     for (queued_for_deletion) |account| try ops.append(allocator, .{ .discard = account });
+    for (accounts) |account| try ops.append(allocator, .{ .move = account });
     return ops.toOwnedSlice(allocator);
 }
 
 const max_secret = native_sdk.platform.max_credential_secret_bytes;
 
+const Buffers = struct {
+    old_token: [max_secret]u8 = undefined,
+    old_marker: [max_secret]u8 = undefined,
+    new_token: [max_secret]u8 = undefined,
+    new_marker: [max_secret]u8 = undefined,
+    readback: [max_secret]u8 = undefined,
+
+    fn clear(self: *Buffers) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
+};
+
+const Failure = error{ Retry, NeedsUser };
+
+const Mover = struct {
+    services: Services,
+    store: Store,
+    reader: LegacyReader,
+    retire: Retire,
+    faults: ?*faults_api.Faults,
+    report: Report = .{ .result = .done },
+
+    fn readOld(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {
+        try faults_api.step(self.faults);
+        return self.reader.read(.{ .service = self.services.old, .account = account }, buffer) catch |err| switch (err) {
+            error.NeedsUser => error.NeedsUser,
+            error.StoreFailed => error.Retry,
+        };
+    }
+
+    fn readNew(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {
+        try faults_api.step(self.faults);
+        return self.store.get(.{ .service = self.services.new, .account = account }, buffer) catch error.Retry;
+    }
+
+    /// Writes `value` under the new service and reads it back. A copy that
+    /// does not read back the same is removed again.
+    fn copy(self: *Mover, account: []const u8, value: []const u8, readback: []u8) (faults_api.Crash || Failure)!void {
+        const key: Key = .{ .service = self.services.new, .account = account };
+        try faults_api.step(self.faults);
+        self.store.set(key, value) catch return error.Retry;
+        try faults_api.step(self.faults);
+        const written = self.store.get(key, readback) catch null;
+        if (written == null or !std.mem.eql(u8, written.?, value)) {
+            try self.removeNew(account);
+            return error.Retry;
+        }
+        self.report.moved += 1;
+    }
+
+    fn removeNew(self: *Mover, account: []const u8) faults_api.Crash!void {
+        try faults_api.step(self.faults);
+        _ = self.store.delete(.{ .service = self.services.new, .account = account }) catch {};
+    }
+
+    fn retireOld(self: *Mover, account: []const u8) (faults_api.Crash || Failure)!void {
+        const key: Key = .{ .service = self.services.old, .account = account };
+        try faults_api.step(self.faults);
+        if (self.store.delete(key)) |_| return else |_| {}
+        if (self.retire == .delete) return error.Retry;
+        try faults_api.step(self.faults);
+        self.store.set(key, retired_value) catch return error.Retry;
+    }
+
+    fn moveOne(self: *Mover, account: []const u8, buffers: *Buffers) (faults_api.Crash || Failure)!void {
+        const old = (try self.readOld(account, &buffers.old_token)) orelse return;
+        if (try self.readNew(account, &buffers.new_token)) |current| {
+            if (!std.mem.eql(u8, current, old)) self.report.conflicts += 1;
+        } else try self.copy(account, old, &buffers.readback);
+        try self.retireOld(account);
+    }
+
+    fn movePair(self: *Mover, pair: Pair, buffers: *Buffers) (faults_api.Crash || Failure)!void {
+        const old_token = try self.readOld(pair.token, &buffers.old_token);
+        const old_marker = try self.readOld(pair.marker, &buffers.old_marker);
+        if (old_token == null and old_marker == null) return;
+        const new_token = try self.readNew(pair.token, &buffers.new_token);
+        const new_marker = try self.readNew(pair.marker, &buffers.new_marker);
+        if (ownValue(new_token, old_token) or ownValue(new_marker, old_marker)) {
+            // The new service holds state the old pair does not account for:
+            // the owner wrote its own, or an earlier run already retired
+            // part of the old pair. The new pair stands; the old one goes.
+            if (differs(new_token, old_token) or differs(new_marker, old_marker)) self.report.conflicts += 1;
+        } else {
+            // The marker is copied before the token, so the new service
+            // never holds the token without it; a marker without a token
+            // binds nothing and is not copied.
+            var copied_marker = false;
+            if (old_marker != null and new_marker == null and old_token != null) {
+                try self.copy(pair.marker, old_marker.?, &buffers.readback);
+                copied_marker = true;
+            }
+            if (old_token != null and new_token == null) self.copy(pair.token, old_token.?, &buffers.readback) catch |err| {
+                // Leave the new service as this run found it.
+                if (err == error.Retry and copied_marker) try self.removeNew(pair.marker);
+                return err;
+            };
+        }
+        // The token goes first, so the old service never holds it without
+        // its marker either.
+        if (old_token != null) try self.retireOld(pair.token);
+        if (old_marker != null) try self.retireOld(pair.marker);
+    }
+};
+
+fn differs(new: ?[]const u8, old: ?[]const u8) bool {
+    return new != null and old != null and !std.mem.eql(u8, new.?, old.?);
+}
+
+/// Whether the new service holds a value the old one does not account for.
+fn ownValue(new: ?[]const u8, old: ?[]const u8) bool {
+    const current = new orelse return false;
+    const previous = old orelse return true;
+    return !std.mem.eql(u8, current, previous);
+}
+
 /// Runs `ops` in order. Stops at the first failure or at the first value
 /// only the user can release; what it already did stays done.
 pub fn move(
-    allocator: std.mem.Allocator,
     ops: []const Op,
     services: Services,
     store: Store,
     reader: LegacyReader,
     retire: Retire,
     faults: ?*faults_api.Faults,
-) (faults_api.Crash || std.mem.Allocator.Error)!Report {
-    // Accounts this run copied and verified: only those may be retired.
-    var verified: std.ArrayList([]const u8) = .empty;
-    defer verified.deinit(allocator);
-    var report: Report = .{ .result = .done };
-    var old_buffer: [max_secret]u8 = undefined;
-    defer std.crypto.secureZero(u8, &old_buffer);
-    var new_buffer: [max_secret]u8 = undefined;
-    defer std.crypto.secureZero(u8, &new_buffer);
-    for (ops) |op| switch (op) {
-        .copy => |account| {
-            const old_key: Key = .{ .service = services.old, .account = account };
-            const new_key: Key = .{ .service = services.new, .account = account };
-            try faults_api.step(faults);
-            const old = reader.read(old_key, &old_buffer) catch |err| return report.end(switch (err) {
-                error.NeedsUser => .user_action,
-                error.StoreFailed => .retry,
-            });
-            const value = old orelse continue;
-            try faults_api.step(faults);
-            const existing = store.get(new_key, &new_buffer) catch return report.end(.retry);
-            if (existing) |current| {
-                if (std.mem.eql(u8, current, value)) {
-                    try verified.append(allocator, account);
-                } else report.conflicts += 1;
-                continue;
-            }
-            try faults_api.step(faults);
-            store.set(new_key, value) catch return report.end(.retry);
-            try faults_api.step(faults);
-            const written = store.get(new_key, &new_buffer) catch null;
-            if (written == null or !std.mem.eql(u8, written.?, value)) {
-                // Undo, so a later run does not take a bad copy for the
-                // user's own newer value.
-                try faults_api.step(faults);
-                _ = store.delete(new_key) catch {};
-                return report.end(.retry);
-            }
-            try verified.append(allocator, account);
-            report.moved += 1;
-        },
-        .retire => |account| {
-            if (!contains(verified.items, account)) continue;
-            if (!try retireOld(.{ .service = services.old, .account = account }, store, retire, faults)) return report.end(.retry);
-        },
-        .discard => |account| {
-            if (!try retireOld(.{ .service = services.old, .account = account }, store, retire, faults)) return report.end(.retry);
-        },
-    };
-    return report;
-}
-
-fn retireOld(key: Key, store: Store, retire: Retire, faults: ?*faults_api.Faults) faults_api.Crash!bool {
-    try faults_api.step(faults);
-    if (store.delete(key)) |_| return true else |_| {}
-    if (retire == .delete) return false;
-    try faults_api.step(faults);
-    store.set(key, retired_value) catch return false;
-    return true;
-}
-
-fn contains(items: []const []const u8, value: []const u8) bool {
-    for (items) |item| if (std.mem.eql(u8, item, value)) return true;
-    return false;
+) faults_api.Crash!Report {
+    var buffers: Buffers = .{};
+    defer buffers.clear();
+    var mover: Mover = .{ .services = services, .store = store, .reader = reader, .retire = retire, .faults = faults };
+    for (ops) |op| {
+        const outcome = switch (op) {
+            .move => |account| mover.moveOne(account, &buffers),
+            .pair => |pair| mover.movePair(pair, &buffers),
+            .discard => |account| mover.retireOld(account),
+        };
+        outcome catch |err| return mover.report.end(switch (err) {
+            error.InjectedCrash => return error.InjectedCrash,
+            error.Retry => .retry,
+            error.NeedsUser => .user_action,
+        });
+    }
+    return mover.report;
 }
 
 /// The platform credential store through the Native SDK. Main thread only.

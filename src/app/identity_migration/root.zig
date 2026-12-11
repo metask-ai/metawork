@@ -2,7 +2,9 @@
 //! docs/transition-compatibility.md: a release build's one-time move of a
 //! 0.3.x installation's data and credentials from the identity those
 //! releases ran as (legacy.zig) to the release identity. Only release
-//! builds run it, from the one row of `startup_migrations` in src/app.zig.
+//! builds of the switched identity run it, from the one row of
+//! `startup_migrations` in src/app.zig: a release build compiled before the
+//! switch must not move the installed 0.3.x's data or mark it migrated.
 //! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
 //! the release that switches to the release identity.
 //! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
@@ -38,7 +40,16 @@
 //!
 //! Every step either finishes or leaves its work for the next launch, and
 //! each one can tell from the disk and the credential store what is left;
-//! the record keeps the old root's path, which nothing else remembers.
+//! the record keeps the old root's path, which nothing else remembers. On
+//! macOS that path also follows from the layout, so a record that cannot be
+//! read after the move does not leave history behind.
+//!
+//! When both roots exist, the new one is the data root and the old one is
+//! left whole and never read. Account's credentials still move: its two
+//! account names do not come from any file in a data root, and the user
+//! stays signed in. Models' and MCP's credentials are listed from the new
+//! root's files, so what only the old root's files refer to stays under the
+//! old services, with the data that refers to it.
 //!
 //! The storage layout migration (storage PR F, not merged yet) joins
 //! `startup_migrations` under this contract: the data root moves first, then
@@ -105,44 +116,96 @@ fn beforeDataRoot(context: startup.BeforeDataRoot) startup.Decision {
 
 fn beforeDataRootMacos(context: startup.BeforeDataRoot) startup.Decision {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    // Resolved as the data root is; if this fails, so does the data root.
+    // Resolved as the data root is; if this fails, so does the data root,
+    // with the error startup always gave.
     const release_directory = app_paths.resolveDataDirectory(context.env_map, app_identity.release_data_directory_name, &buffer) catch return .proceed;
     const parent = std.fs.path.dirname(release_directory) orelse return .proceed;
-    return switch (data_root.prepare(context.allocator, context.io, context.files, macosLayout(parent), .{})) {
-        .deferred => |why| .{ .stop = switch (why) {
-            .legacy_running => .older_version_running,
-            .failed => .startup_failed,
+    const report = data_root.prepare(context.allocator, context.io, context.files, macosLayout(parent), .{});
+    data_root_report = report;
+    return decide(report);
+}
+
+/// What the data root step did, kept until the log is installed.
+var data_root_report: ?data_root.Report = null;
+
+pub fn decide(report: data_root.Report) startup.Decision {
+    return switch (report.outcome) {
+        .deferred => |deferral| .{ .stop = .{
+            .failure = switch (deferral.reason) {
+                .legacy_running => .older_version_running,
+                .failed => .data_move_failed,
+            },
+            .detail = deferral.detail,
         } },
         else => .proceed,
     };
+}
+
+pub fn logDataRoot(sink: ?log.Sink, report: data_root.Report) void {
+    const outcome: ?log.IdentityMigrationOutcome = switch (report.outcome) {
+        .moved => .moved,
+        .moved_by_another => .moved_by_another,
+        .ready_beside_legacy => .beside_legacy,
+        .fresh, .ready => null,
+        // A stopped launch never gets here; its launch line says why.
+        .deferred => null,
+    };
+    if (outcome) |value| log.identityMigration(sink, .data_root, value, 0, 0, null);
+    if (report.unexamined) |err| log.identityMigration(sink, .data_root, .skipped, 0, 0, err);
 }
 
 /// The old root of a pending relocation, kept until history has loaded.
 var relocation_old_root: [std.fs.max_path_bytes]u8 = undefined;
 
 fn afterLease(context: startup.AfterLease) ?product_control.HistoryRelocation {
-    return afterLeaseSteps(context, null) catch |err| {
+    if (data_root_report) |report| logDataRoot(context.sink, report);
+    data_root_report = null;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const legacy_root = if (builtin.os.tag == .macos) legacyRootOf(&buffer, context.data_dir) else null;
+    return afterLeaseSteps(context, legacy_root, null) catch |err| {
         log.identityMigration(context.sink, .record, .retry, 0, 0, err);
         return null;
     };
 }
 
-pub fn afterLeaseSteps(context: startup.AfterLease, faults: ?*faults_api.Faults) !?product_control.HistoryRelocation {
+/// Where a macOS data root at `<parent>/MetaWork/Data` was before it moved:
+/// `<parent>/MetaWork Dev`. Null for any other data root.
+pub fn legacyRootOf(buffer: []u8, data_dir: []const u8) ?[]const u8 {
+    const layout = macosLayout("");
+    if (!std.mem.eql(u8, std.fs.path.basename(data_dir), layout.release_subdirectory)) return null;
+    const release_directory = std.fs.path.dirname(data_dir) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(release_directory), layout.release_name)) return null;
+    const parent = std.fs.path.dirname(release_directory) orelse return null;
+    return std.fmt.bufPrint(buffer, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ parent, layout.legacy_name }) catch null;
+}
+
+/// `legacy_root` is where a moved data root came from, when the platform's
+/// layout tells it (macOS); it stands in for a record that cannot be read
+/// after the move, so history still follows.
+pub fn afterLeaseSteps(context: startup.AfterLease, legacy_root: ?[]const u8, faults: ?*faults_api.Faults) !?product_control.HistoryRelocation {
     var arena = std.heap.ArenaAllocator.init(context.allocator);
     defer arena.deinit();
     var dir = try openRoot(context.io, context.data_dir);
     defer dir.close(context.io);
     record_api.sweep(context.io, context.files, dir);
+    var unreadable = false;
     const existing = record_api.read(arena.allocator(), context.io, context.files, dir) catch |err| switch (err) {
         error.Unreadable => blk: {
             try record_api.setAside(context.io, context.files, dir, faults);
             log.identityMigration(context.sink, .record, .set_aside, 0, 0, null);
+            unreadable = true;
             break :blk null;
         },
         else => return err,
     };
     const record = existing orelse blk: {
-        const started: record_api.Record = .{};
+        var started: record_api.Record = .{};
+        // A record lost after the move would leave history behind. A missing
+        // record is a launch that never moved the root, and starts plain.
+        if (unreadable) if (legacy_root) |root| {
+            started.old_root = root;
+            started.paths = .pending;
+        };
         try record_api.write(context.allocator, context.io, context.files, dir, started, faults);
         break :blk started;
     };
@@ -218,7 +281,7 @@ pub fn beforeCredentialsSteps(
             const owner_services: credentials.Services = @field(services, @tagName(owner));
             const step: log.IdentityMigrationStep = owner;
             if (ownerOps(a, context, owner)) |ops| {
-                const report = try credentials.move(a, ops, owner_services, store, reader, retire, faults);
+                const report = try credentials.move(ops, owner_services, store, reader, retire, faults);
                 state.* = switch (report.result) {
                     .done => .done,
                     .user_action => .user_action,
@@ -245,7 +308,7 @@ pub fn beforeCredentialsSteps(
 fn ownerOps(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal)) ![]const credentials.Op {
     switch (owner) {
         .account => {
-            const ops = try a.create([4]credentials.Op);
+            const ops = try a.create([1]credentials.Op);
             ops.* = credentials.accountOps(account_store.refresh_token_account, account_store.refresh_in_flight_account);
             return ops;
         },

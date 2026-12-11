@@ -621,12 +621,15 @@ pub const IdentityMigrationOutcome = enum {
     /// Values only the user can release stay where they are.
     user_action,
     set_aside,
+    /// The directories could not be examined; startup resolved the data
+    /// root as it always does.
+    skipped,
 };
 
 /// One step of the release identity migration. Counts only, never names.
 pub fn identityMigration(sink: ?Sink, step: IdentityMigrationStep, outcome: IdentityMigrationOutcome, moved: usize, conflicts: usize, err: ?anyerror) void {
     const level: Level = switch (outcome) {
-        .retry, .set_aside => .warn,
+        .retry, .set_aside, .skipped => .warn,
         else => .info,
     };
     if (sink) |observer| observer.record(level, .@"app.identity_migration", .{

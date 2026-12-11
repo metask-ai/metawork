@@ -5,6 +5,10 @@
 //! root, under the old root's lease, so no MetaWork uses either root while
 //! it moves. Nothing is ever copied: a rename that fails is tried again at
 //! the next launch. Windows keeps its data root and never runs this.
+//!
+//! Only an old root that exists can stop a launch. Without one, or when the
+//! directories cannot even be examined, the step steps aside and startup
+//! resolves the data root as it always does.
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
 const single_instance = @import("../single_instance_coordinator.zig");
@@ -38,16 +42,28 @@ pub const Outcome = union(enum) {
     deferred: Deferral,
 };
 
-pub const Deferral = enum {
-    /// Another process kept the old root: an older MetaWork is running.
-    legacy_running,
-    /// The old root could not be leased, recorded or renamed.
-    failed,
+pub const Deferral = struct {
+    reason: enum {
+        /// Another process kept the old root: an older MetaWork is running.
+        legacy_running,
+        /// The old root could not be leased, recorded or renamed.
+        failed,
+    },
+    detail: ?anyerror = null,
 };
 
-/// How long to watch for the new root while another process holds the old
-/// one, so a second instance of this version follows the first instead of
-/// reporting an older version.
+/// What the step found and what it could not examine, for the log once it
+/// is installed.
+pub const Report = struct {
+    outcome: Outcome,
+    /// Why the directories could not be examined; the step then stepped
+    /// aside.
+    unexamined: ?anyerror = null,
+};
+
+/// How long to keep trying while another process holds the old root: an
+/// older MetaWork that is quitting lets it go, and a second instance of this
+/// version that started at the same time moves it.
 pub const Wait = struct {
     attempts: usize = 30,
     interval_ms: i64 = 100,
@@ -83,16 +99,21 @@ pub const SystemLeases = struct {
     }
 };
 
-pub fn prepare(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, layout: Layout, wait: Wait) Outcome {
+pub fn prepare(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, layout: Layout, wait: Wait) Report {
     var system: SystemLeases = .{};
     return prepareWith(allocator, io, files, layout, system.leases(), wait);
 }
 
-/// Any failure defers: the old root stays where it is, whole, and nothing
-/// is created at the new location beyond its empty parent.
-pub fn prepareWith(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, layout: Layout, leases: Leases, wait: Wait) Outcome {
-    return prepareSteps(allocator, io, files, layout, leases, wait, null) catch .{ .deferred = .failed };
+/// Any failure with an old root defers: the old root stays where it is,
+/// whole, and nothing is created at the new location beyond its empty parent.
+pub fn prepareWith(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, layout: Layout, leases: Leases, wait: Wait) Report {
+    var report: Report = .{ .outcome = .fresh };
+    report.outcome = prepareSteps(allocator, io, files, layout, leases, wait, &report.unexamined, null) catch |err|
+        .{ .deferred = .{ .reason = .failed, .detail = err } };
+    return report;
 }
+
+const Roots = enum { neither, legacy_only, release_only, both };
 
 pub fn prepareSteps(
     allocator: std.mem.Allocator,
@@ -101,25 +122,75 @@ pub fn prepareSteps(
     layout: Layout,
     leases: Leases,
     wait: Wait,
+    unexamined: *?anyerror,
     faults: ?*faults_api.Faults,
 ) !Outcome {
-    var parent = std.Io.Dir.cwd().openDir(io, layout.parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .fresh,
-        else => return err,
+    var parent = std.Io.Dir.cwd().openDir(io, layout.parent, .{ .follow_symlinks = false }) catch |err| {
+        if (err != error.FileNotFound) unexamined.* = err;
+        return .fresh;
     };
     defer parent.close(io);
-    const legacy_exists = try isDirectory(io, parent, layout.legacy_name);
-    if (try releaseRootExists(io, parent, layout))
-        return if (legacy_exists) .ready_beside_legacy else .ready;
-    if (!legacy_exists) return .fresh;
-
     const legacy_path = try std.fs.path.join(allocator, &.{ layout.parent, layout.legacy_name });
     defer allocator.free(legacy_path);
-    if (!try leases.acquire_fn(leases.context, io, legacy_path)) return awaitMove(io, parent, layout, wait);
-    defer leases.release_fn(leases.context);
+
+    var attempt: usize = 0;
+    var failure: ?anyerror = null;
+    while (true) : (attempt += 1) {
+        switch (roots(io, parent, layout, unexamined)) {
+            .neither => return .fresh,
+            .release_only => return if (attempt == 0) .ready else .moved_by_another,
+            .both => return .ready_beside_legacy,
+            .legacy_only => {},
+        }
+        const acquired = leases.acquire_fn(leases.context, io, legacy_path) catch |err| blk: {
+            // Gone or replaced between the look and the lease: look again.
+            failure = err;
+            break :blk false;
+        };
+        if (acquired) {
+            defer leases.release_fn(leases.context);
+            return moveHeld(allocator, io, files, parent, layout, legacy_path, unexamined, faults);
+        }
+        if (attempt >= wait.attempts) break;
+        std.Io.sleep(io, .fromMilliseconds(wait.interval_ms), .awake) catch {};
+    }
+    // A last look: an instance of this version may just have finished.
+    if (roots(io, parent, layout, unexamined) == .release_only) return .moved_by_another;
+    if (failure) |err| return err;
+    return .{ .deferred = .{ .reason = .legacy_running } };
+}
+
+fn roots(io: std.Io, parent: std.Io.Dir, layout: Layout, unexamined: *?anyerror) Roots {
+    const legacy = isDirectory(io, parent, layout.legacy_name) catch |err| no: {
+        unexamined.* = err;
+        break :no false;
+    };
+    const release = releaseRootExists(io, parent, layout) catch |err| no: {
+        unexamined.* = err;
+        break :no false;
+    };
+    if (legacy) return if (release) .both else .legacy_only;
+    return if (release) .release_only else .neither;
+}
+
+fn moveHeld(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    files: fs.Files,
+    parent: std.Io.Dir,
+    layout: Layout,
+    legacy_path: []const u8,
+    unexamined: *?anyerror,
+    faults: ?*faults_api.Faults,
+) !Outcome {
     // The instance that held the lease may have moved the root just before
-    // this one took the lease of a directory it then found gone.
-    if (try releaseRootExists(io, parent, layout)) return .moved_by_another;
+    // this one took the lease.
+    switch (roots(io, parent, layout, unexamined)) {
+        .legacy_only => {},
+        .release_only => return .moved_by_another,
+        .both => return .ready_beside_legacy,
+        .neither => return .fresh,
+    }
 
     // The record goes first: once the root has moved, only it knows where
     // the root was.
@@ -154,16 +225,9 @@ pub fn prepareSteps(
     return .moved;
 }
 
-fn awaitMove(io: std.Io, parent: std.Io.Dir, layout: Layout, wait: Wait) !Outcome {
-    for (0..wait.attempts) |_| {
-        if (try releaseRootExists(io, parent, layout)) return .moved_by_another;
-        std.Io.sleep(io, .fromMilliseconds(wait.interval_ms), .awake) catch {};
-    }
-    if (try releaseRootExists(io, parent, layout)) return .moved_by_another;
-    return .{ .deferred = .legacy_running };
-}
-
 fn releaseRootExists(io: std.Io, parent: std.Io.Dir, layout: Layout) !bool {
+    // A file or a link in place of the release directory holds no root.
+    if (!try isDirectory(io, parent, layout.release_name)) return false;
     var release_dir = parent.openDir(io, layout.release_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,

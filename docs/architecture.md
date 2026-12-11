@@ -290,9 +290,9 @@ MetaWork 桌面产品、根 npm workspace、Renderer workspace 与 Zig package �
 
 它用一张表给出每种构建的全部值，只写出正式版的两个值：Bundle ID `com.metask.metawork` 和数据目录名 `MetaWork`。开发构建的 id 是正式版加 `.dev`，自动化是开发加 `.automation`；数据目录名是 `MetaWork Dev`、`MetaWork Automation`；凭据服务名由各自的 id 加 `.account`、`.mcp` 得出，Models 的服务名在正式版是 `.models`，开发与自动化沿用 `.account.custom-providers`。开发与自动化的值不在代码里拼写，architecture guard 拒绝在测试以外写出它们。macOS 正式版的数据根比目录名再深一层，是 `Application Support/MetaWork/Data`，与 Office 依赖并列；Windows 的数据根由 SDK 解析为 `%LOCALAPPDATA%\MetaWork\Data`。
 
-`app.zon` 的 id 是安装器的 `app_id`、应用 bundle 的 `CFBundleIdentifier` 与签名所用的身份，切换到正式版身份之前它是开发 id。安装版（`-Ddistribution`）运行时的 runner id 必须等于 `app.zon` 的 id，否则不能编译，`zig build test-identity` 验证这条拒绝；所以切换之前 `-Dartifact=release` 可以编译和测试，但不能打包。切换只改 `app.zon`：Windows 开发构建的数据目录随之改为 `MetaWork Dev`，在此之前它与正式版共用 `MetaWork`，因为切换前的安装包本身就是开发构建。Product 需要的值由 Application 在组合时注入，例如 Product Control 的产品 version 经 `Configuration.product_version` 传入；凭据服务名留在 Application 的平台绑定里。architecture guard 拒绝 Product 模块导入该模块。
+`app.zon` 的 id 是安装器的 `app_id`、应用 bundle 的 `CFBundleIdentifier` 与签名所用的身份，切换到正式版身份之前它是开发 id。安装版（`-Ddistribution`）运行时的 runner id 必须等于 `app.zon` 的 id，否则不能编译，`zig build test-identity` 验证这条拒绝；所以切换之前 `-Dartifact=release` 可以编译和测试，但不能打包；它在本机运行时也不做下面的身份迁移，不会动已安装的旧版本的数据和凭据。切换只改 `app.zon`：Windows 开发构建的数据目录随之改为 `MetaWork Dev`，在此之前它与正式版共用 `MetaWork`，因为切换前的安装包本身就是开发构建。Product 需要的值由 Application 在组合时注入，例如 Product Control 的产品 version 经 `Configuration.product_version` 传入；凭据服务名留在 Application 的平台绑定里。architecture guard 拒绝 Product 模块导入该模块。
 
-切换以前发布的正式版以开发身份运行。正式版构建第一次启动时，把它们留下的数据和凭据一次性迁到正式版身份：macOS 的数据根整体改名为 `Application Support/MetaWork/Data`，Task 历史随之改写自己记下的路径并记下这次搬迁，Account、Models、MCP 的凭据搬到正式版的服务名。开发和自动化构建不迁移。这是过渡兼容，做法、边界和删除条件见[过渡兼容](transition-compatibility.md#正式版身份迁移)。
+切换以前发布的正式版以开发身份运行。正式版构建第一次启动时，把它们留下的数据和凭据一次性迁到正式版身份：macOS 的数据根整体改名为 `Application Support/MetaWork/Data`，Task 历史随之改写自己记下的路径并记下这次搬迁，Account、Models、MCP 的凭据搬到正式版的服务名。开发和自动化构建不迁移，切换之前的正式版构建也不迁移。这是过渡兼容，做法、边界和删除条件见[过渡兼容](transition-compatibility.md#正式版身份迁移)。
 
 一次性启动迁移有四个固定位置（`src/app/startup_migration.zig`）：建出数据根、取得它的租约之前；持有数据根租约、任何存储打开之前，这时可以要求 Task 历史跟随数据根搬迁；存储打开以后；平台凭据库可用、任何 owner 读凭据之前，在主线程上。Application 的 `startup_migrations` 按列表顺序在每个位置调用各迁移；一步失败就留给下次启动，不阻止启动，只有建出数据根之前的一步可以让这次启动停下。每个迁移有自己的 Foundation 文件客户端编号。
 
