@@ -2873,11 +2873,12 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
                 try std.testing.expectEqual(@as(usize, 2), request.value.offered.len);
                 try std.testing.expect(!offeredIncludes(request.value.offered, outage.name(.a)));
             }
-            // A is back and rejoins at the next Run, which asks once for it
-            // again. B's grant survived both replacements.
+            // A is back and rejoins at the next Run. The Task's grant names
+            // the same tool and server binding, so it asks nothing; B's grant
+            // survived both replacements too.
             try tmp.dir.deleteFile(std.testing.io, "a.fail");
             try outage.refresh(3);
-            try std.testing.expectEqual(@as(usize, 1), try outage.run(.a, .allow_once));
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.a, .allow_once));
             try std.testing.expectEqual(@as(usize, 2), SelectionUpdates.count);
             try std.testing.expectEqual(@as(usize, 0), try outage.run(.b, .allow_once));
             try std.testing.expectEqual(@as(usize, 2), try outage.serverCalls("a.jsonl"));
@@ -5180,14 +5181,13 @@ fn executeTaskSwitchRun(control: *product_control.Runtime, task_id: u64, input: 
     for (0..10000) |_| {
         try control.drainAgentEvents();
         control.syncLifecycle();
-        if (task.runtime.hasAttachedSession()) {
-            var access = try task.runtime.acquireAccess();
-            defer access.deinit();
-            if (access.pendingUiObservation()) |request| if (previous == null or previous.? != request.request_id) {
-                try control.respondUi(task_id, run_id, request.request_id, .{ .permission = choice });
-                previous = request.request_id;
-                answers += 1;
-            };
+        // The user answers only what Product shows: a request Product adopted
+        // and did not settle itself from the Task's grants.
+        const request_id = task.runtime.pending_ui_request_id;
+        if (request_id != 0 and (previous == null or previous.? != request_id)) {
+            try control.respondUi(task_id, run_id, request_id, .{ .permission = choice });
+            previous = request_id;
+            answers += 1;
         }
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
             const run = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
@@ -5432,7 +5432,13 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer restored_inputs.release() catch unreachable;
     try std.testing.expectError(error.SkillUnavailable, control.runTask(task_id, .{ .skill = .{ .skill_id = blocked.skill_id, .catalog_revision = restored_catalog.revision, .selection_revision = restored_catalog.selection_revision.?, .argument_values = &.{} } }));
     try std.testing.expectEqual(if (manual) agent.PermissionMode.accept_edits else agent.PermissionMode.full_access, restored_inputs.permission_mode);
-    if (manual) try std.testing.expect(task.runtime.last_restore_report.?.restored_permission_rules >= 2);
+    // The remembered answers are the Task's grants, not Core Session rules:
+    // Core restores none, and both grants (the allow and the denial) survive
+    // the rebind, which is why neither request above asked again.
+    if (manual) {
+        try std.testing.expectEqual(@as(u32, 0), task.runtime.last_restore_report.?.restored_permission_rules);
+        try std.testing.expectEqual(@as(usize, 2), task.durable.permission_grants.items.items.len);
+    }
     try std.testing.expectEqual(agent.ShellPolicy.unrestricted, restored_inputs.shell_policy);
     try std.testing.expectEqual(agent.PermissionInteraction.interactive, restored_inputs.permission_interaction);
     const restored_borrow = restored_inputs.agent.borrowSkillRestoreInputs(restored_inputs.skill.?) orelse

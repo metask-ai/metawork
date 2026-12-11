@@ -1931,8 +1931,7 @@ export const enUS = {
   "approval.scope_once": "Only this operation",
   "approval.scope_session_available":
     "The full operation details must match this request exactly.",
-  "approval.session_expiry":
-    "Expires when this session ends. Does not apply to new conversations.",
+  "approval.session_expiry": "Applies only to this task, never to other tasks.",
   "approval.why_again": "Why MetaWork is asking again",
   "approval.reason_allowed_once":
     "The previous approval applied only to that request.",

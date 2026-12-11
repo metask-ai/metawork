@@ -471,6 +471,13 @@ const ReviewScenario = struct {
         return initApproval(configuration, max_runs, plan, input_enabled, .manual, null);
     }
 
+    /// The permission request the fixture Core raises.
+    const Permission = struct {
+        tool_name: []const u8 = "Bash",
+        arguments_json: []const u8 = "{}",
+        hard_to_undo: bool = false,
+    };
+
     /// `ready` overrides the snapshot the fixture waits for before returning.
     fn initApproval(
         configuration: product_control.Configuration,
@@ -480,8 +487,23 @@ const ReviewScenario = struct {
         approval_mode: product_control.ApprovalMode,
         ready: ?[]const u8,
     ) !*@This() {
+        return initPermission(configuration, max_runs, plan, input_enabled, approval_mode, ready, .{});
+    }
+
+    fn initPermission(
+        configuration: product_control.Configuration,
+        max_runs: usize,
+        plan: fixture.Plan,
+        input_enabled: bool,
+        approval_mode: product_control.ApprovalMode,
+        ready: ?[]const u8,
+        permission: Permission,
+    ) !*@This() {
         fake_core.reset();
         fake_core.input_enabled = input_enabled;
+        fake_core.permission_tool_name = permission.tool_name;
+        fake_core.permission_arguments_json = permission.arguments_json;
+        fake_core.permission_hard_to_undo = permission.hard_to_undo;
         fake_core.setNextPlan(plan);
         const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
         errdefer {
@@ -1549,6 +1571,108 @@ test "Task permission review preserves the first Host-accepted decision" {
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         try std.testing.expectEqual(if (automatic_first) @as(usize, 1) else 0, commit.calls);
         try std.testing.expectEqual(@as(@TypeOf(task.durable.ui_history[0].?.answered_by.?), if (automatic_first) .reviewer else .user), task.durable.ui_history[0].?.answered_by.?);
+    }
+}
+
+/// Drains Agent events until the fixture Core has decoded `count` permission
+/// answers, then settles Product once more.
+fn waitPermissionAnswers(control: *product_control.Runtime, count: usize) !void {
+    for (0..10_000) |_| {
+        try control.drainAgentEvents();
+        fake_core.lock();
+        const answered = fake_core.decoded_permission_answers;
+        fake_core.unlock();
+        if (answered >= count) return control.drainAgentEvents();
+        std.Thread.yield() catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a remembered answer stays with the Task: Core answers once and the next identical request needs no card" {
+    for ([_]product_control.PermissionChoice{ .allow_session, .deny_session }) |choice| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        const scenario = try ReviewScenario.initApproval(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"");
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const run_id = task.runtime.active_run_id;
+        try scenario.control.respondUi(scenario.task_id, run_id, task.runtime.pending_ui_request_id, .{ .permission = choice });
+        // Core only ever hears about the one call, so a rule update or mode
+        // switch in Core cannot clear what the user chose.
+        try waitPermissionAnswers(&scenario.control, 2);
+        fake_core.lock();
+        const last = fake_core.last_permission_choice;
+        const session_answers = fake_core.session_choice_answers;
+        fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 0), session_answers);
+        try std.testing.expectEqual(if (choice == .allow_session) fixture.sdk.protocol.PermissionChoice.allow_once else .deny_once, last.?);
+
+        try std.testing.expectEqual(@as(usize, 1), task.durable.permission_grants.items.items.len);
+        const grant = task.durable.permission_grants.items.items[0];
+        try std.testing.expectEqual(if (choice == .allow_session) task_state.PermissionGrant.Effect.allow else .deny, grant.effect);
+        try std.testing.expectEqual(task_state.PermissionGrant.Kind.exact_call, grant.kind);
+        try std.testing.expectEqualStrings("Bash", grant.toolName());
+        try std.testing.expectEqualStrings("3333333333333333333333333333333333333333333333333333333333333333", grant.key);
+        try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+        const remembered = task.durable.ui_history[0].?;
+        try std.testing.expectEqual(.user, remembered.answered_by.?);
+        try std.testing.expectEqual(grant.id, remembered.grant_id.?);
+        const answered = task.durable.ui_history[1].?;
+        try std.testing.expectEqual(.policy, answered.answered_by.?);
+        try std.testing.expectEqual(grant.id, answered.grant_id.?);
+        try std.testing.expectEqual(if (choice == .allow_session) task_state.UiRecordState.allowed_once else .denied, answered.state);
+        // No card was raised for the second request.
+        try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        try records.expect(1, .@"permission.answered", .info, .{ .answered_by = "policy", .choice = if (choice == .allow_session) @as([]const u8, "allow_once") else "deny_once", .tool_namespace = "builtin", .grant_id = grant.id });
+    }
+}
+
+test "a hard-to-undo request offers no remembered answer and no grant answers it" {
+    const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .hard_to_undo = true });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    var output: [512 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&output);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    for ([_]product_control.PermissionChoice{ .allow_session, .deny_session }) |choice|
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = choice }));
+    try std.testing.expectEqual(@as(usize, 0), task.durable.permission_grants.items.items.len);
+    try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_once });
+    try std.testing.expectEqual(.user, task.durable.ui_history[0].?.answered_by.?);
+}
+
+test "a built-in write into MetaWork data is denied without a card; its automatic Workspaces stay open" {
+    const data_root = if (@import("builtin").os.tag == .windows) "C:\\metawork-test-data" else "/metawork-test-data";
+    for ([_]bool{ true, false }) |protected| {
+        var configuration = productControlConfiguration();
+        configuration.directories.product_data_root = data_root;
+        configuration.directories.automatic_workspace_system_root = data_root ++ (if (@import("builtin").os.tag == .windows) "\\workspaces" else "/workspaces");
+        const arguments = if (protected)
+            "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-DATA/./workbench/x.txt" else "/metawork-test-data/./workbench/x.txt") ++ "\",\"content\":\"x\"}"
+        else
+            "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-data/workspaces/w/x.txt" else "/metawork-test-data/workspaces/w/x.txt") ++ "\",\"content\":\"x\"}";
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, "\"currentRunPhase\"", .{ .tool_name = "Write", .arguments_json = arguments });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (protected) {
+            try waitPermissionAnswers(&scenario.control, 1);
+            fake_core.lock();
+            const answered = fake_core.last_permission_choice;
+            fake_core.unlock();
+            try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.deny_once, answered.?);
+            const record = task.durable.ui_history[0].?;
+            try std.testing.expectEqual(.policy, record.answered_by.?);
+            try std.testing.expectEqual(task_state.UiRecordState.denied, record.state);
+            try std.testing.expectEqual(@as(?u64, null), record.grant_id);
+            try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        } else {
+            try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"waiting_ui\"");
+            try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+            try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        }
     }
 }
 

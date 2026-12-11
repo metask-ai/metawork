@@ -43,6 +43,7 @@ fn primaryNames(comptime table: []const u8) []const []const u8 {
     if (std.mem.eql(u8, table, "workspaces") or std.mem.eql(u8, table, "tasks")) return &.{"id"};
     if (std.mem.eql(u8, table, "retained_records")) return &.{ "kind", "id", "occurrence" };
     if (std.mem.eql(u8, table, "task_ui_history")) return &.{ "task_id", "request_id" };
+    if (std.mem.eql(u8, table, "task_permission_grants")) return &.{ "task_id", "grant_id" };
     if (std.mem.eql(u8, table, "task_input_submissions")) return &.{ "task_id", "operation_id" };
     if (std.mem.eql(u8, table, "runs") or std.mem.eql(u8, table, "task_compacts")) return &.{ "task_id", "id" };
     if (std.mem.eql(u8, table, "run_thinking")) return &.{ "task_id", "run_id", "activity_order" };
@@ -473,6 +474,7 @@ fn build(allocator: std.mem.Allocator, state: wire.StateWire, preserved: wire.Pr
     for (state.tasks) |task| {
         for (task.compacts, 0..) |v, position| try batch.add("task_compacts", .{ .task_id = try batch.u(task.id), .id = try batch.u(v.id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.ui_history, 0..) |v, position| try batch.add("task_ui_history", .{ .task_id = try batch.u(task.id), .request_id = try batch.u(v.request_id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
+        for (task.permission_grants, 0..) |v, position| try batch.add("task_permission_grants", .{ .task_id = try batch.u(task.id), .grant_id = try batch.u(v.id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.input_submissions, 0..) |v, position| try batch.add("task_input_submissions", .{ .task_id = try batch.u(task.id), .operation_id = b(v.submission.operation_id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.runs) |run| for (run.additional_inputs) |v| try batch.add("run_additional_inputs", .{ .task_id = try batch.u(task.id), .run_id = try batch.u(run.id), .id = try batch.u(v.id), .payload = try batch.json(v) });
     }
@@ -553,7 +555,7 @@ pub fn loadPreserving(allocator: std.mem.Allocator, temporary: std.mem.Allocator
 fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database: sql.Database, limits: wire.Limits) !wire.StateWire {
     const roots = try query(allocator, database, "SELECT * FROM history_state", &.{});
     if (roots.values.items.len == 0) {
-        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
+        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_permission_grants)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
         if (try existing.row(0).i("total") != 0) return error.MissingState;
         return error.EmptyHistory;
     }
@@ -579,6 +581,12 @@ fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database
         for (task.ui_history, 0..) |*v, i| {
             v.* = try decisions.row(i).json(wire.UiRecordWire, "payload");
             if (v.request_id != try decisions.row(i).u("request_id")) return error.Invalid;
+        }
+        const grants = try ordered(allocator, temporary, database, "task_permission_grants", task_params);
+        task.permission_grants = try allocator.alloc(wire.PermissionGrantWire, grants.values.items.len);
+        for (task.permission_grants, 0..) |*v, i| {
+            v.* = try grants.row(i).json(wire.PermissionGrantWire, "payload");
+            if (v.id != try grants.row(i).u("grant_id")) return error.Invalid;
         }
         const submissions = try ordered(allocator, temporary, database, "task_input_submissions", task_params);
         task.input_submissions = try allocator.alloc(wire.InputSubmissionWire, submissions.values.items.len);
@@ -964,7 +972,7 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 32) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 33) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error and environment_fault are nullable typed JSON values read
     // and written with their Run.
@@ -976,7 +984,9 @@ comptime {
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
     if (std.meta.fields(wire.CompactWire).len != 11) @compileError("Review every history SQL field mapping after CompactWire changes");
     // task_ui_history.payload stores the complete typed record, including review and output anchor.
-    if (std.meta.fields(wire.UiRecordWire).len != 16) @compileError("Review every history SQL field mapping after UiRecordWire changes");
+    if (std.meta.fields(wire.UiRecordWire).len != 17) @compileError("Review every history SQL field mapping after UiRecordWire changes");
+    // task_permission_grants.payload stores the complete typed grant record.
+    if (std.meta.fields(wire.PermissionGrantWire).len != 10) @compileError("Review history grant JSON mapping after PermissionGrantWire changes");
     if (std.meta.fields(wire.CheckpointWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointWire changes");
     if (std.meta.fields(wire.CheckpointBlobWire).len != 3) @compileError("Review history fixture coverage after CheckpointBlobWire changes");
     if (std.meta.fields(wire.CheckpointSessionWire).len != 4) @compileError("Review history fixture coverage after CheckpointSessionWire changes");

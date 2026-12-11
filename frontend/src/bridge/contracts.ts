@@ -1345,7 +1345,7 @@ export type PermissionReview = {
 export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
-  answeredBy: "user" | "reviewer" | null;
+  answeredBy: "user" | "reviewer" | "policy" | null;
   reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;

@@ -259,7 +259,7 @@ export function ApprovalPanel({
                             {denySessionLabel}
                           </Menu.Item>
                         )}
-                        {fileCandidate && (
+                        {fileCandidate ? (
                           <div className="approval-choice-note">
                             <p>
                               {t("approval.scope_file_session", {
@@ -267,6 +267,11 @@ export function ApprovalPanel({
                               })}
                             </p>
                             <p>{fileCandidate.target}</p>
+                            <p>{t("approval.session_expiry")}</p>
+                          </div>
+                        ) : (
+                          <div className="approval-choice-note">
+                            <p>{t("approval.scope_session_available")}</p>
                             <p>{t("approval.session_expiry")}</p>
                           </div>
                         )}

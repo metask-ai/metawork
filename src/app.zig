@@ -1340,12 +1340,14 @@ fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
     state_dir: []const u8,
+    protected_write_patterns: []const []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
         .state_dir = state_dir,
+        .protected_write_patterns = protected_write_patterns,
         .max_ui_request_bytes = pending_ui_json_capacity,
         .max_terminal_diagnostic_bytes = terminal_diagnostic_capacity,
         .event_ready_notifier = notifier,
@@ -1401,11 +1403,12 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         io: std.Io,
         floor: u64,
         state_dir: []const u8,
+        protected_write_patterns: []const []const u8,
         runtime: ?*agent.Runtime = null,
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.floor) catch return null;
+            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.protected_write_patterns, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1424,6 +1427,9 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     const state: execution_host.CoreState = .{ .data_root = data_root };
     const state_dir = state.directory(init.gpa) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    // MetaWork's own data, closed to built-in Write and Edit in every mode.
+    const protected_write_patterns = app_paths.protectedWritePatterns(init.gpa, data_root) catch
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
     const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
@@ -1439,6 +1445,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         .io = init.io,
         .floor = floor,
         .state_dir = state_dir,
+        .protected_write_patterns = protected_write_patterns,
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
@@ -1733,6 +1740,7 @@ pub fn run(init: std.process.Init) !void {
         },
         .directories = .{
             .canonical_user_home = paths_state.canonical_user_home,
+            .product_data_root = paths_state.dataDir(),
             .automatic_workspace_system_root = paths_state.automaticWorkspaceSystemRoot(),
             .automatic_workspace_configuration_store = if (stores_state.automatic_workspace_configuration) |*store|
                 store
@@ -2238,6 +2246,14 @@ test "quitting closes Product Control before releasing the Account it reads" {
 
 pub fn testDistributionBrowserDownload() !void {
     try update_coordinator.testDistributionBrowserDownload(App.startUpdateChecks);
+}
+
+test "every Host store kept in the data directory is closed to built-in Write and Edit" {
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name }) |name| {
+        var found = false;
+        for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
+        try std.testing.expect(found);
+    }
 }
 
 test "MCP Application composition imports the startup owner" {

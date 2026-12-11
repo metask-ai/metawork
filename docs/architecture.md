@@ -267,6 +267,18 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
 - production protocol、endpoint、model 与 credential authority 只能来自 Product Models、Account/MCP 等对应合同；Custom Provider 表单只负责创建或替换 Models-owned source，不能把 API Key、arbitrary URL 或临时字段直接注入 Run；
 - Host 在形成 projection 前执行 schema-aware filtering、credential redaction、UTF-8 与容量验证；Renderer 不是 secret 过滤边界；
 - permission 是 Product/Agent 协作的安全事实，不是 Renderer preference 或平行 AgentCore protocol。持久规则必须绑定 stable Workspace、tool/version、operation、canonical resource constraint 与 rule schema；相关 authority 变化时 fail closed；
+- AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
+  1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；
+  2. 记住的拒绝；
+  3. 完全访问模式：此时 AgentCore 只会因自身安全上限（受保护路径、凭据存储）回调，这类请求留给人决定；
+  4. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
+  5. 记住的允许；
+  6. 以上都不适用的，交给审核或卡片。
+  授权目前只有 Task 范围。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
+- MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
+  - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；
+  - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录。
+  AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。完全访问模式下，Write/Edit 不会回调，这一类写法没有第二道复核。Bash 和其他工具也不在这条限制之内；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 

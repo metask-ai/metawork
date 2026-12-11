@@ -478,6 +478,12 @@ const default_event_limits: event_pump.Limits = .{ .session_slots = 1 };
 pub const Limits = struct {
     /// Absolute AgentCore state root, borrowed during Runtime creation.
     state_dir: ?[]const u8 = null,
+    /// Absolute path patterns no built-in Write or Edit may target, in
+    /// AgentCore's path syntax after its filesystem-root anchor: `*` within
+    /// one segment, `**` across segments. Every Session this Runtime opens
+    /// carries them as deny rules, in every permission mode. Borrowed during
+    /// Runtime creation.
+    protected_write_patterns: []const []const u8 = &.{},
     log_sink: ?@import("metawork_log_contract").Sink = null,
     max_sessions: usize,
     /// Consumed exactly once during successful Agent Runtime construction.

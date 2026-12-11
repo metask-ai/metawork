@@ -821,6 +821,15 @@ fn writeFileChanges(
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
 }
 
+/// Product's facts about one pending request's choices.
+pub const PendingUiChoices = struct {
+    /// Raised under the approval policy the Task has since left.
+    previous_policy: bool = false,
+    /// Product may remember the answer for the Task: the Task runtime's
+    /// `rememberAvailable`. Core must still offer its Session choice.
+    remember: bool = true,
+};
+
 pub fn writePendingUi(
     writer: *std.Io.Writer,
     text: TextProjection,
@@ -828,8 +837,9 @@ pub fn writePendingUi(
     run_id: u64,
     order: u64,
     permission: agent.PermissionRequest,
-    previous_policy: bool,
+    choices: PendingUiChoices,
 ) Error!void {
+    const previous_policy = choices.previous_policy;
     const candidate_target = if (permission.candidate) |candidate| candidate.target else null;
     const target_sensitive = if (candidate_target) |target| text.containsSensitive(target) else false;
     const visible_candidate = if (target_sensitive) null else permission.candidate;
@@ -869,7 +879,7 @@ pub fn writePendingUi(
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
-            if (visible_candidate == null or previous_policy) continue;
+            if (visible_candidate == null or previous_policy or !choices.remember) continue;
         }
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;

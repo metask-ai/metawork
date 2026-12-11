@@ -229,20 +229,34 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 用户选择的 `ApprovalMode` 为 `manual | auto_review | full_access`，分别呈现为人工审批、自动审批、完全访问。人工与自动审批都使用 `approval_required`，完全访问使用 `full_access`；自动审批不是第三个 AgentCore profile，也不是 Sandbox 或安全保证。首次安装且没有历史设置时默认为自动审批，已保存的默认模式及已有 Task 模式不因升级或重启被覆盖。New task 发送前选择本次模式；交互式 Task 成功创建后，MetaWork 全局记住该模式并随历史持久化，供重启后的新 Task 使用；创建失败或放弃草稿不改变默认值。使用所选模式发送并创建 Task 构成本次授权，不追加确认 modal、独立委托开关或 Settings 权限入口；
 - Task 保存当前 effective profile 和审批模式，每个 Run 保留创建时的 profile provenance，审批历史仍归属产生该请求的 Run。已有 interactive Task 可以在同一 Task、Session 和 Conversation 中显式切换三档模式，保留 Workspace、附件与历史；Manual 和 Automatic Workspace 都支持，noninteractive Scheduled occurrence 不开放切换。restore 始终使用 Task 已提交的当前 profile 恢复最近 checkpoint。Core 按策略 fingerprint 作废不兼容的 Session grants，沿用已有的规则失效提示。显式切换使用官方 mutation；
 - Shell 是广泛执行 authority。`unrestricted` 只表示获准 Bash 不经过 AgentCore file sandbox，不等于 root，也不决定是否询问；产品不得以 Bash 前缀、命令字符串分类或 `exact_arguments` Session grant 宣称可靠 effect 边界；
-- 人工切到自动时，当前未回答的请求可以进入评审。离开自动模式立即取消旧评审资格，迟到结果不得回答或写入审计。运行中跨完全访问切换保留当前 Run 和排队输入，主 Run 从下一次权限决定起使用新模式。已决定的工具执行完毕，子 agent 和 fork Skill 沿用启动模式。已发出的旧策略卡按原 generation 回答一次。新策略发布时 Core 撤销 Session grants，保留工具级规则。发布前切回原模式保留 generation 和 grants。重复选择当前模式没有副作用；
+- 人工切到自动时，当前未回答的请求可以进入评审。离开自动模式立即取消旧评审资格，迟到结果不得回答或写入审计。运行中跨完全访问切换保留当前 Run 和排队输入，主 Run 从下一次权限决定起使用新模式。已决定的工具执行完毕，子 agent 和 fork Skill 沿用启动模式。已发出的旧策略卡按原 generation 回答一次，只回答这一次，不提供「记住」。新策略发布时 Core 撤销它自己的 Session grants，保留工具级规则；Task 记住的选择由 MetaWork 保存，切换模式不清除它们。发布前切回原模式保留 generation。重复选择当前模式没有副作用；
 - 运行中 Core 接受跨档切换且 Host 快照发布新模式和 revision 后，用户即可再次切换。Run 结束时核对实际模式，若 Core 退回旧模式则在空闲时重试一次。重试失败显示实际模式与失败原因。历史提交结果未知或调用送达不明时，阻止冲突操作并按 [Product 架构](product-architecture.md#22-workspace-与-task-admission) 恢复。
 - 自动审批适用于交互式 `approval_required` Task 的 builtin、Host 与 MCP permission，统一复用当前 Run 的冻结模型、参数脱敏和独立无 Tool Completion；不因 namespace 或缺少工具描述整类转人工。只接纳当次 request 允许的 `allow_once` 或 `deny_once`，不生成 Session grant、不缓存“安全命令”。技术失败、超时、资源或输入预算不足，以及 `input_changed` 等有效性保护回到人工，不使原请求过期、不自动重试。模型判断不保证真实 effect，主 Agent 与审核器共享模型可能发生相关错误，额外 usage 计入用户账户；
 - 自动审批默认允许任务内必要、常规且风险可接受的实施，不要求用户逐条指定命令、路径或工具。明确与任务无关且不属于合理准备、检查或验证的请求，即使无害或只读也拒绝；工作区外路径或未逐条指定命令本身不构成无关。明确越权、凭据探查、私有数据外传和绕过 Gate 等拒绝；不可逆破坏、对外发送和发布、购买、生产变更、持久安全配置变更、下载并执行未知脚本这六类具体效果，在尚需用户补充决定时转人工，已有具体授权不重复询问，不以一般存疑或开放风险兜底扩展人工范围。跨 Run 用户上下文使用 [Product 架构](product-architecture.md) 的有界连续窗口，历史省略本身不转人工，也不补猜不可见授权；窗口外限制可能不可见，须作为评测局限报告；
 - 同一 Run 连续第三次有效自动拒绝判定只把当前请求转人工，前两次须已确认提交并交付；第三次不自动回答、不预建历史。用户成功允许或拒绝后清零，下一请求恢复自动，不停止 Run、不改变 Task 模式或全局默认值。自动允许、人工等待、新 Run 和明确模式切换结束原连续序列，无效 / 迟到结果不计数；
 - 审批卡的显示时机和拒绝授权后的效果说明由 [UI 设计规范](ui-design.md#101-permission-request) 定义。有效人工决定与自动结果仍由谁先被 Host 接纳谁生效，后来的结果按过期处理；Host 审计区分用户与审核器，并保存有界脱敏理由。取消、删除、关闭和 shutdown 后的迟到结果不得生效；
 - 用户可以响应当前 typed permission；结构化 Agent 问答、计划批准或拒绝只有在对应 built-in/control capability 进入 MetaWork 产品集合并通过验收后才显示；
-- 当前 permission 卡只能提交 AgentCore 当次 request 真实发布的 choice。主操作固定为“允许一次”；当 request 提供 Session scope candidate 时，按 candidate scope 将“本会话允许相同参数”或“本会话允许该工具修改此文件”放在同一批准操作的展开选项中；文件作用域只覆盖当前工具对同一文件的后续修改，可包含不同内容，不跨 Write/Edit 工具、不跨文件，目标必须来自 Host typed projection，拒绝保持独立操作。不得为了减少点击而伪造 request 未提供的 Session 或跨 Session 范围；
+- 当前 permission 卡只能提交 AgentCore 当次 request 真实发布的 choice。主操作固定为“允许一次”。「记住」的选项（「后续相同操作，直接允许 / 直接拒绝」、「后续修改此文件，直接允许 / 直接拒绝」）放在同一批准操作的展开选项里，只在以下条件同时满足时出现：
+  - request 提供了 Session choice 和 candidate；
+  - request 不是 hard-to-undo；
+  - 不是上一个审批策略下发出的请求；
+  - Task 的授权数没有满（每个 Task 最多 64 条）。
+  选项按 candidate scope 区分：
+  - 「相同操作」要求工具相同、AgentCore 的 canonical arguments digest 相同；
+  - 「此文件」只覆盖当前工具对同一文件的后续修改，内容可以不同，不跨 Write/Edit 工具，也不跨文件；文件目标必须来自 Host typed projection。
+  拒绝保持为独立操作。用户选了「记住」，MetaWork 就为这个 Task 记下一条授权，AgentCore 只收到 `allow_once` 或 `deny_once`。这条授权只对这个 Task 生效，不用于其他 Task，切换模式也不清除；目前没有撤销入口，删除 Task 时一并删除。不得为了减少点击而伪造 request 未提供的范围，也不得开放跨 Task 的范围；
+- MetaWork 在显示卡片和交给自动审核之前，先自己判断能不能直接回答，判断结果写进审批历史，记为 `policy`：
+  - Task 记住的拒绝在所有模式下生效；
+  - Task 记住的允许只在 `approval_required` 下生效，并且不用于 hard-to-undo 的请求；
+  - built-in Write/Edit 写进 MetaWork 数据目录时一律拒绝，自动 Workspace 根目录除外。这一条在所有模式下都由 Agent 的固定规则拦截；在会回调的模式下，Product 还会按规范化路径再查一次。完全访问模式下这类写入不会回调，Windows 的 8.3 短名、junction 等写法能绕过 Agent 规则，这是已知缺口；
+  - 完全访问模式下，AgentCore 只会因为自身的安全上限回调，这类请求仍交给人决定；
+  - 自动回答不显示卡片，也不发通知；
 - Product 必须保留足以解释重复请求的有界诊断事实：Task/Run/request identity、tool identity/binding、canonical arguments digest、policy generation、candidate/rule identity、decision source、Session rule 命中与 restore 结果。它们只能来自 AgentCore typed request/provenance，不得记录原始参数、credential 或可重放 response，也不得用 tool 文本推断 effect；
 - Renderer 可以用同一 Task 内的该诊断事实说明“为什么又请求”，但不维护本地 grant cache，不自行决定允许或实现自动审批。相同 digest 不等于可绕过 AgentCore；
 - 审批和回答必须绑定 Task、Run 和请求标识，拒绝过期或重复响应；
 - 同步等待必须支持 deadline、用户取消、Task close 和 Application shutdown 唤醒；
 - 同步等待区间发生 Host/Core crash 后，Run 标记 `interrupted`，工具不得自动执行；
-- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。新建和恢复会话对这两项配置固定放行。该规则不进入用户设置、授权记录或永久授权界面。用户选择的「本会话允许」随 checkpoint 恢复。升级后首次加入固定规则时，旧会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
+- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。新建和恢复会话对这两项配置固定放行。该规则不进入用户设置、授权记录或永久授权界面。用户在卡片上选择的「记住」存在 MetaWork 的历史里，不再依赖 checkpoint。Host 固定规则（包括上面这两项放行，以及数据目录的写入拒绝）变化后，旧 checkpoint 里的 Core 会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
 - 文本模型收到图片原件引用，可按需请同服务的视觉模型描述图片。用户可只发一张图，再切换模型继续对话。处理过程给出文件名和实际视觉模型，所属 Run 的用量包含视觉请求消耗的 token。
 - 当前产品不创建、管理或展示跨 Session 持久权限规则；AgentCore candidate 只能形成当前 Session scope choice，不得被 Renderer 显示成永久授权，也不得被 Host 复制成平行规则存储；
 - async pending、跨重启 pending request 恢复和 subagent suspend 不属于当前产品范围。

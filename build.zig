@@ -462,6 +462,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-agent-model-binding", .root_module = test_modules.agent_model_binding },
         .{ .name = "metawork-agent-completion", .root_module = test_modules.agent_completion },
         .{ .name = "metawork-product-permission-review", .root_module = test_modules.product_permission_review },
+        .{ .name = "metawork-product-permission-decision", .root_module = test_modules.product_permission_decision },
         .{ .name = "metawork-agent-provider-probe", .root_module = test_modules.agent_provider_probe },
         .{ .name = "metawork-agent-mcp-catalog", .root_module = test_modules.agent_mcp_catalog },
         .{ .name = "metawork-agent-mcp-http", .root_module = test_modules.agent_mcp_http },
@@ -548,6 +549,8 @@ pub fn build(b: *std.Build) void {
             skill_runtime_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_policy)
             b.step("test-product-skill-policy", "Run Product Skill authority policy tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_permission_decision)
+            b.step("test-permission-decision", "Run the Product permission decision tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_persistence)
             b.step("test-product-task-persistence", "Run Product Task history codec and restore tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_runtime)
@@ -1270,6 +1273,7 @@ const WiredModules = struct {
     metawork_image_metadata: *std.Build.Module,
     metawork_image_encode: *std.Build.Module,
     product_permission_review: *std.Build.Module,
+    product_permission_decision: *std.Build.Module,
     agent_session: *std.Build.Module,
     agent_contract: *std.Build.Module,
     agent_link: *std.Build.Module,
@@ -2057,6 +2061,12 @@ fn wireAgentCore(
     agent_contract.addImport("agent_catalog", agent_catalog);
     agent_contract.addImport("agent_mcp_catalog", agent_mcp_catalog);
     agent_contract.addImport("agent_checkpoint", agent_checkpoint);
+    const product_permission_decision = b.createModule(.{
+        .root_source_file = b.path("src/product/permission/decision.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    product_permission_decision.addImport("metawork_agent_contract", agent_contract);
     agent_contract.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
     agent_contract.addImport("agent_mcp_runtime", agent_mcp_runtime);
     agent_contract.addImport("event_pump", event_pump);
@@ -2898,6 +2908,7 @@ fn wireAgentCore(
     task_runtime.addImport("product_task_state", task_state);
     task_runtime.addImport("product_task_approval_job", task_approval_job);
     task_runtime.addImport("product_permission_review", product_permission_review);
+    task_runtime.addImport("product_permission_decision", product_permission_decision);
     task_runtime.addImport("product_task_persistence", task_persistence);
     task_runtime.addImport("metawork_agent_contract", agent_contract);
     task_runtime.addImport("metawork_product_models_contract", models_contract);
@@ -3499,6 +3510,7 @@ fn wireAgentCore(
         .metawork_image_metadata = metawork_image_metadata,
         .metawork_image_encode = metawork_image_encode,
         .product_permission_review = product_permission_review,
+        .product_permission_decision = product_permission_decision,
         .agent_session = session,
         .agent_contract = agent_contract,
         .agent_link = agent_link,

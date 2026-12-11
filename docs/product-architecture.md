@@ -703,6 +703,25 @@ completion receipt 是上述 best-effort Task projection 的低频视图事实�
 
 旧 framed 导入源仍遵守其原有读取边界，正式 SQL 不继承整库 16 MiB 上限。普通提交通过 SQL 原子事务确认，区分 `committed | failed | outcome_unknown`；临时候选仅用于首次导入及显式恢复，关闭后同目录发布。具体额度、帧布局与 SQL 字段由唯一实现与测试拥有，不在本文镜像。
 
+Task 授权保存的是用户在审批卡片上选择「记住」的结果（判断顺序见 [architecture §6](architecture.md#6-安全边界)）。
+- **归属与生效**：授权归 Task 所有，只对这个 Task 生效。当前进程内的真源是内存里的 Runtime：判断只读内存，新授权在回答 AgentCore 之前就已生效。持久化与其他交互式 mutation 一样是 best-effort；没提交成功的授权，重启后丢失，用户会被再问一次。
+- **存储**：存在 `task_permission_grants`，一行一个授权，payload 是带 rule schema 版本的 typed JSON。删 Task 时在同一事务里显式删除，外键延迟检查、不级联。
+- **记录内容**：
+  - 效果：allow 或 deny；
+  - 种类：`exact_call` 以 AgentCore 的 canonical arguments digest 为键，`file_target` 以 AgentCore 候选目标的规范化路径为键；
+  - 工具身份：namespace、name、binding；
+  - 产生它的 Run 和请求。
+- **MCP 工具的匹配**：MCP 工具按 server/schema binding 区分。工具因为服务断连暂时离开选择、之后以同一个 binding 回来时，授权仍然命中；binding 一变，授权就不再命中。
+- **容量**：每个 Task 最多 64 条，满了以后卡片不再提供「记住」。
+- **谁能产生**：只有用户在卡片上的选择能产生授权；自动审核只给「这一次」。hard-to-undo 的请求和上一个审批策略下提出的请求，都不提供「记住」。
+- **ui_history 记录**：
+  - 用户选「记住」的那条记录带 `grant_id`；
+  - 被授权或硬限制直接回答的请求记 `answered_by=policy`：allow 一定带 `grant_id`，硬限制的 deny 不带；
+  - 两者都不带审核理由。
+- **解码**：严格解码。被凭据扫描遮盖过的 digest 仍是合法历史，但不再命中任何请求。
+- **切换模式**：不清除授权。完全访问模式下，记住的允许不起作用，记住的拒绝照样生效。
+- **一次性硬切换**：MetaWork 从此不再把 Session 授权交给 AgentCore，Host 规则也随之改变。从旧 checkpoint 恢复的 Core Session 授权会被 Core 判为失效，用户以前的「记住」选择要再确认一次。不做迁移。
+
 Host 重启从通过校验的 store 重建 durable history 和 detached attachment。没有 live owner 的 non-terminal Run/compact 保守收口为 interrupted，不重放输入、工具、permission 或结果不确定 mutation；所有在进程终止时仍为 `pending` 的 Run/compact 都原子转为 `excluded`，terminal operation 保留原 phase/outcome，non-terminal operation 再收口为 interrupted。其 File Changes `collecting` 若存在必须收口为 `incomplete` 并保留已记录项。旧历史缺少 Run 提交时间或 File Changes 字段时恢复为 `null`，不能伪造时间或空观测。未完成 Tool 不进入恢复 projection，已经 durable 完成的 Tool result 保留。
 
 #### 4.3.1 History schema
@@ -718,6 +737,12 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 父子记录的物理删除由 Product 在同一事务内显式完成，外键延迟到提交检查且不得级联删除；遗漏子记录须使整个事务失败。单个可选 checkpoint 使用同一组完整字段表达 Run、Compact 与审批 anchor，不能按 anchor 种类分裂存储；审批 anchor 的 revision 上界同时受行内 SQL 约束和 Product 校验。局部约束与非主键唯一性必须可在既定 Storage 权限内演进，不以关闭外键或放宽 authorizer 作为升级前提。
 
 持久化 JSON 的结构、枚举域或接受语义发生版本变化时，必须同步推进唯一 migration identity；即使没有 DDL 也须有标记迁移，使旧版本在解码前以 `VersionUnknown` 拒绝写入和替换。验证须覆盖允许持久化的枚举全集及未知值拒绝，不将运行时专用状态误当作持久化能力。
+
+迁移 0024（`task_permission_grants`）做两件事：
+- 新建 Task 授权表；
+- 作为 ui_history payload 两处变化的 migration identity：`answered_by` 增加 `policy`，记录增加 `grant_id`。
+
+此后旧版本会在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

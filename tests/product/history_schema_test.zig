@@ -619,6 +619,43 @@ test "history schema preserves permission review delegation and reviewer audit" 
     try expectSame(allocator, database.capability(), state);
 }
 
+test "history schema keeps Task grants and policy answers with their Task and deletes them with it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var state = try history.fixture(allocator);
+    const task = &state.tasks[0];
+    const record = &task.ui_history[0];
+    const grants = try allocator.alloc(history.wire.PermissionGrantWire, 2);
+    grants[0] = .{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id };
+    grants[1] = .{ .schema = 1, .id = 6, .effect = "deny", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = record.run_id, .request_id = record.request_id };
+    task.permission_grants = grants;
+    record.state = "allowed_once";
+    record.answered_by = "policy";
+    record.grant_id = 5;
+    record.review = null;
+    record.review_reason = null;
+    record.review_authority = null;
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer database.destroy() catch unreachable;
+    var repository = schema.repository.Repository.init(std.testing.allocator, database.capability(), history.limits, digest_key);
+    defer repository.deinit();
+    var first = try repository.prepare(state, .{}, @splat(1));
+    defer first.deinit();
+    try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&first));
+    try expectSame(allocator, database.capability(), state);
+    var count: Count = .{};
+    try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT COUNT(*) FROM task_permission_grants", &.{}, count.receiver()));
+    try std.testing.expectEqual(@as(?i64, 2), count.value);
+    // Deleting the Task deletes its grants in the same transaction.
+    state.tasks = state.tasks[1..];
+    var deletion = try repository.prepare(state, .{}, @splat(2));
+    defer deletion.deinit();
+    try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&deletion));
+    try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT COUNT(*) FROM task_permission_grants", &.{}, count.receiver()));
+    try std.testing.expectEqual(@as(?i64, 0), count.value);
+}
+
 test "history schema rejects structural counterexamples and rolls back the preceding write" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
