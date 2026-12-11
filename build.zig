@@ -583,6 +583,11 @@ pub fn build(b: *std.Build) void {
     const orient_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_orient }));
     attachments_step.dependOn(&orient_tests.step);
     artifacts.tests.step.dependOn(&orient_tests.step);
+    // No consumer imports the JPEG encoder yet, so its tests do not reach it
+    // through product_attachment.
+    const jpeg_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_jpeg }));
+    attachments_step.dependOn(&jpeg_tests.step);
+    artifacts.tests.step.dependOn(&jpeg_tests.step);
     for ([_]*std.Build.Module{ test_modules.product_attachment, test_modules.product_attachment_staging }) |module|
         attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_control_runtime }) |module|
@@ -1214,6 +1219,7 @@ const WiredModules = struct {
     agent_completion: *std.Build.Module,
     agent_http_transport: *std.Build.Module,
     metawork_image_container: *std.Build.Module,
+    metawork_image_jpeg: *std.Build.Module,
     metawork_image_orient: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     agent_session: *std.Build.Module,
@@ -2468,6 +2474,8 @@ fn wireAgentCore(
     const metawork_image_orient = b.createModule(.{ .root_source_file = b.path("src/foundation/image/orient.zig"), .target = target, .optimize = root_module.optimize });
     metawork_image_orient.addImport("metawork_image_container", metawork_image_container);
     metawork_image_orient.addImport("metawork_image_scale", metawork_image_scale);
+    const metawork_image_jpeg = b.createModule(.{ .root_source_file = b.path("src/foundation/image/jpeg.zig"), .target = target, .optimize = root_module.optimize });
+    metawork_image_jpeg.addImport("metawork_image_container", metawork_image_container);
     product_attachment.addImport("metawork_image_container", metawork_image_container);
     const attachment_staging = b.createModule(.{
         .root_source_file = b.path("src/product/attachment/staging.zig"),
@@ -3418,6 +3426,7 @@ fn wireAgentCore(
         .agent_completion = agent_completion,
         .agent_http_transport = agent_http_transport,
         .metawork_image_container = metawork_image_container,
+        .metawork_image_jpeg = metawork_image_jpeg,
         .metawork_image_orient = metawork_image_orient,
         .product_permission_review = product_permission_review,
         .agent_session = session,
