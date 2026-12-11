@@ -37,6 +37,7 @@ pub const Stores = struct {
     skill_enablement: ?skill_enablement.FileStore = null,
     skill_enablement_restore_failed: bool = true,
     skill_enablement_restored_bytes: ?[]u8 = null,
+    history_relocation: history_store.Store.RelocationOutcome = .none,
 
     pub fn init(
         self: *Stores,
@@ -44,6 +45,20 @@ pub const Stores = struct {
         allocator: std.mem.Allocator,
         paths: *const app_paths.Paths,
         sink: ?log.Sink,
+    ) void {
+        self.initRelocating(io, allocator, paths, sink, null);
+    }
+
+    /// `relocation` is a move of the whole data root that the paths history
+    /// recorded have not followed yet; history applies it while it loads.
+    /// `history_relocation` says how that went.
+    pub fn initRelocating(
+        self: *Stores,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        paths: *const app_paths.Paths,
+        sink: ?log.Sink,
+        relocation: ?product_control.HistoryRelocation,
     ) void {
         self.* = .{ .allocator = allocator };
 
@@ -61,6 +76,7 @@ pub const Stores = struct {
         // Lock order: Task history, checkpoints, attachments, then file changes.
         self.task = openedOrNull(sink, .history, history_store.Store.init(io, allocator, paths.workbenchDir()));
         self.task_restore_failed = self.task == null;
+        if (self.task) |*store| store.relocation = relocation;
 
         self.checkpoint = openedOrNull(sink, .checkpoints, product_task.checkpoint_store.FileStore.init(
             io,
@@ -85,6 +101,13 @@ pub const Stores = struct {
             }
         else
             null;
+        // A history that could not be read did not move its paths either.
+        self.history_relocation = if (relocation == null)
+            .none
+        else if (self.task) |*store|
+            (if (store.relocation_outcome == .relocated) .relocated else .failed)
+        else
+            .failed;
 
         self.scheduled_task_restore_error = null;
         self.scheduled_task = schedule_persistence.FileStore.init(io, paths.workbenchDir()) catch |err| failed: {

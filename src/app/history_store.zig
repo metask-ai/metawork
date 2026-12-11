@@ -128,6 +128,21 @@ pub const Store = struct {
     legacy_import_failed: bool = false,
     import_degraded: bool = false,
     recovery_fault: enum { none, after_close, after_quarantine } = .none,
+    /// A move of the whole data root that the paths this history recorded
+    /// have not followed yet. Set before `load`, which applies it through
+    /// Product Control after reading history and before handing it over.
+    relocation: ?product.HistoryRelocation = null,
+    relocation_outcome: RelocationOutcome = .none,
+    relocation_fault: bool = false,
+
+    pub const RelocationOutcome = enum {
+        none,
+        /// The paths moved and the relocation is recorded, now or earlier.
+        relocated,
+        /// History was handed over with the paths it had; a later launch
+        /// tries again.
+        failed,
+    };
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, directory: []const u8) !Store {
         var legacy = try wire.FileStore.init(io, directory);
@@ -223,13 +238,36 @@ pub const Store = struct {
             arena.deinit();
             allocator.destroy(arena);
         }
-        const loaded = try product.loadHistory(arena.allocator(), self.allocator, self.database.?.capability(), self.limits);
+        var loaded = try product.loadHistory(arena.allocator(), self.allocator, self.database.?.capability(), self.limits);
         try self.repository.?.seed(loaded.value, loaded.preserved);
+        if (self.relocation) |relocation| {
+            self.relocation_outcome = .failed;
+            if (self.relocate(arena.allocator(), loaded.value, loaded.preserved, relocation)) |relocated| {
+                loaded.value = relocated.value;
+                loaded.preserved = relocated.preserved;
+                self.relocation_outcome = .relocated;
+            } else |_| {
+                // Whatever reached the database, hand over what it holds.
+                loaded = try product.loadHistory(arena.allocator(), self.allocator, self.database.?.capability(), self.limits);
+                try self.repository.?.seed(loaded.value, loaded.preserved);
+            }
+        }
         if (self.database.?.capability().maintain(.confirm) != .ok) return error.ReadFailed;
         try self.syncPublished();
         self.restore_failed = false;
         self.requires_reopen = false;
         return .{ .arena = arena, .value = loaded.value, .preserved = loaded.preserved, .degraded = self.import_degraded };
+    }
+
+    fn relocate(
+        self: *Store,
+        arena: std.mem.Allocator,
+        value: wire.StateWire,
+        preserved: wire.PreservedFrames,
+        relocation: product.HistoryRelocation,
+    ) !product.HistoryRelocated {
+        if (builtin.is_test and self.relocation_fault) return error.RelocationFailed;
+        return self.repository.?.relocate(arena, value, preserved, relocation, try self.newToken());
     }
 
     fn loadFixtureAlloc(self: *Store, allocator: std.mem.Allocator) !?[]u8 {
@@ -1849,4 +1887,125 @@ test "SQLite history restarts without opening an unreadable retired source" {
     try std.testing.expectEqualStrings("SQL survives retired source", restored.value.tasks[0].runs[0].assistant);
     try std.testing.expect(store.syncCredentials(&.{"new-credential"}, true, .{}).ready);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, loaded, true));
+}
+
+const relocation_old_root = "/Users/someone/Library/Application Support/MetaWork Dev";
+const relocation_new_root = "/Users/someone/Library/Application Support/MetaWork/Data";
+
+fn seedRelocationHistory(store: *Store) !void {
+    const a = std.testing.allocator;
+    // Rows written as a build from before migration 12 wrote them; `load`
+    // brings the database up to date first.
+    const database = try sqlite.Database.create(std.testing.io, a, .{ .file = store.path }, product.history_migrations[0..11]);
+    defer database.destroy() catch unreachable;
+    const first_id = "\x00\x00\x00\x00\x00\x00\x00\x01";
+    const second_id = "\x00\x00\x00\x00\x00\x00\x00\x02";
+    const next_id = "\x00\x00\x00\x00\x00\x00\x00\x03";
+    try std.testing.expectEqual(sql.MutationOutcome.committed, database.capability().mutate(&.{
+        .{ .statement = .{
+            .sql = "INSERT INTO history_state(singleton,default_permission_profile,next_workspace_id,next_workspace_recent_order,next_task_id,next_task_recent_order,failures_json) VALUES(1,'approval_required',?1,?1,?2,?2,'[]')",
+            .params = &.{ .{ .blob = next_id }, .{ .blob = first_id } },
+        } },
+        .{ .statement = .{
+            .sql = "INSERT INTO workspaces(id,epoch,kind,visible,recent_order,canonical_root,display_name,project_removed) VALUES(?1,?1,'manual',1,?1,?2,?3,0)",
+            .params = &.{ .{ .blob = first_id }, .{ .blob = relocation_old_root ++ "/workspaces/0123456789abcdef" }, .{ .blob = "moved" } },
+        } },
+        .{ .statement = .{
+            .sql = "INSERT INTO workspaces(id,epoch,kind,visible,recent_order,canonical_root,display_name,project_removed) VALUES(?1,?2,'manual',1,?1,?3,?4,0)",
+            .params = &.{ .{ .blob = second_id }, .{ .blob = first_id }, .{ .blob = "/Users/someone/Documents/project" }, .{ .blob = "elsewhere" } },
+        } },
+    }));
+}
+
+const RootRows = struct {
+    roots: [4][]u8 = undefined,
+    count: usize = 0,
+    fn receive(context: *anyopaque, row: sql.Row) void {
+        const self: *RootRows = @ptrCast(@alignCast(context));
+        const value = row.value(0);
+        const bytes = switch (value) {
+            .blob => |b| b,
+            .text => |t| t,
+            else => "",
+        };
+        self.roots[self.count] = std.testing.allocator.dupe(u8, bytes) catch unreachable;
+        self.count += 1;
+    }
+    fn deinit(self: *RootRows) void {
+        for (self.roots[0..self.count]) |root| std.testing.allocator.free(root);
+    }
+};
+
+fn queryRoots(store: *Store, text: []const u8) !RootRows {
+    var rows: RootRows = .{};
+    try std.testing.expectEqual(sql.QueryOutcome.ok, store.database.?.capability().query(text, &.{}, .{ .context = &rows, .receive_fn = RootRows.receive }));
+    return rows;
+}
+
+test "SQLite history follows a moved data root once and records the move in the same commit" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        try seedRelocationHistory(&store);
+    }
+    for (0..2) |_| {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        store.relocation = .{ .old_root = relocation_old_root, .new_root = relocation_new_root };
+        var restored = (try store.load(a, 1)).?;
+        defer restored.deinit();
+        try std.testing.expectEqual(Store.RelocationOutcome.relocated, store.relocation_outcome);
+        try std.testing.expectEqualStrings(relocation_new_root ++ "/workspaces/0123456789abcdef", restored.value.workspaces[0].canonical_root);
+        try std.testing.expectEqualStrings("/Users/someone/Documents/project", restored.value.workspaces[1].canonical_root);
+
+        var stored = try queryRoots(&store, "SELECT canonical_root FROM workspaces ORDER BY id");
+        defer stored.deinit();
+        try std.testing.expectEqual(@as(usize, 2), stored.count);
+        try std.testing.expectEqualStrings(relocation_new_root ++ "/workspaces/0123456789abcdef", stored.roots[0]);
+        var recorded = try queryRoots(&store, "SELECT old_root FROM data_root_relocations");
+        defer recorded.deinit();
+        // The second launch finds nothing to move and records nothing twice.
+        try std.testing.expectEqual(@as(usize, 1), recorded.count);
+        try std.testing.expectEqualStrings(relocation_old_root, recorded.roots[0]);
+    }
+}
+
+test "SQLite history hands over its paths unchanged when the relocation fails, and moves them on a later launch" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        try seedRelocationHistory(&store);
+    }
+    {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        store.relocation = .{ .old_root = relocation_old_root, .new_root = relocation_new_root };
+        store.relocation_fault = true;
+        var restored = (try store.load(a, 1)).?;
+        defer restored.deinit();
+        try std.testing.expectEqual(Store.RelocationOutcome.failed, store.relocation_outcome);
+        try std.testing.expectEqualStrings(relocation_old_root ++ "/workspaces/0123456789abcdef", restored.value.workspaces[0].canonical_root);
+        var recorded = try queryRoots(&store, "SELECT old_root FROM data_root_relocations");
+        defer recorded.deinit();
+        try std.testing.expectEqual(@as(usize, 0), recorded.count);
+    }
+    {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        store.relocation = .{ .old_root = relocation_old_root, .new_root = relocation_new_root };
+        var restored = (try store.load(a, 1)).?;
+        defer restored.deinit();
+        try std.testing.expectEqual(Store.RelocationOutcome.relocated, store.relocation_outcome);
+        try std.testing.expectEqualStrings(relocation_new_root ++ "/workspaces/0123456789abcdef", restored.value.workspaces[0].canonical_root);
+    }
 }

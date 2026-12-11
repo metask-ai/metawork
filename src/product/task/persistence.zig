@@ -10,8 +10,10 @@ const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const task_state = @import("product_task_state");
 pub const security = @import("history_security.zig");
+pub const relocation = @import("history_relocation.zig");
 test {
     _ = security;
+    _ = relocation;
 }
 
 /// Callback-scoped text buffer used while reconstructing Task history. The

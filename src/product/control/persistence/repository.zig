@@ -300,6 +300,33 @@ pub const Repository = struct {
     }
 
     pub fn prepareHeaders(self: *Repository, state: wire.StateWire, preserved: wire.PreservedFrames, digest: [32]u8, scope: ?wire.HeaderScope) !Prepared {
+        return self.prepareWith(state, preserved, digest, scope, &.{});
+    }
+
+    /// Moves history's own paths from one data root to another and records
+    /// the move in `data_root_relocations`, in one transaction. History that
+    /// already moved changes no row and records nothing twice. The result
+    /// borrows `arena` and the input state; the caller keeps both alive.
+    pub fn relocate(
+        self: *Repository,
+        arena: std.mem.Allocator,
+        state: wire.StateWire,
+        preserved: wire.PreservedFrames,
+        relocation: wire.relocation.Relocation,
+        token: wire.CommitToken,
+    ) !wire.relocation.Relocated {
+        const relocated = try wire.relocation.relocate(arena, state, preserved, relocation);
+        const record: sql.Mutation = .{ .statement = .{
+            .sql = "INSERT INTO data_root_relocations(old_root,new_root) VALUES(?1,?2) ON CONFLICT(old_root,new_root) DO NOTHING",
+            .params = try arena.dupe(sql.Value, &.{ .{ .blob = relocation.old_root }, .{ .blob = relocation.new_root } }),
+        } };
+        var prepared = try self.prepareWith(relocated.value, relocated.preserved, token, null, &.{record});
+        defer prepared.deinit();
+        if (self.commit(&prepared) != .committed) return error.RelocationFailed;
+        return relocated;
+    }
+
+    fn prepareWith(self: *Repository, state: wire.StateWire, preserved: wire.PreservedFrames, digest: [32]u8, scope: ?wire.HeaderScope, extra: []const sql.Mutation) !Prepared {
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
         arena.* = .init(self.allocator);
         errdefer {
@@ -361,6 +388,10 @@ pub const Repository = struct {
                 changed += group.items.len;
             }
         }
+        for (extra) |mutation| try mutations.append(a, .{ .statement = .{
+            .sql = mutation.statement.sql,
+            .params = try cloneValues(a, mutation.statement.params),
+        }, .expected_changes = mutation.expected_changes });
         const next = Witness{ .generation = std.math.add(u64, self.witness.generation, 1) catch return error.GenerationExhausted, .digest = digest };
         const generation = try a.create([8]u8);
         std.mem.writeInt(u64, generation, next.generation, .big);

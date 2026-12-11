@@ -9,6 +9,7 @@ const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
+const ports = @import("product_models_ports");
 
 pub const max_store_bytes: usize = 64 * 1024;
 pub const store_file_name = "models.json";
@@ -976,6 +977,32 @@ pub fn encodeAlloc(
         return if (bytes.len == 0) error.InvalidData else error.Capacity;
     }
     return bytes;
+}
+
+/// The credential accounts a Models file refers to: the slot of each custom
+/// provider, and the slots still queued for deletion.
+pub const CredentialAccounts = struct {
+    live: []const []const u8,
+    pending_deletion: []const []const u8,
+};
+
+/// Reads the Models file in `dir` without creating, quarantining or changing
+/// anything, for a move of every Models credential to another service. Null
+/// when there is no file; `error.InvalidData` when this version cannot decode
+/// it, which the Models runtime then handles by its own recovery rules.
+/// Everything returned is allocated in `arena`.
+pub fn readCredentialAccounts(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?CredentialAccounts {
+    var store: FileStore = .{ .io = io, .dir = dir };
+    const bytes = (try store.loadAllocWithCause(arena)) orelse return null;
+    var registry = try decode(arena, bytes);
+    defer registry.deinit();
+    var live: std.ArrayList([]const u8) = .empty;
+    for (registry.providers.items) |provider|
+        if (ports.validCredentialSlot(provider.id)) try live.append(arena, try arena.dupe(u8, provider.id));
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (registry.credentialDeletions()) |slot|
+        if (ports.validCredentialSlot(slot)) try pending.append(arena, try arena.dupe(u8, slot));
+    return .{ .live = live.items, .pending_deletion = pending.items };
 }
 
 pub fn decode(
@@ -2161,4 +2188,45 @@ fn testReadyBinding(registry: *Registry) ?Registry.ModelBinding {
             return registry.probeBinding(.{ .model = target, .expected_provider_revision = provider.provider_revision, .expected_source_generation = provider.source_generation, .expected_catalog_generation = provider.catalog_generation }) catch null;
     };
     return null;
+}
+
+test "credential accounts are read from the Models file without changing it" {
+    const live_slot = ports.credential_slot_prefix ++ "0123456789abcdef0123456789abcdef";
+    const pending_slot = ports.credential_slot_prefix ++ "fedcba9876543210fedcba9876543210";
+    var registry = Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.create(.{
+        .provider_id = live_slot,
+        .spec = .{ .display_name = "Provider", .protocol = .openai_responses, .normalized_base_url = "https://example.test/v1/responses" },
+        .credential_slot = .{ .id = live_slot },
+    }, 1, 2, 3);
+    try registry.reserveCredentialDeletion(pending_slot);
+    // Not slot-shaped: no credential account can be named so.
+    try registry.reserveCredentialDeletion("model-config-one");
+    const bytes = try encodeAlloc(std.testing.allocator, &registry);
+    defer std.testing.allocator.free(bytes);
+
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect(try readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir) == null);
+
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store_file_name, .data = bytes });
+    const accounts = (try readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir)).?;
+    try std.testing.expectEqual(@as(usize, 1), accounts.live.len);
+    try std.testing.expectEqualStrings(live_slot, accounts.live[0]);
+    try std.testing.expectEqual(@as(usize, 1), accounts.pending_deletion.len);
+    try std.testing.expectEqualStrings(pending_slot, accounts.pending_deletion[0]);
+
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store_file_name, .data = "{\"schema\":2}" });
+    try std.testing.expectError(error.InvalidData, readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir));
+    // Nothing was set aside or replaced: the Models runtime decides that.
+    const kept = try temporary.dir.readFileAlloc(std.testing.io, store_file_name, std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("{\"schema\":2}", kept);
+    var entries = temporary.dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(std.testing.io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 1), count);
 }
