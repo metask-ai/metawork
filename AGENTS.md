@@ -26,6 +26,7 @@
 | 跨平台发布顺序、正式产物交付与更新清单发布 | [发布流程](docs/release.md) |
 | macOS 构建、签名、公证与分发合同 | [macOS 分发](docs/macos-distribution.md) |
 | Windows 安装器、Authenticode 与分发合同 | [Windows 分发](docs/windows-distribution.md) |
+| 过渡兼容的规则、登记与删除条件 | [过渡兼容](docs/transition-compatibility.md) |
 | 测试归属、验证入口、长期证据与未闭合能力 | [验证规范](docs/validation.md) |
 
 `README.md` 只负责项目入口和快速开始，不是规范。

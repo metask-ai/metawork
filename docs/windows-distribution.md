@@ -41,6 +41,8 @@ npm run package:windows -- arm64 --signing none
 
 只有检测到 Inno 安装才调用系统 Windows PowerShell。启动、进程检测或卸载等待失败会中止迁移。仅 Shell COM 不可用时，安装器记录原因，由 Inno 卸载器清理旧入口，并跳过快捷方式恢复。如果 Inno 卸载器也缺失，迁移会在清理旧 Host 和卸载登记前中止，保留旧快捷方式。恢复 Shell COM 或原版 Inno 卸载器后，重新运行新版安装包即可重试。安装器拒绝原因及迁移日志位于 `%LOCALAPPDATA%\com.metask.metawork.dev` 的 installer.log 和 migration.log。重试所需的清理阶段、原目录、目标目录、桌面项和匹配的固定项名称存于 `HKCU\Software\Metask\MetaWork\InnoMigration`，恢复完成和 NSIS 卸载时清除。任务栏固定沿用原 lnk，Win10 开始屏幕旧磁贴可能需要重新固定。重新运行旧 Inno 安装器会写回旧卸载项、快捷方式和协议；此降级不受支持。
 
+这项迁移的登记与删除条件见[过渡兼容](transition-compatibility.md#inno-安装迁移)。
+
 ## 构建和升级 SDK 时的复核项
 
 1. 构建所选架构的 ReleaseSafe Host 和 Renderer，检查 GUI subsystem、PE machine、automation isolation 和主包资源边界。SDK 生成安装镜像和单文件 NSIS 包，根启动器启动 `app\bin\metawork.exe`。

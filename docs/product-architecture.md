@@ -134,7 +134,7 @@ Models 退役格式硬切把原文件原样另存后装上空的当前格式，�
 
 生成执行 candidate 由 Models 在解析时经凭据端口取当次凭据构造：凭据的账号须与目录的 principal 一致，没有目录时拒绝。Models 在同一主线程调用内解析模型并复制这份有界 credential，不保存它，也不获取、刷新或持久化授权。owned model、固定 Metask target、catalog generation 与 credential 构成生成配置，并带上取凭据时的 Account 代次，供之后原位续期与 401 报告；不包含对话 protocol、Product execution generation 或 principal。消费者不提交或覆盖模型与 URL。已接纳 Run 冻结目标、模型与可用性，credential 按上述续期规则消费，执行 owner 静止后清零释放。
 
-Bootstrap 只严格读取当前 canonical 格式。退休 schema 1/2 先保留 exact bytes quarantine，再以原子提交安装空的当前 store 并继续，不迁移、不双读、不重放旧记录。quarantine 或安装失败必须发布真实 persistence health，旧 bytes 不丢失；quarantine 不进入任何 active decoder。canonical 缺失时初始化空 store；`preferences.json` 与 `custom-providers.json` 不参与读取、恢复或 fallback。
+Bootstrap 只严格读取当前 canonical 格式。退休 schema 1/2 先保留 exact bytes quarantine，再以原子提交安装空的当前 store 并继续，不迁移、不双读、不重放旧记录。quarantine 或安装失败必须发布真实 persistence health，旧 bytes 不丢失；quarantine 不进入任何 active decoder。canonical 缺失时初始化空 store；`preferences.json` 与 `custom-providers.json` 不参与读取、恢复或 fallback。[退役格式识别](transition-compatibility.md#models-退役格式识别)与 [Metask 来源代次改写](transition-compatibility.md#metask-来源代次改写)登记在过渡兼容，删除条件见该文。
 
 Models persistence health 精确区分：当前 canonical 可用为 `ready`；file capability 存在但当前 canonical 读取、严格解码或提交结果不可信为 `recovery_required`；file capability 不存在为 `unavailable`。这三态只约束 Custom Provider 与起始偏好：Metask 的目录加载与完成、解析、生图生视频与来源身份都不读它。不是 `ready` 时不写 `models.json`；每个 Custom 来源都答"现在答不了"，绑定它的 Task 不改持久状态（意图、已装绑定、生命周期、历史），修好后照常可用，期间消息在准入时以 `binding_unavailable` 被拒，定时任务只等待、不停止。只差偏好、Metask 来源记录或凭据删除 tombstone 的提交结果不确定时不降级：两种可能的文件授予的执行资格相同。只有 `recovery_required` 允许显式 reset。恢复重新读取 canonical：当前合法格式非破坏性重装，中断 `testing` 状态收敛为 `failed` 后确认提交；读取失败或资源耗尽拒绝且不写盘；退休格式沿用 exact quarantine 后空 store 的 hard cut，当前或未知格式解不开、或超出字节上限的文件按上文另存后装空 store。恢复不要求没有在途的 Metask 目录请求，也不重新加载目录。commit outcome unknown 通过 exact readback 决议。恢复不得改写 Account、Workspace、Task、Run 或 checkpoint；Task-owned 配置按原生命周期收口。
 
@@ -232,7 +232,7 @@ Schedule 的可执行定义保存 `ModelRef + source_generation + protocol`。Pr
 
 Schedule persistence recovery 由 Schedule owner 决策；旧格式自动 hard cut 时先保留 exact quarantine，再安装空当前 store。当前格式的显式恢复校验全局 snapshot revision，先stage并sync当前内存候选，再保留旧canonical并安装；中断证据不丢失，再次恢复收口精确pending artifacts。只有提交确认后重新开放mutation与timer；quarantine不进入decoder或自动迁移。
 
-Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + source_generation + protocol`，删除 global selection revision。被替代旧格式先 exact quarantine 再原子安装空当前 store，无转换、双读或重放；失败保持真实错误。当前格式的提交、未知结果与显式恢复仍由 Schedule owner 处理，不用起始偏好作为恢复依据。启动或重置 Models 时对 Metask 来源代次的改写只替换绑定中的代次，不改 epoch、启用状态与健康；已经 needs_attention 的定义不自动恢复。
+Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + source_generation + protocol`，删除 global selection revision。被替代旧格式先 exact quarantine 再原子安装空当前 store，无转换、双读或重放；失败保持真实错误。当前格式的提交、未知结果与显式恢复仍由 Schedule owner 处理，不用起始偏好作为恢复依据。启动或重置 Models 时对 Metask 来源代次的改写只替换绑定中的代次，不改 epoch、启用状态与健康；已经 needs_attention 的定义不自动恢复。[旧格式识别](transition-compatibility.md#定时任务退役格式识别)与[计时边界补建](transition-compatibility.md#定时任务计时边界补建)登记在过渡兼容，删除条件见该文。
 
 ### 2.4 Skill authority 与本地资产
 
@@ -320,7 +320,7 @@ Host 从 `<MetaWork data dir>/mcp/registry.json` schema 3 恢复稳定 identity/
 
 Host 分别生成外部稳定 server identity 与 AgentCore namespace：identity 使用 `mcp-<20 位小写 hex>`，namespace 使用 `mcp_<20 位小写 hex>`，namespace 必须以 ASCII 字母开头且其余字符只允许 ASCII 字母、数字或 `_`，不能把 identity 直接复用为 namespace。
 
-旧 registry 中结构可恢复但不满足运行时语法的 namespace 只使对应 server 进入 `invalid_catalog`，不得污染整个 registry 或进入 Agent Runtime；用户删除后重新创建服务即可获得新 namespace。schema 1 只迁移既有 identity/config/allowlist/locator，并统一落为 disabled + unapproved；schema 2 单向迁移保留既有批准、工具选择和凭据引用，不因升级自动扩权。
+旧 registry 中结构可恢复但不满足运行时语法的 namespace 只使对应 server 进入 `invalid_catalog`，不得污染整个 registry 或进入 Agent Runtime；用户删除后重新创建服务即可获得新 namespace。schema 1 只迁移既有 identity/config/allowlist/locator，并统一落为 disabled + unapproved；schema 2 单向迁移保留既有批准、工具选择和凭据引用，不因升级自动扩权；它的删除条件见[过渡兼容](transition-compatibility.md#mcp-配置-schema-2-迁移)。
 
 Registry 保持单一全局 desired generation、单一 credential transaction journal 和全 registry locator 引用差分，不保存 secret、token、authorization code 或 PKCE verifier。写入/清除 operation marker 是同一 registry 文件上的 operation-state commit，不推进 desired generation；只有 server target 变化才推进 generation。
 
@@ -636,7 +636,7 @@ Task 主线程独占用户消息接收与可信生成图片引用接纳的单调
 
 高水位随 Task 保存，裁剪不降低；序号允许空洞，已提交记录的序号不回用，溢出或非法关系明确失败。图片引用、锚点和高水位进入同一历史快照；保存失败沿用既有健康及 outcome_unknown，不扩展执行幂等保证。锚点按容量校验，允许撤回后超过现存输出数。
 
-canonical Task record 的 `presentation_format=1` 明确启用位置编码：`next_presentation_order` 必填；submission 及生成图片引用的 `presentation_state` 必须为 `anchored | legacy`。anchored 必须含合法位置，legacy 必须显式为空且仅表示受控读取的旧事实；新接收/生成记录只能写 anchored。旧 Task 无 format 时只按既有 canonical 旧字段受控读取为位置未知，下一次写回显式保留 legacy；新版缺字段或非法状态不得退作旧历史。保持原 framed store、损坏隔离、原 payload 保护与恢复机制，不伪造旧数据顺序。Renderer 展示规则由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制) 唯一拥有。
+canonical Task record 的 `presentation_format=1` 明确启用位置编码：`next_presentation_order` 必填；submission 及生成图片引用的 `presentation_state` 必须为 `anchored | legacy`。anchored 必须含合法位置，legacy 必须显式为空且仅表示受控读取的旧事实；新接收/生成记录只能写 anchored。旧 Task 无 format 时只按既有 canonical 旧字段受控读取为位置未知，下一次写回显式保留 legacy；新版缺字段或非法状态不得退作旧历史。保持原 framed store、损坏隔离、原 payload 保护与恢复机制，不伪造旧数据顺序；旧记录的读取登记为[长期过渡兼容](transition-compatibility.md#历史中位置未知的旧记录)。Renderer 展示规则由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制) 唯一拥有。
 
 插话 `transferred` 只表示输入已交给同一 Task 内真实存在且顺序更后的目标 Run，不表示原轮采纳或目标执行成功；必须保留 receipt，且不能携带原轮采纳活动锚点。其他状态不得关联转入目标。旧记录缺少可空转入关联时仅解释为没有转入事实，不推测目标；等待接续、失败原因和原文均为运行时事实，不由恢复重新激活。
 
@@ -687,7 +687,7 @@ Run worker 对开始前已登记的可见成果复用冻结的 Workspace 文件�
 
 工作区文件操作由 Product Control 按文件身份在同一处解析：三种身份（引用、成果、工作区路径）共用一套规则，拒绝尚未退出删除事务的 Task、不可见的 Run、失效 Workspace 以及脱敏或含已知 credential 的路径。进入异步文件工作前须复制文件身份、根路径、相对路径、Workspace 身份、安全代次以及成果的交付摘要和大小；不得借用 Task 内部指针。该 owned 输入只是一次操作的冻结事实，不是持续授权：在 worker 返回后、发布内容或执行系统动作前，必须以同一身份再解析一次，结果与接纳时不同即不再继续。文件校验还须独立证明实际的文件；两项检查不能互相代替，也不替代 Bridge connection/window 的有效性检查。定位、打开、复制路径和引用前的检查只核对路径指向哪个普通文件，不读内容；“检查文件”与登记读取整个文件算摘要；另存复制文件的当前内容。文件校验消费 Application 冻结的能力，使用独立、懒启动且有界的 worker，不占 File Preview lane；结果只包含状态，不持有文件内容。请求期限、取消与 shutdown 都须先停止执行并观测物理静止，再由主线程释放 effect 和冻结输入。系统动作（在文件管理器中选中、写入剪贴板、交给默认应用）只在文件校验成功、当前 Product authority 通过且 Bridge 请求仍有效之后，在主线程通过 Application 注入的窄 effect 执行；文件校验、显示路径或先前 ready 结果不能单独触发它。取消、断连或安全代次变化不得在 worker 返回后补发系统动作。另存由 Application 的系统保存对话框选择目标，并返回只持有冻结源身份及所选目标的 owned effect；Product 和 Renderer 不接收该目标路径。worker 将一次稳定读取的字节暂存，再等待主线程核对当前 Product authority 和 Bridge 请求；主线程的一次性发布决定是保存提交点。提交前撤销会唤醒 worker 丢弃，提交后取消须被拒绝，shutdown 等待已提交的发布完成。保存终态据实际 I/O 返回，不因之后的 Task、连接或安全代次变化虚构 cancelled；该结果不授予未来读取权限。失败保留已有目标，暂存清理失败必须单独报告。
 
-正式 SQL 不存在时，单向导入旧 canonical framed store，保留合法事实、只读 payload、无法解释的完整记录及身份高水位；不读取更早的 JSON envelope 或开发期废弃格式。导入在同目录临时库中完成，经完整 loader 校验、WAL TRUNCATE 和连接关闭后才 rename 发布。原 framed 文件原样保留；成功迁移后不再读取、清洗、写回或自动合并它，本阶段不删除或自动隔离。既有 SQL（包括已发布版本创建的库）直接使用 SQL，不为核对旧来源重新读取 `.store`。正式 SQL 一旦存在就不退回旧 store。缺 canonical 但存在恢复证据不是首次启动；未知 schema 版本不得保存、quarantine 或替换正式库，即使显式恢复也必须拒绝。损坏或不可读的当前版本历史不自动覆盖，沿既有显式恢复入口保全原件和现存 DB/WAL/SHM 组件，再发布经验证的关闭候选。
+正式 SQL 不存在时，单向导入旧 canonical framed store（删除条件见[过渡兼容](transition-compatibility.md#历史库一次性导入)），保留合法事实、只读 payload、无法解释的完整记录及身份高水位；不读取更早的 JSON envelope 或开发期废弃格式。导入在同目录临时库中完成，经完整 loader 校验、WAL TRUNCATE 和连接关闭后才 rename 发布。原 framed 文件原样保留；成功迁移后不再读取、清洗、写回或自动合并它，本阶段不删除或自动隔离。既有 SQL（包括已发布版本创建的库）直接使用 SQL，不为核对旧来源重新读取 `.store`。正式 SQL 一旦存在就不退回旧 store。缺 canonical 但存在恢复证据不是首次启动；未知 schema 版本不得保存、quarantine 或替换正式库，即使显式恢复也必须拒绝。损坏或不可读的当前版本历史不自动覆盖，沿既有显式恢复入口保全原件和现存 DB/WAL/SHM 组件，再发布经验证的关闭候选。
 
 framed 恢复分类必须包含实际 Task 恢复约束：仅解码或局部校验通过、但完整恢复失败的 Task 继续保留原帧，不能使整批导入或随后携带保留帧的正常保存失败。同 kind、同身份的多条保留帧仍是不同 occurrence，必须保留各自 payload、顺序事实和重复次数，不能按身份覆盖或按内容去重。Automatic Workspace 的 owner 无法恢复时，其 scope 原帧一并保留；只读映射只引用已恢复的 Task，高水位不因降级而倒退。默认审批偏好的导入回退复用 Runtime 判定并反馈启动降级事实，不改变历史 Task/Run 的权限；执行资源、I/O 或提交失败仍中止导入，不发布空候选代替有效记录。当前 SQL 加载与业务候选继续严格校验，导入恢复不构成静默 SQL 修复路径。
 

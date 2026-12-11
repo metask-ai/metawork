@@ -1,0 +1,185 @@
+# 过渡兼容
+
+> 状态：过渡兼容的范围、隔离、登记与删除规则，以及现有每一项的登记与删除条件的 source of truth
+
+本文定义为让旧版本用户平滑升级而保留的代码怎样隔离、登记和删除，并登记仓库中现有的每一项。各项的行为仍由对应真源定义，例如安装器迁移归 [Windows 分发](windows-distribution.md)，历史导入归 [Product 架构](product-architecture.md#43-workbench-历史存储)；这些文档只链接到本文，登记事实和删除条件只写在本文。
+
+## 范围
+
+过渡兼容是只因旧的对外版本存在才需要的代码：
+
+- 数据或身份迁移；
+- 读取旧格式、旧位置、旧身份或旧协议，并转成当前形式；
+- 一次性导入；
+- 安装器识别、迁移或清理旧安装。
+
+以下不是过渡兼容，不在本文登记：
+
+- 损坏数据的恢复与隔离（quarantine、recovery）、保留无法解码的记录、只读打开含未知字段的数据，归各存储 owner；
+- 按 Storage 合同追加的 SQL 迁移。已应用的迁移记录必须是当前迁移序列的精确前缀，迁移属于常规的 schema 演进，不能删除；迁移之外为读取旧的非 SQL 格式而写的一次性步骤仍按本文登记；
+- 同一安装包内 Renderer 与 Host 之间的 wire 兼容。两端总是一起发布，不需要兼容旧形状。
+
+旧形式没有对外版本写出过，或写出的数据到不了新版本时，不需要兼容。这类读取路径属于 [AGENTS.md](../AGENTS.md) 所说的无要求的兼容层，直接删除，不登记。
+
+## 规则
+
+### 隔离
+
+每一项集中在一个独立模块里，只有一个入口。旧身份、旧格式、旧文件名、旧协议常量这类字面量只出现在该模块及其测试中。architecture guard 登记该模块与这些字面量，拒绝它们出现在模块以外，并用违规样本证明 guard 生效。打包输入按同样的规则隔离在独立文件里。
+
+模块的头部注释写明它对应的登记项和删除条件，与本文一致。
+
+### 登记
+
+新增过渡兼容的变更同时在本文登记。每一项写明：
+
+- **做什么**；
+- **代码**：模块、入口、guard 条目和测试，写到文件和符号。行号由代码拥有，不写进本文；
+- **owner**；
+- **为什么需要**：旧形式由哪些对外版本写出，新形式从哪个版本开始；
+- **删除条件**：用对外版本表达，例如「某版本之后再发出两个对外版本」。对外版本指经[发布流程](release.md)交付给用户的版本；
+- **删除后旧版本用户怎么升级**：例如先升级到某个仍包含该项的中间版本，或会失去什么。
+
+删除条件拿不准、需要用户决定时标「待定」，并写一句建议。
+
+### 删除
+
+删除条件满足后，在同一个变更里删除模块、入口、guard 条目和测试，改写引用它的真源，并删除本文的登记项。CHANGELOG 写明升级路径的变化：哪些旧版本不能再直接升级、应先升级到哪个版本；同时写明删除后仍会留在用户机器上的文件、目录、注册表项或凭据。
+
+### 长期规则
+
+需要长期保留的有界兼容规则同样登记，标注「长期」，写明边界：接受什么、拒绝什么、为什么不会扩大。长期规则不写删除条件。
+
+## 登记表
+
+| 登记项 | 类型 | 服务的旧版本 |
+| --- | --- | --- |
+| [Inno 安装迁移](#inno-安装迁移) | 过渡 | Windows 0.1.2–0.3.4 |
+| [单实例旧协议对端](#单实例旧协议对端) | 过渡 | 0.1.5–0.3.2 |
+| [历史库一次性导入](#历史库一次性导入) | 过渡 | 0.1.0–0.2.7 |
+| [Metask 来源代次改写](#metask-来源代次改写) | 过渡 | 0.2.10–0.2.14 |
+| [MCP 配置 schema 2 迁移](#mcp-配置-schema-2-迁移) | 过渡 | 0.1.0–0.2.10 |
+| [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
+| [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
+| [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
+| [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 过渡 | 待核实 |
+| [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
+| [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
+
+### Inno 安装迁移
+
+- **做什么**：NSIS 安装器找到当前用户的 Inno 安装时，预选旧目录，保护旧 WebView2 profile，运行 Inno 卸载程序，清理旧入口，再恢复桌面快捷方式和任务栏固定项。行为见 [Windows 分发](windows-distribution.md#现有-inno-用户)。
+- **代码**：`packaging/windows/migration.ps1`；`packaging/windows/migration.nsh` 中的 `MetaWorkFindLegacy`、`MetaWorkSelectDirectory`、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`、`NATIVE_HOOK_POSTUNINSTALL` 及 `MW_INNO`、`MW_RECOVERY`。入口是 `app.zon` 的 `installer.hooks`。测试是 `scripts/ci/windows-migration.ps1` 的 Inno 场景，它下载并核验 0.3.4 安装器；`scripts/ci/windows-migration-hooks.nsi` 检查钩子的 include 位置。没有 guard。
+- **owner**：Windows 分发。
+- **为什么需要**：0.1.2–0.3.4 的 Windows 安装器是 Inno，0.3.5 起是 Native SDK 生成的 NSIS。
+- **删除条件**：待定。建议与其他过渡项一起在 0.4.0 删除；若正式版身份切换早于 0.4.0 发布，就在切换的版本删除，免得为新身份重写迁移脚本和钩子里的 `com.metask.metawork.dev`。
+- **删除后旧版本用户怎么升级**：先安装最后一个仍含迁移的版本，再升级。直接运行删除后的安装器不会识别 Inno 安装，会与它并存（推断）。旧目录下的 `bin\metawork.exe.WebView2` 备份和 `%LOCALAPPDATA%\com.metask.metawork.dev\migration.log` 留在用户机器上；中断过的迁移留下的 `HKCU\Software\Metask\MetaWork\InnoMigration` 也不再被卸载程序清除。
+
+### 单实例旧协议对端
+
+- **做什么**：新版本作为第二个进程遇到 v1 主实例时，识别它的 v1 incompatible 回执，提示用户先从托盘退出旧版本；新版本作为主实例收到 v1 请求时，回复旧客户端读得懂的 v1 incompatible 回执。合同见[高层架构](architecture.md#35-native-sdk)的单实例条目。
+- **代码**：`src/app/single_instance.zig` 的 `isLegacyRequest`、`encodeResponse` 的 legacy 参数、`decodeResponse` 的 revision 1 分支和 `ActivationQueue.accept` 对旧请求的处理；`src/app/single_instance_coordinator.zig` 的 `legacy_unsupported` 结果及对 revision 1 的判断；`src/native_sdk_compat/app_single_instance.zig` 的 `Failure.legacy` 及其提示文字。测试是前两个文件里固定 v1 回执的用例。guard 只限制 compat 模块的导入方，不限制 revision 1 字面量。
+- **owner**：Application。
+- **为什么需要**：v1 协议在 0.1.5–0.3.2 中发布，0.3.3 起是 v2。升级时旧版本可能还在运行。
+- **删除条件**：0.3.3 之后再发出两个对外版本。已满足。
+- **删除后旧版本用户怎么升级**：先从托盘退出旧版本，再打开新版本，与现在相同。删除后新版本遇到旧主实例只显示通用的「另一个版本正在运行」提示，旧版本遇到新主实例显示它自己的启动失败提示（推断）。不在磁盘上留下任何东西。
+
+### 历史库一次性导入
+
+- **做什么**：正式 SQL 历史库不存在时，读取旧的 framed `workbench-history.store`，宽松解码后在同目录临时库中一次性发布为 `workbench-history.sqlite`，原文件原样保留。行为见 [Product 架构](product-architecture.md#43-workbench-历史存储)。
+- **代码**：`src/app/history_store.zig` 中 `Store.load` 的导入分支、`publish` 对旧 store 的处理、`removeImport` 和 `hasSqlRecoveryEvidence`；framed 解码在 `src/product/task/persistence.zig` 的 `file_name`、`decodeRecovering`、`normalizeRecoveredDefaults`，以及只为导入记录存在的 `LegacyWorkspaceWire`、`TaskWire.lastLiveProfileRunId` 的回退、`approval_revision` 默认值和 `default_approval_mode`。入口是 `src/app/stores.zig` 对 `Store.load` 的调用。测试在 `history_store.zig` 和 `tests/product/history_schema_test.zig`。guard 禁止业务写入调用旧 store 的 commit 或 recover。
+- **owner**：Application 拥有文件与导入发布，Product Control 拥有 framed 解码。
+- **为什么需要**：0.1.0–0.2.7 用 framed store 保存历史，0.2.8 起用 SQLite。
+- **删除条件**：待定。建议在 0.4.0 删除，0.3.x 最后一版作为中间版本。
+- **删除后旧版本用户怎么升级**：0.2.7 及更早的用户先安装任一 0.2.8–0.3.x 版本并启动一次，再升级。直接升级时新版本找不到 SQL 库，会以空历史启动（推断）。`workbench/workbench-history.store` 及 `.bak` 留在用户机器上。
+
+### Metask 来源代次改写
+
+- **做什么**：旧版本在 `models.json` 里记了随机抽取的 Metask 来源代次，现在代次由账号 principal 派生。启动或重置 Models 时，先把定时任务绑定中的旧代次换成派生值，再改写 `models.json`。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)的 Models 一节和 [Scheduled Task](product-architecture.md#23-scheduled-task) 一节。
+- **代码**：入口是 `src/product/control/runtime.zig` 的 `adoptMetaskSourceNoFail`，由 `startCustomProviders` 和 `resetModelsStore` 调用；`src/product/models/runtime.zig` 的 `pendingMetaskAdoption`、`adoptMetaskGeneration` 及 `persistMetaskSource` 对旧代次的判断；`src/product/schedule/runtime.zig` 的 `rebindSourceNoFail`。测试在这三个文件里。没有 guard。
+- **owner**：Product Control，涉及 Models 和 Schedule aggregate。
+- **为什么需要**：0.2.10–0.2.14 写入随机代次，0.3.0 起改为派生。
+- **删除条件**：待定。建议在 0.4.0 删除，0.3.x 最后一版作为中间版本。
+- **删除后旧版本用户怎么升级**：0.2.10–0.2.14 的用户先安装任一 0.3.x 并启动一次。直接升级时，仍绑定旧代次的定时任务无法解析来源（推断）。
+
+### MCP 配置 schema 2 迁移
+
+- **做什么**：把 schema 2 的 `mcp/registry.json` 单向迁移为当前 schema，保留已有批准、工具选择和凭据引用。
+- **代码**：`src/product/mcp/configuration.zig` 的 `migrateSchemaTwo` 及其分派；入口是 `src/app/mcp_startup.zig` 的配置读取。测试在 `configuration.zig`。没有 guard。
+- **owner**：Product Control 持有的 MCP aggregate。
+- **为什么需要**：0.1.0–0.2.10 写 schema 2，0.2.11 起写 schema 3。
+- **删除条件**：待定。建议在 0.4.0 删除，0.3.x 最后一版作为中间版本。
+- **删除后旧版本用户怎么升级**：先安装任一 0.2.11–0.3.x 版本并启动一次。直接升级时 schema 2 配置按无法解码处理：原字节隔离、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
+
+### Models 退役格式识别
+
+- **做什么**：识别 schema 1、2 的 `models.json`，把原字节隔离后装入空的当前 store，不迁移旧内容。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)。
+- **代码**：`src/product/models/providers.zig` 的 `isRetiredCanonical`，由 `src/product/models/runtime.zig` 的启动与重置路径调用。没有 guard。
+- **owner**：Models aggregate。
+- **为什么需要**：`models.json` 从 0.1.6 开始存在，0.1.6–0.2.9 写 schema 1、2，0.2.10 起写 schema 3。旧内容不迁移，这一项只决定旧文件是自动隔离还是走需要用户确认的恢复。
+- **删除条件**：待定。建议在 0.4.0 删除。
+- **删除后旧版本用户怎么升级**：可以直接升级。旧文件按当前格式损坏处理，用户需要在界面里显式重置 Models；先启动任一 0.2.10–0.3.x 版本一次则无需重置。已隔离的旧文件留在用户机器上。
+
+### 定时任务退役格式识别
+
+- **做什么**：识别 schema 2 的定时任务 store，以及含 `execution_generation`、`selection_revision` 或 `legacy_execution` 的 schema 1 记录，把原字节隔离后装入空的当前 store。行为见 [Product 架构](product-architecture.md#23-scheduled-task)。
+- **代码**：`src/product/schedule/persistence.zig` 的 `isRetiredStore`，由 `src/product/schedule/runtime.zig` 的启动路径调用。没有 guard。
+- **owner**：Schedule aggregate。
+- **为什么需要**：这些形状由 0.1.0–0.2.9 写出，0.2.10 起不再写。
+- **删除条件**：待定。建议在 0.4.0 删除。
+- **删除后旧版本用户怎么升级**：同 [Models 退役格式识别](#models-退役格式识别)：直接升级时需要显式恢复，先启动任一 0.2.10–0.3.x 版本一次则不需要。
+
+### 定时任务计时边界补建
+
+- **做什么**：启用中的旧记录缺少 `last_timer_planned_at_unix_seconds` 时，从保留的计时事实补建边界，并修正被旧编辑或恢复路径回拨的游标。
+- **代码**：`src/product/schedule/state.zig` 恢复快照时的补建分支。测试在 `src/product/schedule/persistence.zig`。没有 guard。
+- **owner**：Schedule aggregate。
+- **为什么需要**：0.1.7–0.2.11 的记录没有这个字段，0.2.12 起写入。
+- **删除条件**：待定。建议在 0.4.0 删除；删除前先核实补建结果在哪一次提交中落盘。
+- **删除后旧版本用户怎么升级**：先在任一 0.2.12–0.3.x 版本中让每个启用的定时任务至少完成一次提交（推断）。
+
+### MCP 静态请求头旧值
+
+- **做什么**：系统凭据库里保存的静态请求头值带首尾空白或只有空白时，去掉 SP/HTAB 后发送，只剩空串时发送空字段。
+- **代码**：`src/product/mcp/configuration.zig` 的 `storedStaticHeaderValue`，由同文件和 `src/app/mcp_platform.zig` 调用。测试在 `tests/agent/mcp_interop_test.zig`。没有 guard。
+- **owner**：MCP aggregate。
+- **为什么需要**：保存时的严格校验加入之前写入的值。哪些版本写出过这类值待核实。
+- **删除条件**：待定。建议改标为长期：凭据库里的值不随升级改写，没有一次性收口的时机。
+- **删除后旧版本用户怎么升级**：受影响的连接器需要用户重新填写请求头。
+
+### 历史中位置未知的旧记录
+
+- **类型**：长期。
+- **做什么**：没有 `presentation_format` 的旧 Task 记录读取为位置未知，下一次写回时显式保存 `legacy`；Renderer 把这些没有锚点的生成图片放在该 Run 的输出之后、后续用户输入之前。合同见 [Product 架构](product-architecture.md#42-durable-history-与-runtime-attachment)。
+- **代码**：`src/product/task/persistence.zig` 对空 `presentation_format` 的读取和 `legacy` 呈现状态；`src/product/task/view.zig` 投影空锚点；`frontend/src/features/tasks/assistant-output.ts` 的旧图片放置。
+- **owner**：Product Control 持有的 Task aggregate；Renderer 呈现。
+- **为什么需要**：0.1.0–0.2.6 写入的记录没有位置事实，0.2.7 起写入。
+- **边界**：只有无 format 的旧记录和显式 `legacy` 状态可以没有位置；新接收或生成的记录只能写 anchored；不伪造旧数据的顺序。旧记录的顺序事实已经丢失，无法一次性改写，只要历史存在就要能读。
+
+### 定时任务旧间隔规则的编辑
+
+- **类型**：长期。
+- **做什么**：新建菜单只提供单次、每天、每周、每月；已有的固定间隔定时任务在编辑时保留原种类，可以继续编辑，不被静默转换。界面规则见 [UI 设计规范](ui-design.md#55-定时任务)。
+- **代码**：`frontend/src/features/scheduled-tasks/ScheduleRecurrencePicker.tsx` 的 `legacyKind`，由 `ScheduledTasksPage.tsx` 按所选定义传入。固定间隔本身是 Host 现行支持的规则，不属于本项。
+- **owner**：Renderer 定时任务 feature。
+- **为什么需要**：0.1.0–0.2.11 可以新建固定间隔的定时任务，0.2.12 起新建菜单不再提供。
+- **边界**：只对已存在的固定间隔定义显示该种类，新建时不提供。用户保存的定义不随升级改写，所以长期保留。
+
+## 后续收口
+
+现有登记项还不满足[隔离](#隔离)规则：
+
+- **Inno 安装迁移**：`migration.nsh` 同时承载长期钩子（安装日志、`close-running.nsh` 的 include）和迁移，没有独立模块；Inno 卸载键与 `InnoMigration` 字面量没有 guard；`scripts/ci/windows-migration.ps1` 把 NSIS 安装、修复、卸载测试和迁移场景混在一起；钩子与脚本里的 `com.metask.metawork.dev` 是写死的。
+- **单实例旧协议对端**：分散在协议、协调器和提示文字三个文件中，revision 1 字面量没有 guard。
+- **历史库一次性导入**：`Store.legacy` 的 `wire.FileStore` 同时持有数据根写锁和所有 SQL 文件操作的目录句柄；framed 编解码还被大量测试当作序列化工具。删除前要先把这两项移出。现有 guard 只管旧 store 的 commit 和 recover，不限制 `workbench-history.store` 字面量。
+- **其余过渡项**：都写在各自 store 的现行模块里，没有独立模块和 guard。
+- **所有登记项**：模块注释都没有写删除条件。
+
+以下代码服务的旧形式没有对外版本写出过，或写出的数据到不了新版本，按[范围](#范围)直接删除，不登记：
+
+- Renderer 草稿的旧键 `metawork.task-draft.` 和只做清理的 `metawork.task-draft-version.v1.`：旧键在 0.1.0 之前已被替换；版本键由 0.2.4–0.2.5 写在 sessionStorage 里，不会跨过升级所需的重启（推断）。
+- 没有 `skillPolicyKey` 的 Skill 草稿重绑：这类草稿只由 0.2.8 及更早的版本写在 sessionStorage 里（推断）。删除前核实现行代码不会产生无键草稿。
+- MCP 配置 schema 1 迁移，以及只由它产生的「未批准」连接状态和批准命令链：0.1.0 已经写 schema 2。
+- 历史中 `generated_video` 呈现值的转换：旧值和新值在同一个版本（0.2.12）中引入。
+- Models 退役字段 `metadata.limits` 的读取：字段在同一个版本（0.2.3）中加入和退役。
+- 定时任务的每小时、每年日历规则分支和缺少 `days` 的日历规则：日历规则、`days` 与现行新建菜单都在 0.2.12 中引入，新建菜单从未提供每小时和每年（推断）。删除时同步改写[产品需求](requirements.md)和 UI 设计规范里「已有每小时、每年规则」的说法。
