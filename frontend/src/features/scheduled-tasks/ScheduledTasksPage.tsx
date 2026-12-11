@@ -5,13 +5,13 @@ import type {
   ScheduledTaskCalendarFrequency,
   ScheduledTaskMutation,
   ScheduledTaskView,
-  WorkbenchSnapshot,
+  AppSnapshot,
 } from "../../bridge/contracts.ts";
 import {
   modelOptionId,
   readyModelOptions,
 } from "../../app/new-task-model-selection.ts";
-import { metaskAdmission } from "../../workbench/model-setup.ts";
+import { metaskAdmission } from "../../app-state/model-setup.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { BrandIcon } from "../../components/ui/BrandIcon.tsx";
 import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
@@ -142,7 +142,7 @@ function draftFromTask(task: ScheduledTaskView): Draft {
   };
 }
 
-function modelOptions(snapshot: WorkbenchSnapshot) {
+function modelOptions(snapshot: AppSnapshot) {
   return [
     ...snapshot.models.providers,
     ...snapshot.models.customProviders,
@@ -170,7 +170,7 @@ function isExpiredOnce(draft: Draft, start: number | null, now: number) {
 }
 
 function toMutation(
-  snapshot: WorkbenchSnapshot,
+  snapshot: AppSnapshot,
   draft: Draft,
   start: number | null,
   availableModels: ReturnType<typeof modelOptions>,
@@ -317,7 +317,7 @@ export function ScheduledTasksPage({
   onRecover,
   onOpenTask,
 }: {
-  snapshot: WorkbenchSnapshot & { scheduledTasks: ScheduledTaskView[] };
+  snapshot: AppSnapshot & { scheduledTasks: ScheduledTaskView[] };
   disabled: boolean;
   bridgeUnavailable: boolean;
   onCreate: (input: ScheduledTaskMutation) => Promise<unknown>;

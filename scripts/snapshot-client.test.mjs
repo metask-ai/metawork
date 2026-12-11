@@ -1,20 +1,20 @@
-import { decodeWorkbenchSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeAppSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
 import { maxSnapshotPreparationSteps } from "../frontend/src/bridge/generated-wire.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
 import { RendererBridgeContractError } from "../frontend/src/bridge/contract-error.ts";
 
-const snapshotCommand = "metawork.workbench.snapshot";
-const chunkCommand = "metawork.workbench.snapshot.chunk";
+const snapshotCommand = "metawork.app.snapshot";
+const chunkCommand = "metawork.app.snapshot.chunk";
 
 function encoded(value) {
   return Buffer.from(value).toString("base64");
 }
 
-test("Workbench snapshots are assembled from identity-checked chunks", async () => {
+test("App snapshots are assembled from identity-checked chunks", async () => {
   const expected = JSON.parse(
     readFileSync(
       new URL(
@@ -41,12 +41,12 @@ test("Workbench snapshots are assembled from identity-checked chunks", async () 
   };
 
   assert.deepEqual(
-    await fetchWorkbenchSnapshot(invoke, expected.scope),
-    decodeWorkbenchSnapshot(expected),
+    await fetchAppSnapshot(invoke, expected.scope),
+    decodeAppSnapshot(expected),
   );
 });
 
-test("Workbench snapshot assembly rejects a stale chunk", async () => {
+test("App snapshot assembly rejects a stale chunk", async () => {
   const source = Buffer.from('{"revision":"1"}');
   const invoke = async (command) =>
     command === snapshotCommand
@@ -58,7 +58,7 @@ test("Workbench snapshot assembly rejects a stale chunk", async () => {
           data: encoded(source),
         };
 
-  await assert.rejects(fetchWorkbenchSnapshot(invoke), /identity mismatch/);
+  await assert.rejects(fetchAppSnapshot(invoke), /identity mismatch/);
 });
 
 test("a malformed snapshot is a typed terminal contract failure", async () => {
@@ -74,7 +74,7 @@ test("a malformed snapshot is a typed terminal contract failure", async () => {
         };
 
   await assert.rejects(
-    fetchWorkbenchSnapshot(invoke),
+    fetchAppSnapshot(invoke),
     (error) =>
       error instanceof RendererBridgeContractError &&
       error.code === "invalid_response",
@@ -97,7 +97,7 @@ test("a valid snapshot larger than 8 MiB is assembled within the Host budget", a
   ]);
   const chunkBytes = 256 * 1024;
   let chunks = 0;
-  const actual = await fetchWorkbenchSnapshot(async (command, payload) => {
+  const actual = await fetchAppSnapshot(async (command, payload) => {
     if (command === snapshotCommand)
       return { snapshotId: "19", bytes: source.length, chunkBytes };
     assert.equal(command, chunkCommand);
@@ -112,7 +112,7 @@ test("a valid snapshot larger than 8 MiB is assembled within the Host budget", a
       data: encoded(part),
     };
   }, JSON.parse(fixture).scope);
-  assert.deepEqual(actual, decodeWorkbenchSnapshot(JSON.parse(fixture)));
+  assert.deepEqual(actual, decodeAppSnapshot(JSON.parse(fixture)));
   assert.equal(chunks, 36);
 });
 
@@ -134,7 +134,7 @@ test("snapshot descriptor accepts the Host limit and rejects larger budgets befo
   const firstChunk = new Error("descriptor accepted");
   let reads = 0;
   await assert.rejects(
-    fetchWorkbenchSnapshot(async (command) => {
+    fetchAppSnapshot(async (command) => {
       if (command === snapshotCommand)
         return { snapshotId: "20", bytes: limit, chunkBytes: 256 * 1024 };
       reads++;
@@ -148,7 +148,7 @@ test("snapshot descriptor accepts the Host limit and rejects larger budgets befo
     [limit, 256 * 1024 + 1],
   ]) {
     await assert.rejects(
-      fetchWorkbenchSnapshot(async (command) => {
+      fetchAppSnapshot(async (command) => {
         assert.equal(command, snapshotCommand);
         return { snapshotId: "21", bytes, chunkBytes };
       }),
@@ -181,11 +181,11 @@ test("scoped snapshot transport assembles split UTF-8 and rejects malformed UTF-
       data: part.toString("base64"),
     };
   };
-  const actual = await fetchWorkbenchSnapshot(invoke, wire.scope);
+  const actual = await fetchAppSnapshot(invoke, wire.scope);
   assert.equal(actual.tasks[0].title, wire.taskPage.task.title);
   const invalid = Buffer.from([0xc3, 0x28]);
   await assert.rejects(
-    fetchWorkbenchSnapshot(async (command) =>
+    fetchAppSnapshot(async (command) =>
       command === snapshotCommand
         ? { snapshotId: "92", bytes: 2, chunkBytes: 2 }
         : {
@@ -230,8 +230,8 @@ test("snapshot preparation uses the same command and a fixed identity before chu
     };
   };
   assert.deepEqual(
-    await fetchWorkbenchSnapshot(invoke, expected.scope),
-    decodeWorkbenchSnapshot(expected),
+    await fetchAppSnapshot(invoke, expected.scope),
+    decodeAppSnapshot(expected),
   );
 });
 
@@ -239,7 +239,7 @@ test("snapshot preparation fails closed on identity changes, extra fields and en
   for (const kind of ["changed", "readyChanged", "extra", "endless"]) {
     let calls = 0;
     await assert.rejects(
-      fetchWorkbenchSnapshot(async (command) => {
+      fetchAppSnapshot(async (command) => {
         assert.equal(command, snapshotCommand);
         calls += 1;
         if (kind === "extra")
@@ -266,7 +266,7 @@ test("snapshot preparation accepts exactly the Host's step bound", async () => {
   ]) {
     let calls = 0;
     const source = JSON.stringify({});
-    const read = fetchWorkbenchSnapshot(async (command) => {
+    const read = fetchAppSnapshot(async (command) => {
       if (command === chunkCommand)
         return {
           snapshotId: "1",

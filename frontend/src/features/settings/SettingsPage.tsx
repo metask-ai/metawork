@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AccountView,
   ModelsView,
-  WorkbenchSnapshot,
+  AppSnapshot,
 } from "../../bridge/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
@@ -18,7 +18,7 @@ import { useI18n, type Locale, type MessageId } from "../../i18n/context.ts";
 import {
   accountIdentityLabel,
   accountUnconfirmed,
-} from "../../workbench/account-identity.ts";
+} from "../../app-state/account-identity.ts";
 import {
   AccountRecharge,
   AccountUsageSummary,
@@ -28,7 +28,7 @@ import {
   CustomModelsSettings,
   type CustomModelActions,
 } from "./CustomModelsSettings.tsx";
-import { supportsCustomProviders } from "../../workbench/model-setup.ts";
+import { supportsCustomProviders } from "../../app-state/model-setup.ts";
 import {
   GlobalInstructionsSettings,
   type GlobalInstructionsActions,
@@ -83,7 +83,7 @@ export function SettingsPage({
   accountDiagnostics?: ReactNode;
   models: ModelsView;
   modelContext: string;
-  automaticWorkspaceRoot: WorkbenchSnapshot["automaticWorkspaceRoot"];
+  automaticWorkspaceRoot: AppSnapshot["automaticWorkspaceRoot"];
   customProviderCapabilities: {
     management: boolean;
     secretCapture: boolean;

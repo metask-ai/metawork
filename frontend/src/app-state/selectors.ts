@@ -2,15 +2,15 @@ import type {
   RunView,
   TaskView,
   TaskSummary,
-  WorkbenchSnapshot,
+  AppSnapshot,
   WorkspaceView,
 } from "../bridge/contracts.ts";
-import type { WorkbenchState } from "./store.ts";
+import type { AppState } from "./store.ts";
 import { selectableTask } from "./task-visibility.ts";
 
 type TaskNavigation = TaskView | TaskSummary;
 
-export function selectActiveTask(state: WorkbenchState): TaskView | null {
+export function selectActiveTask(state: AppState): TaskView | null {
   return (
     state.snapshot.tasks.find((task) => task.id === state.activeTaskId) ?? null
   );
@@ -127,8 +127,8 @@ export type SearchResult = {
   detail: string;
 };
 
-export function searchWorkbench(
-  snapshot: WorkbenchSnapshot,
+export function searchApp(
+  snapshot: AppSnapshot,
   query: string,
 ): SearchResult[] {
   if (

@@ -1,9 +1,9 @@
 import { sameSnapshotValue } from "./snapshot-value.ts";
-import type { WorkbenchSnapshot } from "../bridge/contracts.ts";
+import type { AppSnapshot } from "../bridge/contracts.ts";
 import { emptyViewVersions, initialViewScope } from "../bridge/contracts.ts";
 import { selectableTask } from "./task-visibility.ts";
-export type WorkbenchState = {
-  snapshot: WorkbenchSnapshot;
+export type AppState = {
+  snapshot: AppSnapshot;
   snapshotReceivedAt: number | null;
   connectionGeneration: string;
   snapshotGeneration: string | null;
@@ -11,14 +11,14 @@ export type WorkbenchState = {
   draftOpen: boolean;
   draftProjectId: string | null;
 };
-export type WorkbenchAction =
+export type AppAction =
   | {
       type: "generation.started";
       generation: string;
     }
   | {
       type: "snapshot.accepted";
-      snapshot: WorkbenchSnapshot;
+      snapshot: AppSnapshot;
       receivedAt: number;
       generation?: string;
     }
@@ -38,7 +38,7 @@ export type WorkbenchAction =
   | {
       type: "task.draft.closed";
     };
-export const initialWorkbenchState: WorkbenchState = {
+export const initialAppState: AppState = {
   snapshotReceivedAt: null,
   snapshot: {
     revision: "0",
@@ -199,10 +199,7 @@ function reuseSnapshotValue<T>(previous: T | undefined, received: T): T {
     ? previous
     : received;
 }
-export function workbenchReducer(
-  state: WorkbenchState,
-  action: WorkbenchAction,
-): WorkbenchState {
+export function appReducer(state: AppState, action: AppAction): AppState {
   if (action.type === "task.selected") {
     if (!selectableTask(state.snapshot, action.taskId)) return state;
     return {
@@ -231,7 +228,7 @@ export function workbenchReducer(
     return {
       ...state,
       snapshot: {
-        ...initialWorkbenchState.snapshot,
+        ...initialAppState.snapshot,
         securityEpoch: action.securityEpoch,
       },
       snapshotReceivedAt: null,
@@ -243,7 +240,7 @@ export function workbenchReducer(
       ...state,
       connectionGeneration: action.generation,
       snapshotGeneration: null,
-      snapshot: initialWorkbenchState.snapshot,
+      snapshot: initialAppState.snapshot,
       snapshotReceivedAt: null,
       activeTaskId: null,
       draftOpen: false,

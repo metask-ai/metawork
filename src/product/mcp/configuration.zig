@@ -1,4 +1,4 @@
-//! Workbench-owned Product MCP configuration, persistence, preparation, and transaction kernel.
+//! Product Control-owned Product MCP configuration, persistence, preparation, and transaction kernel.
 //! The registry contains product configuration and credential locators only;
 //! credential material is resolved by a separate Host capability.
 
@@ -1238,7 +1238,7 @@ pub const HttpDraftDetection = union(enum) {
     redirected: []const u8,
 };
 
-/// Workbench-owned desired MCP registry and mutation admission boundary.
+/// Product Control-owned desired MCP registry and mutation admission boundary.
 /// The startup Runtime preparation is deliberately not retained here: saving
 /// desired configuration never changes the effective Runtime or Sessions in
 /// the current process.
@@ -3476,7 +3476,7 @@ pub const Preparation = struct {
         self.credentials = &.{};
     }
 
-    /// Moves the complete preparation into Workbench after every other
+    /// Moves the complete preparation into Product Control after every other
     /// fallible initialization step has succeeded.
     pub fn take(self: *Preparation) Preparation {
         const moved = self.*;

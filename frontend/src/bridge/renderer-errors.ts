@@ -123,7 +123,7 @@ function describe(
 }
 
 // The SDK transport can become available even if React never mounted and the
-// Workbench handshake never ran. Keep only bounded, already redacted reports.
+// App handshake never ran. Keep only bounded, already redacted reports.
 async function deliver() {
   if (sending || retry !== undefined || !pending.length) return;
   sending = true;

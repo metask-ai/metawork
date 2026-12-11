@@ -18,7 +18,7 @@ const vite = await createServer({
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
-const { AppShell, resolveWorkbenchColumns } = await vite.ssrLoadModule(
+const { AppShell, resolveAppColumns } = await vite.ssrLoadModule(
   "/src/app/AppShell.tsx",
 );
 import {
@@ -561,7 +561,7 @@ test("model selection keeps its exact identity when display metadata is absent",
   assert.doesNotMatch(markup, />Available model</);
 });
 
-test("Workbench places the brand before the sidebar and Search controls", () => {
+test("App places the brand before the sidebar and Search controls", () => {
   const markup = renderShell(null);
   const leading = markup.indexOf('class="commandbar-leading-actions"');
   const brand = markup.indexOf('aria-label="MetaWork"');
@@ -606,7 +606,7 @@ test("a closed Task Panel keeps its shell but unmounts its content", () => {
 
 test("bounded proportional columns preserve both docked minimums", () => {
   const resolve = (viewportWidth, leftOpen, leftWidth = 320) =>
-    resolveWorkbenchColumns({
+    resolveAppColumns({
       containerWidth: viewportWidth,
       leftOpen,
       leftWidth,
@@ -1038,7 +1038,7 @@ test("New task keeps the titlebar quiet while a real Task retains context", () =
   assert.match(contextual, /New task/);
 });
 
-test("Workbench semantic text colors meet WCAG AA contrast", async () => {
+test("App semantic text colors meet WCAG AA contrast", async () => {
   const tokens = await readFile(
     join(process.cwd(), "frontend/src/styles/metask-tokens.css"),
     "utf8",

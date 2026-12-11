@@ -221,7 +221,7 @@ try {
     throw new Error("normal Runtime stop was not observed");
   process.stdout.write(
     uiSessionOnly
-      ? "Windows mounted Workbench input and clean shutdown passed.\n"
+      ? "Windows mounted App input and clean shutdown passed.\n"
       : reloadSessionOnly
         ? "Windows reload controls and clean shutdown passed.\n"
         : controlsSessionOnly

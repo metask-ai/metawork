@@ -1,7 +1,7 @@
 // Synthetic aggregate builders for domain/interaction tests. Production only
 // accepts the scoped wire; these builders are never imported by the Renderer.
 import { readFileSync } from "node:fs";
-import { runInputDisplay } from "../../frontend/src/workbench/run-input.ts";
+import { runInputDisplay } from "../../frontend/src/app-state/run-input.ts";
 import { wireRunWithToolSummary } from "./run-tools-fixture.mjs";
 // Mirrors Product's manifest excerpt for synthetic Runs: the readable input,
 // whitespace folded, cut to 180 UTF-8 bytes on a code point boundary, and

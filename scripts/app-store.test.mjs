@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  initialWorkbenchState,
-  workbenchReducer,
-} from "../frontend/src/workbench/store.ts";
-import { PendingScopes } from "../frontend/src/workbench/pendingScopes.ts";
-import { navigableTasks } from "../frontend/src/workbench/task-visibility.ts";
+  initialAppState,
+  appReducer,
+} from "../frontend/src/app-state/store.ts";
+import { PendingScopes } from "../frontend/src/app-state/pendingScopes.ts";
+import { navigableTasks } from "../frontend/src/app-state/task-visibility.ts";
 
 function task(id, workspaceId, archived = false) {
   return {
@@ -43,33 +43,30 @@ function snapshot(revision, tasks, workspaceIds = null) {
   ];
   return {
     revision,
-    capabilities: initialWorkbenchState.snapshot.capabilities,
-    account: initialWorkbenchState.snapshot.account,
-    newTaskAdmission: initialWorkbenchState.snapshot.newTaskAdmission,
+    capabilities: initialAppState.snapshot.capabilities,
+    account: initialAppState.snapshot.account,
+    newTaskAdmission: initialAppState.snapshot.newTaskAdmission,
     workspaces: ids.map((id) => workspace(id)),
     tasks,
     taskIndex: tasks,
   };
 }
 
-test("Workbench starts with automatic review but defers to the remembered Host mode", () => {
+test("App starts with automatic review but defers to the remembered Host mode", () => {
+  assert.equal(initialAppState.snapshot.permissions.defaultMode, "auto_review");
   assert.equal(
-    initialWorkbenchState.snapshot.permissions.defaultMode,
-    "auto_review",
-  );
-  assert.equal(
-    initialWorkbenchState.snapshot.permissions.defaultProfile,
+    initialAppState.snapshot.permissions.defaultProfile,
     "approval_required",
   );
   for (const mode of ["manual", "auto_review", "full_access"]) {
-    const accepted = workbenchReducer(initialWorkbenchState, {
+    const accepted = appReducer(initialAppState, {
       type: "snapshot.accepted",
       receivedAt: 1000,
       snapshot: {
-        ...initialWorkbenchState.snapshot,
+        ...initialAppState.snapshot,
         revision: "1",
         permissions: {
-          ...initialWorkbenchState.snapshot.permissions,
+          ...initialAppState.snapshot.permissions,
           defaultMode: mode,
           defaultProfile:
             mode === "full_access" ? "full_access" : "approval_required",
@@ -100,18 +97,18 @@ test("pending scopes isolate unrelated mutations and reject duplicate admission"
 });
 
 test("snapshot receipt time survives task selection and rejects stale generations", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 1000,
     snapshot: snapshot("1", [task("2", "1")]),
   });
-  const selected = workbenchReducer(accepted, {
+  const selected = appReducer(accepted, {
     type: "task.selected",
     taskId: "2",
   });
   assert.equal(selected.snapshotReceivedAt, 1000);
   assert.equal(
-    workbenchReducer(selected, {
+    appReducer(selected, {
       type: "snapshot.accepted",
       receivedAt: 9000,
       generation: "stale",
@@ -121,22 +118,22 @@ test("snapshot receipt time survives task selection and rejects stale generation
   );
 });
 
-test("a new connection generation invalidates the previous Workbench projection", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+test("a new connection generation invalidates the previous App projection", () => {
+  const accepted = appReducer(initialAppState, {
     type: "generation.started",
     generation: "1",
   });
-  const hydrated = workbenchReducer(accepted, {
+  const hydrated = appReducer(accepted, {
     type: "snapshot.accepted",
     receivedAt: 0,
     generation: "1",
     snapshot: snapshot("1", [task("2", "1")]),
   });
-  const selected = workbenchReducer(hydrated, {
+  const selected = appReducer(hydrated, {
     type: "task.selected",
     taskId: "2",
   });
-  const reconnecting = workbenchReducer(selected, {
+  const reconnecting = appReducer(selected, {
     type: "generation.started",
     generation: "2",
   });
@@ -149,11 +146,11 @@ test("a new connection generation invalidates the previous Workbench projection"
 });
 
 test("a late snapshot from an older generation is ignored", () => {
-  const current = workbenchReducer(initialWorkbenchState, {
+  const current = appReducer(initialAppState, {
     type: "generation.started",
     generation: "2",
   });
-  const stale = workbenchReducer(current, {
+  const stale = appReducer(current, {
     type: "snapshot.accepted",
     receivedAt: 0,
     generation: "1",
@@ -169,7 +166,7 @@ test("a signed-out Host snapshot restores an active Run instead of hiding it", (
     currentRunPhase: "running",
     activeOperation: { kind: "run", id: "7" },
   };
-  const restored = workbenchReducer(initialWorkbenchState, {
+  const restored = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [running]),
@@ -177,11 +174,11 @@ test("a signed-out Host snapshot restores an active Run instead of hiding it", (
   const signedOutSnapshot = {
     ...snapshot("2", [running]),
     account: {
-      ...initialWorkbenchState.snapshot.account,
+      ...initialAppState.snapshot.account,
       state: "signed_out",
     },
   };
-  const signedOut = workbenchReducer(restored, {
+  const signedOut = appReducer(restored, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: signedOutSnapshot,
@@ -197,7 +194,7 @@ test("a signed-out Host snapshot restores an active Run instead of hiding it", (
 });
 
 test("snapshot hydration stays on New task until the user selects a Task", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [task("2", "1"), task("3", "2")]),
@@ -205,13 +202,13 @@ test("snapshot hydration stays on New task until the user selects a Task", () =>
   assert.equal(accepted.activeTaskId, null);
   assert.equal("activeWorkspaceId" in accepted, false);
 
-  const selected = workbenchReducer(accepted, {
+  const selected = appReducer(accepted, {
     type: "task.selected",
     taskId: "3",
   });
   assert.equal(selected.activeTaskId, "3");
 
-  const refreshed = workbenchReducer(selected, {
+  const refreshed = appReducer(selected, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("2", [task("3", "2"), task("4", "1")]),
@@ -236,18 +233,18 @@ test("an automatic Task route survives refresh independently of the draft Worksp
     ...snapshot("1", [task("2", "1"), task("3", "9")], ["1"]),
     workspaces: [workspace("1"), workspace("9", "automatic")],
   };
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: automaticSnapshot,
   });
-  const selected = workbenchReducer(accepted, {
+  const selected = appReducer(accepted, {
     type: "task.selected",
     taskId: "3",
   });
   assert.equal(selected.activeTaskId, "3");
 
-  const refreshed = workbenchReducer(selected, {
+  const refreshed = appReducer(selected, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: { ...automaticSnapshot, revision: "2" },
@@ -255,30 +252,30 @@ test("an automatic Task route survives refresh independently of the draft Worksp
   assert.equal(refreshed.activeTaskId, "3");
 });
 
-test("the Workbench store rejects unknown Tasks and never switches history implicitly", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+test("the App store rejects unknown Tasks and never switches history implicitly", () => {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [task("2", "1"), task("3", "1"), task("4", "2")]),
   });
-  const selected = workbenchReducer(accepted, {
+  const selected = appReducer(accepted, {
     type: "task.selected",
     taskId: "3",
   });
   assert.equal(
-    workbenchReducer(selected, {
+    appReducer(selected, {
       type: "task.selected",
       taskId: "99",
     }),
     selected,
   );
-  const removed = workbenchReducer(selected, {
+  const removed = appReducer(selected, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("2", [task("4", "2"), task("3", "1")]),
   });
   assert.equal(removed.activeTaskId, "3");
-  const disappeared = workbenchReducer(selected, {
+  const disappeared = appReducer(selected, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("3", [task("4", "2")]),
@@ -287,12 +284,12 @@ test("the Workbench store rejects unknown Tasks and never switches history impli
 });
 
 test("a new Task stays a Renderer draft until first send creates an authoritative Task", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [task("2", "1")]),
   });
-  const draft = workbenchReducer(accepted, {
+  const draft = appReducer(accepted, {
     type: "task.draft.opened",
     projectId: "1",
   });
@@ -300,7 +297,7 @@ test("a new Task stays a Renderer draft until first send creates an authoritativ
   assert.equal(draft.draftOpen, true);
   assert.equal(draft.draftProjectId, "1");
 
-  const refreshed = workbenchReducer(draft, {
+  const refreshed = appReducer(draft, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("2", [task("2", "1"), task("3", "2")]),
@@ -309,7 +306,7 @@ test("a new Task stays a Renderer draft until first send creates an authoritativ
   assert.equal(refreshed.draftOpen, true);
   assert.equal(refreshed.draftProjectId, "1");
 
-  const selected = workbenchReducer(refreshed, {
+  const selected = appReducer(refreshed, {
     type: "task.selected",
     taskId: "2",
   });
@@ -319,7 +316,7 @@ test("a new Task stays a Renderer draft until first send creates an authoritativ
 });
 
 test("an unscoped New task survives snapshots without inventing a Workspace", () => {
-  const draft = workbenchReducer(initialWorkbenchState, {
+  const draft = appReducer(initialAppState, {
     type: "task.draft.opened",
     projectId: null,
   });
@@ -327,7 +324,7 @@ test("an unscoped New task survives snapshots without inventing a Workspace", ()
   assert.equal(draft.draftOpen, true);
   assert.equal(draft.draftProjectId, null);
 
-  const refreshed = workbenchReducer(draft, {
+  const refreshed = appReducer(draft, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [task("2", "1")]),
@@ -338,34 +335,34 @@ test("an unscoped New task survives snapshots without inventing a Workspace", ()
 });
 
 test("a removed Workspace leaves orphan history unselected until reauthorization", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [task("2", "1")]),
   });
-  const removed = workbenchReducer(accepted, {
+  const removed = appReducer(accepted, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("2", [task("2", "1")], []),
   });
   assert.equal(removed.activeTaskId, null);
   assert.equal(
-    workbenchReducer(removed, { type: "task.selected", taskId: "2" }),
+    appReducer(removed, { type: "task.selected", taskId: "2" }),
     removed,
   );
 });
 
 test("removing a Workspace keeps its New task draft identity", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [], ["1"]),
   });
-  const draft = workbenchReducer(accepted, {
+  const draft = appReducer(accepted, {
     type: "task.draft.opened",
     projectId: "1",
   });
-  const removed = workbenchReducer(draft, {
+  const removed = appReducer(draft, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("2", [], []),
@@ -385,7 +382,7 @@ test("loaded history survives streaming only while Host confirms its exact Run c
   } = {}) {
     const selected = { ...task("17", "1"), runs: [latest] };
     return {
-      ...initialWorkbenchState.snapshot,
+      ...initialAppState.snapshot,
       revision: "2",
       historyEpoch,
       securityEpoch,
@@ -407,12 +404,12 @@ test("loaded history survives streaming only while Host confirms its exact Run c
     };
   }
   const accept = (state, snapshot) =>
-    workbenchReducer(state, {
+    appReducer(state, {
       type: "snapshot.accepted",
       snapshot,
       receivedAt: 1,
     });
-  const loaded = accept(initialWorkbenchState, page());
+  const loaded = accept(initialAppState, page());
   assert.deepEqual(
     loaded.snapshot.tasks[0].runs.map((run) => run.id),
     ["1", "2"],
@@ -448,15 +445,15 @@ test("loaded history survives streaming only while Host confirms its exact Run c
 
 test("security invalidation clears Host content while preserving the selected route", () => {
   const state = {
-    ...initialWorkbenchState,
+    ...initialAppState,
     activeTaskId: "17",
     snapshot: {
-      ...initialWorkbenchState.snapshot,
+      ...initialAppState.snapshot,
       tasks: [task("17", "1")],
       taskIndex: [task("17", "1")],
     },
   };
-  const next = workbenchReducer(state, {
+  const next = appReducer(state, {
     type: "security.invalidated",
     securityEpoch: "2",
     generation: "0",
@@ -466,7 +463,7 @@ test("security invalidation clears Host content while preserving the selected ro
   assert.equal(next.activeTaskId, "17");
   assert.equal(next.snapshot.securityEpoch, "2");
   assert.equal(
-    workbenchReducer(state, {
+    appReducer(state, {
       type: "security.invalidated",
       securityEpoch: "2",
       generation: "old",
@@ -476,25 +473,25 @@ test("security invalidation clears Host content while preserving the selected ro
 });
 
 test("settings can explicitly read archived orphan history without restoring Workspace navigation", () => {
-  const accepted = workbenchReducer(initialWorkbenchState, {
+  const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
     snapshot: snapshot("1", [task("2", "1", true)], []),
   });
   assert.deepEqual(navigableTasks(accepted.snapshot), []);
-  const selected = workbenchReducer(accepted, {
+  const selected = appReducer(accepted, {
     type: "task.selected",
     taskId: "2",
   });
   assert.equal(selected.activeTaskId, "2");
-  const refreshed = workbenchReducer(selected, {
+  const refreshed = appReducer(selected, {
     type: "snapshot.accepted",
     receivedAt: 1,
     snapshot: snapshot("2", [task("2", "1", true)], []),
   });
   assert.equal(refreshed.activeTaskId, "2");
   assert.deepEqual(navigableTasks(refreshed.snapshot), []);
-  const restored = workbenchReducer(refreshed, {
+  const restored = appReducer(refreshed, {
     type: "snapshot.accepted",
     receivedAt: 2,
     snapshot: snapshot("3", [task("2", "1", false)], []),

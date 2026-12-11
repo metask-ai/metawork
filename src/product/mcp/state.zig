@@ -1,5 +1,5 @@
-//! Workbench-held Product MCP runtime state and freshness authority.
-//! This module owns product state, not Workbench executor workers.
+//! Product Control-held Product MCP runtime state and freshness authority.
+//! This module owns product state, not Product Control executor workers.
 
 const std = @import("std");
 const lifecycle = @import("metawork_agent_contract");
@@ -11,7 +11,7 @@ pub const McpHostCapabilities = struct {
     oauth: bool = false,
 };
 
-/// Successful Workbench initialization consumes `preparation` and
+/// Successful Product Control initialization consumes `preparation` and
 /// `activation`; failure consumes neither. App clears its optional activation
 /// owner only after init returns successfully.
 pub const McpStartupConfiguration = struct {

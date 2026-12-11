@@ -196,7 +196,7 @@ test("real WindowTitlebar ref survives StrictMode, view switches and portals, th
   };
   const root = createRoot(h.query("main"));
   try {
-    for (const page of ["account", "workbench", "account"]) {
+    for (const page of ["account", "app", "account"]) {
       await act(async () =>
         root.render(
           createElement(

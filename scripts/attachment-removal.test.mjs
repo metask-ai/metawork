@@ -386,7 +386,7 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
   window.sessionStorage.clear();
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -411,7 +411,7 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     onFileDrop: (callback) => {
       drops = callback;
       return () => {};

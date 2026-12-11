@@ -1761,7 +1761,7 @@ export const emptyViewVersions: ViewVersions = {
   management: "0",
   searchIndex: "0",
 };
-export type WorkbenchSnapshot = {
+export type AppSnapshot = {
   updates: UpdateView;
   inbox: InboxView;
   revision: string;
@@ -2027,8 +2027,8 @@ export type SkillManagementSummary = Pick<
 >;
 export type SkillManagementView = {
   importOperation: SkillImportOperation | null;
-  availability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
-  enablementAvailability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
+  availability: AppSnapshot["capabilities"]["skillManagementHealth"];
+  enablementAvailability: AppSnapshot["capabilities"]["skillManagementHealth"];
   assets: {
     installId: string | null;
     sourceKind: "local_package" | "local_directory" | "builtin" | "external";

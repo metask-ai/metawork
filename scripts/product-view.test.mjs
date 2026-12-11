@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   decodeViewScope,
-  decodeWorkbenchSnapshot,
+  decodeAppSnapshot,
 } from "../frontend/src/bridge/decode-contracts.ts";
 
 const fixture = JSON.parse(
@@ -17,7 +17,7 @@ const fixture = JSON.parse(
 );
 
 test("Product view decodes the exact Host fixture without reconstructing missing histories", () => {
-  const view = decodeWorkbenchSnapshot(fixture);
+  const view = decodeAppSnapshot(fixture);
   assert.equal(view.taskIndex[0].id, "3");
   assert.equal("runs" in view.taskIndex[0], false);
   assert.equal(view.taskPage.task.runs[0].id, "7");
@@ -64,18 +64,18 @@ test("Product view rejects mixed commits, wrong associations and malformed pages
   ]) {
     const candidate = structuredClone(fixture);
     mutate(candidate);
-    assert.throws(() => decodeWorkbenchSnapshot(candidate));
+    assert.throws(() => decodeAppSnapshot(candidate));
   }
 });
 
 test("Run manifest carries the Run's own submission time and a bounded folded excerpt", () => {
-  const entry = decodeWorkbenchSnapshot(fixture).taskPage.runManifest[0];
+  const entry = decodeAppSnapshot(fixture).taskPage.runManifest[0];
   assert.equal(entry.excerpt, "inspect");
   assert.equal(entry.submittedAtUnixMs, null);
   const accept = (mutate) => {
     const view = structuredClone(fixture);
     mutate(view);
-    return decodeWorkbenchSnapshot(view).taskPage.runManifest[0];
+    return decodeAppSnapshot(view).taskPage.runManifest[0];
   };
   assert.equal(
     accept((view) => {
@@ -149,7 +149,7 @@ test("Run manifest carries the Run's own submission time and a bounded folded ex
   ]) {
     const view = structuredClone(fixture);
     mutate(view);
-    assert.throws(() => decodeWorkbenchSnapshot(view), reason);
+    assert.throws(() => decodeAppSnapshot(view), reason);
   }
 });
 
@@ -189,14 +189,11 @@ test("a history page Run must carry its manifest submission time", () => {
   view.taskPage.nextBeforeRunId = "7";
   view.historyPage = { beforeRunId: "7", nextBeforeRunId: null, runs: [older] };
   assert.equal(
-    decodeWorkbenchSnapshot(view).historyPage.runs[0].submittedAtUnixMs,
+    decodeAppSnapshot(view).historyPage.runs[0].submittedAtUnixMs,
     "1700000000000",
   );
   view.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(view),
-    /history Run manifest mismatch/,
-  );
+  assert.throws(() => decodeAppSnapshot(view), /history Run manifest mismatch/);
 });
 
 test("Product consumer scope is closed and bounded", () => {
@@ -236,12 +233,12 @@ test("Product view rejects invalid safety epochs and missing or misassociated hi
   ]) {
     const view = structuredClone(fixture);
     mutate(view);
-    assert.throws(() => decodeWorkbenchSnapshot(view));
+    assert.throws(() => decodeAppSnapshot(view));
   }
   const empty = structuredClone(fixture);
   empty.scope.beforeRunId = "7";
   empty.historyPage = { beforeRunId: "7", nextBeforeRunId: null, runs: [] };
-  const decoded = decodeWorkbenchSnapshot(empty);
+  const decoded = decodeAppSnapshot(empty);
   assert.equal(decoded.taskPage.task.currentRunId, "7");
   assert.equal(decoded.taskPage.task.runs[0].id, "7");
   assert.deepEqual(decoded.historyPage.runs, []);
@@ -260,7 +257,7 @@ const deliveredOutput = JSON.parse(
 test("delivered Output wire consumes only bounded trusted metadata and rejects path authority", () => {
   const value = structuredClone(fixture);
   value.taskPage.task.runs[0].outputs = [structuredClone(deliveredOutput)];
-  const decoded = decodeWorkbenchSnapshot(value).taskPage.task.runs[0].outputs;
+  const decoded = decodeAppSnapshot(value).taskPage.task.runs[0].outputs;
   assert.deepEqual(decoded, [deliveredOutput]);
   for (const mutate of [
     (row) => {
@@ -308,19 +305,19 @@ test("delivered Output wire consumes only bounded trusted metadata and rejects p
   ]) {
     const bad = structuredClone(value);
     mutate(bad.taskPage.task.runs[0].outputs[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(bad));
+    assert.throws(() => decodeAppSnapshot(bad));
   }
   const duplicate = structuredClone(value);
   duplicate.taskPage.task.runs[0].outputs.push(
     structuredClone(deliveredOutput),
   );
-  assert.throws(() => decodeWorkbenchSnapshot(duplicate));
+  assert.throws(() => decodeAppSnapshot(duplicate));
   const over = structuredClone(value);
   over.taskPage.task.runs[0].outputs = Array.from({ length: 9 }, (_, i) => ({
     ...deliveredOutput,
     id: (i + 1).toString(16).padStart(32, "0"),
   }));
-  assert.throws(() => decodeWorkbenchSnapshot(over));
+  assert.throws(() => decodeAppSnapshot(over));
   const hidden = structuredClone(value);
   delete hidden.taskPage.task.runs[0].outputs[0].open;
   Object.assign(hidden.taskPage.task.runs[0].outputs[0], {
@@ -329,12 +326,12 @@ test("delivered Output wire consumes only bounded trusted metadata and rejects p
     sizeBytes: "18446744073709551615",
   });
   assert.equal(
-    decodeWorkbenchSnapshot(hidden).taskPage.task.runs[0].outputs[0].sizeBytes,
+    decodeAppSnapshot(hidden).taskPage.task.runs[0].outputs[0].sizeBytes,
     "18446744073709551615",
   );
   const missing = structuredClone(value);
   delete missing.taskPage.task.runs[0].outputs;
-  assert.throws(() => decodeWorkbenchSnapshot(missing));
+  assert.throws(() => decodeAppSnapshot(missing));
 });
 
 test("an output says where the Host opens it, for a Run and for the conversation alike", () => {
@@ -350,7 +347,7 @@ test("an output says where the Host opens it, for a Run and for the conversation
   };
   for (const open of ["browser", "default_app", undefined]) {
     set(open);
-    const decoded = decodeWorkbenchSnapshot(value).taskPage.task;
+    const decoded = decodeAppSnapshot(value).taskPage.task;
     for (const output of [
       decoded.runs[0].outputs[0],
       decoded.conversationOutputs[0],
@@ -361,20 +358,20 @@ test("an output says where the Host opens it, for a Run and for the conversation
   }
   for (const open of ["office", "", true, null]) {
     set(open);
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
     task.runs[0].outputs[0].open = "browser";
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
   // A hidden path has nothing to open.
   set("default_app");
   for (const row of [task.runs[0].outputs[0], task.conversationOutputs[0]])
     Object.assign(row, { displayPath: "", redacted: true });
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
   for (const field of ["officeOutputsOpen", "browserOutputsOpen"]) {
     set("browser");
     const old = structuredClone(value);
     old.taskPage.task[field] = true;
-    assert.throws(() => decodeWorkbenchSnapshot(old));
+    assert.throws(() => decodeAppSnapshot(old));
   }
 });
 
@@ -396,7 +393,7 @@ test("Product bounded Host search shares Native wire and rejects oversized or st
   });
   value.searchIndex = page;
   assert.equal(
-    decodeWorkbenchSnapshot(value).searchIndex.results[0].detail,
+    decodeAppSnapshot(value).searchIndex.results[0].detail,
     "inspect",
   );
   for (const mutate of [
@@ -422,7 +419,7 @@ test("Product bounded Host search shares Native wire and rejects oversized or st
   ]) {
     const bad = structuredClone(value);
     mutate(bad);
-    assert.throws(() => decodeWorkbenchSnapshot(bad));
+    assert.throws(() => decodeAppSnapshot(bad));
   }
   const cursor = {
     revision: "2",
@@ -435,9 +432,9 @@ test("Product bounded Host search shares Native wire and rejects oversized or st
   const working = structuredClone(value);
   working.searchIndex = { stale: false, results: [], nextCursor: cursor };
   assert.equal(
-    decodeWorkbenchSnapshot(working).searchIndex.nextCursor.offset,
+    decodeAppSnapshot(working).searchIndex.nextCursor.offset,
     "65536",
   );
   working.scope.searchCursor = cursor;
-  assert.throws(() => decodeWorkbenchSnapshot(working));
+  assert.throws(() => decodeAppSnapshot(working));
 });

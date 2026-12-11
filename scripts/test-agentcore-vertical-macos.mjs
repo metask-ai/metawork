@@ -501,8 +501,7 @@ const baseUrl = await provider.listen();
 const chromeProbePort =
   process.platform === "win32" ? await allocateWebViewTestPort() : null;
 const chromeUiProbeEnabled =
-  chromeProbePort !== null &&
-  process.env.METAWORK_WINDOW_CHROME_WORKBENCH === "1";
+  chromeProbePort !== null && process.env.METAWORK_WINDOW_CHROME_APP === "1";
 
 let output = "";
 let exitState = null;
@@ -1906,7 +1905,7 @@ desktopVertical: try {
   if (chromeUiProbeEnabled) {
     const evidenceDir = process.env.METAWORK_WINDOW_CHROME_EVIDENCE_DIR;
     if (!evidenceDir)
-      throw new Error("Workbench chrome probe requires an evidence directory");
+      throw new Error("App chrome probe requires an evidence directory");
     await mkdir(evidenceDir, { recursive: true });
     const git = async (...args) =>
       (
@@ -3528,7 +3527,7 @@ async function assertSentAttachmentMedia(taskId, run) {
 
 async function invokeBridge(command, payload) {
   const responseTimeoutMs = nativeDialogsOnly
-    ? command.startsWith("metawork.workbench.snapshot")
+    ? command.startsWith("metawork.app.snapshot")
       ? 1500
       : 180_000
     : commandTimeoutMs;
@@ -3609,7 +3608,7 @@ async function invokeBridge(command, payload) {
 function productDeliveryEmitCount() {
   return (
     output.match(
-      /metawork\.product_delivery\.emit event=metawork:workbench-changed main_thread=true/g,
+      /metawork\.product_delivery\.emit event=metawork:app-changed main_thread=true/g,
     ) ?? []
   ).length;
 }
@@ -3747,8 +3746,8 @@ async function snapshot(options) {
       return await readSnapshot(options);
     } catch (error) {
       const stale =
-        (error?.bridgeCommand === "metawork.workbench.snapshot" ||
-          error?.bridgeCommand === "metawork.workbench.snapshot.chunk") &&
+        (error?.bridgeCommand === "metawork.app.snapshot" ||
+          error?.bridgeCommand === "metawork.app.snapshot.chunk") &&
         error?.bridgeResponseError?.code === "handler_failed" &&
         error?.bridgeResponseError?.message === "StaleSnapshot";
       const lastAttempt = stale && approvalOnly ? 9 : 2;

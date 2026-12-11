@@ -2266,7 +2266,7 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   const view = read("src/product/skill/view.zig");
   const appStores = read("src/app/stores.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  const workbenchRoot = read("src/product/control.zig");
+  const controlRoot = read("src/product/control.zig");
   const projection = read("src/product/control/runtime.zig");
   const taskAttachment = read("src/product/task/attachment.zig");
   const recoveryJob = read("src/product/task/recovery_job.zig");
@@ -2461,7 +2461,7 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   assert.match(appStores, /@import\("metawork_product_skill"\)\.enablement/);
   assert.doesNotMatch(appStores, /workbench_api\.SkillEnablementFileStore/);
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /SkillEnablementFileStore|skill_enablement_store_max_bytes|workbench_skill_enablement/,
   );
   assert.doesNotMatch(projection, /@import\("workbench_skill_management"\)/);
@@ -2476,10 +2476,10 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
     /workbench_api\.Skill(?:SourceKind|Scope|InstallId)/,
   );
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /SkillManagementFileStore|skill_management_store_max_bytes|SkillSourceKind|SkillScope|SkillInstallId|workbench_skill_management/,
   );
-  for (const source of [projection, workbenchRoot])
+  for (const source of [projection, controlRoot])
     assert.doesNotMatch(
       source,
       /@import\("metawork_product_skill"\)\.package|@import\("workbench_skill_package"\)/,
@@ -2577,7 +2577,7 @@ test("Product Task kernels have one physical home without taking the executor", 
   const taskKernelFiles = zigFiles("src/product/task/");
   const projection = read("src/product/control/runtime.zig");
   const executor = read("src/product/control/executor.zig");
-  const workbenchRoot = read("src/product/control.zig");
+  const controlRoot = read("src/product/control.zig");
   const appStores = read("src/app/stores.zig");
   const recoveryJob = read("src/product/task/recovery_job.zig");
 
@@ -2647,7 +2647,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /@import\("(?:workbench_task_|workbench_checkpoint_|workbench_owned_task_execution|product_task_(?:state|policy|view|attachment|agent_session|execution|execution_binding|deletion|recovery|recovery_job|runtime|persistence|checkpoint_record|checkpoint_store))/,
   );
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /\b(?:TaskFileStore|CheckpointFileStore|CheckpointStoreHealth|CheckpointBlobIdentity|task_store_max_bytes)\b/,
   );
   assert.match(appStores, /@import\("metawork_product_task"\)/);
@@ -2950,7 +2950,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /test "Product Control snapshot serializer matches the Renderer contract fixture"/,
   );
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /pub const TaskPersistence(?:Commit|Health)?\b/,
   );
   assert.match(appStores, /product_task\.history\.Commit/);
@@ -2968,8 +2968,8 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
   const ports = read("src/product/mcp/ports.zig");
   const refreshJob = read("src/product/mcp/refresh_job.zig");
   const runtime = read("src/product/mcp/runtime.zig");
-  const workbenchRoot = read("src/product/control.zig");
-  const workbenchProjection = read("src/product/control/runtime.zig");
+  const controlRoot = read("src/product/control.zig");
+  const controlRuntime = read("src/product/control/runtime.zig");
 
   assert.equal(
     existsSync(
@@ -3152,21 +3152,21 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
   );
   assert.match(build, /"Product Control snapshot serializer"/);
   assert.match(
-    workbenchProjection,
+    controlRuntime,
     /const product_mcp = @import\("metawork_product_mcp"\)/,
   );
   assert.match(
-    workbenchProjection,
+    controlRuntime,
     /const mcp_configuration = product_mcp\.contract/,
   );
-  assert.match(workbenchProjection, /const mcp_ports = product_mcp/);
-  assert.match(workbenchProjection, /const mcp_runtime = product_mcp/);
-  assert.match(workbenchProjection, /const mcp_testing = product_mcp\.testing/);
+  assert.match(controlRuntime, /const mcp_ports = product_mcp/);
+  assert.match(controlRuntime, /const mcp_runtime = product_mcp/);
+  assert.match(controlRuntime, /const mcp_testing = product_mcp\.testing/);
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /product_mcp\.(?:configuration|state|policy|view|ports|refresh_job|runtime)|\bMcpProductState\b|\bMcpRefreshJob\b|\bmcp_policy\b/,
   );
-  assert.match(workbenchProjection, /mcp_runtime\.writeProjection/);
+  assert.match(controlRuntime, /mcp_runtime\.writeProjection/);
   for (const name of [
     "selectionForNewTask",
     "recoveryAuthority",
@@ -3179,47 +3179,44 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
     assert.match(runtime, new RegExp(`pub fn ${name}\\b`));
   }
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn mcpAvailability|fn mcpRuntimeServerStatus|fn mcpProjectionRedacted|fn mcpAuthorizationStatus|fn mcpNewTaskAccess/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn validMcpAuthorizationTransition|fn mcpServerMutationBusy|fn mcpPendingReauthorization|fn mcpScopeSetAddsRequirement|fn prepareMcpPendingReauthorization|fn installMcpPendingReauthorization|fn mcpServerToolsForAdmission|fn buildMcpOauthRefreshBinding|fn buildMcpRefreshAllowlists|fn mcpExpectedGenerationMatches|fn replaceMcpAdmission|fn blockMcpAdmissionForCurrentState|fn recoveryMcpGeneration/,
   );
   for (const name of [
     "rearmMcpRefreshTimerNoFail",
     "commitMcpRefreshJobNoFail",
   ]) {
-    assert.match(workbenchProjection, new RegExp(`fn ${name}\\b`));
+    assert.match(controlRuntime, new RegExp(`fn ${name}\\b`));
   }
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn commitMcpMutation|fn mcpAdmissionForTarget|\.prepare(?:Create|Update|Remove|Approve|Capture|Oauth|Begin|Complete|Clear|Require)[A-Z]|\.commitPrepared(?:Mutation|OauthOperationState)/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn executeMcpRefreshJob|fn cancelMcpRefreshJob/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn requestMcpCatalogRefresh|fn startPendingMcpCatalogRefresh/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /agent_runtime\.createMcpAdmissionSelection/,
   );
-  assert.doesNotMatch(workbenchRoot, /workbench_mcp_configuration/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpConfigurationFileStore/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpManagementOutcome/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpRefreshTimer/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpOauthRefreshBinding/);
-  assert.match(workbenchProjection, /mcp: \?mcp_runtime\.Runtime/);
+  assert.doesNotMatch(controlRoot, /workbench_mcp_configuration/);
+  assert.doesNotMatch(controlRoot, /pub const McpConfigurationFileStore/);
+  assert.doesNotMatch(controlRoot, /pub const McpManagementOutcome/);
+  assert.doesNotMatch(controlRoot, /pub const McpRefreshTimer/);
+  assert.doesNotMatch(controlRoot, /pub const McpOauthRefreshBinding/);
+  assert.match(controlRuntime, /mcp: \?mcp_runtime\.Runtime/);
+  assert.doesNotMatch(controlRuntime, /mcp_refresh_job: \?\*McpRefreshJob/);
   assert.doesNotMatch(
-    workbenchProjection,
-    /mcp_refresh_job: \?\*McpRefreshJob/,
-  );
-  assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /^\s*mcp_refresh_timer: McpRefreshTimer,/m,
   );
 });
@@ -4361,4 +4358,73 @@ test("execution logging owners only emit classified failures, identifiers and me
     }
   }
   assert.deepEqual([...seen].sort(), Object.keys(allowed).sort());
+});
+
+test("the whole-app protocol and Product Control keep their retired Workbench names out", () => {
+  assert.doesNotMatch(read("src/bridge/commands.zig"), /metawork\.workbench\./);
+  assert.doesNotMatch(read("app.zon"), /metawork\.workbench\./);
+  assert.doesNotMatch(
+    read("src/bridge/revision_delivery.zig"),
+    /metawork:workbench-changed/,
+  );
+  assert.doesNotMatch(
+    read("src/bridge/renderer_errors.zig"),
+    /WorkbenchScopeSupersededError/,
+  );
+  assert.doesNotMatch(read("build.zig"), /workbench-snapshot\.fixture/);
+  assert.equal(
+    existsSync(
+      new URL(
+        "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+        root,
+      ),
+    ),
+    false,
+  );
+  // Product Control is named Product Control; App is the whole interface.
+  // Only the retired names are rejected: the 工作台 page and the workbench/
+  // storage directory keep their names.
+  const retiredWorkbench = new RegExp(
+    [
+      String.raw`\b(?:var|const)\s+workbench\b`,
+      String.raw`\|workbench\|`,
+      String.raw`\bworkbench:\s*(?:\*|\?|product_control\b)`,
+      String.raw`\bworkbench\.[a-z_]`,
+      String.raw`[(&,]\s*workbench\s*[,)]`,
+      String.raw`\.workbench\s*=`,
+      String.raw`\b(?:restarted_|initial_|first_)?workbench_(?:owner|value|live|initialized|input)\b`,
+      String.raw`\b(?:restarted|initial)_workbench\b`,
+      String.raw`Workbench-(?:owned|held)|Workbench seam|Workbench (?:connection|generation)\b`,
+      String.raw`Workbench assembly|grant no Workbench|never Workbench|Workbench remains the (?:only )?owner|Workbench, Product MCP Runtime`,
+    ].join("|"),
+  );
+  for (const kept of [
+    "//! what the workbench shows for existing sessions.",
+    "/// The 工作台 page opens the Task in Workbench's list.",
+    '&.{ self.dataDir(), "workbench" }',
+    "const root = paths.workbenchDir();",
+    "// Attachments live under <data>/workbench/attachments.",
+    "log.storageOpened(sink, .workbench_config, 1, 0);",
+    ".code = .invalid_workbench_state,",
+  ])
+    assert.doesNotMatch(kept, retiredWorkbench, kept);
+  for (const path of [
+    "src/bridge/dispatcher.zig",
+    "src/bridge/handlers.zig",
+    "src/bridge/product_delivery.zig",
+    "src/bridge/snapshot_delivery.zig",
+    "src/app/mcp_management_coordinator.zig",
+    "src/app/mcp_oauth.zig",
+    "src/product/mcp.zig",
+    ...readdirSync(new URL("src/product/mcp/", root))
+      .filter((name) => name.endsWith(".zig"))
+      .map((name) => `src/product/mcp/${name}`),
+    "src/product/skill.zig",
+    "src/product/skill/ports.zig",
+    "src/product/task/view.zig",
+    "tests/product/control_lifecycle_test.zig",
+    "tests/agent/mcp_interop_test.zig",
+    "tests/support/lifecycle_fixture.zig",
+  ])
+    assert.doesNotMatch(read(path), retiredWorkbench, path);
 });

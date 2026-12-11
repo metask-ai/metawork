@@ -30,12 +30,12 @@ import {
 import { composerDraftWithinLimits } from "../frontend/src/features/composer/slash.ts";
 import {
   isRunInFlight,
-  searchWorkbench,
+  searchApp,
   boundedSearchQuery,
   taskDisplayState,
   pendingInputContinuation,
   orderedTasks,
-} from "../frontend/src/workbench/selectors.ts";
+} from "../frontend/src/app-state/selectors.ts";
 
 function run(id, text, assistant, outcome, toolContent = "", cause = null) {
   return {
@@ -393,16 +393,16 @@ test("global search consumes only the current Host page and drops stale queries"
     ],
     nextCursor: null,
   };
-  assert.equal(searchWorkbench(snapshot, "audit")[0].kind, "task");
-  assert.deepEqual(searchWorkbench(snapshot, "private"), []);
-  assert.deepEqual(searchWorkbench(snapshot, "tool-only"), []);
-  assert.deepEqual(searchWorkbench(snapshot, "new query"), []);
+  assert.equal(searchApp(snapshot, "audit")[0].kind, "task");
+  assert.deepEqual(searchApp(snapshot, "private"), []);
+  assert.deepEqual(searchApp(snapshot, "tool-only"), []);
+  assert.deepEqual(searchApp(snapshot, "new query"), []);
   snapshot.workspaces = [];
-  assert.deepEqual(searchWorkbench(snapshot, "audit"), []);
+  assert.deepEqual(searchApp(snapshot, "audit"), []);
   snapshot.taskIndex[0].archived = true;
-  assert.equal(searchWorkbench(snapshot, "audit")[0].archived, true);
+  assert.equal(searchApp(snapshot, "audit")[0].archived, true);
   snapshot.searchIndex.stale = true;
-  assert.deepEqual(searchWorkbench(snapshot, "audit"), []);
+  assert.deepEqual(searchApp(snapshot, "audit"), []);
 });
 
 test("Composer drafts survive a WebView reload scope and fail safely when storage is unavailable", () => {

@@ -4,7 +4,7 @@ import type {
   TaskView,
   RunManifest,
 } from "../../bridge/contracts.ts";
-import { findRunFileReference } from "../../workbench/run-file-references.ts";
+import { findRunFileReference } from "../../app-state/run-file-references.ts";
 
 type RunTarget = { taskId: string; runId: string };
 

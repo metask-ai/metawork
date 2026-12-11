@@ -5,7 +5,7 @@ import {
   sameViewScope,
   sameViewPageScope,
   type ViewScope,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
 } from "./contracts.ts";
 import { BridgeClient } from "./client.ts";
 import {
@@ -13,33 +13,29 @@ import {
   type RendererBridgeContractErrorCode,
 } from "./contract-error.ts";
 
-export class WorkbenchScopeSupersededError extends MetaWorkError {
+export class AppScopeSupersededError extends MetaWorkError {
   constructor() {
-    super(
-      "WorkbenchScopeSupersededError",
-      "Product consumer scope changed",
-      true,
-    );
-    this.name = "WorkbenchScopeSupersededError";
+    super("AppScopeSupersededError", "Product consumer scope changed", true);
+    this.name = "AppScopeSupersededError";
   }
 }
 
-export type WorkbenchConnectionCallbacks = {
-  onSnapshot: (snapshot: WorkbenchSnapshot, generation: string) => void;
-  onStatus: (status: WorkbenchConnectionStatus) => void;
+export type AppConnectionCallbacks = {
+  onSnapshot: (snapshot: AppSnapshot, generation: string) => void;
+  onStatus: (status: AppConnectionStatus) => void;
   onReady: (ready: boolean) => void;
   onViewSyncFailed: (failed: boolean) => void;
   onGeneration?: (generation: string) => void;
   onSecurityInvalidated?: (securityEpoch: string, generation: string) => void;
 };
 
-export type WorkbenchConnectionFailure =
+export type AppConnectionFailure =
   | "bootstrap_failed"
   | "connection_unavailable"
   | "snapshot_sync_failed"
   | "snapshot_contract_failed";
 
-export type WorkbenchConnectionStatus =
+export type AppConnectionStatus =
   | { kind: "connected"; recovered: boolean }
   | { kind: "recovering" }
   | {
@@ -93,7 +89,7 @@ type ConnectionReadState = {
 
 const retryDelays = [100, 250, 500, 1000];
 
-export class WorkbenchConnection {
+export class AppConnection {
   private scope: ViewScope = { ...initialViewScope };
   private scopeGeneration = 0;
   private state: ConnectionReadState | null = null;
@@ -106,13 +102,13 @@ export class WorkbenchConnection {
   private contractFault: RendererBridgeContractError | null = null;
   private pendingRevision = 0n;
   private securityEpoch = 0n;
-  private removeWorkbench: (() => void) | null = null;
+  private removeApp: (() => void) | null = null;
   private removeHostSignal: (() => void) | null = null;
 
   private readonly client: BridgeClient;
-  private readonly callbacks: WorkbenchConnectionCallbacks;
+  private readonly callbacks: AppConnectionCallbacks;
 
-  constructor(client: BridgeClient, callbacks: WorkbenchConnectionCallbacks) {
+  constructor(client: BridgeClient, callbacks: AppConnectionCallbacks) {
     this.client = client;
     this.callbacks = callbacks;
   }
@@ -126,7 +122,7 @@ export class WorkbenchConnection {
     if (pageChanged) {
       for (const waiter of this.state.waiters) {
         if (!waiter.scopeBound) continue;
-        waiter.reject(new WorkbenchScopeSupersededError());
+        waiter.reject(new AppScopeSupersededError());
         this.state.waiters.delete(waiter);
       }
     }
@@ -134,13 +130,13 @@ export class WorkbenchConnection {
   }
 
   async start() {
-    if (this.stopped) throw new Error("Workbench connection is stopped");
+    if (this.stopped) throw new Error("App connection is stopped");
     if (!this.client.available()) {
-      const error = new Error("Workbench connection is unavailable");
+      const error = new Error("App connection is unavailable");
       this.failConnection("bootstrap_failed", error);
       throw error;
     }
-    this.removeWorkbench ??= this.client.onWorkbenchRevision(
+    this.removeApp ??= this.client.onAppRevision(
       (revision, securityEpoch) => this.notify(revision, securityEpoch),
       (error) => this.failContract("revision", error),
     );
@@ -176,11 +172,11 @@ export class WorkbenchConnection {
 
   private refreshView(scopeBound: boolean): Promise<void> {
     if (this.stopped)
-      return Promise.reject(new Error("Workbench connection is stopped"));
+      return Promise.reject(new Error("App connection is stopped"));
     if (this.contractFault) return Promise.reject(this.contractFault);
     const state = this.state;
     if (!state)
-      return Promise.reject(new Error("Workbench connection is disconnected"));
+      return Promise.reject(new Error("App connection is disconnected"));
     if (state.fault) return Promise.reject(state.fault);
     return this.requestView(state, scopeBound);
   }
@@ -207,10 +203,10 @@ export class WorkbenchConnection {
     if (this.stopped) return;
     this.stopped = true;
     this.operation++;
-    this.removeWorkbench?.();
+    this.removeApp?.();
     this.removeHostSignal?.();
-    this.removeWorkbench = this.removeHostSignal = null;
-    await this.disconnectCurrent(new Error("Workbench connection is stopped"));
+    this.removeApp = this.removeHostSignal = null;
+    await this.disconnectCurrent(new Error("App connection is stopped"));
   }
 
   private active(state: ConnectionReadState) {
@@ -303,7 +299,7 @@ export class WorkbenchConnection {
       }
       const revision = BigInt(next.revision);
       if (revision < state.latest || revision < target)
-        throw new Error("Host returned a stale Workbench revision");
+        throw new Error("Host returned a stale App revision");
       state.latest = revision;
       state.failures = 0;
       this.callbacks.onSnapshot(next, state.generation);
@@ -352,7 +348,7 @@ export class WorkbenchConnection {
 
   private recover(recovered: boolean, replace: boolean): Promise<void> {
     if (this.stopped)
-      return Promise.reject(new Error("Workbench connection is stopped"));
+      return Promise.reject(new Error("App connection is stopped"));
     if (this.recovery) return this.recovery;
     const operation = ++this.operation;
     const pending = Promise.resolve().then(async () => {
@@ -381,7 +377,7 @@ export class WorkbenchConnection {
         }
       }
       await this.disconnectCurrent(
-        new Error("Workbench connection generation was replaced"),
+        new Error("App connection generation was replaced"),
       );
       this.checkOperation(operation);
       this.contractFault = null;
@@ -442,9 +438,9 @@ export class WorkbenchConnection {
   }
 
   private checkOperation(operation: number) {
-    if (this.stopped) throw new Error("Workbench connection is stopped");
+    if (this.stopped) throw new Error("App connection is stopped");
     if (this.operation !== operation)
-      throw new Error("Workbench connection generation was replaced");
+      throw new Error("App connection generation was replaced");
   }
 
   private async confirm(
@@ -465,7 +461,7 @@ export class WorkbenchConnection {
       throw (
         this.contractFault ??
         state.fault ??
-        new Error("Workbench connection generation was replaced")
+        new Error("App connection generation was replaced")
       );
     state.confirmed = true;
     this.trusted = true;
@@ -497,10 +493,7 @@ export class WorkbenchConnection {
   }
 
   private failContract(
-    source: Extract<
-      WorkbenchConnectionStatus,
-      { kind: "contract_failed" }
-    >["source"],
+    source: Extract<AppConnectionStatus, { kind: "contract_failed" }>["source"],
     error: unknown,
   ) {
     if (this.stopped || this.contractFault) return;

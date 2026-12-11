@@ -146,7 +146,7 @@ async function renderSubmissionApp(
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -201,7 +201,7 @@ async function renderSubmissionApp(
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback, reject) => {
+    onAppRevision: (callback, reject) => {
       revision = callback;
       rejectRevision = reject;
       return () => {};
@@ -1905,7 +1905,7 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
   const run = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   ).tasks[0].runs[0];

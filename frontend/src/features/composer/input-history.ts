@@ -1,9 +1,9 @@
 import type {
   RunView,
   ViewScope,
-  WorkbenchSnapshot,
+  AppSnapshot,
 } from "../../bridge/contracts.ts";
-import { transferredRunIds } from "../../workbench/run-input.ts";
+import { transferredRunIds } from "../../app-state/run-input.ts";
 
 type HistoryRun = Pick<
   RunView,
@@ -25,9 +25,9 @@ export function createTaskInputHistoryReader() {
       cache = null;
     },
     load(
-      initial: WorkbenchSnapshot,
+      initial: AppSnapshot,
       taskId: string,
-      fetchSnapshot: (scope: ViewScope) => Promise<WorkbenchSnapshot>,
+      fetchSnapshot: (scope: ViewScope) => Promise<AppSnapshot>,
       isCurrent: () => boolean,
     ) {
       if (
@@ -133,11 +133,11 @@ function orderedTexts(entries: Entry[]): string[] {
 }
 
 /** Capture current submissions first, then hydrate only the missing older Runs.
- * Reads never publish a Workbench view or advance the conversation reader. */
+ * Reads never publish an App view or advance the conversation reader. */
 async function loadTaskInputHistory(
-  initial: WorkbenchSnapshot,
+  initial: AppSnapshot,
   taskId: string,
-  fetchSnapshot: (scope: ViewScope) => Promise<WorkbenchSnapshot>,
+  fetchSnapshot: (scope: ViewScope) => Promise<AppSnapshot>,
   isCurrent: () => boolean,
   cache: Map<string, CachedRun>,
 ): Promise<readonly string[]> {

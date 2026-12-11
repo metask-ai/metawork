@@ -17,10 +17,10 @@ const { Markdown, renderMarkdownForClipboard } = await vite.ssrLoadModule(
   "/src/components/ai/Markdown.tsx",
 );
 const { runFileReferenceLinks } = await vite.ssrLoadModule(
-  "/src/workbench/run-file-references.ts",
+  "/src/app-state/run-file-references.ts",
 );
 const { resolveWorkspaceFileLink } = await vite.ssrLoadModule(
-  "/src/workbench/workspace-file-links.ts",
+  "/src/app-state/workspace-file-links.ts",
 );
 
 test.after(async () => {

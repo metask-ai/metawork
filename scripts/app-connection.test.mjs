@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  WorkbenchConnection,
-  WorkbenchScopeSupersededError,
+  AppConnection,
+  AppScopeSupersededError,
 } from "../frontend/src/bridge/connection.ts";
 import { RendererBridgeContractError } from "../frontend/src/bridge/client.ts";
 import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
@@ -97,7 +97,7 @@ test("contract mismatch is terminal and never enters connection retry backoff", 
   const statuses = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => {
       connectCalls += 1;
@@ -108,7 +108,7 @@ test("contract mismatch is terminal and never enters connection retry backoff", 
     },
     disconnect: async () => assert.fail("no generation was established"),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => undefined,
     onStatus: (status) => statuses.push(status),
     onReady: () => undefined,
@@ -134,14 +134,14 @@ test("bootstrap transport failure is classified separately from snapshot sync fa
   const statuses = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => {
       throw new Error("Host is not running");
     },
     disconnect: async () => undefined,
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => undefined,
     onStatus: (status) => statuses.push(status),
     onReady: () => undefined,
@@ -159,7 +159,7 @@ test("uncertain attachment cleanup replaces even a healthy snapshot connection",
   const observed = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     onHostSignal: () => () => {},
     connect: async () => String(++generation),
     disconnect: async (value) => {
@@ -168,7 +168,7 @@ test("uncertain attachment cleanup replaces even a healthy snapshot connection",
     fetchSnapshot: async () => snapshot("1"),
     ping: async () => ({}),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => {},
     onStatus: () => {},
     onReady: () => {},
@@ -188,7 +188,7 @@ test("a startup snapshot contract failure is a terminal bootstrap failure", asyn
   const failed = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => "1",
     disconnect: async () => undefined,
@@ -200,7 +200,7 @@ test("a startup snapshot contract failure is a terminal bootstrap failure", asyn
       );
     },
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => assert.fail("invalid snapshot must not publish"),
     onStatus: (status) => statuses.push(status),
     onReady: () => undefined,
@@ -228,14 +228,14 @@ test("snapshot publication carries the generation that produced it", async () =>
   const publications = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => "generation-2",
     disconnect: async () => undefined,
     fetchSnapshot: async () => snapshot("1"),
     ping: async () => ({ sequence: 1 }),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (value, generation) => publications.push({ value, generation }),
     onStatus: () => undefined,
     onReady: () => undefined,
@@ -252,7 +252,7 @@ test("a bootstrap contract mismatch during recovery remains a root failure", asy
   const statuses = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => {
       connectCalls += 1;
@@ -270,7 +270,7 @@ test("a bootstrap contract mismatch during recovery remains a root failure", asy
       );
     },
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => undefined,
     onStatus: (status) => statuses.push(status),
     onReady: () => undefined,
@@ -283,7 +283,7 @@ test("a bootstrap contract mismatch during recovery remains a root failure", asy
   assert.equal(statuses.at(-1)?.failure, "bootstrap_failed");
 });
 
-test("Workbench connection publishes only synchronized snapshots", async () => {
+test("App connection publishes only synchronized snapshots", async () => {
   let revisionHandler;
   let revisionReject;
   let signalHandler;
@@ -294,7 +294,7 @@ test("Workbench connection publishes only synchronized snapshots", async () => {
   const acknowledgements = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: (consume, reject) => {
+    onAppRevision: (consume, reject) => {
       revisionHandler = consume;
       revisionReject = reject;
       return () => undefined;
@@ -310,7 +310,7 @@ test("Workbench connection publishes only synchronized snapshots", async () => {
     ping: async () => ({ sequence: 1 }),
     acknowledgeSignal: async (sequence) => acknowledgements.push(sequence),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (value) => snapshots.push(value),
     onStatus: () => undefined,
     onReady: (value) => ready.push(value),
@@ -339,18 +339,18 @@ test("Workbench connection publishes only synchronized snapshots", async () => {
   await connection.stop();
 });
 
-test("Workbench connection publishes generation establishment and teardown", async () => {
+test("App connection publishes generation establishment and teardown", async () => {
   const generations = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => "42",
     disconnect: async () => undefined,
     fetchSnapshot: async () => snapshot("1"),
     ping: async () => ({ sequence: 1 }),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => undefined,
     onStatus: () => undefined,
     onReady: () => undefined,
@@ -373,7 +373,7 @@ test("explicit recovery replaces a generation whose snapshots stay unavailable",
   const ready = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () => {
       active = generations.shift() ?? assert.fail("unexpected connection");
@@ -392,7 +392,7 @@ test("explicit recovery replaces a generation whose snapshots stay unavailable",
     ping: async () => ({ sequence: 1 }),
     acknowledgeSignal: async () => undefined,
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (value) => published.push(value),
     onStatus: () => undefined,
     onReady: (value) => ready.push(value),
@@ -427,7 +427,7 @@ test("stop during startup prevents a later handshake", async () => {
   let pingCount = 0;
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: () => connectStarted.then(() => "7"),
     disconnect: async (generation) => disconnected.push(generation),
@@ -438,7 +438,7 @@ test("stop during startup prevents a later handshake", async () => {
     },
     acknowledgeSignal: async () => undefined,
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => undefined,
     onStatus: () => undefined,
     onReady: () => undefined,
@@ -460,7 +460,7 @@ test("a failed startup confirmation is disconnected and repeated during recovery
   let pingCount = 0;
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => undefined,
+    onAppRevision: () => () => undefined,
     onHostSignal: () => () => undefined,
     connect: async () =>
       generations.shift() ?? assert.fail("unexpected connection"),
@@ -473,7 +473,7 @@ test("a failed startup confirmation is disconnected and repeated during recovery
     },
     acknowledgeSignal: async () => undefined,
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: () => undefined,
     onStatus: () => undefined,
     onReady: () => undefined,
@@ -512,7 +512,7 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
     pings = 0;
   const client = {
     available: () => true,
-    onWorkbenchRevision: (consume, reject) => {
+    onAppRevision: (consume, reject) => {
       notify = consume;
       rejectNotification = reject;
       return () => {};
@@ -539,7 +539,7 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
     },
     acknowledgeSignal: async () => {},
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (value, generation) =>
       publications.push({ revision: value.revision, generation }),
     onStatus: (value) => statuses.push(value),
@@ -968,7 +968,7 @@ test("scope changes discard old reads and serialize a single merged follow-up", 
   let maximum = 0;
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     onHostSignal: () => () => {},
     connect: async () => "1",
     disconnect: async () => {},
@@ -991,7 +991,7 @@ test("scope changes discard old reads and serialize a single merged follow-up", 
       );
     },
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (view) => published.push(view.scope),
     onStatus: () => {},
     onReady: () => {},
@@ -999,7 +999,7 @@ test("scope changes discard old reads and serialize a single merged follow-up", 
   });
   await connection.start();
   const a = connection.setScope({ ...initialViewScope, taskId: "3" });
-  const rejectedA = assert.rejects(a, WorkbenchScopeSupersededError);
+  const rejectedA = assert.rejects(a, AppScopeSupersededError);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(reads.length, 2);
   const b = connection.setScope({ ...initialViewScope, taskId: "4" });
@@ -1027,7 +1027,7 @@ test("security notifications clear published state immediately and discard an ol
     ready = [];
   const client = {
     available: () => true,
-    onWorkbenchRevision: (consume) => {
+    onAppRevision: (consume) => {
       notify = consume;
       return () => {};
     },
@@ -1042,7 +1042,7 @@ test("security notifications clear published state immediately and discard an ol
           ? old.promise
           : Promise.resolve({ ...snapshot("2"), securityEpoch: "2" }),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (view) => observed.push([view.revision, view.securityEpoch]),
     onSecurityInvalidated: (epoch) => invalidated.push(epoch),
     onReady: (value) => ready.push(value),
@@ -1077,7 +1077,7 @@ test("navigation during bootstrap follows the current scope without converting c
     pings = 0;
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     onHostSignal: () => () => {},
     connect: async () => "1",
     disconnect: async () => {},
@@ -1096,7 +1096,7 @@ test("navigation during bootstrap follows the current scope without converting c
         });
       }),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (view) => published.push(view.scope.management),
     onStatus: (status) => statuses.push(status),
     onReady: (value) => ready.push(value),
@@ -1139,7 +1139,7 @@ test("committed model refresh follows history refills and uses the latest Provid
     finished = false;
   const client = {
     available: () => true,
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     onHostSignal: () => () => {},
     connect: async () => "1",
     disconnect: async () => {},
@@ -1147,7 +1147,7 @@ test("committed model refresh follows history refills and uses the latest Provid
     fetchSnapshot: (scope) =>
       new Promise((resolve) => reads.push({ scope, resolve })),
   };
-  const connection = new WorkbenchConnection(client, {
+  const connection = new AppConnection(client, {
     onSnapshot: (view) => {
       current = view;
       published.push(view);
@@ -1176,7 +1176,7 @@ test("committed model refresh follows history refills and uses the latest Provid
     taskId: "3",
     beforeRunId: "9",
   });
-  const cancelled = assert.rejects(first, WorkbenchScopeSupersededError);
+  const cancelled = assert.rejects(first, AppScopeSupersededError);
   const refill = connection.setScope({
     ...initialViewScope,
     taskId: "3",

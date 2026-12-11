@@ -1,4 +1,4 @@
-import { sameSnapshotValue } from "../../workbench/snapshot-value.ts";
+import { sameSnapshotValue } from "../../app-state/snapshot-value.ts";
 import type {
   AdditionalInputView,
   DeliveredOutputView,
@@ -12,7 +12,7 @@ import type {
   RunView,
 } from "../../bridge/contracts.ts";
 import { deriveRunPresentation } from "./run-presentation.ts";
-import { transferredRunIds } from "../../workbench/run-input.ts";
+import { transferredRunIds } from "../../app-state/run-input.ts";
 
 export type AssistantOutputDisposition =
   "commentary" | "provisional" | "final" | "partial";

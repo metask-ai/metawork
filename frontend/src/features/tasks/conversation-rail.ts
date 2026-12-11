@@ -1,5 +1,5 @@
 import type { RunManifest, RunView } from "../../bridge/contracts.ts";
-import { runMessage } from "../../workbench/run-input.ts";
+import { runMessage } from "../../app-state/run-input.ts";
 
 /** One row of the conversation rail: a projected Run in manifest order. */
 export type RailEntry = {

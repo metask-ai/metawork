@@ -10,8 +10,8 @@ import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { referencePlugin } from "../components/ai/markdown-file-links.ts";
-import { runFileReferenceLinks } from "../workbench/run-file-references.ts";
-import { resolveWorkspaceFileLink } from "../workbench/workspace-file-links.ts";
+import { runFileReferenceLinks } from "../app-state/run-file-references.ts";
+import { resolveWorkspaceFileLink } from "../app-state/workspace-file-links.ts";
 import { deriveAssistantOutputParts } from "../features/tasks/assistant-output.ts";
 import { fileTargetShown } from "../features/tasks/reply-files.ts";
 import {

@@ -71,8 +71,8 @@ export const commands = {
   mcpTestConnection: "metawork.mcp.testConnection",
   mcpApplyConfiguration: "metawork.mcp.applyConfiguration",
   mcpRefreshCatalog: "metawork.mcp.refreshCatalog",
-  snapshot: "metawork.workbench.snapshot",
-  snapshotChunk: "metawork.workbench.snapshot.chunk",
+  snapshot: "metawork.app.snapshot",
+  snapshotChunk: "metawork.app.snapshot.chunk",
   fileAction: "metawork.files.action",
   cancelFileAction: "metawork.files.cancelAction",
   registerOutput: "metawork.outputs.register",
@@ -151,6 +151,6 @@ export const commands = {
 } as const;
 export const events = {
   hostSignal: "metawork:host-signal",
-  workbench: "metawork:workbench-changed",
+  app: "metawork:app-changed",
   openTask: "metawork:open-task",
 } as const;

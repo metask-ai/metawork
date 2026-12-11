@@ -1189,7 +1189,7 @@ test("input timeout and late response never resend or retarget", async () => {
   assert.equal(calls, 1);
 });
 
-test("Workbench security notifications are strict and bound to the connected document", async () => {
+test("App security notifications are strict and bound to the connected document", async () => {
   let listener;
   const client = new BridgeClient({
     bridge: {
@@ -1210,7 +1210,7 @@ test("Workbench security notifications are strict and bound to the connected doc
   await client.connect();
   const observed = [],
     rejected = [];
-  client.onWorkbenchRevision(
+  client.onAppRevision(
     (revision, epoch) => observed.push([revision, epoch]),
     (error) => rejected.push(error),
   );

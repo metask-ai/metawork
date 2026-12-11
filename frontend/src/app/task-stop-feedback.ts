@@ -1,4 +1,4 @@
-import type { TaskView, WorkbenchSnapshot } from "../bridge/contracts.ts";
+import type { TaskView, AppSnapshot } from "../bridge/contracts.ts";
 
 export type TaskStopFeedback = {
   scope: string;
@@ -96,7 +96,7 @@ export class TaskStopFeedbackController {
     this.changed();
   }
 
-  observe(snapshot: WorkbenchSnapshot) {
+  observe(snapshot: AppSnapshot) {
     let changed = false;
     this.entries = this.entries.filter((entry) => {
       const task = snapshot.tasks.find(

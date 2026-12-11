@@ -9,10 +9,7 @@ import { createServer } from "vite";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const fixture = JSON.parse(
-  readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
-    "utf8",
-  ),
+  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
 );
 const modelError = JSON.parse(
   readFileSync("src/product/control/model_error.fixture", "utf8"),
@@ -144,7 +141,7 @@ async function renderApp(
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       revision = callback;
       return () => {};
     },

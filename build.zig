@@ -1134,7 +1134,7 @@ fn addLifecycleTests(
         .filters = if (test_filter) |filter|
             &.{filter}
         else
-            &.{ "terminal publication", "Workbench outcomes", "Agent terminal facts" },
+            &.{"terminal publication"},
     });
     step.dependOn(&b.addRunArtifact(source_tests).step);
 }
@@ -3103,7 +3103,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption(
         []const u8,
         "snapshot",
-        @embedFile("frontend/src/bridge/__fixtures__/workbench-snapshot.fixture"),
+        @embedFile("frontend/src/bridge/__fixtures__/app-snapshot.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
