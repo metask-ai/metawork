@@ -8,7 +8,7 @@
 //! path there resolve it through the relocation record Product Control keeps
 //! beside the rewrite. A path moves only when it is the old root itself or
 //! lies below it, compared byte for byte; a path that merely shares a prefix
-//! (`/a/MetaWork Devices`) does not.
+//! (`/a/rooted` beside `/a/root`) does not.
 const std = @import("std");
 const wire = @import("persistence.zig");
 
@@ -164,8 +164,8 @@ fn escapedString(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 
 const testing = std.testing;
 
-const old_root = "/Users/someone/Library/Application Support/MetaWork Dev";
-const new_root = "/Users/someone/Library/Application Support/MetaWork/Data";
+const old_root = "/Users/someone/Library/Application Support/Old Data";
+const new_root = "/Users/someone/Library/Application Support/Product/Data";
 const test_relocation: Relocation = .{ .old_root = old_root, .new_root = new_root };
 
 test "history relocation moves the root itself and paths below it, never a shared prefix" {
@@ -180,7 +180,7 @@ test "history relocation moves the root itself and paths below it, never a share
 }
 
 test "history relocation refuses a relative, trailing-separator or identical root" {
-    try testing.expect(!(Relocation{ .old_root = "relative/MetaWork Dev", .new_root = new_root }).valid());
+    try testing.expect(!(Relocation{ .old_root = "relative/Old Data", .new_root = new_root }).valid());
     try testing.expect(!(Relocation{ .old_root = old_root ++ "/", .new_root = new_root }).valid());
     try testing.expect(!(Relocation{ .old_root = old_root, .new_root = old_root }).valid());
     try testing.expect(test_relocation.valid());
@@ -240,10 +240,10 @@ test "history relocation matches roots in opaque payloads as std.json escapes th
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const quoted: Relocation = .{ .old_root = "/Users/a\"b/MetaWork Dev", .new_root = "/Users/a\"b/MetaWork/Data" };
-    const rewritten = (try relocatePayload(a, "{\"root\":\"/Users/a\\\"b/MetaWork Dev/x\"}", quoted)).?;
-    try testing.expectEqualStrings("{\"root\":\"/Users/a\\\"b/MetaWork/Data/x\"}", rewritten.bytes);
-    try testing.expect(try relocatePayload(a, "{\"root\":\"/Users/a\\\"b/MetaWork Devices\"}", quoted) == null);
+    const quoted: Relocation = .{ .old_root = "/Users/a\"b/Old Data", .new_root = "/Users/a\"b/Product/Data" };
+    const rewritten = (try relocatePayload(a, "{\"root\":\"/Users/a\\\"b/Old Data/x\"}", quoted)).?;
+    try testing.expectEqualStrings("{\"root\":\"/Users/a\\\"b/Product/Data/x\"}", rewritten.bytes);
+    try testing.expect(try relocatePayload(a, "{\"root\":\"/Users/a\\\"b/Old Datasets\"}", quoted) == null);
 }
 
 fn testWorkspace(id: u64, kind: []const u8, root: []const u8) wire.WorkspaceWire {

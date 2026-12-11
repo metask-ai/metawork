@@ -5,6 +5,20 @@ const app_identity = @import("metawork_app_identity");
 
 const path_capacity = 4096;
 
+/// Where the platform keeps application data for a directory named `name`
+/// (macOS `~/Library/Application Support/<name>`), resolved as `Paths.init`
+/// resolves the data directory, without creating or opening anything. For a
+/// startup step that decides about the data root before `init` creates it.
+pub fn resolveDataDirectory(env_map: *std.process.Environ.Map, name: []const u8, buffer: []u8) ![]const u8 {
+    return native_sdk.app_dirs.resolveOne(
+        .{ .name = name },
+        native_sdk.app_dirs.currentPlatform(),
+        native_sdk.debug.envFromMap(env_map),
+        .data,
+        buffer,
+    );
+}
+
 // Paths owns the backing storage for every returned slice. Keep this value at
 // one stable address for its full lifetime and pass it only by pointer.
 pub const Paths = struct {

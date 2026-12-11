@@ -1,0 +1,286 @@
+//! Transition T3, registered as 正式版身份迁移 in
+//! docs/transition-compatibility.md: a release build's one-time move of a
+//! 0.3.x installation's data and credentials from the identity those
+//! releases ran as (legacy.zig) to the release identity. Only release
+//! builds run it, from the one row of `startup_migrations` in src/app.zig.
+//! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
+//! the release that switches to the release identity.
+//! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+//! Remove together: this directory; its row in `startup_migrations`
+//! (src/app.zig) and the `identity_migration` Files client
+//! (src/app/fs_clients.zig, never reused); its guard entries in
+//! scripts/architecture-boundaries.test.mjs; the test-identity-migration
+//! step's migration tests; the combined test with the storage layout
+//! migration; the entry in docs/transition-compatibility.md. Keep the
+//! history's data_root_relocations and what reads it, and the owners'
+//! read-only credential listings if anything else uses them.
+//! Left on users' machines after removal: `<data>/.metawork-identity.json`,
+//! a few hundred bytes nothing reads.
+//!
+//! Each launch, until the record says it is complete:
+//!
+//! 1. Before anything creates the data root or takes its lease (macOS
+//!    only): `Application Support/MetaWork Dev` becomes
+//!    `Application Support/MetaWork/Data` by one rename, under the old
+//!    root's lease, with the record written into it first (data_root.zig).
+//!    While another process holds the old root the launch stops, asking to
+//!    quit the older MetaWork, and creates nothing at the new location.
+//! 2. Holding the data root's lease, before any store opens: the record is
+//!    read or started. A root that moved and whose history has not followed
+//!    yet becomes a relocation request for Task history.
+//! 3. Task history loads and, in the same commit, moves the paths it
+//!    recorded and records the move (Product Control); the record notes it.
+//! 4. Once the credential store answers, before any owner reads a
+//!    credential: each owner's credentials move from the old services to
+//!    the release ones (credentials.zig). On macOS old values are read only
+//!    through the helper signed as the retired identity
+//!    (credentials_macos.zig); without it they are left for the user.
+//!
+//! Every step either finishes or leaves its work for the next launch, and
+//! each one can tell from the disk and the credential store what is left;
+//! the record keeps the old root's path, which nothing else remembers.
+//!
+//! The storage layout migration (storage PR F, not merged yet) joins
+//! `startup_migrations` under this contract: the data root moves first, then
+//! the layout migrates inside the current root, then history follows the
+//! moved root and the credentials move. This module decides only where the
+//! data root is and never reads the layout; steps 3 and 4 read through the
+//! owners' current code, so they find the files wherever the layout put
+//! them; neither migration reads or writes the other's progress. Whichever
+//! of the two merges later brings the combined test: a 0.3.7 data root
+//! through both, with a crash injected between every two steps.
+const std = @import("std");
+const builtin = @import("builtin");
+const fs = @import("metawork_fs_contract");
+const log = @import("metawork_log_contract");
+const app_identity = @import("metawork_app_identity");
+const account_store = @import("account_credential_store");
+const models_providers = @import("product_models_providers");
+const mcp_configuration = @import("metawork_product_mcp").contract;
+const product_control = @import("metawork_product_control");
+const startup = @import("../startup_migration.zig");
+const app_paths = @import("../paths.zig");
+const mcp_startup = @import("../mcp_startup.zig");
+const legacy = @import("legacy.zig");
+const record_api = @import("record.zig");
+const data_root = @import("data_root.zig");
+const credentials = @import("credentials.zig");
+const credentials_macos = @import("credentials_macos.zig");
+const faults_api = @import("faults.zig");
+
+pub const migration: startup.Migration = .{
+    .fs_client = .identity_migration,
+    .before_data_root = beforeDataRoot,
+    .after_lease = afterLease,
+    .after_history = afterHistory,
+    .before_credentials = beforeCredentials,
+};
+
+/// The old and new service of each owner's credentials.
+pub const Services = struct {
+    account: credentials.Services,
+    models: credentials.Services,
+    mcp: credentials.Services,
+};
+
+pub const release_services: Services = .{
+    .account = .{ .old = legacy.account_credential_service, .new = app_identity.accountCredentialServiceFor(.release) },
+    .models = .{ .old = legacy.models_credential_service, .new = app_identity.customProviderCredentialServiceFor(.release) },
+    .mcp = .{ .old = legacy.mcp_credential_service, .new = app_identity.mcpCredentialServiceFor(.release) },
+};
+
+pub fn macosLayout(parent: []const u8) data_root.Layout {
+    return .{
+        .parent = parent,
+        .legacy_name = legacy.macos_data_directory_name,
+        .release_name = app_identity.release_data_directory_name,
+        .release_subdirectory = app_identity.dataRootSubdirectoryFor(.release, .macos).?,
+    };
+}
+
+fn beforeDataRoot(context: startup.BeforeDataRoot) startup.Decision {
+    if (builtin.os.tag != .macos) return .proceed;
+    return beforeDataRootMacos(context);
+}
+
+fn beforeDataRootMacos(context: startup.BeforeDataRoot) startup.Decision {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    // Resolved as the data root is; if this fails, so does the data root.
+    const release_directory = app_paths.resolveDataDirectory(context.env_map, app_identity.release_data_directory_name, &buffer) catch return .proceed;
+    const parent = std.fs.path.dirname(release_directory) orelse return .proceed;
+    return switch (data_root.prepare(context.allocator, context.io, context.files, macosLayout(parent), .{})) {
+        .deferred => |why| .{ .stop = switch (why) {
+            .legacy_running => .older_version_running,
+            .failed => .startup_failed,
+        } },
+        else => .proceed,
+    };
+}
+
+/// The old root of a pending relocation, kept until history has loaded.
+var relocation_old_root: [std.fs.max_path_bytes]u8 = undefined;
+
+fn afterLease(context: startup.AfterLease) ?product_control.HistoryRelocation {
+    return afterLeaseSteps(context, null) catch |err| {
+        log.identityMigration(context.sink, .record, .retry, 0, 0, err);
+        return null;
+    };
+}
+
+pub fn afterLeaseSteps(context: startup.AfterLease, faults: ?*faults_api.Faults) !?product_control.HistoryRelocation {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    var dir = try openRoot(context.io, context.data_dir);
+    defer dir.close(context.io);
+    record_api.sweep(context.io, context.files, dir);
+    const existing = record_api.read(arena.allocator(), context.io, context.files, dir) catch |err| switch (err) {
+        error.Unreadable => blk: {
+            try record_api.setAside(context.io, context.files, dir, faults);
+            log.identityMigration(context.sink, .record, .set_aside, 0, 0, null);
+            break :blk null;
+        },
+        else => return err,
+    };
+    const record = existing orelse blk: {
+        const started: record_api.Record = .{};
+        try record_api.write(context.allocator, context.io, context.files, dir, started, faults);
+        break :blk started;
+    };
+    if (record.completed or record.paths != .pending) return null;
+    const old_root = record.old_root.?;
+    if (old_root.len > relocation_old_root.len) return error.NameTooLong;
+    @memcpy(relocation_old_root[0..old_root.len], old_root);
+    return .{ .old_root = relocation_old_root[0..old_root.len], .new_root = context.data_dir };
+}
+
+fn afterHistory(context: startup.AfterHistory) void {
+    afterHistorySteps(context, null) catch |err| log.identityMigration(context.sink, .paths, .retry, 0, 0, err);
+}
+
+pub fn afterHistorySteps(context: startup.AfterHistory, faults: ?*faults_api.Faults) !void {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    var dir = try openRoot(context.io, context.data_dir);
+    defer dir.close(context.io);
+    var record = (try record_api.read(arena.allocator(), context.io, context.files, dir)) orelse return;
+    if (record.completed or record.paths != .pending) return;
+    switch (context.relocation) {
+        .failed => log.identityMigration(context.sink, .paths, .retry, 0, 0, null),
+        .relocated => {
+            record.paths = .done;
+            record.settle();
+            try record_api.write(context.allocator, context.io, context.files, dir, record, faults);
+            log.identityMigration(context.sink, .paths, .done, 0, 0, null);
+        },
+    }
+}
+
+fn beforeCredentials(context: startup.BeforeCredentials) void {
+    var native: credentials.NativeStore = .{ .runtime = context.runtime };
+    if (builtin.os.tag == .macos) return beforeCredentialsMacos(context, &native);
+    beforeCredentialsSteps(context, release_services, native.store(), native.reader(), .delete, null) catch |err|
+        log.identityMigration(context.sink, .record, .retry, 0, 0, err);
+}
+
+/// Old values only through the helper; the main program writes the new
+/// entries and retires the old ones.
+fn beforeCredentialsMacos(context: startup.BeforeCredentials, native: *credentials.NativeStore) void {
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var process: credentials_macos.ProcessTransport = .{ .io = context.io, .path = "" };
+    defer process.deinit();
+    var helper: credentials_macos.HelperReader = .{ .allocator = context.allocator, .transport = null };
+    if (credentials_macos.helperPath(context.io, &path_buffer)) |path| {
+        process.path = path;
+        helper.transport = process.transport();
+    }
+    beforeCredentialsSteps(context, release_services, native.store(), helper.reader(), .delete_or_overwrite, null) catch |err|
+        log.identityMigration(context.sink, .record, .retry, 0, 0, err);
+}
+
+pub fn beforeCredentialsSteps(
+    context: startup.BeforeCredentials,
+    services: Services,
+    store: credentials.Store,
+    reader: credentials.LegacyReader,
+    retire: credentials.Retire,
+    faults: ?*faults_api.Faults,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = try openRoot(context.io, context.data_dir);
+    defer dir.close(context.io);
+    var record = (try record_api.read(a, context.io, context.files, dir)) orelse return;
+    if (record.completed) return;
+    inline for (.{ .account, .models, .mcp }) |owner| {
+        const state = &@field(record, @tagName(owner));
+        if (state.* == .pending) {
+            const owner_services: credentials.Services = @field(services, @tagName(owner));
+            const step: log.IdentityMigrationStep = owner;
+            if (ownerOps(a, context, owner)) |ops| {
+                const report = try credentials.move(a, ops, owner_services, store, reader, retire, faults);
+                state.* = switch (report.result) {
+                    .done => .done,
+                    .user_action => .user_action,
+                    .retry => .pending,
+                };
+                log.identityMigration(context.sink, step, switch (report.result) {
+                    .done => .done,
+                    .user_action => .user_action,
+                    .retry => .retry,
+                }, report.moved, report.conflicts, null);
+                if (state.* != .pending) try record_api.write(context.allocator, context.io, context.files, dir, record, faults);
+            } else |err| {
+                // The owner's own recovery rules take the file from here.
+                log.identityMigration(context.sink, step, .retry, 0, 0, err);
+            }
+        }
+    }
+    const was_completed = record.completed;
+    record.settle();
+    if (record.completed and !was_completed) try record_api.write(context.allocator, context.io, context.files, dir, record, faults);
+}
+
+/// What each owner lists, read-only, through its own code.
+fn ownerOps(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal)) ![]const credentials.Op {
+    switch (owner) {
+        .account => {
+            const ops = try a.create([4]credentials.Op);
+            ops.* = credentials.accountOps(account_store.refresh_token_account, account_store.refresh_in_flight_account);
+            return ops;
+        },
+        .models => {
+            var dir = (try openOptional(context.io, context.models_dir)) orelse return &.{};
+            defer dir.close(context.io);
+            const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return &.{};
+            return credentials.moveOps(a, accounts.live, accounts.pending_deletion);
+        },
+        .mcp => {
+            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return &.{};
+            defer dir.close(context.io);
+            const locators = (try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse return &.{};
+            return credentials.moveOps(a, locators, &.{});
+        },
+        else => @compileError("not a credential owner"),
+    }
+}
+
+fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
+    return std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+}
+
+fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
+    return std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+}
+
+test {
+    _ = record_api;
+    _ = credentials_macos;
+    _ = @import("tests.zig");
+    // Startup reaches these only on macOS; every target compiles them.
+    _ = &beforeDataRootMacos;
+    _ = &beforeCredentialsMacos;
+}

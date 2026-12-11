@@ -3488,6 +3488,7 @@ fn wireAgentCore(
     app.addImport("metawork_account_contract", account_contract);
     app.addImport("metawork_product_models_contract", models_contract);
     app.addImport("product_models_ports", models_ports);
+    app.addImport("product_models_providers", models_providers);
     app.addImport("product_models_metask", models_metask);
     app.addImport("metask_transport", metask_transport);
     app.addImport(

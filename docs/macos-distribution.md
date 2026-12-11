@@ -6,7 +6,7 @@
 
 开发和打包签名彼此独立：跨平台 `scripts/dev.mjs` 独占 Apple Development 本地签名策略，setup 只复用该 owner；`scripts/package-macos.mjs` 选择 Developer ID、准备打包输入并验证 SDK 产物。正式分发不能在 identity 缺失或歧义时回退到开发证书、自签名或 ad-hoc 签名。
 
-打包读取 `app.zon` 中的 Bundle ID 与 executable name，当前分别是 `com.metask.metawork.dev` 和 `metawork`；本地开发签名使用身份表派生的开发 id（正式版 id `com.metask.metawork` 加 `.dev`，见[高层架构](architecture.md#7-release-与合同-identity)），切换到正式版身份之前两者相同。`app.zon` 是跨平台产品 identity 与 release version 的唯一真源，Application 通过 `src/app/identity.zig` 消费同一个 Native SDK manifest module。Account 在所有平台使用同一 persistence 合同：`com.metask.metawork.dev.account` secure service 只保存 refresh token；模型选择由 Models 的 `models.json` 独立持久化。旧开发命名空间与 retired Models 文件都不迁移、不 fallback。
+打包读取 `app.zon` 中的 Bundle ID 与 executable name，当前分别是 `com.metask.metawork.dev` 和 `metawork`；本地开发签名使用身份表派生的开发 id（正式版 id `com.metask.metawork` 加 `.dev`，见[高层架构](architecture.md#7-release-与合同-identity)），切换到正式版身份之前两者相同。`app.zon` 是跨平台产品 identity 与 release version 的唯一真源，Application 通过 `src/app/identity.zig` 消费同一个 Native SDK manifest module。Account 在所有平台使用同一 persistence 合同：`com.metask.metawork.dev.account` secure service 只保存 refresh token；模型选择由 Models 的 `models.json` 独立持久化。开发构建不迁移旧开发命名空间与 retired Models 文件，也不 fallback；正式版构建第一次启动时把切换以前的正式版留下的数据根和凭据迁到正式版身份，见[过渡兼容](transition-compatibility.md#正式版身份迁移)。
 
 ## 本地签名（非分发）
 

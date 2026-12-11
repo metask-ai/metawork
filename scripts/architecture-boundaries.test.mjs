@@ -4375,7 +4375,7 @@ test("Application arbitrates single-instance ownership before business owners", 
   const platform = read("src/app/platform.zig");
   const arbitration = app.indexOf("single_instance_state.init(");
   const frontend = app.indexOf("frontend.resolveAssetRoot(");
-  const stores = app.indexOf("stores_state.init(");
+  const stores = app.indexOf("stores_state.initRelocating(");
   assert.ok(arbitration >= 0);
   assert.ok(frontend > arbitration);
   assert.ok(stores > arbitration);
@@ -4954,6 +4954,163 @@ test("transition T6 is imported only by the Application composition", () => {
 });
 
 /**
+ * Transition T3, the release identity migration
+ * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
+ * spelled only in its legacy module, and only Application's composition
+ * reaches the migration. A few files still spell it until the change that
+ * rewrites them lands; each such entry is removed with that change.
+ */
+const identityMigration = "src/app/identity_migration/";
+const legacyIdentityModule = `${identityMigration}legacy.zig`;
+const legacyIdentityTemporary = new Map([
+  ["app.zon", "the release identity switch"],
+  ["packaging/windows/migration.nsh", "the installer's retirement of 0.3.x"],
+  ["packaging/windows/migration.ps1", "the installer's retirement of 0.3.x"],
+  ["scripts/ci/windows-migration.ps1", "the installer's retirement of 0.3.x"],
+]);
+// The retired Bundle ID with what is made from it, but not the automation
+// identity derived from today's development one, and the retired macOS data
+// directory name.
+const legacyIdentityValue = () =>
+  /com\.metask\.metawork\.dev(?![\w-])(?!\.automation)|MetaWork Dev(?![\w])/gu;
+
+function legacyIdentityScanFiles() {
+  const all = (directory) => filesWithExtensions(directory, [""]);
+  return [
+    ...zigFiles("src/"),
+    "build.zig",
+    "app.zon",
+    ...all("packaging/"),
+    ...all("scripts/").filter((file) => !file.endsWith(".test.mjs")),
+    ...all("frontend/src/").filter((file) => !/\.test\.tsx?$/.test(file)),
+  ];
+}
+
+/**
+ * Zig is checked in its string literals outside `test` blocks, so comments
+ * may name the old directory; every other file is checked whole.
+ */
+function legacyIdentityViolations(file, source) {
+  if (file === legacyIdentityModule || legacyIdentityTemporary.has(file))
+    return [];
+  const text = file.endsWith(".zig")
+    ? [...zigWithoutTests(source).matchAll(/"(?:[^"\\\n]|\\.)*"/gu)]
+        .map(([literal]) => literal)
+        .join("\n")
+    : source;
+  return [...text.matchAll(legacyIdentityValue())].map(
+    ([value]) => `${file}: ${value}`,
+  );
+}
+
+function identityMigrationImportViolations(file, source) {
+  if (file === "src/app.zig" || file.startsWith(identityMigration)) return [];
+  return /@import\("[^"]*identity_migration\//u.test(source) ? [file] : [];
+}
+
+test("transition T3 spells the retired identity only in its legacy module", () => {
+  for (const file of legacyIdentityScanFiles())
+    assert.deepEqual(legacyIdentityViolations(file, read(file)), [], file);
+  assert.match(read(legacyIdentityModule), /"com\.metask\.metawork\.dev"/u);
+  // A temporary entry goes with the change that stops it spelling the value.
+  for (const [file, until] of legacyIdentityTemporary)
+    assert.match(
+      read(file),
+      legacyIdentityValue(),
+      `${file} no longer spells the retired identity: remove its entry (${until})`,
+    );
+  for (const [file, source] of [
+    [
+      "src/product/account/credential_store.zig",
+      'pub const service = "com.metask.metawork.dev.account";',
+    ],
+    ["src/app/identity.zig", 'const name = "MetaWork Dev";'],
+    [
+      "src/app/identity_migration/root.zig",
+      'const id = "com.metask.metawork.dev";',
+    ],
+    ["scripts/dev.mjs", 'const identifier = "com.metask.metawork.dev";'],
+    [
+      "packaging/macos/entitlements.plist",
+      "<string>com.metask.metawork.dev.mcp</string>",
+    ],
+    [
+      "frontend/src/app/App.tsx",
+      'const folder = "Application Support/MetaWork Dev";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyIdentityViolations(file, source),
+      [],
+      `the T3 literal rule must reject ${source} in ${file}`,
+    );
+  for (const [file, source] of [
+    [
+      "src/app/identity.zig",
+      'const service = "com.metask.metawork.dev.automation.account";',
+    ],
+    [
+      "src/app/paths.zig",
+      'test "x" {\n    const root = "/Users/test/MetaWork Dev";\n}\n',
+    ],
+    [
+      "src/app/identity_migration/data_root.zig",
+      "//! `Application Support/MetaWork Dev` moves",
+    ],
+    [legacyIdentityModule, 'pub const bundle_id = "com.metask.metawork.dev";'],
+    ["scripts/dev.mjs", 'const name = "MetaWork Devices";'],
+    ["app.zon", '.id = "com.metask.metawork.dev",'],
+  ])
+    assert.deepEqual(
+      legacyIdentityViolations(file, source),
+      [],
+      `the T3 literal rule must accept ${source} in ${file}`,
+    );
+});
+
+test("transition T3 is reached only from one row of Application's startup migrations", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      identityMigrationImportViolations(file, read(file)),
+      [],
+      `${file} may not import ${identityMigration}`,
+    );
+  const startup = zigWithoutTests(read("src/app.zig"));
+  assert.equal(
+    [...startup.matchAll(/identity_migration\/root\.zig/gu)].length,
+    1,
+    "src/app.zig reaches the migration from one row of startup_migrations",
+  );
+  assert.match(
+    startup,
+    /const startup_migrations: \[\]const startup_migration\.Migration = if \(app_identity\.artifact_kind == \.release\) &\.\{[^}]*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
+  );
+  assert.doesNotMatch(read("build.zig"), /identity_migration\//u);
+  for (const [file, source] of [
+    [
+      "src/app/paths.zig",
+      'const migration = @import("identity_migration/root.zig");',
+    ],
+    [
+      "src/app/stores.zig",
+      'const legacy = @import("identity_migration/legacy.zig");',
+    ],
+  ])
+    assert.deepEqual(
+      identityMigrationImportViolations(file, source),
+      [file],
+      `the T3 import rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    identityMigrationImportViolations(
+      "src/app/identity_migration/root.zig",
+      'const legacy = @import("legacy.zig");',
+    ),
+    [],
+  );
+});
+
+/**
  * Zig source with its `test` blocks removed: test fixtures may spell any
  * value. Strings, character literals and comments are skipped while
  * matching braces, so a brace inside them does not end a block early.
@@ -5018,7 +5175,8 @@ function spelledIdentityViolations(file, source) {
 
 test("development and automation identities are derived, never spelled", () => {
   for (const file of zigFiles("src/"))
-    assert.deepEqual(spelledIdentityViolations(file, read(file)), [], file);
+    if (file !== legacyIdentityModule)
+      assert.deepEqual(spelledIdentityViolations(file, read(file)), [], file);
   for (const [file, source] of [
     [
       "src/app/identity.zig",

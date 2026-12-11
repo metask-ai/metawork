@@ -220,6 +220,37 @@ pub const LaunchReport = struct {
 
 pub const Disposition = enum { primary, secondary };
 
+/// The data-root lease on a directory that is not the data root yet, for a
+/// startup step that must exclude every other instance while it makes the
+/// directory the data root. The lock file moves with the directory, so the
+/// step releases this lease before the Coordinator takes the data root's.
+pub const DirectoryLease = struct {
+    inner: compat.Lease,
+
+    pub fn release(self: *DirectoryLease) void {
+        self.inner.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Null when another process holds the lease on `canonical_root`.
+pub fn tryLeaseDirectory(io: std.Io, canonical_root: []const u8) !?DirectoryLease {
+    return switch (try compat.tryAcquireLease(io, canonical_root)) {
+        .acquired => |lease| .{ .inner = lease },
+        .occupied => null,
+    };
+}
+
+/// Why a launch stopped before single-instance arbitration.
+pub const EarlyFailure = enum { older_version_running, startup_failed };
+
+pub fn showEarlyFailure(failure: EarlyFailure, chinese: bool) void {
+    compat.reportFailure(switch (failure) {
+        .older_version_running => .legacy,
+        .startup_failed => .startup_failed,
+    }, chinese);
+}
+
 pub const CoordinateError = error{
     ActivationFailed,
     ArgumentsUnavailable,

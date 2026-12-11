@@ -1889,8 +1889,8 @@ test "SQLite history restarts without opening an unreadable retired source" {
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, loaded, true));
 }
 
-const relocation_old_root = "/Users/someone/Library/Application Support/MetaWork Dev";
-const relocation_new_root = "/Users/someone/Library/Application Support/MetaWork/Data";
+const relocation_old_root = "/Users/someone/Library/Application Support/Old Data";
+const relocation_new_root = "/Users/someone/Library/Application Support/Product/Data";
 
 fn seedRelocationHistory(store: *Store) !void {
     const a = std.testing.allocator;
