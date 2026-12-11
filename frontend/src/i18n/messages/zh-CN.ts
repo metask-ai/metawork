@@ -424,12 +424,21 @@ export const zhCN: Record<MessageId, string> = {
   "report.result.saved": "报告已保存。",
   "report.result.cancelled": "已取消保存。",
   "report.result.failed": "报告没能准备好。",
-  "report.automatic_errors": "自动上报错误和崩溃",
+  "report.automatic_errors": "自动发送诊断报告",
   "report.automatic_errors_summary":
-    "运行因模型错误结束，或 MetaWork 异常退出时，自动发送诊断摘要。",
+    "开启后，MetaWork 会在模型错误导致运行失败，或启动时发现上次异常退出时，自动发送诊断报告。",
   "report.automatic_errors_details": "查看上报内容",
-  "report.automatic_errors_help":
-    "Run 因模型错误结束时，发送错误类型、错误码、HTTP 状态、请求 ID、尝试次数和所用模型。MetaWork 上次没有正常退出时，发送崩溃摘要：版本、进程号和启动时间，有崩溃记录时还有故障类型、代码地址和被中断的任务与 Run 编号。每次都附带 MetaWork 和 AgentCore 版本、构建类型、系统和处理器架构。不发送错误消息原文、对话内容、日志和账号。",
+  "report.automatic_errors_model": "模型错误",
+  "report.automatic_errors_model_fields":
+    "错误类型、错误码、HTTP 状态、请求 ID、尝试次数和所用模型。",
+  "report.automatic_errors_exit": "异常退出",
+  "report.automatic_errors_exit_fields":
+    "上次运行的版本、进程号和启动时间。如有崩溃记录，还会附上故障类型、代码地址，以及被中断的任务和运行编号。",
+  "report.automatic_errors_shared": "每份报告都包含",
+  "report.automatic_errors_shared_fields":
+    "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构。",
+  "report.automatic_errors_excluded":
+    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
   "report.attach_recent_session": "附上一个任务的会话",
   "report.no_session": "不附会话",
   "report.session_task": "任务 {id}",

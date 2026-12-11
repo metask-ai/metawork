@@ -625,19 +625,27 @@ test("General settings owns the automatic diagnostic reporting preference", asyn
   );
   const diagnostics = screen.getByRole("region", { name: "隐私与诊断" });
   const toggle = within(diagnostics).getByRole("switch", {
-    name: "自动上报错误和崩溃",
+    name: "自动发送诊断报告",
     checked: true,
   });
-  const reportContents = /Run 因模型错误结束时/;
-  assert.equal(within(diagnostics).queryByText(reportContents), null);
+  assert.equal(within(diagnostics).queryByRole("list"), null);
   await user.click(within(diagnostics).getByText("查看上报内容"));
-  await within(diagnostics).findByText(reportContents);
+  const reportContents = await within(diagnostics).findByRole("list");
+  const items = within(reportContents).getAllByRole("listitem");
+  assert.equal(items.length, 3);
+  assert.ok(within(items[0]).getByText("模型错误"));
+  assert.ok(within(items[1]).getByText("异常退出"));
+  assert.ok(within(items[2]).getByText("每份报告都包含"));
+  const exclusions = within(diagnostics).getByText(
+    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
+  );
+  assert.ok(reportContents.nextElementSibling === exclusions);
   await user.click(toggle);
   assert.deepEqual(changes, [false]);
 
   await user.click(screen.getByRole("link", { name: "关于", exact: true }));
   assert.equal(
-    screen.queryByRole("switch", { name: "自动上报错误和崩溃" }),
+    screen.queryByRole("switch", { name: "自动发送诊断报告" }),
     null,
   );
 });

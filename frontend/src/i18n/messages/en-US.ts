@@ -482,12 +482,21 @@ export const enUS = {
   "report.result.saved": "The report was saved.",
   "report.result.cancelled": "Saving was cancelled.",
   "report.result.failed": "The report could not be prepared.",
-  "report.automatic_errors": "Report errors and crashes automatically",
+  "report.automatic_errors": "Send diagnostic reports automatically",
   "report.automatic_errors_summary":
-    "Send diagnostic summaries when a run ends with a model error or MetaWork quits unexpectedly.",
+    "When enabled, MetaWork sends a diagnostic report if a model error ends a run or if it detects an unexpected exit at the next startup.",
   "report.automatic_errors_details": "See what is sent",
-  "report.automatic_errors_help":
-    "When a run ends with a model error, sends the error type, code, HTTP status, request ID, attempt count and model. When MetaWork did not quit cleanly last time, sends a crash summary: the version, process ID and start time, and for a recorded crash the fault type, code addresses and the Task and Run numbers it interrupted. Each report includes the MetaWork and AgentCore versions, build type, system and processor architecture. Never the error message, your conversation, logs or account.",
+  "report.automatic_errors_model": "Model errors",
+  "report.automatic_errors_model_fields":
+    "Error type, error code, HTTP status, request ID, number of attempts, and the model used.",
+  "report.automatic_errors_exit": "Unexpected exits",
+  "report.automatic_errors_exit_fields":
+    "The previous launch's version, process ID, and start time. When a crash was recorded, the report also includes the fault type, code addresses, and IDs of the interrupted task and run.",
+  "report.automatic_errors_shared": "Every report includes",
+  "report.automatic_errors_shared_fields":
+    "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
+  "report.automatic_errors_excluded":
+    "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
   "report.attach_recent_session": "Attach a Task's conversation",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",

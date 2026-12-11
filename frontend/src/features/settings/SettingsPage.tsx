@@ -556,7 +556,27 @@ export function SettingsPage({
                         <DiagnosticDisclosure
                           label={t("report.automatic_errors_details")}
                         >
-                          <p>{t("report.automatic_errors_help")}</p>
+                          <ul className="mt-1 max-w-[540px] list-disc space-y-1 ps-4 leading-normal">
+                            <li>
+                              <strong className="font-medium">
+                                {t("report.automatic_errors_model")}
+                              </strong>{" "}
+                              {t("report.automatic_errors_model_fields")}
+                            </li>
+                            <li>
+                              <strong className="font-medium">
+                                {t("report.automatic_errors_exit")}
+                              </strong>{" "}
+                              {t("report.automatic_errors_exit_fields")}
+                            </li>
+                            <li>
+                              <strong className="font-medium">
+                                {t("report.automatic_errors_shared")}
+                              </strong>{" "}
+                              {t("report.automatic_errors_shared_fields")}
+                            </li>
+                          </ul>
+                          <p>{t("report.automatic_errors_excluded")}</p>
                         </DiagnosticDisclosure>
                       </div>
                       <Switch.Root
