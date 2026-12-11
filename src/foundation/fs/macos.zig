@@ -174,6 +174,66 @@ pub fn openDir(io: Io, dir: Io.Dir, name: []const u8, iterate: bool) fs.Error!Io
     return error.WrongKind;
 }
 
+pub const LockHandle = c.fd_t;
+/// st_dev then st_ino.
+pub const Identity = [24]u8;
+pub const OpenedLock = struct { handle: LockHandle, identity: Identity };
+
+/// Opens or creates the lock file itself (O_NOFOLLOW refuses a link with
+/// ELOOP) without O_EXLOCK: an atomic open-and-lock fails before the file's
+/// identity is known, so a lock this process holds could not be told from
+/// another process's. O_CLOEXEC keeps it out of exec'd children.
+pub fn openLock(io: Io, dir: Io.Dir, name: []const u8) fs.Error!OpenedLock {
+    _ = io;
+    const name_z = std.posix.toPosixPath(name) catch return error.InvalidName;
+    const fd: c.fd_t = while (true) {
+        const rc = c.openat(dir.handle, &name_z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        switch (c.errno(rc)) {
+            .SUCCESS => break rc,
+            .INTR => continue,
+            .LOOP, .ISDIR => return error.WrongKind,
+            .NOENT => return error.NotFound,
+            .ACCES, .PERM, .ROFS => return error.AccessDenied,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            .NAMETOOLONG => return error.InvalidName,
+            else => return error.Failed,
+        }
+    };
+    errdefer _ = c.close(fd);
+    var st: c.Stat = undefined;
+    if (c.errno(c.fstat(fd, &st)) != .SUCCESS) return error.Failed;
+    if (!c.S.ISREG(st.mode)) return error.WrongKind;
+    var identity: Identity = @splat(0);
+    const dev = std.mem.asBytes(&st.dev);
+    const ino = std.mem.asBytes(&st.ino);
+    @memcpy(identity[0..dev.len], dev);
+    @memcpy(identity[8..][0..ino.len], ino);
+    return .{ .handle = fd, .identity = identity };
+}
+
+/// One attempt, never a wait. flock locks belong to the open file
+/// description, so another description in this process conflicts too.
+pub fn tryLock(handle: LockHandle) fs.Error!void {
+    while (true) switch (c.errno(c.flock(handle, c.LOCK.EX | c.LOCK.NB))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        .AGAIN => return error.Busy,
+        .OPNOTSUPP => return error.Unsupported,
+        else => return error.Failed,
+    };
+}
+
+/// LOCK_UN before close: between fork and exec a child still shares the
+/// description, and only an explicit unlock releases it for every copy.
+pub fn unlockAndClose(handle: LockHandle) void {
+    _ = c.flock(handle, c.LOCK.UN);
+    _ = c.close(handle);
+}
+
+pub fn closeLock(handle: LockHandle) void {
+    _ = c.close(handle);
+}
+
 pub const testing = if (builtin.is_test) struct {
     /// F_FULLFSYNC on an open file or directory descriptor.
     pub fn fullSyncDescriptor(fd: c.fd_t) fs.Error!void {

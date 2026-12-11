@@ -15,7 +15,11 @@ const platform = switch (builtin.os.tag) {
     else => @compileError("metawork_fs_engine supports Windows and macOS only"),
 };
 
+/// Step-boundary fault points exist in test builds only.
+const fault_points = builtin.is_test;
+
 pub const max_clients = 32;
+pub const max_locks = 64;
 /// An Application-assigned client number. Foundation names no owner.
 pub const Client = u8;
 
@@ -35,6 +39,8 @@ pub const Stats = struct {
     clients: [max_clients]ClientStats,
     /// Renames that fell back from FileRenameInformationEx (Windows).
     rename_fallbacks: u32,
+    /// Directory locks held now; deinit releases any left.
+    held_locks: u32,
 };
 
 const Counters = struct {
@@ -57,6 +63,8 @@ pub const Engine = struct {
     in_flight: std.atomic.Value(u32) = .init(0),
     rename_fallbacks: std.atomic.Value(u32) = .init(0),
     slots: [max_clients]Slot = undefined,
+    lock_mutex: Io.Mutex = .init,
+    locks: [max_locks]LockSlot = @splat(.{}),
 
     /// No allocation, thread or I/O. `io` serves only the engine's own
     /// waiting; operations use the caller's.
@@ -71,7 +79,10 @@ pub const Engine = struct {
     }
 
     pub fn stats(self: *Engine) Stats {
-        var result: Stats = .{ .clients = undefined, .rename_fallbacks = self.rename_fallbacks.load(.acquire) };
+        var result: Stats = .{ .clients = undefined, .rename_fallbacks = self.rename_fallbacks.load(.acquire), .held_locks = 0 };
+        self.lock_mutex.lockUncancelable(self.io);
+        for (&self.locks) |*held| result.held_locks += @intFromBool(held.used);
+        self.lock_mutex.unlock(self.io);
         for (&self.slots, &result.clients) |*slot, *out| {
             out.* = .{};
             for (&slot.counters.calls, &out.calls) |*counter, *value| value.* = counter.load(.acquire);
@@ -98,8 +109,11 @@ pub const Engine = struct {
         }
     }
 
+    /// Releases every lock still held, each unlocked explicitly before its
+    /// file closes.
     pub fn deinit(self: *Engine) void {
         std.debug.assert(self.in_flight.load(.acquire) == 0);
+        for (&self.locks) |*held| if (held.used) platform.unlockAndClose(held.handle);
         self.* = undefined;
     }
 
@@ -160,7 +174,7 @@ const Call = struct {
     /// like any other, so callers only clean up and return it.
     fn at(self: *Call, step: fs.Step) fs.Error!void {
         self.step = step;
-        if (builtin.is_test) testing.reach(step) catch |err| return self.fail(err);
+        if (fault_points) testing.reach(step) catch |err| return self.fail(err);
     }
 
     /// After a change, every failure leaves the outcome unknown.
@@ -409,6 +423,65 @@ fn openDir(context: *anyopaque, io: Io, dir: Io.Dir, name: []const u8, options: 
     return platform.openDir(io, dir, name, options.iterate) catch |err| call.fail(err);
 }
 
+const LockSlot = struct {
+    used: bool = false,
+    generation: u32 = 0,
+    identity: platform.Identity = undefined,
+    handle: platform.LockHandle = undefined,
+};
+
+/// Opens the lock file, then, under the registry mutex, refuses a lock this
+/// engine already holds before asking the system for it once.
+fn lock(context: *anyopaque, io: Io, dir: Io.Dir, prefix: fs.Prefix, diagnostic: ?*fs.Diagnostic) fs.Error!fs.Lock {
+    var call = try Call.begin(context, .lock, diagnostic);
+    defer call.end();
+    const name = fs.lockName(prefix);
+    try call.at(.open);
+    const opened = platform.openLock(io, dir, name.slice()) catch |err| return call.fail(err);
+    call.at(.lock) catch |err| {
+        platform.closeLock(opened.handle);
+        return err;
+    };
+    const engine = call.slot.engine;
+    engine.lock_mutex.lockUncancelable(engine.io);
+    defer engine.lock_mutex.unlock(engine.io);
+    var free: ?usize = null;
+    for (&engine.locks, 0..) |*held, index| {
+        if (!held.used) {
+            if (free == null) free = index;
+        } else if (std.mem.eql(u8, &held.identity, &opened.identity)) {
+            platform.closeLock(opened.handle);
+            return call.fail(error.HeldByThisProcess);
+        }
+    }
+    const index = free orelse {
+        platform.closeLock(opened.handle);
+        return call.fail(error.Failed);
+    };
+    platform.tryLock(opened.handle) catch |err| {
+        platform.closeLock(opened.handle);
+        return call.fail(err);
+    };
+    const held = &engine.locks[index];
+    held.* = .{ .used = true, .generation = held.generation +% 1, .identity = opened.identity, .handle = opened.handle };
+    return .{ .slot = @intCast(index), .generation = held.generation };
+}
+
+/// Never refused, even while the engine closes. A stale token is ignored.
+fn unlock(context: *anyopaque, io: Io, token: fs.Lock) void {
+    _ = io;
+    const slot: *Slot = @ptrCast(@alignCast(context));
+    _ = slot.counters.calls[@intFromEnum(fs.Op.unlock)].fetchAdd(1, .monotonic);
+    const engine = slot.engine;
+    engine.lock_mutex.lockUncancelable(engine.io);
+    defer engine.lock_mutex.unlock(engine.io);
+    if (token.slot >= max_locks) return;
+    const held = &engine.locks[token.slot];
+    if (!held.used or held.generation != token.generation) return;
+    platform.unlockAndClose(held.handle);
+    held.used = false;
+}
+
 const vtable: fs.Files.VTable = .{
     .replace = replace,
     .create = create,
@@ -422,11 +495,13 @@ const vtable: fs.Files.VTable = .{
     .sweep = sweep,
     .open_file = openFile,
     .open_dir = openDir,
+    .lock = lock,
+    .unlock = unlock,
 };
 
-/// Test builds only: a per-thread plan that fails or observes one step
-/// boundary. Production builds have no such entry and no injection point.
-pub const testing = if (builtin.is_test) struct {
+/// A per-thread plan that fails or observes one step boundary, present only
+/// where `fault_points` is.
+pub const testing = if (fault_points) struct {
     pub const Action = union(enum) {
         fail: fs.Error,
         observe: *const fn (?*anyopaque) void,
@@ -949,4 +1024,70 @@ test "a directory handle can be flushed after its entries change" {
         defer file.close(t.io);
         try platform.testing.fullSyncDescriptor(file.handle);
     }
+}
+
+test "a lock is taken once per process and released by unlock" {
+    var fx = fixture();
+    defer fx.deinit();
+    fx.init();
+    const held = try fx.files().lock(t.io, fx.dir(), prefix_p, null);
+    try t.expectEqual(@as(u32, 1), fx.engine.stats().held_locks);
+    var diagnostic: fs.Diagnostic = undefined;
+    // Any client of the same engine gets the same answer.
+    try t.expectError(error.HeldByThisProcess, fx.engine.files(7).lock(t.io, fx.dir(), prefix_p, &diagnostic));
+    try t.expectEqual(fs.Step.lock, diagnostic.step);
+    // Another prefix is another lock.
+    const other = try fx.files().lock(t.io, fx.dir(), fs.Prefix.init("q"), null);
+    fx.files().unlock(t.io, other);
+    fx.files().unlock(t.io, held);
+    try t.expectEqual(@as(u32, 0), fx.engine.stats().held_locks);
+    // A stale token unlocks nothing, even after its slot is reused.
+    const again = try fx.files().lock(t.io, fx.dir(), prefix_p, null);
+    fx.files().unlock(t.io, held);
+    try t.expectError(error.HeldByThisProcess, fx.files().lock(t.io, fx.dir(), prefix_p, null));
+    fx.files().unlock(t.io, again);
+    // The lock file is permanent and is never a temporary name.
+    _ = try fx.dir().statFile(t.io, ".p.lock", .{ .follow_symlinks = false });
+    try t.expectEqual(fs.Sweep{}, fx.files().sweep(t.io, fx.dir(), prefix_p));
+}
+
+test "a second engine in the same process conflicts at the system level" {
+    var fx = fixture();
+    defer fx.deinit();
+    fx.init();
+    var second: Engine = undefined;
+    second.init(t.io);
+    const held = try fx.files().lock(t.io, fx.dir(), prefix_p, null);
+    try t.expectError(error.Busy, second.files(0).lock(t.io, fx.dir(), prefix_p, null));
+    fx.files().unlock(t.io, held);
+    const taken = try second.files(0).lock(t.io, fx.dir(), prefix_p, null);
+    second.files(0).unlock(t.io, taken);
+    second.deinit();
+}
+
+test "a lock file that is a link or a directory is refused" {
+    var fx = fixture();
+    defer fx.deinit();
+    fx.init();
+    try makeLink(fx.dir(), ".p.lock", true);
+    try t.expectError(error.WrongKind, fx.files().lock(t.io, fx.dir(), prefix_p, null));
+    try fx.dir().createDir(t.io, ".q.lock", .default_dir);
+    try t.expectError(error.WrongKind, fx.files().lock(t.io, fx.dir(), fs.Prefix.init("q"), null));
+    try t.expectEqual(@as(u32, 0), fx.engine.stats().held_locks);
+}
+
+test "deinit unlocks what is still held and a closed engine still unlocks" {
+    var fx = fixture();
+    defer fx.deinit();
+    fx.init();
+    var first: Engine = undefined;
+    first.init(t.io);
+    _ = try first.files(0).lock(t.io, fx.dir(), prefix_p, null);
+    first.deinit();
+    const held = try fx.files().lock(t.io, fx.dir(), prefix_p, null);
+    const deadline = Io.Clock.Timestamp.now(t.io, .awake).addDuration(.{ .raw = .fromSeconds(5), .clock = .awake });
+    try t.expect(fx.engine.close(deadline));
+    try t.expectError(error.Closed, fx.files().lock(t.io, fx.dir(), fs.Prefix.init("q"), null));
+    fx.files().unlock(t.io, held);
+    try t.expectEqual(@as(u32, 0), fx.engine.stats().held_locks);
 }

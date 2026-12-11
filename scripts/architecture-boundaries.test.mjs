@@ -516,10 +516,15 @@ const fsPlatformBindings = new Map([
       "ntdll.NtFlushBuffersFile",
       "ntdll.NtFsControlFile",
       "ntdll.NtQueryInformationFile",
+      "ntdll.NtLockFile",
       "ntdll.NtSetInformationFile",
+      "ntdll.NtUnlockFile",
     ],
   ],
-  ["src/foundation/fs/macos.zig", ["c.errno", "c.fcntl"]],
+  [
+    "src/foundation/fs/macos.zig",
+    ["c.close", "c.errno", "c.fcntl", "c.flock", "c.fstat", "c.openat"],
+  ],
 ]);
 
 const fsPlatformCode =
