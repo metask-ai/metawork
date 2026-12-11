@@ -2334,7 +2334,7 @@ pub fn testDistributionBrowserDownload() !void {
 }
 
 test "every Host store kept in the data directory is closed to built-in Write and Edit" {
-    for ([_][]const u8{ app_settings.directory_name, fault.directory_name }) |name| {
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name }) |name| {
         var found = false;
         for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
         try std.testing.expect(found);

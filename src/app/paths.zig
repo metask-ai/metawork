@@ -160,14 +160,15 @@ pub fn dataDirectoryName(os_tag: @TypeOf(builtin.os.tag)) []const u8 {
 pub const automatic_workspace_directory = "workspaces";
 
 /// The directories inside the data directory that hold MetaWork's own state:
-/// history, the user's settings, credentials, MCP configuration, AgentCore
-/// state, the built-in Office Skill, downloaded installers and fault records. The
-/// Agent denies built-in Write and Edit into each of them, and into every
-/// file directly in the data directory. The automatic Workspace system root
+/// history, the user's settings, Composer drafts, credentials, MCP
+/// configuration, AgentCore state, the built-in Office Skill, downloaded
+/// installers and fault records. The Agent denies built-in Write and Edit
+/// into each of them, and into every file directly in the data directory.
+/// The automatic Workspace system root
 /// is not among them: Tasks write there. Product's own check covers the
 /// whole data directory less that root, so a directory missing here is still
 /// guarded wherever Product decides.
-pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "faults", "logs", "mcp", "settings", "updates", "workbench" };
+pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
 
 /// The Agent's deny patterns for `data_root`: `<data_root>/*` and
 /// `<data_root>/<directory>/**` for each protected directory. Owned by the
