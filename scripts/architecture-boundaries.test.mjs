@@ -1400,6 +1400,51 @@ test("Foundation families keep relative imports home and publish no root or forw
   );
 });
 
+/**
+ * The image container parser reads the slice it is given and nothing else:
+ * no allocator, no heap and no file-level mutable state. Zig allocates only
+ * through an allocator, so this and inspect's one-parameter signature mean a
+ * container fact never allocates. Comments are ignored.
+ */
+function imageContainerAllocationViolations(source) {
+  const code = source.replace(/\/\/.*$/gm, "");
+  return [
+    /\bAllocator\b/,
+    /\ballocator\b/,
+    /\bstd\.heap\b/,
+    /\balloc\w*\(/,
+    /^(?:pub )?var /m,
+  ]
+    .filter((pattern) => pattern.test(code))
+    .map(String);
+}
+
+test("the image container parser never allocates or keeps state", () => {
+  assert.deepEqual(
+    imageContainerAllocationViolations(
+      read("src/foundation/image/container.zig"),
+    ),
+    [],
+  );
+  for (const source of [
+    "fn f(allocator: std.mem.Allocator) void {}",
+    "const a = std.heap.page_allocator;",
+    "const bytes = try gpa.alloc(u8, 4);",
+    "var cache: [64]u8 = undefined;",
+  ])
+    assert.equal(
+      imageContainerAllocationViolations(source).length > 0,
+      true,
+      `the rule must reject ${source}`,
+    );
+  assert.deepEqual(
+    imageContainerAllocationViolations(
+      '// no allocator here\nconst std = @import("std");\nfn f() void {\n    var x: u8 = 0;\n    _ = &x;\n}',
+    ),
+    [],
+  );
+});
+
 test("the image family keeps its retired src/image root and module names out", () => {
   assert.equal(existsSync(new URL("src/image/", root)), false);
   assert.doesNotMatch(
