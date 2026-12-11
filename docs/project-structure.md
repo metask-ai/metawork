@@ -37,7 +37,7 @@
 
 Foundation 的 `log/contract.zig` 定义可移植的诊断记录与隐私字段，`log/engine.zig` 拥有异步写入和文件保留。Application 安装引擎，其他 owner 可消费纯合同。语义见[日志合同](logging.md)。
 
-Foundation 的 `image/` 族只有纯合同：解析有界的编码图片容器、编码尺寸、动画、Exif 方向及主图/容器结束事实，按面积缩放 RGBA 像素，并把 RGBA 像素写成 PNG；它不解码像素，也不执行平台 effect。格式准入、尺寸与字节预算及尾部政策由 Agent 与 Product 各自拥有，像素解码由 Application 组合 Native SDK 完成。
+Foundation 的 `image/` 族只有纯合同：解析有界的编码图片容器、编码尺寸、动画、Exif 方向及主图/容器结束事实，按面积缩放、按 Exif 方向旋转翻转 RGBA 像素，并把 RGBA 像素写成 PNG；它不解码像素，也不执行平台 effect。格式准入、尺寸与字节预算及尾部政策由 Agent 与 Product 各自拥有，像素解码由 Application 组合 Native SDK 完成。
 
 每个 `*.zig` module root 只显式发布消费者需要的类型、函数或窄 namespace。内部文件不得通过无边界 `usingnamespace`、barrel 或 forwarding facade 重新暴露；build graph 中为隔离测试或依赖形成的 leaf module 不因此取得新的 owner 身份。
 

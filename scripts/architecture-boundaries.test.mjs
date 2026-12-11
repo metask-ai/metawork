@@ -314,6 +314,7 @@ const foundationContracts = [
   "metawork_http_contract",
   "metawork_http_sse",
   "metawork_image_container",
+  "metawork_image_orient",
   "metawork_image_png",
   "metawork_image_scale",
   "metawork_oauth_loopback",
