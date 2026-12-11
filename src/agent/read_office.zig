@@ -29,6 +29,36 @@ pub const Arguments = struct {
 };
 pub const Failure = enum { invalid_arguments, path_denied, unsupported_format, encrypted, invalid_document, size_limit, not_found, invalid_cursor, source_changed, cancelled, unavailable, capacity, read_failed };
 
+/// What the model can do next, sent with every failure.
+pub fn message(failure: Failure) []const u8 {
+    return switch (failure) {
+        .invalid_arguments => "Check path, sheet, range, find, cursor and limit against the tool schema.",
+        .path_denied => "The path is not an attachment of this task or inside the authorized workspace.",
+        .unsupported_format => "Only .docx, .xlsx and .pptx files are supported.",
+        .encrypted => "The document is encrypted.",
+        .invalid_document => "The file is damaged or is not a valid Office document.",
+        .size_limit => "The document or the requested part exceeds ReadOffice limits.",
+        .not_found => "No sheet has this name; read without sheet to see the overview.",
+        .invalid_cursor => "This cursor does not match the file, arguments or session. Read again without cursor.",
+        .source_changed => "The file changed after this cursor was issued. Read again without cursor.",
+        .cancelled => "The read was cancelled.",
+        .unavailable => "ReadOffice is unavailable in this run.",
+        .capacity => "Too many reads are in progress; try again.",
+        .read_failed => "The file could not be read.",
+    };
+}
+
+pub fn failureJson(allocator: std.mem.Allocator, failure: Failure) std.mem.Allocator.Error![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{ .status = failure, .message = message(failure) }, .{});
+}
+
+test "every failure carries its fixed message" {
+    const json = try failureJson(std.testing.allocator, .invalid_cursor);
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings("{\"status\":\"invalid_cursor\",\"message\":\"This cursor does not match the file, arguments or session. Read again without cursor.\"}", json);
+    inline for (std.meta.fields(Failure)) |f| try std.testing.expect(message(@enumFromInt(f.value)).len != 0);
+}
+
 test "Arguments accept earlier calls and bound every new field" {
     const parse = struct {
         fn run(raw: []const u8) !bool {
