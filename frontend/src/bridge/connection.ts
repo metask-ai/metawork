@@ -130,9 +130,9 @@ export class AppConnection {
   }
 
   async start() {
-    if (this.stopped) throw new Error("Workbench connection is stopped");
+    if (this.stopped) throw new Error("App connection is stopped");
     if (!this.client.available()) {
-      const error = new Error("Workbench connection is unavailable");
+      const error = new Error("App connection is unavailable");
       this.failConnection("bootstrap_failed", error);
       throw error;
     }
@@ -172,11 +172,11 @@ export class AppConnection {
 
   private refreshView(scopeBound: boolean): Promise<void> {
     if (this.stopped)
-      return Promise.reject(new Error("Workbench connection is stopped"));
+      return Promise.reject(new Error("App connection is stopped"));
     if (this.contractFault) return Promise.reject(this.contractFault);
     const state = this.state;
     if (!state)
-      return Promise.reject(new Error("Workbench connection is disconnected"));
+      return Promise.reject(new Error("App connection is disconnected"));
     if (state.fault) return Promise.reject(state.fault);
     return this.requestView(state, scopeBound);
   }
@@ -206,7 +206,7 @@ export class AppConnection {
     this.removeApp?.();
     this.removeHostSignal?.();
     this.removeApp = this.removeHostSignal = null;
-    await this.disconnectCurrent(new Error("Workbench connection is stopped"));
+    await this.disconnectCurrent(new Error("App connection is stopped"));
   }
 
   private active(state: ConnectionReadState) {
@@ -299,7 +299,7 @@ export class AppConnection {
       }
       const revision = BigInt(next.revision);
       if (revision < state.latest || revision < target)
-        throw new Error("Host returned a stale Workbench revision");
+        throw new Error("Host returned a stale App revision");
       state.latest = revision;
       state.failures = 0;
       this.callbacks.onSnapshot(next, state.generation);
@@ -348,7 +348,7 @@ export class AppConnection {
 
   private recover(recovered: boolean, replace: boolean): Promise<void> {
     if (this.stopped)
-      return Promise.reject(new Error("Workbench connection is stopped"));
+      return Promise.reject(new Error("App connection is stopped"));
     if (this.recovery) return this.recovery;
     const operation = ++this.operation;
     const pending = Promise.resolve().then(async () => {
@@ -377,7 +377,7 @@ export class AppConnection {
         }
       }
       await this.disconnectCurrent(
-        new Error("Workbench connection generation was replaced"),
+        new Error("App connection generation was replaced"),
       );
       this.checkOperation(operation);
       this.contractFault = null;
@@ -438,9 +438,9 @@ export class AppConnection {
   }
 
   private checkOperation(operation: number) {
-    if (this.stopped) throw new Error("Workbench connection is stopped");
+    if (this.stopped) throw new Error("App connection is stopped");
     if (this.operation !== operation)
-      throw new Error("Workbench connection generation was replaced");
+      throw new Error("App connection generation was replaced");
   }
 
   private async confirm(
@@ -461,7 +461,7 @@ export class AppConnection {
       throw (
         this.contractFault ??
         state.fault ??
-        new Error("Workbench connection generation was replaced")
+        new Error("App connection generation was replaced")
       );
     state.confirmed = true;
     this.trusted = true;

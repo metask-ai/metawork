@@ -1984,7 +1984,7 @@ export default function App() {
     const current = connection.current;
     return current
       ? current.refresh()
-      : Promise.reject(new Error("Workbench connection is unavailable"));
+      : Promise.reject(new Error("App connection is unavailable"));
   }, []);
   const inputContinuation = pendingInputContinuation(activeTask);
   const taskCanCompose =
@@ -2943,7 +2943,7 @@ export default function App() {
       setConnectionBusy(true);
       try {
         const current = connection.current;
-        if (!current) throw new Error("Workbench connection is not available");
+        if (!current) throw new Error("App connection is not available");
         await current.retry({ replaceConnection });
       } catch {
         // The connection owner publishes the final failure and readiness.

@@ -312,7 +312,7 @@ summary::-webkit-details-marker {
   }
 }
 
-/* Mature Workbench shell */
+/* Mature App shell */
 .new-task-button kbd {
   color: var(--ui-content-muted);
   font-family: var(--font-mono);
@@ -321,7 +321,7 @@ summary::-webkit-details-marker {
 }
 
 .primary-sidebar,
-.workbench-commandbar {
+.app-commandbar {
   background: var(--ui-surface-panel-2);
 }
 
@@ -4012,7 +4012,7 @@ button.run-process-tool:hover {
   --primary-navigation-width: 0px;
   --docked-navigation-width: 0px;
   --right-panel-width: 0px;
-  --workbench-content-surface: var(--ui-surface-panel);
+  --app-content-surface: var(--ui-surface-panel);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--window-bar-height) minmax(0, 1fr);
@@ -4024,7 +4024,7 @@ button.run-process-tool:hover {
   isolation: isolate;
 }
 
-.workbench-commandbar {
+.app-commandbar {
   --commandbar-action-width: 32px;
   --commandbar-left-inset: max(
     10px + var(--metawork-window-chrome-leading),
@@ -4047,7 +4047,7 @@ button.run-process-tool:hover {
   user-select: none;
 }
 
-.workbench-commandbar > * {
+.app-commandbar > * {
   position: relative;
   z-index: 1;
 }
@@ -4105,19 +4105,19 @@ html[data-metawork-renderer-window-controls="true"] .window-controls {
   display: flex;
 }
 
-.workbench-commandbar > .window-controls {
+.app-commandbar > .window-controls {
   align-self: center;
   margin: -8px calc(-10px - var(--metawork-window-chrome-trailing)) -8px 0;
 }
 
-html[data-metawork-renderer-window-controls="true"] .workbench-commandbar {
+html[data-metawork-renderer-window-controls="true"] .app-commandbar {
   padding-top: 0;
   padding-right: 0;
   padding-bottom: 0;
 }
 
 html[data-metawork-renderer-window-controls="true"]
-  .workbench-commandbar
+  .app-commandbar
   > .window-controls {
   margin-top: 0;
   margin-right: 0;
@@ -4213,14 +4213,14 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (max-width: 414px) {
-  .workbench-commandbar {
-    /* Reserve room for the mark, window controls and all seven workbench actions. */
+  .app-commandbar {
+    /* Reserve room for the mark, window controls and all seven app actions. */
     --commandbar-action-width: clamp(24px, (100vw - 150px) / 7, 32px);
     --commandbar-left-inset: calc(8px + var(--metawork-window-chrome-leading));
     gap: 4px;
   }
 
-  .workbench-commandbar
+  .app-commandbar
     :is(
       .commandbar-leading-actions,
       .commandbar-alert-slot,
@@ -4230,13 +4230,13 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   }
 
   html[data-metawork-renderer-window-controls="true"]
-    .workbench-commandbar
+    .app-commandbar
     .window-controls
     button {
     width: 32px;
   }
 
-  .workbench-commandbar
+  .app-commandbar
     :is(.icon-button, .commandbar-alert summary, .task-attention-locator) {
     width: var(--commandbar-action-width);
   }
@@ -4604,7 +4604,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex-direction: column;
   border-top: 1px solid var(--ui-border);
-  background: var(--workbench-content-surface);
+  background: var(--app-content-surface);
   transition: none;
 }
 
@@ -4625,7 +4625,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  background: var(--workbench-content-surface);
+  background: var(--app-content-surface);
 }
 
 .skill-row-open {
@@ -5892,7 +5892,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: hidden auto;
-  background: var(--workbench-content-surface);
+  background: var(--app-content-surface);
 }
 
 .skills-page-inner,
@@ -8471,7 +8471,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .composer-bar {
   padding: 10px 24px 18px;
-  background: var(--workbench-content-surface);
+  background: var(--app-content-surface);
 }
 
 .composer-bar,

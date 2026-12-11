@@ -501,8 +501,7 @@ const baseUrl = await provider.listen();
 const chromeProbePort =
   process.platform === "win32" ? await allocateWebViewTestPort() : null;
 const chromeUiProbeEnabled =
-  chromeProbePort !== null &&
-  process.env.METAWORK_WINDOW_CHROME_WORKBENCH === "1";
+  chromeProbePort !== null && process.env.METAWORK_WINDOW_CHROME_APP === "1";
 
 let output = "";
 let exitState = null;
@@ -1906,7 +1905,7 @@ desktopVertical: try {
   if (chromeUiProbeEnabled) {
     const evidenceDir = process.env.METAWORK_WINDOW_CHROME_EVIDENCE_DIR;
     if (!evidenceDir)
-      throw new Error("Workbench chrome probe requires an evidence directory");
+      throw new Error("App chrome probe requires an evidence directory");
     await mkdir(evidenceDir, { recursive: true });
     const git = async (...args) =>
       (

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,7 +174,7 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
   assert.doesNotMatch(composer, legacy);
 });
 
-test("Account states never replace or reinterpret the Workbench", async () => {
+test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const newTask = await readFile(
     resolve(sourceRoot, "features", "tasks", "NewTaskView.tsx"),
@@ -283,7 +284,7 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   );
 });
 
-test("Settings is a full content overlay that preserves the Workbench mount", async () => {
+test("Settings is a full content overlay that preserves the App mount", async () => {
   const [app, shell, status, css] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
     readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
@@ -394,7 +395,7 @@ test("Settings is a full content overlay that preserves the Workbench mount", as
   assert.doesNotMatch(settings, /settings-workspaces|WorkspaceSettings/);
 });
 
-test("workbench columns use bounded proportional Flex without an overlay resizer", async () => {
+test("app columns use bounded proportional Flex without an overlay resizer", async () => {
   const shell = await readFile(
     resolve(sourceRoot, "app", "AppShell.tsx"),
     "utf8",
@@ -442,7 +443,7 @@ test("workbench columns use bounded proportional Flex without an overlay resizer
   assert.match(shell, /metawork\.panel\.task\.share/);
   assert.doesNotMatch(shell, /metawork\.panel\.task\.width/);
   assert.match(shell, /new ResizeObserver/);
-  assert.match(shell, /ref=\{workbenchElement\}[\s\S]*?className="app-window"/);
+  assert.match(shell, /ref=\{appElement\}[\s\S]*?className="app-window"/);
   assert.doesNotMatch(shell, /<div\s+ref=\{[^}]+\}\s+className="app-columns"/);
   assert.match(shell, /\{effectiveRightPanelOpen && rightPanelDocked && \(/);
 });
@@ -479,7 +480,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
 
-  assert.match(shell, /workbench-commandbar/);
+  assert.match(shell, /app-commandbar/);
   assert.match(shell, /attentionNotice/);
   assert.match(shell, /commandbar-alert-slot/);
   assert.match(shell, /aria-live="polite"/);
@@ -515,7 +516,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   assert.match(css, /--window-bar-height: 52px/);
   assert.doesNotMatch(
     css,
-    /\.workbench-commandbar::before\s*\{[^}]*border-right:/,
+    /\.app-commandbar::before\s*\{[^}]*border-right:/,
     "the resting sidebar divider starts below the titlebar",
   );
   assert.match(
@@ -643,4 +644,19 @@ test("overlay popups stay mounted while their root can animate closed", async ()
       );
     }
   }
+});
+
+test("the Renderer keeps the retired Workbench names of the whole App out", async () => {
+  assert.equal(existsSync(resolve(sourceRoot, "workbench")), false);
+  const retired =
+    /\bWorkbench(?:Snapshot|Connection\w*|State|Action|ScopeSupersededError)\b|\b(?:decode|fetch)WorkbenchSnapshot\b|\bonWorkbenchRevision\b|\bworkbenchReducer\b|\binitialWorkbenchState\b|\bdispatchWorkbench\b|\bsearchWorkbench\b|\bopenWorkbenchPage\b|\bworkbenchMutationDisabled\b|metawork\.workbench\.|metawork:workbench-changed|\bdesktopWorkbenchWidth\b|\bresolveWorkbenchColumns\b|\bwideWorkbench\b|\bworkbenchElement\b|workbench-commandbar|--workbench-content-surface/;
+  for (const file of [
+    ...(await sourceFiles(sourceRoot)),
+    resolve(sourceRoot, "index.css"),
+  ])
+    assert.doesNotMatch(
+      await readFile(file, "utf8"),
+      retired,
+      relative(sourceRoot, file),
+    );
 });

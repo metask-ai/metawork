@@ -4359,3 +4359,46 @@ test("execution logging owners only emit classified failures, identifiers and me
   }
   assert.deepEqual([...seen].sort(), Object.keys(allowed).sort());
 });
+
+test("the whole-app protocol and Product Control keep their retired Workbench names out", () => {
+  assert.doesNotMatch(read("src/bridge/commands.zig"), /metawork\.workbench\./);
+  assert.doesNotMatch(read("app.zon"), /metawork\.workbench\./);
+  assert.doesNotMatch(
+    read("src/bridge/revision_delivery.zig"),
+    /metawork:workbench-changed/,
+  );
+  assert.doesNotMatch(
+    read("src/bridge/renderer_errors.zig"),
+    /WorkbenchScopeSupersededError/,
+  );
+  assert.doesNotMatch(read("build.zig"), /workbench-snapshot\.fixture/);
+  assert.equal(
+    existsSync(
+      new URL(
+        "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+        root,
+      ),
+    ),
+    false,
+  );
+  // Product Control is named Product Control; App is the whole interface.
+  for (const path of [
+    "src/bridge/dispatcher.zig",
+    "src/bridge/handlers.zig",
+    "src/bridge/product_delivery.zig",
+    "src/bridge/snapshot_delivery.zig",
+    "src/app/mcp_management_coordinator.zig",
+    "src/app/mcp_oauth.zig",
+    "src/product/mcp.zig",
+    ...readdirSync(new URL("src/product/mcp/", root))
+      .filter((name) => name.endsWith(".zig"))
+      .map((name) => `src/product/mcp/${name}`),
+    "src/product/skill.zig",
+    "src/product/skill/ports.zig",
+    "src/product/task/view.zig",
+    "tests/product/control_lifecycle_test.zig",
+    "tests/agent/mcp_interop_test.zig",
+    "tests/support/lifecycle_fixture.zig",
+  ])
+    assert.doesNotMatch(read(path), /workbench/i, path);
+});

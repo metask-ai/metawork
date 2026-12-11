@@ -72,7 +72,7 @@ async function readRunProcess(
   throw retryable("Probe Tool records changed during paged collection");
 }
 
-// These probes run on the workbench alongside the live composer. Keep their
+// These probes run in the app alongside the live composer. Keep their
 // personal and manual workspace reads on the unused management subscription.
 export async function readProbeSkillScope(
   invoke,
