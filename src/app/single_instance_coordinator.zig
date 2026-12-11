@@ -63,7 +63,7 @@ pub const Target = struct {
     fn inspect(io: std.Io, pathname: []const u8) !std.Io.File.Stat {
         var root_buf: [protocol.max_path]u8 = undefined;
         const root = switch (builtin.os.tag) {
-            .windows => try compat.platform.installRoot(&root_buf),
+            .windows => try compat.platform.installRoot(product.bundle_id, &root_buf),
             .macos => "/Applications",
             else => return error.Unsupported,
         };
