@@ -1,4 +1,4 @@
-//! Pure Workbench-owned Product MCP snapshot derivation.
+//! Pure Product Control-owned Product MCP snapshot derivation.
 //! This module borrows Product MCP state and a callback-scoped text projector;
 //! it owns no state, credential material, worker, or external effect.
 
@@ -22,8 +22,8 @@ const McpRuntimeStatus = enum {
     disconnected,
 };
 
-/// A callback-scoped borrow of Workbench's global sensitive-text projection.
-/// The callbacks neither transfer the Workbench nor expose credential bytes.
+/// A callback-scoped borrow of Product Control's global sensitive-text projection.
+/// The callbacks neither transfer Product Control nor expose credential bytes.
 pub const TextProjection = struct {
     context: *const anyopaque,
     contains_sensitive_fn: *const fn (*const anyopaque, []const u8) bool,

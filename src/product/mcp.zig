@@ -1,6 +1,6 @@
 //! Public surface of the live Product MCP aggregate.
 //! State, policy, view derivation, and refresh-job mechanics are composed
-//! behind Runtime rather than published for Workbench assembly.
+//! behind Runtime rather than published for Product Control assembly.
 
 const ports_module = @import("product_mcp_ports");
 const runtime_module = @import("product_mcp_runtime");

@@ -1,4 +1,4 @@
-//! Pure Workbench-owned Product Task snapshot derivation.
+//! Pure Product Control-owned Product Task snapshot derivation.
 //! This module borrows Task state plus callback-scoped text, catalog, and
 //! pending-UI projectors. It owns no allocator, credential, Session, worker,
 //! durable effect, revision, or root snapshot orchestration.
@@ -104,7 +104,7 @@ pub const ModelSelectionAvailability = enum {
     task_unavailable,
 };
 
-/// Callback-scoped access to Workbench's global sensitive-text projection.
+/// Callback-scoped access to Product Control's global sensitive-text projection.
 /// The callbacks expose neither credential bytes nor the composition object.
 pub const TextProjection = struct {
     context: *const anyopaque,
@@ -181,7 +181,7 @@ pub const CatalogProjection = struct {
     }
 };
 
-/// Session observation stays in Workbench. This callback writes either the
+/// Session observation stays in Product Control. This callback writes either the
 /// currently observed request or `null`; it is never retained by Task View.
 pub const PendingUiProjection = struct {
     context: *anyopaque,

@@ -49,11 +49,11 @@ pub fn fixtureIo() std.Io {
 // tasks.run is synchronous: a fresh catalog wait returns no Run identity.
 // Only successful direct-admission fixtures wait and retry that public command;
 // sendInput tests below exercise one-shot reception and Host-owned preparation.
-pub fn runPreparedTask(workbench: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
+pub fn runPreparedTask(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
     for (0..5000) |_| {
-        return workbench.runTask(task_id, input) catch |err| switch (err) {
+        return control.runTask(task_id, input) catch |err| switch (err) {
             error.CatalogLoading => {
-                try workbench.drainAgentEvents();
+                try control.drainAgentEvents();
                 try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
                 continue;
             },
@@ -4054,17 +4054,17 @@ pub fn productControlConfiguration() product_control.Configuration {
 }
 
 pub fn installProductControlExecution(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
 ) !void {
-    return installProductControlExecutionGeneration(workbench, 1);
+    return installProductControlExecutionGeneration(control, 1);
 }
 
 pub fn installProductControlExecutionGeneration(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     generation: u64,
 ) !void {
     try product_control.TestSupport.configureMetaskSourceWithCredential(
-        workbench,
+        control,
         generation,
         "fixture-secret",
     );
@@ -4083,13 +4083,13 @@ pub fn productControlTaskInput() product_control.TaskCreateInput {
 }
 
 pub fn waitProductControlSnapshot(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     needle: []const u8,
 ) !void {
     var output: [512 * 1024]u8 = undefined;
     for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const snapshot = try workbench.writeAggregateFixture(&output);
+        try control.drainAgentEvents();
+        const snapshot = try control.writeAggregateFixture(&output);
         if (std.mem.indexOf(u8, snapshot, needle) != null) return;
         std.Thread.yield() catch {};
     }
