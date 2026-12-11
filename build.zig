@@ -143,12 +143,39 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (test_modules.app.resolved_target.?.result.os.tag == .macos) true else null,
     });
     metawork_fs_engine.addImport("metawork_fs_contract", metawork_fs_contract);
-    const fs_step = b.step("test-foundation-fs", "Run the Foundation fs contract and engine tests");
+    // Step-boundary fault points, for this test-only engine and the fixture
+    // process that links it. An engine Application composes sets false.
+    const fs_options = b.addOptions();
+    fs_options.addOption(bool, "fault_points", true);
+    metawork_fs_engine.addOptions("metawork_fs_options", fs_options);
+    const fs_step = b.step("test-foundation-fs", "Run the Foundation fs contract, engine and cross-process tests");
     for ([_]*std.Build.Module{ metawork_fs_contract, metawork_fs_engine }) |module| {
         const fs_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
         fs_step.dependOn(&fs_tests.step);
         artifacts.tests.step.dependOn(&fs_tests.step);
     }
+    const fs_fixture_module = b.createModule(.{
+        .root_source_file = b.path("tests/support/fs_fixture.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    fs_fixture_module.addImport("metawork_fs_contract", metawork_fs_contract);
+    fs_fixture_module.addImport("metawork_fs_engine", metawork_fs_engine);
+    const fs_fixture = b.addExecutable(.{ .name = "metawork-fs-fixture", .root_module = fs_fixture_module });
+    const install_fs_fixture = b.addInstallArtifact(fs_fixture, .{});
+    const fs_process_module = b.createModule(.{
+        .root_source_file = b.path("tests/foundation/fs_process_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    fs_process_module.addImport("metawork_fs_contract", metawork_fs_contract);
+    fs_process_module.addImport("metawork_fs_engine", metawork_fs_engine);
+    const fs_process_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-fs-process", .root_module = fs_process_module }));
+    fs_process_tests.step.dependOn(&install_fs_fixture.step);
+    const fs_fixture_name = if (test_modules.app.resolved_target.?.result.os.tag == .windows) "metawork-fs-fixture.exe" else "metawork-fs-fixture";
+    fs_process_tests.setEnvironmentVariable("METAWORK_FS_FIXTURE", b.getInstallPath(.bin, fs_fixture_name));
+    fs_step.dependOn(&fs_process_tests.step);
+    artifacts.tests.step.dependOn(&fs_process_tests.step);
     const installed_host = b.addRunArtifact(b.addTest(.{
         .name = "metawork-installed-host",
         .root_module = test_modules.app,

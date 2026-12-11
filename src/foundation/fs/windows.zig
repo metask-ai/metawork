@@ -311,6 +311,71 @@ pub fn openDir(io: Io, dir: Io.Dir, name: []const u8, iterate: bool) fs.Error!Io
     return error.WrongKind;
 }
 
+pub const LockHandle = w.HANDLE;
+/// Volume serial number and 128-bit file ID.
+pub const Identity = [24]u8;
+pub const OpenedLock = struct { handle: LockHandle, identity: Identity };
+
+const IdInformation = extern struct {
+    VolumeSerialNumber: u64,
+    FileId: [16]u8,
+};
+
+/// Opens or creates the lock file itself, never a link, as a synchronous,
+/// non-inheritable handle, and reads its identity on that handle.
+pub fn openLock(io: Io, dir: Io.Dir, name: []const u8) fs.Error!OpenedLock {
+    const name_w = try wide(name);
+    const handle = switch (open(dir.handle, name_w.span(), .{
+        .GENERIC = .{ .READ = true, .WRITE = true },
+        .STANDARD = .{ .SYNCHRONIZE = true },
+    }, .OPEN_IF, .{
+        .IO = .SYNCHRONOUS_NONALERT,
+        .OPEN_REPARSE_POINT = true,
+        .NON_DIRECTORY_FILE = true,
+    })) {
+        .handle => |handle| handle,
+        .status => |status| return failure(status),
+    };
+    errdefer w.CloseHandle(handle);
+    const file: Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
+    const stat = file.stat(io) catch return error.Failed;
+    if (stat.kind != .file) return error.WrongKind;
+    var info: IdInformation = undefined;
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    if (w.ntdll.NtQueryInformationFile(handle, &iosb, &info, @sizeOf(IdInformation), .Id) != .SUCCESS) return error.Failed;
+    var identity: Identity = undefined;
+    @memcpy(identity[0..8], std.mem.asBytes(&info.VolumeSerialNumber));
+    @memcpy(identity[8..24], &info.FileId);
+    return .{ .handle = handle, .identity = identity };
+}
+
+// The same byte std locks: offset 0, length 1.
+const lock_offset: w.LARGE_INTEGER = 0;
+const lock_length: w.LARGE_INTEGER = 1;
+
+/// One attempt, never a wait. Locks belong to the handle, so a second
+/// handle in this process conflicts as well (LockFileEx).
+pub fn tryLock(handle: LockHandle) fs.Error!void {
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    return switch (w.ntdll.NtLockFile(handle, null, null, null, &iosb, &lock_offset, &lock_length, null, .TRUE, .TRUE)) {
+        .SUCCESS => {},
+        .LOCK_NOT_GRANTED, .FILE_LOCK_CONFLICT => error.Busy,
+        else => |status| failure(status),
+    };
+}
+
+/// LockFileEx asks for an explicit unlock: after a close or an exit, the
+/// time until the system unlocks depends on available resources.
+pub fn unlockAndClose(handle: LockHandle) void {
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    _ = w.ntdll.NtUnlockFile(handle, &iosb, &lock_offset, &lock_length, 0);
+    w.CloseHandle(handle);
+}
+
+pub fn closeLock(handle: LockHandle) void {
+    w.CloseHandle(handle);
+}
+
 pub const testing = if (builtin.is_test) struct {
     /// The create options of the handle a rename of `from` would run on.
     pub fn renameSourceMode(dir: Io.Dir, from: []const u8) !w.FILE.MODE {

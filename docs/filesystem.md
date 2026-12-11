@@ -6,7 +6,7 @@
 
 ## 1. 范围与原则
 
-能力共 7 类：持久化的原子替换；独占发布与独占改名；流式写入后提交或放弃；改名、删除、建目录之后的目录项落盘；临时文件的命名与清扫；不跟随链接的打开；单级名字校验。目录独占锁不在本版。
+能力共 8 类：持久化的原子替换；独占发布与独占改名；流式写入后提交或放弃；改名、删除、建目录之后的目录项落盘；临时文件的命名与清扫；不跟随链接的打开；目录独占锁；单级名字校验。
 
 - **只作用于给定目录。** 每个操作只接受调用方已打开的目录句柄加单级名字（§3），不接受路径，越不出给定的目录。
 - **平台或卷不支持时明确失败。** 不退回普通改名、硬链接、复制或普通 `fsync`。
@@ -53,6 +53,8 @@
 | `WrongKind` | 是名字代理（链接、junction），或类型不对；替换到目录上也算 | 不变 |
 | `NotEmpty` | 删除非空目录，或替换到非空目录上 | 不变 |
 | `InUse` | 被外部句柄暂时占用，可重试 | 不变 |
+| `Busy` | 锁被另一个进程持有，或被本进程里不经引擎的另一个句柄持有 | 不变 |
+| `HeldByThisProcess` | 这个引擎已经持有同一把锁 | 不变 |
 | `Unsupported` | 命名空间改动**之前**就确定平台或卷不支持所需原语 | 不变 |
 | `AccessDenied` | 权限不够；Windows 上也可能暂时如此 | 不变 |
 | `NoSpace`、`CrossDevice`、`Cancelled` | 改动之前的确定失败 | 不变 |
@@ -137,22 +139,40 @@
 
 只删除给定目录本层、名字逐字节符合本前缀临时格式（十六进制只认小写）的普通文件。目录、链接和任何重解析点即使名字符合也跳过，不递归。删除不保证落盘。清扫失败不让调用方失败：删除失败计入 `failed`，列不出目录记为 `unreadable`。
 
-调用前提：调用方对这个「目录 + 前缀」有写权（锁文件、单实例租约或同等保证），而且没有正在进行的写入；引擎不检查这一点。
+调用前提：调用方对这个「目录 + 前缀」有写权（§6.9 的锁、单实例租约或同等保证），而且没有正在进行的写入；引擎不检查这一点。
+
+### 6.9 `lock`、`unlock`：目录独占锁
+
+- **范围**：每个「目录 + 前缀」一把锁，锁文件是 `.<前缀>.lock`：空文件，POSIX 上 0600，不存在就建，**永不删除**。删掉再重建，会让两个持有者各锁一个 inode。锁文件名不是任何前缀的临时文件名，清扫不会碰它。锁是建议性的：只约束经本族加锁的参与方，不阻止别的程序写这个目录。
+- **加锁只尝试一次，不等待**，顺序是：不跟随链接地打开或新建锁文件 → 在句柄上取身份（macOS 取 `st_dev` 与 `st_ino`，Windows 取卷序列号与 128 位文件 ID）→ 在引擎的登记表互斥量下查身份 → 向系统加锁。本引擎已持有同一把锁报 `HeldByThisProcess`；系统拒绝报 `Busy`；锁文件名被链接或目录占用报 `WrongKind`。
+- **系统锁**：macOS 用 `flock(LOCK_EX | LOCK_NB)`，锁属于打开的文件描述；Windows 用 `NtLockFile` 独占锁定第 0 字节、长度 1，立即失败，锁属于句柄。所以本进程里不经引擎另开的描述或句柄同样拿不到锁。macOS 不用 `O_EXLOCK`：原子的打开加锁在取得身份之前就会失败，分不出锁是本进程持有还是别的进程持有。
+- **解锁**：`unlock` 与引擎的 `deinit` 都先显式解锁，再关闭句柄。macOS 上 fork 到 exec 之间子进程共享这个文件描述，只有 `LOCK_UN` 能对所有副本立即解锁；Windows 的 LockFileEx 也要求显式解锁，因为关闭或进程结束后系统多久解锁取决于可用资源。`unlock` 从不被拒绝，引擎关闭后也照做；过期的令牌不解任何锁。
+- **不被子进程继承**：macOS 打开时带 `O_CLOEXEC`，Windows 句柄不可继承。
+- **进程崩溃**：系统在进程退出、关闭句柄时释放锁。实测从持锁进程被强制结束到另一个进程拿到锁：
+
+  | 平台 | 从发出结束到拿到锁（中位 / 最长） | 从进程被回收到拿到锁（中位 / 最长） |
+  |---|---|---|
+  | Windows 10（NTFS，本机） | 0.82–0.96 ms / 1.18–1.54 ms | 0.04–0.10 ms / 0.07–0.19 ms |
+  | macOS 27.0.1 arm64（APFS） | 0.22–0.25 ms / 0.24–0.28 ms | 0.015–0.018 ms / 0.019–0.021 ms |
+
+  每格是 3–4 次运行、每次 20 轮的范围；「从发出结束」包含结束并回收进程本身的时间。进程一被回收，第一次尝试基本就能拿到锁。LockFileEx 说进程结束后的释放时间取决于系统资源，所以这是实测而非承诺；调用方在启动时遇到 `Busy`，要不要重试、等多久，由它自己决定。
+- **不承诺**：网络文件系统上的锁语义；锁文件被删除或替换后的互斥。
+
 
 ## 7. 引擎的生命周期与统计
 
 - `init(io)` 不分配内存、不起线程、不做 I/O；`io` 只给引擎自己的等待用，各操作用调用方传入的 `Io`。
 - 各操作在调用方线程上同步执行，可以并发调用。
-- `close(deadline)` 之后新调用报 `Closed`，并在截止时间内等在途调用离开；没排空时返回 false，引擎留到进程退出。之后才 `deinit`。
-- `stats()` 按客户端编号给出每种操作的调用次数、每种操作 × 每种 `Cause` 的失败次数、清扫计数与最近一次失败事实，另给引擎级的 Windows 改名退回次数。编号由 Application 分配，Foundation 不出现业务名字。
+- `close(deadline)` 之后新调用报 `Closed`，并在截止时间内等在途调用离开；没排空时返回 false，引擎留到进程退出。之后才 `deinit`：它对仍持有的锁先显式解锁，再关闭锁文件。
+- `stats()` 按客户端编号给出每种操作的调用次数、每种操作 × 每种 `Cause` 的失败次数、清扫计数与最近一次失败事实，另给引擎级的 Windows 改名退回次数和当前持有的锁数；Application 在 `deinit` 前记下锁数，就知道有多少把锁是由引擎回收的。编号由 Application 分配，Foundation 不出现业务名字。
 - 平台能力不缓存：同一进程里不同卷可以不同，每次当场判断。
 
 ## 8. 平台范围
 
 | 平台 | 状态 |
 |---|---|
-| Windows | 支持。经 `std.os.windows.ntdll` 调用 `NtCreateFile`、`NtSetInformationFile`、`NtFlushBuffersFile`，不自己声明 `extern` |
-| macOS | 支持。自己声明的只有 `extern "c" fn renameatx_np`；`F_FULLFSYNC` 经 std 的 `fcntl` 绑定 |
+| Windows | 支持。经 `std.os.windows.ntdll` 调用 `NtCreateFile`、`NtSetInformationFile`、`NtFlushBuffersFile`、`NtQueryInformationFile`、`NtLockFile`、`NtUnlockFile`，不自己声明 `extern` |
+| macOS | 支持。自己声明的只有 `extern "c" fn renameatx_np`；`F_FULLFSYNC` 经 std 的 `fcntl`，锁经 std 的 `openat`、`fstat`、`flock`、`close` 绑定 |
 | 其他 | 编译期拒绝 |
 
 这些系统接口由 architecture guard 逐文件登记（`scripts/architecture-boundaries.test.mjs` 的 `foundationSystemSymbols` 与 `fsPlatformBindings`）。
@@ -166,12 +186,16 @@
 - 清扫只删除完全符合格式的普通文件；
 - 打开不跟随链接，句柄类型核对；
 - 名字校验的各条边界；
-- Windows 上改名所用句柄的模式含 `FILE_WRITE_THROUGH`，目录句柄可以刷新；macOS 上 `F_FULLFSYNC` 接受文件与目录描述符。
+- Windows 上改名所用句柄的模式含 `FILE_WRITE_THROUGH`，目录句柄可以刷新；macOS 上 `F_FULLFSYNC` 接受文件与目录描述符；
+- 同一引擎重复加锁报 `HeldByThisProcess`，同一进程里的另一个引擎报 `Busy`，锁文件是链接或目录时报 `WrongKind`，`deinit` 回收仍持有的锁；
+- 跨进程（`tests/foundation/fs_process_test.zig` 与辅助程序 `tests/support/fs_fixture.zig`）：锁在两个进程之间互斥；持锁进程被强制结束后锁被释放，并测出释放时间（§6.9）；持锁期间启动的子进程不会让锁在父进程解锁后继续有效；辅助程序在 `replace`、`create`、`commit`、`move`、`remove`、`ensureDir` 的每个步骤边界停住并被强制结束，之后磁盘上恰是 §6 写的状态，最多多一个临时文件，清扫后不剩。
+
+步骤边界的故障点只存在于测试构建和构建选项 `metawork_fs_options.fault_points` 为真的引擎中。只有测试与辅助程序链接的那份引擎打开它；architecture guard 断言每份引擎都显式给出这个选项，且 `src/` 下任何模块都不能导入打开了故障点的引擎。
 
 断电后的持久性无法用单元测试证明，以 §5 的文档依据为准。Windows 文件符号链接需要特权，测试在拿不到特权时只用 junction 覆盖链接情形。
 
 ## 依据
 
-- Microsoft：[CreateFileW · Caching Behavior](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#caching-behavior)、[File Caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching)、[FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)、[NtFlushBuffersFileEx](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex)、[FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)、[FILE_DISPOSITION_INFORMATION_EX](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)、[FILE_INFORMATION_CLASS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_file_information_class)、[Naming Files, Paths, and Namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)、[NTFS overview](https://learn.microsoft.com/en-us/windows-server/storage/file-server/ntfs-overview)
-- Apple：xnu 手册 [fsync.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fsync.2)、[fcntl.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)、[rename.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2)、[open.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/open.2)；[APFS Guide · Features](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/Features/Features.html)、[APFS Guide · FAQ](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
+- Microsoft：[LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)、[NtLockFile](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntlockfile)、[CreateFileW · Caching Behavior](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#caching-behavior)、[File Caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching)、[FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)、[NtFlushBuffersFileEx](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex)、[FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)、[FILE_DISPOSITION_INFORMATION_EX](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)、[FILE_INFORMATION_CLASS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_file_information_class)、[Naming Files, Paths, and Namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)、[NTFS overview](https://learn.microsoft.com/en-us/windows-server/storage/file-server/ntfs-overview)
+- Apple：xnu 手册 [fsync.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fsync.2)、[fcntl.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)、[rename.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2)、[open.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/open.2)、[flock.2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/flock.2)；[APFS Guide · Features](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/Features/Features.html)、[APFS Guide · FAQ](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
 - POSIX：[rename()](https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html)、[XBD §4.11 File System Cache](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap04.html#tag_04_11)

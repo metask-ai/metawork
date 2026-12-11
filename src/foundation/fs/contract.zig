@@ -9,8 +9,10 @@ pub const max_name_bytes = 255;
 pub const max_prefix_bytes = 32;
 pub const nonce_bytes = 8;
 pub const max_temp_name_bytes = 1 + max_prefix_bytes + 1 + 2 * nonce_bytes + temp_suffix.len;
+pub const max_lock_name_bytes = 1 + max_prefix_bytes + lock_suffix.len;
 
 const temp_suffix = ".tmp";
+const lock_suffix = ".lock";
 
 /// Why `validateName` rejected a name.
 pub const NameDefect = enum {
@@ -141,6 +143,24 @@ pub fn isTempName(prefix: Prefix, name: []const u8) bool {
     return true;
 }
 
+pub const LockName = struct {
+    bytes: [max_lock_name_bytes]u8,
+    len: u8,
+
+    pub fn slice(self: *const LockName) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// `.<prefix>.lock`: the permanent, empty file a directory lock holds. It
+/// never matches the temporary name of any prefix.
+pub fn lockName(prefix: Prefix) LockName {
+    var name: LockName = .{ .bytes = undefined, .len = 0 };
+    const written = std.fmt.bufPrint(&name.bytes, ".{s}" ++ lock_suffix, .{prefix.slice()}) catch unreachable;
+    name.len = @intCast(written.len);
+    return name;
+}
+
 pub const Error = error{
     InvalidName,
     AlreadyExists,
@@ -148,6 +168,8 @@ pub const Error = error{
     WrongKind,
     NotEmpty,
     InUse,
+    Busy,
+    HeldByThisProcess,
     Unsupported,
     AccessDenied,
     NoSpace,
@@ -167,6 +189,8 @@ pub const Cause = enum {
     wrong_kind,
     not_empty,
     in_use,
+    busy,
+    held_by_this_process,
     unsupported,
     access_denied,
     no_space,
@@ -185,6 +209,8 @@ pub fn causeOf(err: Error) Cause {
         error.WrongKind => .wrong_kind,
         error.NotEmpty => .not_empty,
         error.InUse => .in_use,
+        error.Busy => .busy,
+        error.HeldByThisProcess => .held_by_this_process,
         error.Unsupported => .unsupported,
         error.AccessDenied => .access_denied,
         error.NoSpace => .no_space,
@@ -196,10 +222,10 @@ pub fn causeOf(err: Error) Cause {
     };
 }
 
-pub const Op = enum { replace, create, stage, commit, discard, move, ensure_dir, remove, flush, sweep, open_file, open_dir };
+pub const Op = enum { replace, create, stage, commit, discard, move, ensure_dir, remove, flush, sweep, open_file, open_dir, lock, unlock };
 
 /// Where a call stopped.
-pub const Step = enum { admit, validate, create_temp, write, flush, preflight, rename, create_dir, delete, sync_parent, cleanup, open };
+pub const Step = enum { admit, validate, create_temp, write, flush, preflight, rename, create_dir, delete, sync_parent, cleanup, open, lock };
 
 /// Whether the namespace may differ from before the call. Every failure
 /// except `OutcomeUnknown` leaves it unchanged, apart from a temporary file
@@ -249,6 +275,13 @@ pub const Staged = struct {
     name: TempName,
 };
 
+/// A held directory lock. The engine owns the lock file's handle; the token
+/// names it until `unlock`, and a stale token unlocks nothing.
+pub const Lock = struct {
+    slot: u16,
+    generation: u32,
+};
+
 /// The filesystem port. The engine implements it and Application injects it.
 pub const Files = struct {
     context: *anyopaque,
@@ -267,6 +300,8 @@ pub const Files = struct {
         sweep: *const fn (*anyopaque, std.Io, std.Io.Dir, Prefix) Sweep,
         open_file: *const fn (*anyopaque, std.Io, std.Io.Dir, []const u8, OpenFileOptions, ?*Diagnostic) Error!std.Io.File,
         open_dir: *const fn (*anyopaque, std.Io, std.Io.Dir, []const u8, OpenDirOptions, ?*Diagnostic) Error!std.Io.Dir,
+        lock: *const fn (*anyopaque, std.Io, std.Io.Dir, Prefix, ?*Diagnostic) Error!Lock,
+        unlock: *const fn (*anyopaque, std.Io, Lock) void,
     };
 
     /// Durably and atomically replaces `name` with `bytes`.
@@ -319,6 +354,19 @@ pub const Files = struct {
 
     pub fn openDir(self: Files, io: std.Io, dir: std.Io.Dir, name: []const u8, options: OpenDirOptions, diagnostic: ?*Diagnostic) Error!std.Io.Dir {
         return self.vtable.open_dir(self.context, io, dir, name, options, diagnostic);
+    }
+
+    /// Takes the directory's lock for `prefix` once, without waiting:
+    /// `Busy` while another process holds it, `HeldByThisProcess` while
+    /// this engine does. The lock file is created when missing and never
+    /// deleted.
+    pub fn lock(self: Files, io: std.Io, dir: std.Io.Dir, prefix: Prefix, diagnostic: ?*Diagnostic) Error!Lock {
+        return self.vtable.lock(self.context, io, dir, prefix, diagnostic);
+    }
+
+    /// Unlocks explicitly, then closes the lock file. Never refused.
+    pub fn unlock(self: Files, io: std.Io, held: Lock) void {
+        self.vtable.unlock(self.context, io, held);
     }
 };
 
@@ -411,6 +459,16 @@ test "temporary names round-trip only in their exact form" {
         ".p.lock",
         ".p_0123456789abcdef.tmp",
     }) |other| try std.testing.expect(!isTempName(prefix, other));
+}
+
+test "lock names are valid entry names and never temporary names" {
+    const prefix = Prefix.init("registry");
+    const name = lockName(prefix);
+    try std.testing.expectEqualStrings(".registry.lock", name.slice());
+    try std.testing.expectEqual(@as(?NameDefect, null), validateName(name.slice()));
+    try std.testing.expect(!isTempName(prefix, name.slice()));
+    const longest = lockName(Prefix.init("a" ** 32));
+    try std.testing.expectEqual(@as(usize, max_lock_name_bytes), longest.slice().len);
 }
 
 test "every error has exactly one cause" {
