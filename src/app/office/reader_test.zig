@@ -223,7 +223,7 @@ test "XLSX skips empty cells, keys rows by column and names the sheet once" {
     try std.testing.expectEqualStrings(
         "{\"status\":\"ok\",\"format\":\"xlsx\",\"sheets\":[{\"name\":\"用例\",\"range\":\"A1:B3\",\"rows\":3}]," ++
             "\"blocks\":[{\"sheet\":\"用例\",\"merged\":[\"A1:C1\"],\"rows\":[{\"r\":1,\"A\":\"标题\"},{\"r\":2,\"A\":\"编号\",\"B\":\"名称\"},{\"r\":3,\"A\":\"TC-01\",\"B\":\"12.5\"}]}]," ++
-            "\"nextCursor\":null,\"warnings\":[\"Text and stored values only. Images and embedded objects are omitted.\",\"Dates and numbers are returned as stored. Comments are omitted.\"]}",
+            "\"nextCursor\":null,\"warnings\":[\"Text and saved values only. Images and embedded objects are omitted.\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\"]}",
         try f.text(.{ .path = "cases.xlsx" }),
     );
 }
@@ -332,6 +332,9 @@ test "XLSX shows a shared formula once and its filled cells as values" {
     const all = blocks(try f.page(.{ .path = "ledger.xlsx" }))[0];
     try expectJson(&f, "[{\"r\":1,\"A\":\"1\",\"B\":{\"f\":\"A1*2\",\"v\":\"2\"},\"C\":{\"f\":\"SUM(A:A)\"}},{\"r\":2,\"A\":\"2\",\"B\":{\"f\":\"A2*2\",\"v\":\"4\"}},{\"r\":3,\"A\":\"3\",\"B\":\"6\"},{\"r\":4,\"A\":\"4\",\"B\":\"8\"},{\"r\":5,\"A\":\"5\"}]", field(all, "rows").?);
     try expectJson(&f, "[{\"ref\":\"B2:B5\",\"f\":\"A2*2\"}]", field(all, "sharedFormulas").?);
+    const shared_warning = "In each sharedFormulas range, the first cell's formula is filled down; the other cells show saved values only.";
+    try std.testing.expectEqualStrings(shared_warning, field(try f.page(.{ .path = "ledger.xlsx" }), "warnings").?.array.items[2].string);
+    try std.testing.expectEqual(@as(usize, 2), field(try f.page(.{ .path = "ledger.xlsx", .sheet = "明细", .range = "1" }), "warnings").?.array.items.len);
     // The master row is outside the selection; the range is still listed.
     try expectJson(&f, "[{\"ref\":\"B2:B5\",\"f\":\"A2*2\"}]", field(blocks(try f.page(.{ .path = "ledger.xlsx", .sheet = "明细", .range = "4:5" }))[0], "sharedFormulas").?);
     try std.testing.expect(field(blocks(try f.page(.{ .path = "ledger.xlsx", .sheet = "明细", .range = "1" }))[0], "sharedFormulas") == null);
@@ -564,14 +567,14 @@ test "ReadOffice enforces per-part and aggregate decompressed byte limits" {
     }
 }
 
-test "ReadOffice warnings name the omitted parts and stored number semantics" {
+test "ReadOffice warnings name what each format skips or omits" {
     const io = std.testing.io;
     var dir = try fixtures();
     defer dir.close(io);
     for ([_][2][]const u8{
-        .{ "pages.docx", "Headers, footers, footnotes, endnotes and comments are omitted." },
-        .{ "pages.xlsx", "Dates and numbers are returned as stored. Comments are omitted." },
-        .{ "pages.pptx", "Speaker notes and comments are omitted." },
+        .{ "pages.docx", "Empty paragraphs are skipped. Headers, footers, footnotes, endnotes and comments are omitted." },
+        .{ "pages.xlsx", "Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted." },
+        .{ "pages.pptx", "Comments are omitted." },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

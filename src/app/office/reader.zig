@@ -303,8 +303,11 @@ fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Argume
         try head.print(a, "\"sheets\":[{s}],", .{entries.items});
         if (truncated) try head.appendSlice(a, "\"sheetsTruncated\":true,");
     }
-    const env: Envelope = .{ .format = "xlsx", .head = head.items, .key = "blocks", .warnings = warnings_xlsx };
+    // Reserve room for the longer warnings; the shorter set replaces them
+    // when no block lists shared formulas.
+    var env: Envelope = .{ .format = "xlsx", .head = head.items, .key = "blocks", .warnings = warnings_xlsx_shared };
     var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
+    var shared = false;
     const first: u32 = selected orelse start.part;
     const last: usize = if (selected) |i| i + 1 else list.len;
     var i: usize = first;
@@ -329,7 +332,9 @@ fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Argume
         try sheet.prepare(merged);
         try parts.visit(part.path, .sheet, "worksheet", &sheet);
         try sheet.finish();
+        shared = shared or sheet.used_shared;
     }
+    if (!shared) env.warnings = warnings_xlsx;
     return .{ .page = page, .env = env };
 }
 
@@ -339,7 +344,10 @@ fn writeAreaText(w: *std.Io.Writer, area: sheets.Area) !void {
     try w.print("{s}{d}:{s}{d}", .{ sheets.columnName(&a, area.c1), area.r1, sheets.columnName(&b, area.c2), area.r2 });
 }
 
-const warnings_xlsx = "[\"Text and stored values only. Images and embedded objects are omitted.\",\"Dates and numbers are returned as stored. Comments are omitted.\"]";
+const warning_common = "Text and saved values only. Images and embedded objects are omitted.";
+const warnings_xlsx = "[\"" ++ warning_common ++ "\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\"]";
+/// Added when a page lists shared formulas.
+const warnings_xlsx_shared = "[\"" ++ warning_common ++ "\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\",\"In each sharedFormulas range, the first cell's formula is filled down; the other cells show saved values only.\"]";
 
 const Result = struct { page: Page, env: Envelope };
 
@@ -395,8 +403,8 @@ fn readPresentation(a: Allocator, parts: *Parts, main: []const u8, args: tool.Ar
     return .{ .page = page, .env = env };
 }
 
-const warnings_docx = "[\"Text and stored values only. Images and embedded objects are omitted.\",\"Headers, footers, footnotes, endnotes and comments are omitted.\"]";
-const warnings_pptx = "[\"Text and stored values only. Images and embedded objects are omitted.\",\"Speaker notes and comments are omitted.\"]";
+const warnings_docx = "[\"" ++ warning_common ++ "\",\"Empty paragraphs are skipped. Headers, footers, footnotes, endnotes and comments are omitted.\"]";
+const warnings_pptx = "[\"" ++ warning_common ++ "\",\"Comments are omitted.\"]";
 
 fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cancel: *const Cancel) ![]u8 {
     if (!args.valid()) return error.InvalidArguments;

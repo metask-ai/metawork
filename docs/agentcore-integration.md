@@ -183,7 +183,9 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 `ViewImage(path, question?)` 在无法直接看图时使用。Agent 核验 RunContext，只读本任务原件和已授权工作区内的普通文件，逐级拒绝符号链接和 Windows 重解析点。PNG、JPEG 和静态 WebP 复用附件准备逻辑。独立 Completion 针对问题描述图片、逐字转写可见文字并标明不确定处。成功返回描述、模型名和 `truncated`。生成触顶时保留已有正文并标记截断，正文为空时返回 `output_limit`。两种情况均计入服务返回的用量。请求预算、思考控制和服务失败分类见 [Completion 架构](completion-architecture.md)。省略 `question` 或传入 `null` 时生成一般描述。非法参数返回 `invalid_arguments` 和参数提示；无可用模型、格式不支持、大小超限、路径被拒、服务失败和取消各有独立分类。停止 Run 会取消请求。视觉用量通过终态计入所属 Run 一次。
 
-`ReadOffice(path, cursor?, limit?)` 使用与图片读取相同的 Run 级原件和工作区文件授权。Application 在本机解析 DOCX、XLSX、PPTX。页内条目带段落、表格、工作表/单元格或幻灯片位置，公式与保存值分开。工具结果 JSON 最多 32 KiB，默认 50 条，最多 200 条；长文本按 UTF-8 边界续读。用同一 Task 的路径和工具返回的 `nextCursor` 读下页，末页游标为 null。源文件变化或应用重启后从第一页重读。未通过权限检查、损坏、加密或超过资源上限均返回分类失败。
+`ReadOffice(path, sheet?, range?, find?, cursor?, limit?)` 使用与图片读取相同的 Run 级原件和工作区文件授权。Application 在本机解析 DOCX、XLSX、PPTX，只返回有内容的单位：XLSX 按工作表分块，每行一个以列字母为键的对象，公式单元格给出公式和保存值，块内列出与本页行相交且左上角有值的合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落（段落号、标题层级、列表层级）和正文表格的行（横向合并写成 span，纵向合并的后续格为 null）；PPTX 每页幻灯片一条，含标题占位符、其余文字、表格、隐藏状态和讲者备注。没有 cursor、sheet、range、find 的第一页附概览：工作表清单与使用范围、最多 200 条标题的大纲或幻灯片数。`sheet` 只用于 XLSX；`range` 在 XLSX 中是该表的单元格范围（必须同时给 sheet），在 DOCX 中是段落号，在 PPTX 中是页码；`find` 只返回文字包含该串的行、段落或幻灯片；`limit` 是每页最多的行、段落或幻灯片数，省略时填满一页。
+
+工具结果 JSON 最多 32 KiB，按整个结果的字节分页。单位不跨页，只有空页也放不下的单位才按单元格或片段续读，长文本按 UTF-8 边界切开。`nextCursor` 绑定路径、文件身份以及 sheet、range、find、limit，参数不同或应用重启后返回 `invalid_cursor`，源文件变化返回 `source_changed`，两者都不带游标重读。Core 不按 schema 校验参数，Host 严格解析并限定各参数长度。未通过权限检查、找不到工作表、损坏、加密或超过资源上限均返回分类失败，失败 JSON 带一句固定的下一步说明。文档文字只出现在 JSON 字符串值里。
 
 新建和恢复 Session 均显式传入同一 Host 固定规则，放行 `ViewImage` 与 `ReadOffice`。首次恢复旧策略的 checkpoint 时，Core 可能报告 `degraded / policy_changed`。Product 通过 `restorePermission` 保留 Core 报告的恢复和失效计数。
 

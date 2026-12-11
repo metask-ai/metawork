@@ -339,7 +339,7 @@ Skill 文件流程独立测量入口为 `zig build test-skill-import-performance
 
 ## Office Skill 与私有环境验证
 
-`zig build test-read-office` 通过 Product 附件暂存、真实 AgentCore 和本地 Provider 检查 DOCX、XLSX、PPTX 的分页内容、位置和末页游标。读取不依赖 Office Skill、解释器、在线模型或 Office 应用。
+`zig build test-read-office` 通过 Product 附件暂存、真实 AgentCore 和本地 Provider 检查 DOCX、XLSX、PPTX 的分页内容、位置和末页游标。reader 单测在测试内按 XML 组装的包上覆盖按行输出、概览、sheet/range/find、合并区域、共享公式、两种日期系统、超长单位续读、游标绑定参数与文件、文档文字只出现在 JSON 字符串值里，以及 5,000×20 的表可续读、单表超过 16 MiB 明确返回 `size_limit`；PowerPoint 实际保存的 PPTX 验证正文与讲者备注。恢复回归在 0.3.7 的 ReadOffice 说明和 schema 下用真实 Core 导出 checkpoint，再用当前声明恢复，要求报告为 complete、会话授权保留、旧调用原样回送、旧游标返回 `invalid_cursor`。读取不依赖 Office Skill、解释器、在线模型或 Office 应用。尚未覆盖 Excel/WPS 实际保存的 XLSX、中文 Word 实际保存的标题样式，以及 macOS 和 OpenAI 协议下的恢复。
 
 完整资源一致性由 `node --test scripts/office-resources.test.mjs` 和 `node scripts/build-office-skills.mjs --check` 验证；有界附件 ZIP helper 的行为回归继续使用 `python scripts/check-office-archives.py`。发布单测覆盖无解释器发布及损坏来源拒绝，应用层另验发布失败不阻止启动。
 

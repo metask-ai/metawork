@@ -347,6 +347,107 @@ const server = createServer(async (request, response) => {
         ),
       );
     }
+    if (mode === "office-restore") {
+      // A checkpoint taken under an earlier ReadOffice declaration, then
+      // restored: phase 1 reads two pages, phase 2 uses the current
+      // arguments, an out-of-range limit, the phase 1 cursor and a
+      // recorded-style call.
+      const messages = payload.messages;
+      const flat = messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const boundary = messages.findLastIndex(
+        (m) =>
+          m.role === "user" &&
+          (typeof m.content === "string" ||
+            m.content.some((p) => p.type === "text")),
+      );
+      const turn = JSON.stringify(messages[boundary]);
+      const phase = turn.includes("OFFICE PHASE1")
+        ? "phase1"
+        : turn.includes("OFFICE PHASE2")
+          ? "phase2"
+          : turn.includes("Write the checkpoint fixture.")
+            ? "write"
+            : "other";
+      const turnUses = messages
+        .slice(boundary)
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+        .filter((p) => p.type === "tool_use");
+      const officeUses = flat.filter(
+        (p) => p.type === "tool_use" && p.name === "ReadOffice",
+      );
+      const resultText = (r) =>
+        typeof r.content === "string" ? r.content : r.content?.[0]?.text;
+      const officeResults = officeUses.map((u) =>
+        flat.find((p) => p.type === "tool_result" && p.tool_use_id === u.id),
+      );
+      const last = messages.at(-1);
+      for (const r of Array.isArray(last.content) ? last.content : [])
+        if (r.type === "tool_result")
+          trace({
+            kind: "office_result",
+            phase,
+            content: (resultText(r) ?? "").slice(0, 400),
+          });
+      const office = payload.tools.find((t) => t.name === "ReadOffice");
+      trace({
+        kind: "office_request",
+        phase,
+        description: office?.description,
+        historyOfficeInputs: officeUses.map((u) => u.input),
+      });
+      const cursorOf = (r) => JSON.parse(resultText(r)).nextCursor;
+      const plan = {
+        write: [
+          {
+            name: "Write",
+            args: {
+              file_path: join(dirname(tracePath), "checkpoint-grant.txt"),
+              content: "checkpoint authority",
+            },
+          },
+        ],
+        phase1: [
+          { name: "ReadOffice", args: { path: "dense.xlsx", limit: 2 } },
+          {
+            name: "ReadOffice",
+            args: () => ({
+              path: "dense.xlsx",
+              cursor: cursorOf(officeResults.at(-1)),
+              limit: 2,
+            }),
+          },
+        ],
+        phase2: [
+          {
+            name: "ReadOffice",
+            args: { path: "dense.xlsx", sheet: "数据", range: "A1:B2" },
+          },
+          { name: "ReadOffice", args: { path: "dense.xlsx", limit: 500 } },
+          {
+            name: "ReadOffice",
+            args: () => ({
+              path: "dense.xlsx",
+              cursor: cursorOf(officeResults[0]),
+              limit: 2,
+            }),
+          },
+          { name: "ReadOffice", args: { path: "dense.xlsx", limit: 2 } },
+        ],
+        other: [],
+      }[phase];
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const step = plan[turnUses.length];
+      if (!step)
+        return response.end(protocolTextSse("anthropic", "fixture completed"));
+      const args = typeof step.args === "function" ? step.args() : step.args;
+      return response.end(
+        protocolToolSse("anthropic", messages.length, step.name, args),
+      );
+    }
     if (mode === "view-image") {
       const blocks = payload.messages.flatMap((m) =>
         typeof m.content === "string"
