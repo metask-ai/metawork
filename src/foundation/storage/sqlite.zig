@@ -1137,6 +1137,53 @@ test "SET NOT NULL with existing NULL rolls back all pending migrations" {
     try std.testing.expectEqual(sql.MutationOutcome.committed, reopened.capability().mutate(&.{.{ .statement = .{ .sql = "INSERT INTO items VALUES(NULL)" } }}));
 }
 
+test "migration adds a checked column by ADD CONSTRAINT and checks the existing rows" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try temporary.dir.realPath(std.testing.io, &path_buffer);
+    const directory = path_buffer[0..length];
+    const create: sql.Migration = .{ .version = 1, .name = "create", .sql = "CREATE TABLE items(label TEXT); INSERT INTO items VALUES('original');" };
+    {
+        const path = try std.fs.path.join(std.testing.allocator, &.{ directory, "checked.db" });
+        defer std.testing.allocator.free(path);
+        const migrations = [_]sql.Migration{
+            create,
+            .{ .version = 2, .name = "checked column", .sql =
+            \\ALTER TABLE items ADD COLUMN size INTEGER NOT NULL DEFAULT 1;
+            \\ALTER TABLE items ADD CONSTRAINT items_size_domain CHECK(size>0);
+            },
+        };
+        const migrated = try Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &migrations);
+        try migrated.destroy();
+        const reopened = try Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &migrations);
+        defer reopened.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 2), reopened.schemaVersion());
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, reopened.capability().mutate(&.{.{ .statement = .{ .sql = "INSERT INTO items VALUES('zero',0)" } }}));
+        try std.testing.expectEqual(sql.MutationOutcome.committed, reopened.capability().mutate(&.{.{ .statement = .{ .sql = "INSERT INTO items VALUES('two',2)" } }}));
+    }
+    // A CHECK inside ADD COLUMN stays refused (§5.1), and a constraint the
+    // existing rows break fails the whole pending batch.
+    for ([_][]const u8{
+        "ALTER TABLE items ADD COLUMN size INTEGER NOT NULL DEFAULT 1 CHECK(size>0);",
+        "ALTER TABLE items ADD CONSTRAINT items_label_domain CHECK(label='other');",
+    }, 0..) |alteration, index| {
+        const name = try std.fmt.allocPrint(std.testing.allocator, "refused-{d}.db", .{index});
+        defer std.testing.allocator.free(name);
+        const path = try std.fs.path.join(std.testing.allocator, &.{ directory, name });
+        defer std.testing.allocator.free(path);
+        const migrations = [_]sql.Migration{ create, .{ .version = 2, .name = "pending", .sql = "CREATE TABLE must_rollback(id INTEGER);" }, .{ .version = 3, .name = "alteration", .sql = alteration } };
+        const initial = try Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, migrations[0..1]);
+        try initial.destroy();
+        try std.testing.expectError(error.MigrationFailed, Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &migrations));
+        const reopened = try Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, migrations[0..1]);
+        defer reopened.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 1), reopened.schemaVersion());
+        var observed: IntegerObservation = .{};
+        try std.testing.expectEqual(sql.QueryOutcome.rejected, reopened.capability().query("SELECT id FROM must_rollback", &.{}, observed.receiver()));
+    }
+}
+
 test "oversized migration data is a migration failure and rolls back the pending prefix" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
