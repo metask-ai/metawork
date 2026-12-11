@@ -660,3 +660,83 @@ test("the Renderer keeps the retired Workbench names of the whole App out", asyn
       relative(sourceRoot, file),
     );
 });
+
+/**
+ * Transition T6 (frontend/src/app/legacy-preferences-import.ts): only its
+ * module names the localStorage keys of the settings the Host now keeps, and
+ * only the settings hook imports it.
+ */
+const legacyPreferenceModule = "app/legacy-preferences-import.ts";
+const legacyPreferenceImporters = ["app/host-settings.ts"];
+const legacyPreferenceKeys = [
+  "metawork.locale",
+  "metawork.feedback.automatic-error-reports",
+  "metawork.model-setup-handled",
+];
+
+function legacyPreferenceViolations(path, source) {
+  const violations = [];
+  if (path !== legacyPreferenceModule)
+    for (const key of legacyPreferenceKeys)
+      if (new RegExp(`["'\`]${key.replaceAll(".", "\\.")}["'\`]`).test(source))
+        violations.push(`${path} names ${key}`);
+  if (
+    !legacyPreferenceImporters.includes(path) &&
+    [...relativeImports(source)].some((target) =>
+      target.endsWith("legacy-preferences-import.ts"),
+    )
+  )
+    violations.push(`${path} imports ${legacyPreferenceModule}`);
+  return violations;
+}
+
+test("transition T6 keeps the old preference keys and their import in one module", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyPreferenceViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  assert.ok(
+    files.some(
+      (file) =>
+        relative(sourceRoot, file).split(sep).join("/") ===
+        legacyPreferenceModule,
+    ),
+    `${legacyPreferenceModule} is registered but missing`,
+  );
+  for (const [path, source] of [
+    ["i18n/provider.tsx", 'const storageKey = "metawork.locale";'],
+    [
+      "features/feedback/FeedbackReports.tsx",
+      "readLocalPreference('metawork.feedback.automatic-error-reports')",
+    ],
+    ["app/App.tsx", "const key = `metawork.model-setup-handled`;"],
+    [
+      "app/App.tsx",
+      'import { importLegacyPreferences } from "./legacy-preferences-import.ts";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyPreferenceViolations(path, source),
+      [],
+      `the T6 rule must reject ${source} in ${path}`,
+    );
+  // The first-paint hint is a different key, and the owning module may name the old ones.
+  assert.deepEqual(
+    legacyPreferenceViolations(
+      "i18n/provider.tsx",
+      'const hintKey = "metawork.locale-hint";',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    legacyPreferenceViolations(
+      legacyPreferenceModule,
+      'displayLanguage: "metawork.locale",',
+    ),
+    [],
+  );
+});

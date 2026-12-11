@@ -84,7 +84,18 @@ const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
+// The settings the Host keeps; the Renderer stores none of them.
+let hostSettings;
+let legacyImports;
+
 test.beforeEach(() => {
+  hostSettings = {
+    displayLanguage: null,
+    automaticErrorReports: true,
+    modelSetupIntroduced: true,
+    available: true,
+  };
+  legacyImports = [];
   window.localStorage.clear();
   window.sessionStorage.clear();
 });
@@ -103,7 +114,6 @@ async function renderApp(
   ctx,
   describe = { crashBytes: null, detailLogs: false, automaticReports: true },
 ) {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
   const snapshot = structuredClone(fixture);
   const run = structuredClone(fixture.tasks[0].runs[0]);
   Object.assign(run, {
@@ -157,6 +167,16 @@ async function renderApp(
     describeFeedback: async () => {
       described += 1;
       return describe;
+    },
+    describeSettings: async () => ({ ...hostSettings }),
+    updateSettings: async (change) => {
+      Object.assign(hostSettings, change);
+      return { accepted: true, settings: { ...hostSettings } };
+    },
+    importLegacySettings: async (values) => {
+      legacyImports.push(values);
+      Object.assign(hostSettings, values);
+      return { accepted: true, settings: { ...hostSettings } };
     },
   }))
     ctx.mock.method(BridgeClient.prototype, name, fn);
@@ -239,10 +259,7 @@ test("a previous run that did not exit cleanly is reported once, silently, while
   assert.equal(screen.queryByRole("dialog") !== null, false);
   cleanup();
 
-  window.localStorage.setItem(
-    "metawork.feedback.automatic-error-reports",
-    "false",
-  );
+  hostSettings.automaticErrorReports = false;
   const quiet = await renderApp(ctx, {
     crashBytes: "39",
     detailLogs: false,
@@ -250,6 +267,30 @@ test("a previous run that did not exit cleanly is reported once, silently, while
   });
   await quiet.open("Other task");
   assert.equal(quiet.sent.length, 0);
+});
+
+test("automatic reports turned off in an older release stay off: the choice reaches the Host before anything is reported", async (ctx) => {
+  window.localStorage.setItem(
+    "metawork.feedback.automatic-error-reports",
+    "false",
+  );
+  const app = await renderApp(ctx, {
+    crashBytes: "39",
+    detailLogs: false,
+    automaticReports: true,
+  });
+  await waitFor(() =>
+    assert.deepEqual(legacyImports, [{ automaticErrorReports: false }]),
+  );
+  await waitFor(() => assert.ok(app.described() >= 1));
+  await app.open("Failed task");
+  await app.publish();
+  // Neither the crash summary nor the Run's model error went out.
+  assert.equal(app.sent.length, 0);
+  assert.equal(
+    window.localStorage.getItem("metawork.feedback.automatic-error-reports"),
+    null,
+  );
 });
 
 test("a problem reported from the title bar starts with no session attached and names the Task and its Run", async (ctx) => {

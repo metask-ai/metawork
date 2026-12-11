@@ -310,6 +310,9 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  // The fs family is built twice: for its own tests, with fault points, and
+  // as the instance Application composes, without (build.zig).
+  "app_fs_contract",
   "metawork_fs_contract",
   "metawork_log_contract",
   "metawork_http_contract",
@@ -322,6 +325,7 @@ const foundationContracts = [
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "app_fs_engine",
   "metawork_fs_engine",
   "metawork_log_engine",
   "metawork_http_memory",
@@ -4846,4 +4850,47 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
     "tests/support/lifecycle_fixture.zig",
   ])
     assert.doesNotMatch(read(path), retiredWorkbench, path);
+});
+
+/**
+ * Transition T6 (src/app/legacy_preferences_import.zig): only the
+ * Application composition in src/app.zig imports it, so removing it touches
+ * one call site.
+ */
+const legacyPreferenceImport = "src/app/legacy_preferences_import.zig";
+
+function legacyPreferenceImportViolations(file, source) {
+  if (file === "src/app.zig" || file === legacyPreferenceImport) return [];
+  return /@import\("[^"]*legacy_preferences_import\.zig"\)/.test(source)
+    ? [file]
+    : [];
+}
+
+test("transition T6 is imported only by the Application composition", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      legacyPreferenceImportViolations(file, read(file)),
+      [],
+      `${file} may not import ${legacyPreferenceImport}`,
+    );
+  assert.ok(existsSync(new URL(legacyPreferenceImport, root)));
+  assert.match(
+    read("src/app.zig"),
+    /@import\("app\/legacy_preferences_import\.zig"\)/,
+  );
+  for (const [file, source] of [
+    [
+      "src/app/settings.zig",
+      'const legacy = @import("legacy_preferences_import.zig");',
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      'const legacy = @import("../app/legacy_preferences_import.zig");',
+    ],
+  ])
+    assert.deepEqual(
+      legacyPreferenceImportViolations(file, source),
+      [file],
+      `the T6 rule must reject ${source} in ${file}`,
+    );
 });

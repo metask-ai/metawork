@@ -74,6 +74,38 @@ fn unavailableDialog(_: ?*anyopaque, _: u64, _: u64, _: product_control.NativeDi
 }
 /// A composition without a window system has no banner to label.
 fn ignoreNotificationText(_: ?*anyopaque, _: *const notification_text.Table) void {}
+
+fn settingsChange(wire: handlers.SettingsChange) !SettingsChange {
+    return .{
+        .display_language = if (wire.displayLanguage) |text|
+            std.meta.stringToEnum(notification_text.Locale, text) orelse return error.InvalidBridgePayload
+        else
+            null,
+        .automatic_error_reports = wire.automaticErrorReports,
+        .model_setup_introduced = wire.modelSetupIntroduced,
+    };
+}
+
+fn writeSettingsView(output: []u8, view: SettingsView) ![]const u8 {
+    return std.fmt.bufPrint(output, "{{\"displayLanguage\":{s},\"automaticErrorReports\":{},\"modelSetupIntroduced\":{},\"available\":{}}}", .{
+        if (view.display_language) |language| switch (language) {
+            .@"en-US" => "\"en-US\"",
+            .@"zh-CN" => "\"zh-CN\"",
+            .pseudo => "\"pseudo\"",
+        } else "null",
+        view.automatic_error_reports,
+        view.model_setup_introduced,
+        view.available,
+    });
+}
+
+fn writeSettingsResult(output: []u8, accepted: bool, view: SettingsView) ![]const u8 {
+    const head = try std.fmt.bufPrint(output, "{{\"accepted\":{},\"settings\":", .{accepted});
+    const body = try writeSettingsView(output[head.len..], view);
+    if (head.len + body.len >= output.len) return error.NoSpaceLeft;
+    output[head.len + body.len] = '}';
+    return output[0 .. head.len + body.len + 1];
+}
 fn cancelUnavailableDialog(_: ?*anyopaque, _: u64) void {}
 
 pub const Platform = struct {
@@ -230,6 +262,39 @@ pub const FeedbackDescription = struct {
     detail_logs: bool,
     /// Whether this build sends automatic reports at all.
     automatic_reports: bool,
+};
+
+/// The settings the user decides, which Application keeps
+/// (src/app/settings.zig). The Renderer only reads and changes them.
+pub const SettingsHost = struct {
+    context: *anyopaque,
+    describe_fn: *const fn (*anyopaque) SettingsView,
+    /// Records one change; false when it could not be recorded.
+    update_fn: *const fn (*anyopaque, SettingsChange) bool,
+    /// Transition T6 (src/app/legacy_preferences_import.zig): fills only
+    /// what the user has not decided; false when nothing could be recorded.
+    import_legacy_fn: *const fn (*anyopaque, SettingsChange) bool,
+};
+
+pub const SettingsView = struct {
+    /// Null follows the system's languages.
+    display_language: ?notification_text.Locale,
+    automatic_error_reports: bool,
+    model_setup_introduced: bool,
+    /// False while changes cannot be recorded.
+    available: bool,
+};
+
+pub const SettingsChange = struct {
+    display_language: ?notification_text.Locale = null,
+    automatic_error_reports: ?bool = null,
+    model_setup_introduced: ?bool = null,
+
+    fn count(self: SettingsChange) usize {
+        return @as(usize, @intFromBool(self.display_language != null)) +
+            @intFromBool(self.automatic_error_reports != null) +
+            @intFromBool(self.model_setup_introduced != null);
+    }
 };
 
 pub const ModelsHost = struct {
@@ -390,6 +455,7 @@ pub const Dispatcher = struct {
     updates_host: ?UpdatesHost = null,
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
+    settings_host: ?SettingsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
@@ -473,6 +539,10 @@ pub const Dispatcher = struct {
         self.feedback_host = host;
     }
 
+    pub fn setSettingsHost(self: *Dispatcher, host: ?SettingsHost) void {
+        self.settings_host = host;
+    }
+
     pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
         self.updates_host = host;
     }
@@ -529,6 +599,9 @@ pub const Dispatcher = struct {
             .{ .name = commands.report_renderer_error, .function = reportRendererError },
             .{ .name = commands.feedback_describe, .function = describeFeedback },
             .{ .name = commands.feedback_stage, .function = stageFeedback },
+            .{ .name = commands.settings_describe, .function = describeSettings },
+            .{ .name = commands.settings_update, .function = updateSettings },
+            .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -1195,6 +1268,45 @@ pub const Dispatcher = struct {
             std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"detailLogs\":{},\"automaticReports\":{}}}", .{ bytes, description.detail_logs, description.automatic_reports })
         else
             std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"detailLogs\":{},\"automaticReports\":{}}}", .{ description.detail_logs, description.automatic_reports });
+    }
+
+    fn describeSettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.settings_host orelse return error.InvalidBridgePayload;
+        return writeSettingsView(output, host.describe_fn(host.context));
+    }
+
+    /// One change at a time; the reply carries the settings as recorded.
+    fn updateSettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.SettingsChange, invocation.request.payload);
+        defer parsed.deinit();
+        const change = try settingsChange(parsed.value);
+        if (change.count() != 1) return error.InvalidBridgePayload;
+        const host = self.settings_host orelse return error.InvalidBridgePayload;
+        return writeSettingsResult(output, host.update_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    /// Transition T6: the values an older release kept in the Renderer.
+    fn importLegacySettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.SettingsChange, invocation.request.payload);
+        defer parsed.deinit();
+        const change = try settingsChange(parsed.value);
+        if (change.count() == 0) return error.InvalidBridgePayload;
+        const host = self.settings_host orelse return error.InvalidBridgePayload;
+        return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
     }
 
     fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -9631,6 +9743,51 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"detailLogs\":false,\"automaticReports\":true}") != null);
+        const SettingsHarness = struct {
+            view: SettingsView = .{ .display_language = null, .automatic_error_reports = true, .model_setup_introduced = false, .available = true },
+            accept: bool = true,
+            imported: ?SettingsChange = null,
+
+            fn describe(context: *anyopaque) SettingsView {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                return self.view;
+            }
+            fn update(context: *anyopaque, change: SettingsChange) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (!self.accept) return false;
+                if (change.display_language) |value| self.view.display_language = value;
+                if (change.automatic_error_reports) |value| self.view.automatic_error_reports = value;
+                if (change.model_setup_introduced) |value| self.view.model_setup_introduced = value;
+                return true;
+            }
+            fn importLegacy(context: *anyopaque, change: SettingsChange) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.imported = change;
+                return self.accept;
+            }
+        };
+        var settings_harness: SettingsHarness = .{};
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.describe\",\"payload\":{}}", source, &response), "displayLanguage") == null);
+        dispatcher.setSettingsHost(.{ .context = &settings_harness, .describe_fn = SettingsHarness.describe, .update_fn = SettingsHarness.update, .import_legacy_fn = SettingsHarness.importLegacy });
+        defer dispatcher.setSettingsHost(null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.describe\",\"payload\":{}}", source, &response), "{\"displayLanguage\":null,\"automaticErrorReports\":true,\"modelSetupIntroduced\":false,\"available\":true}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":false}}", source, &response), "{\"accepted\":true,\"settings\":{\"displayLanguage\":null,\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"displayLanguage\":\"zh-CN\"}}", source, &response), "\"displayLanguage\":\"zh-CN\"") != null);
+        // One change per update, a known language, no other fields.
+        for ([_][]const u8{
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":true,\"modelSetupIntroduced\":true}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"displayLanguage\":\"fr-FR\"}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":\"false\"}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"theme\":\"dark\"}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{}}",
+        }) |request| try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"accepted\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{\"automaticErrorReports\":false,\"modelSetupIntroduced\":true}}", source, &response), "\"accepted\":true") != null);
+        try std.testing.expectEqual(false, settings_harness.imported.?.automatic_error_reports.?);
+        try std.testing.expectEqual(true, settings_harness.imported.?.model_setup_introduced.?);
+        try std.testing.expect(settings_harness.imported.?.display_language == null);
+        settings_harness.accept = false;
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

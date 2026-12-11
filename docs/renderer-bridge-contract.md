@@ -694,7 +694,15 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 `metawork.feedback.stage` 为同步命令，payload 为 `{ generation, key, offset, text }`，把会话的一段 UTF-8 文本追加到该 `key` 的暂存末尾，`offset` 必须等于已暂存字节数，`offset = 0` 清空该 key 已有暂存重新开始，因此同一报告的重试与导出 zip 都可重新完整暂存；结果为 `{ stagedBytes }`。单份会话上限 32 MiB，Host 最多同时暂存两份，新 key 替换最早的一份。分段使会话大小不受单条 Bridge 消息上限约束，上传过大时仍可导出 zip。
 
-`metawork.feedback.describe` 为同步命令，只要求启动窗口，payload 为 `{}`，结果为 `{ crashBytes, detailLogs, automaticReports }`：`crashBytes` 是本次启动仍持有、尚未被报告取走的上次非正常退出摘要字节数，没有时为 null；`detailLogs` 表示反馈附带的日志里是否有详细诊断日志；`automaticReports` 表示本构建是否发送自动上报，开发构建为 false，此时 Host 也拒收 `automatic` 报告。
+`metawork.feedback.describe` 为同步命令，只要求启动窗口，payload 为 `{}`，结果为 `{ crashBytes, detailLogs, automaticReports }`：`crashBytes` 是本次启动仍持有、尚未被报告取走的上次非正常退出摘要字节数，没有时为 null；`detailLogs` 表示反馈附带的日志里是否有详细诊断日志；`automaticReports` 表示本构建是否发送自动上报，开发构建为 false，此时 Host 也拒收 `automatic` 报告。用户的设置不允许自动上报时（见下节），Host 同样拒收 `automatic` 报告，上次非正常退出的报告也不例外。
+
+## 用户设置
+
+显示语言、自动上报开关和「模型设置引导已处理」是用户的决定，由 Host 保存（[需求](requirements.md#58-桌面能力) 的用户设置一条）；Renderer 不保存它们，只在 localStorage 里留一份上次显示的语言，供连接前的首屏使用，连接后以 Host 的值为准。三条命令都是同步命令，要求当前连接的窗口并在主线程处理，payload 未知字段拒绝。设置以 `{ displayLanguage, automaticErrorReports, modelSetupIntroduced, available }` 表示：`displayLanguage = en-US | zh-CN | pseudo | null`，null 表示跟随系统语言；`automaticErrorReports` 是生效值，用户没有决定过时为 true，设置无法读取或曾被隔离时为 false；`modelSetupIntroduced` 没有决定过时为 false；`available = false` 表示 Host 当前无法记录修改。
+
+- `metawork.settings.describe`：payload 为 `{}`，结果为设置。Renderer 在每次建立连接后读取一次。
+- `metawork.settings.update`：payload 恰好带一项 `displayLanguage`、`automaticErrorReports` 或 `modelSetupIntroduced`，结果为 `{ accepted, settings }`；`accepted = false` 表示没有记录，`settings` 是 Host 当前的值。
+- `metawork.settings.importLegacy`：过渡兼容，见[过渡兼容](transition-compatibility.md)。payload 带上述三项中的至少一项，是 0.3.x 及更早版本留在 WebView localStorage 里的值；Host 只填补用户尚未决定的项，结果同 `update`。
 
 ## Inbox commands
 

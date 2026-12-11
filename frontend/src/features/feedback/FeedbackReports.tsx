@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import type { HostSettingsControl } from "../../app/host-settings.ts";
 import type { BridgeClient } from "../../bridge/client.ts";
 import type { RunView, TaskSummary, TaskView } from "../../bridge/contracts.ts";
 import {
@@ -36,7 +37,6 @@ export type FeedbackControls = {
   setAutomaticErrorReports: (enabled: boolean) => void;
 };
 
-const automaticPreference = "metawork.feedback.automatic-error-reports";
 const reportedPreference = "metawork.feedback.reported-runs";
 const rememberedLimit = 200;
 const recentSessionLimit = 10;
@@ -80,12 +80,15 @@ export function useFeedbackReports(
   client: BridgeClient,
   connected: boolean,
   tasks: TaskSummary[],
+  hostSettings: HostSettingsControl,
 ) {
   const { t } = useI18n();
   const [request, setRequest] = useState<FeedbackRequest | null>(null);
-  const [automatic, setAutomatic] = useState(
-    () => readLocalPreference(automaticPreference) !== "false",
-  );
+  // The user's choice, as the Host keeps it; unknown until it answers, and
+  // nothing goes out automatically before then. The Host refuses what the
+  // setting does not allow as well.
+  const automatic = hostSettings.settings?.automaticErrorReports ?? null;
+  const updateSettings = hostSettings.update;
   // Whether this build sends automatic reports; unknown until the Host
   // says. A development build sends none.
   const [hostAutomatic, setHostAutomatic] = useState<boolean | null>(null);
@@ -95,7 +98,7 @@ export function useFeedbackReports(
   // A previous run that did not exit cleanly is reported once, silently,
   // like a run error. The Host hands its summary to one report only.
   useEffect(() => {
-    if (!connected || crashOffered.current) return;
+    if (!connected || automatic === null || crashOffered.current) return;
     crashOffered.current = true;
     client
       .describeFeedback()
@@ -123,8 +126,9 @@ export function useFeedbackReports(
       const diagnostics = runDiagnostics(run);
       const finished = Number(run.finishedAtUnixMs ?? 0);
       if (!diagnostics || finished < launchedAt) return;
-      // Decided once the Host has said whether this build reports at all.
-      if (hostAutomatic === null) return;
+      // Decided once the Host has said whether this build reports at all,
+      // and what the user chose.
+      if (hostAutomatic === null || automatic === null) return;
       const id = `${task.id}:${run.id}`;
       if (reported.current.has(id)) return;
       remember(reportedPreference, reported.current, id);
@@ -152,13 +156,12 @@ export function useFeedbackReports(
           sessions: recentSessions(tasks),
         }),
       reportRunError,
-      automaticErrorReports: automatic,
+      automaticErrorReports: automatic === true,
       setAutomaticErrorReports: (enabled) => {
-        setAutomatic(enabled);
-        writeLocalPreference(automaticPreference, String(enabled));
+        void updateSettings({ automaticErrorReports: enabled }).catch(() => {});
       },
     }),
-    [automatic, reportRunError, tasks],
+    [automatic, reportRunError, tasks, updateSettings],
   );
 
   const dialog = request && (
