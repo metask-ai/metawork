@@ -198,4 +198,5 @@ test {
     _ = generate_image;
     _ = generate_video;
     _ = mcp_install;
+    _ = read_office;
 }

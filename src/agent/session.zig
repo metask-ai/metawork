@@ -2955,7 +2955,7 @@ pub const Session = struct {
         };
         const origin: log.Origin = switch (T) {
             read_office.Failure => switch (reason) {
-                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .invalid_cursor, .cancelled => .user,
+                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
                 .source_changed, .read_failed => .environment,
                 .unavailable => .unknown,
                 .capacity => .internal,

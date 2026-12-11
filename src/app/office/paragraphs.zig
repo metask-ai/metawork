@@ -6,7 +6,7 @@ const pages = @import("page.zig");
 
 pub const Paragraphs = struct {
     a: std.mem.Allocator,
-    page: *pages.Page,
+    page: *pages.ItemPage,
     slide: ?usize,
     ns: xml.Ns,
     paragraph: usize = 0,
@@ -22,7 +22,7 @@ pub const Paragraphs = struct {
     const Frame = struct { depth: usize, record: ?usize };
     const Record = struct { ordinal: u32, item: pages.Item, value: std.ArrayList(u8) = .empty };
 
-    pub fn init(a: std.mem.Allocator, page: *pages.Page, slide: ?usize) Paragraphs {
+    pub fn init(a: std.mem.Allocator, page: *pages.ItemPage, slide: ?usize) Paragraphs {
         return .{ .a = a, .page = page, .slide = slide, .ns = if (slide != null) .drawing else .word };
     }
 

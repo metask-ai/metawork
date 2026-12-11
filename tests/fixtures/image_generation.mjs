@@ -278,10 +278,33 @@ const server = createServer(async (request, response) => {
         );
       const path = references.at(-1);
       const format = path?.split(".").at(-1);
+      // One check per page, in reading order.
       const expected = {
-        docx: ["表前", "表内"],
-        xlsx: ["A&B", "1+1", "2", "E3+1", "inline"],
-        pptx: ["首页", "末页"],
+        docx: [
+          (page) => page.items?.length === 1 && page.items[0].text === "表前",
+          (page) =>
+            page.items?.length === 1 &&
+            page.items[0].text === "表内" &&
+            page.items[0].row === 1 &&
+            page.items[0].column === 1,
+        ],
+        xlsx: [
+          (page) =>
+            JSON.stringify(page.sheets) ===
+              '[{"name":"数据","range":"B3:G3","rows":1}]' &&
+            JSON.stringify(page.blocks) ===
+              '[{"sheet":"数据","rows":[{"r":3,"B":"A&B","E":{"f":"1+1","v":"2"},"F":{"f":"E3+1"},"G":"inline"}]}]',
+        ],
+        pptx: [
+          (page) =>
+            page.items?.length === 1 &&
+            page.items[0].text === "首页" &&
+            page.items[0].slide === 1,
+          (page) =>
+            page.items?.length === 1 &&
+            page.items[0].text === "末页" &&
+            page.items[0].slide === 2,
+        ],
       }[format];
       if (!expected || !payload.tools.some((t) => t.name === "ReadOffice"))
         throw Error("missing Office attachment or tool");
@@ -301,30 +324,12 @@ const server = createServer(async (request, response) => {
             ? returned.content
             : returned?.content?.[0]?.text;
         const page = JSON.parse(body);
-        const item = page.items?.[0];
         if (
           page.status !== "ok" ||
           page.format !== format ||
-          page.items.length !== 1 ||
-          item.text !== expected[uses.length - 1]
+          !expected[uses.length - 1](page)
         )
           throw Error("unexpected Office page: " + body);
-        if (
-          format === "docx" &&
-          uses.length === 2 &&
-          (item.row !== 1 || item.column !== 1)
-        )
-          throw Error("table coordinates");
-        if (
-          format === "xlsx" &&
-          (item.sheet !== "数据" ||
-            item.address !== ["B3", "E3", "E3", "F3", "G3"][uses.length - 1] ||
-            (uses.length === 2 && !item.hasCachedValue) ||
-            (uses.length === 4 && item.hasCachedValue !== false))
-        )
-          throw Error("cell coordinates or cache");
-        if (format === "pptx" && item.slide !== uses.length)
-          throw Error("slide order");
         if (uses.length === expected.length) {
           if (page.nextCursor !== null) throw Error("nonterminal last page");
           trace({ kind: "office_pages_verified", format, pages: uses.length });
@@ -860,7 +865,9 @@ const server = createServer(async (request, response) => {
     if (mode === "read-office") {
       // End this turn so the test can report its missing verification record.
       response.writeHead(200, { "content-type": "text/event-stream" });
-      return response.end(protocolTextSse("anthropic", "Fixture assertion failed."));
+      return response.end(
+        protocolTextSse("anthropic", "Fixture assertion failed."),
+      );
     }
     response.writeHead(500);
     response.end("fixture assertion failed");
