@@ -573,16 +573,11 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&skill_import_measurement_tests.step);
     b.step("test-skill-import-performance", "Measure Skill file lifecycle apart from presentation and Run execution").dependOn(&b.addRunArtifact(skill_import_measurement_tests).step);
     const attachments_step = b.step("test-attachments", "Run attachment resources, staging and Bridge admission tests");
-    for ([_][]const u8{ "metawork_image_png", "metawork_image_scale" }) |name| {
+    for ([_][]const u8{ "metawork_image_png", "metawork_image_pixels" }) |name| {
         const family_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(test_modules.product_attachment, name) }));
         attachments_step.dependOn(&family_tests.step);
         artifacts.tests.step.dependOn(&family_tests.step);
     }
-    // No consumer imports the orientation transform yet, so its tests do not
-    // reach it through product_attachment.
-    const orient_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_orient }));
-    attachments_step.dependOn(&orient_tests.step);
-    artifacts.tests.step.dependOn(&orient_tests.step);
     // No consumer imports the JPEG encoder yet, so its tests do not reach it
     // through product_attachment.
     const jpeg_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_jpeg }));
@@ -1234,7 +1229,6 @@ const WiredModules = struct {
     agent_http_transport: *std.Build.Module,
     metawork_image_container: *std.Build.Module,
     metawork_image_jpeg: *std.Build.Module,
-    metawork_image_orient: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     agent_session: *std.Build.Module,
     agent_contract: *std.Build.Module,
@@ -1902,11 +1896,17 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const metawork_image_pixels = b.createModule(.{
+        .root_source_file = b.path("src/foundation/image/pixels.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const metawork_image_container = b.createModule(.{
         .root_source_file = b.path("src/foundation/image/container.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    metawork_image_container.addImport("metawork_image_pixels", metawork_image_pixels);
     agent_completion.addImport("agent_protocol", agent_protocol);
     agent_completion.addImport("agent_model_binding", agent_model_binding);
     agent_completion.addImport("agent_http_transport", agent_http_transport);
@@ -2483,11 +2483,7 @@ fn wireAgentCore(
     const metawork_image_png = b.createModule(.{ .root_source_file = b.path("src/foundation/image/png.zig"), .target = target, .optimize = root_module.optimize });
     metawork_image_png.addImport("metawork_image_container", metawork_image_container);
     product_attachment.addImport("metawork_image_png", metawork_image_png);
-    const metawork_image_scale = b.createModule(.{ .root_source_file = b.path("src/foundation/image/scale.zig"), .target = target, .optimize = root_module.optimize });
-    product_attachment.addImport("metawork_image_scale", metawork_image_scale);
-    const metawork_image_orient = b.createModule(.{ .root_source_file = b.path("src/foundation/image/orient.zig"), .target = target, .optimize = root_module.optimize });
-    metawork_image_orient.addImport("metawork_image_container", metawork_image_container);
-    metawork_image_orient.addImport("metawork_image_scale", metawork_image_scale);
+    product_attachment.addImport("metawork_image_pixels", metawork_image_pixels);
     const metawork_image_jpeg = b.createModule(.{ .root_source_file = b.path("src/foundation/image/jpeg.zig"), .target = target, .optimize = root_module.optimize });
     metawork_image_jpeg.addImport("metawork_image_container", metawork_image_container);
     product_attachment.addImport("metawork_image_container", metawork_image_container);
@@ -2498,6 +2494,7 @@ fn wireAgentCore(
     });
     attachment_staging.addImport("metawork_product_attachment", product_attachment);
     attachment_staging.addImport("metawork_image_container", metawork_image_container);
+    attachment_staging.addImport("metawork_image_pixels", metawork_image_pixels);
 
     const file_preview = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_preview.zig"),
@@ -3108,6 +3105,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_control_runtime.addImport("metawork_image_pixels", metawork_image_pixels);
     product_control_runtime.addImport("no_follow_file", no_follow_file);
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
@@ -3394,7 +3392,7 @@ fn wireAgentCore(
         app_single_instance_compat,
     );
 
-    app.addImport("metawork_image_container", metawork_image_container);
+    app.addImport("metawork_image_pixels", metawork_image_pixels);
     app.addImport("metawork_mcp_platform", mcp_platform);
     app.addImport("metawork_mcp_oauth", mcp_oauth);
 
@@ -3441,7 +3439,6 @@ fn wireAgentCore(
         .agent_http_transport = agent_http_transport,
         .metawork_image_container = metawork_image_container,
         .metawork_image_jpeg = metawork_image_jpeg,
-        .metawork_image_orient = metawork_image_orient,
         .product_permission_review = product_permission_review,
         .agent_session = session,
         .agent_contract = agent_contract,

@@ -1,6 +1,7 @@
 //! Pure encoded-image container facts. Callers own admission and EOF policy.
 //! No pixel decoder, platform effects, credentials, or Product/Agent authority.
 const std = @import("std");
+const Orientation = @import("metawork_image_pixels").Orientation;
 
 test "container termination is a fact and trailing bytes do not repair truncation" {
     // Structurally bounded JPEG; this fixture does not assert pixel decodability.
@@ -32,21 +33,6 @@ test "WebP RIFF bounds remain strict inside a file with trailing data" {
 }
 
 pub const Format = enum { png, jpeg, webp };
-
-/// Exif Orientation (TIFF tag 0x0112). Each value names what to do to the
-/// stored pixels to display them; `width` and `height` stay the stored size.
-pub const Orientation = enum(u16) {
-    normal = 1,
-    flip_horizontal = 2,
-    rotate_180 = 3,
-    flip_vertical = 4,
-    transpose = 5,
-    /// Clockwise.
-    rotate_90 = 6,
-    transverse = 7,
-    /// Clockwise.
-    rotate_270 = 8,
-};
 
 pub const Info = struct {
     format: Format,

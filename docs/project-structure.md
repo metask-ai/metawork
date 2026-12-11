@@ -37,7 +37,7 @@
 
 Foundation 的 `log/contract.zig` 定义可移植的诊断记录与隐私字段，`log/engine.zig` 拥有异步写入和文件保留。Application 安装引擎，其他 owner 可消费纯合同。语义见[日志合同](logging.md)。
 
-Foundation 的 `image/` 族只有纯合同：解析有界的编码图片容器、编码尺寸、动画、Exif 方向及主图/容器结束事实，按面积缩放、按 Exif 方向旋转翻转 RGBA 像素，并把 RGBA 像素写成 PNG 或 baseline JPEG；它不解码像素，也不执行平台 effect。格式准入、尺寸与字节预算及尾部政策由 Agent 与 Product 各自拥有，像素解码由 Application 组合 Native SDK 完成。
+Foundation 的 `image/` 族只有纯合同：解析有界的编码图片容器、编码尺寸、动画、Exif 方向及主图/容器结束事实，按面积缩放、按 Exif 方向旋转翻转 RGBA 像素，并把 RGBA 像素写成 PNG 或 baseline JPEG；它不解码像素，也不执行平台 effect。族为调用方分配的结果归调用方所有，族自己分配又不交出去的缓冲在释放前清零。格式准入、尺寸与字节预算及尾部政策由 Agent 与 Product 各自拥有，像素解码由 Application 组合 Native SDK 完成。
 
 Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能力：持久化的原子替换、独占发布与独占改名、流式写入后提交、目录项落盘、临时文件的命名与清扫、不跟随链接的打开和单级名字校验。`fs/contract.zig` 定义名字与临时名规则、全为枚举的失败事实和 `Files` 端口；`fs/engine.zig` 实现端口，平台差异只在它的 `windows.zig`、`macos.zig` 中，其他目标在编译期拒绝。Application 组合引擎，其他 owner 只消费合同与注入的端口；文件格式、隔离与恢复政策仍归各存储 owner。语义见[文件系统合同](filesystem.md)。
 

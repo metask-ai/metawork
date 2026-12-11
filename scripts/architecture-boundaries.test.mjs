@@ -316,9 +316,8 @@ const foundationContracts = [
   "metawork_http_sse",
   "metawork_image_container",
   "metawork_image_jpeg",
-  "metawork_image_orient",
+  "metawork_image_pixels",
   "metawork_image_png",
-  "metawork_image_scale",
   "metawork_oauth_loopback",
   "metawork_oauth_mechanics",
   "metawork_storage_sql",
@@ -1632,18 +1631,33 @@ test("the image container parser never allocates or keeps state", () => {
   );
 });
 
-test("the image family keeps its retired src/image root and module names out", () => {
+/** Module names the image family no longer has. */
+const retiredImageModules = [
+  "image_container",
+  "image_png",
+  "metawork_image_scale",
+  "metawork_image_orient",
+];
+
+test("the image family keeps its retired roots and module names out", () => {
   assert.equal(existsSync(new URL("src/image/", root)), false);
-  assert.doesNotMatch(
-    read("build.zig"),
-    /src\/image\/|"image_(?:container|png)"/,
-  );
-  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
-    assert.doesNotMatch(
-      read(file),
-      /@import\("image_(?:container|png)"\)/,
+  for (const file of ["scale.zig", "orient.zig"])
+    assert.equal(
+      existsSync(new URL(`src/foundation/image/${file}`, root)),
+      false,
       file,
     );
+  const build = read("build.zig");
+  assert.doesNotMatch(build, /src\/image\//);
+  for (const name of retiredImageModules)
+    assert.equal(build.includes(`"${name}"`), false, name);
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    for (const name of retiredImageModules)
+      assert.equal(
+        read(file).includes(`@import("${name}")`),
+        false,
+        `${file} imports ${name}`,
+      );
 });
 
 test("the Foundation family rules reject synthetic violations", () => {

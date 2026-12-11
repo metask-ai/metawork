@@ -21,7 +21,6 @@ pub const Candidate = struct {
 pub const testing = if (@import("builtin").is_test) @import("attachment/testing.zig") else void;
 pub const image = @import("attachment/image.zig");
 pub const ImagePreparation = image.Decoder;
-pub const ImageSize = image.Size;
 pub const RenderPort = struct {
     context: *anyopaque,
     render_fn: *const fn (*anyopaque, *image.Work) Error!void,
@@ -1233,7 +1232,7 @@ test "static originals are borrowed byte for byte with their model format; anima
 test "trailing data and a decodable JPEG without EOI produce only bounded PNG pixels" {
     const missing_eoi = testing.jpeg[0 .. testing.jpeg.len - 2];
     const Decoder = struct {
-        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!ImageSize {
+        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             try std.testing.expectEqual(max_image_preview_pixels, budget);
             // Model a Native decoder that accepts the JPEG scan without its end marker.
             const input = if (std.mem.eql(u8, bytes, missing_eoi)) testing.jpeg else bytes;
@@ -1295,7 +1294,7 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     borrowed.consume();
 
     const Refusal = struct {
-        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!ImageSize {
+        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!@import("metawork_image_pixels").Size {
             return error.ImageDecodeFailed;
         }
     };

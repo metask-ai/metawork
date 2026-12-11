@@ -1,9 +1,9 @@
 //! Application owns the loop-thread Native image decoder.
 const std = @import("std");
-const product_control = @import("metawork_product_control");
+const image_pixels = @import("metawork_image_pixels");
 const app_platform = @import("platform.zig");
 
-pub fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!product_control.AttachmentImageSize {
+pub fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!image_pixels.Size {
     const self: *app_platform.Adapter = @ptrCast(@alignCast(context orelse return error.RuntimeUnavailable));
     if (std.Thread.getCurrentId() != self.main_thread_id) return error.WrongThread;
     const svc = self.services() orelse return error.RuntimeUnavailable;
@@ -26,10 +26,10 @@ pub const Queue = struct {
         buffer: []u8,
         pixels: usize,
         ready: std.Io.Event = .unset,
-        result: ?product_control.AttachmentImageSize = null,
+        result: ?image_pixels.Size = null,
     };
 
-    pub fn worker(ctx: ?*anyopaque, bytes: []const u8, buffer: []u8, pixels: usize, cancelled: *const std.atomic.Value(u32)) anyerror!product_control.AttachmentImageSize {
+    pub fn worker(ctx: ?*anyopaque, bytes: []const u8, buffer: []u8, pixels: usize, cancelled: *const std.atomic.Value(u32)) anyerror!image_pixels.Size {
         const self: *Queue = @ptrCast(@alignCast(ctx.?));
         const io = self.adapter.io;
         self.mutex.lockUncancelable(io);

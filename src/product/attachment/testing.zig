@@ -1,6 +1,6 @@
 //! Small containers used by Product tests with a deterministic pixel decoder.
 const std = @import("std");
-const Size = @import("image.zig").Size;
+const Size = @import("metawork_image_pixels").Size;
 pub const png = "\x89PNG\r\n\x1a\n" ++
     "\x00\x00\x00\x0dIHDR\x00\x00\x00\x08\x00\x00\x00\x04\x08\x06\x00\x00\x00\xb3\xcd\x7e\xf0" ++
     "\x00\x00\x00\x0cIDAT\x78\x9c\x63\x60\x18\x78\x00\x00\x00\x84\x00\x01\x3c\xa6\x7b\x59" ++
