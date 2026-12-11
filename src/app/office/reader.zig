@@ -5,6 +5,9 @@ const output = @import("app_output_file");
 const tool = @import("metawork_agent_contract").read_office;
 const xml = @import("xml.zig");
 const pages = @import("page.zig");
+const sheets = @import("worksheet.zig");
+const paras = @import("paragraphs.zig");
+const slides = @import("slides.zig");
 const Page = pages.Page;
 const Allocator = std.mem.Allocator;
 const Cancel = std.atomic.Value(bool);
@@ -12,10 +15,11 @@ const eq = std.mem.eql;
 
 pub fn read(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cancel: *const Cancel) tool.Outcome {
     const page = extract(io, allocator, file, args, key, cancel) catch |err| return .{ .failed = switch (err) {
-        error.InvalidArguments => .invalid_arguments,
+        error.InvalidArguments, error.InvalidRange => .invalid_arguments,
         error.UnsupportedFormat => .unsupported_format,
         error.ZipEncryptionUnsupported => .encrypted,
         error.SizeLimit => .size_limit,
+        error.NotFound => .not_found,
         error.InvalidCursor => .invalid_cursor,
         error.SourceChanged => .source_changed,
         error.OutOfMemory => .capacity,
@@ -52,6 +56,9 @@ const Parts = struct {
             if (slot.found_existing) return error.InvalidDocument;
             slot.value_ptr.* = entry;
         }
+    }
+    fn has(p: *Parts, name: []const u8) !bool {
+        return p.index.contains(try std.ascii.allocLowerString(p.a, name));
     }
     fn open(p: *Parts, name: []const u8) !std.zip.Iterator.Entry {
         if (p.cancel.load(.acquire)) return error.Cancelled;
@@ -157,41 +164,263 @@ const RelationReader = struct {
             if (std.mem.startsWith(u8, kind, prefix)) break kind[prefix.len..];
         } else return;
         if (!eq(u8, el.attr(.none, "TargetMode") orelse "Internal", "Internal")) return;
-        if (!eq(u8, local, "worksheet") and !eq(u8, local, "chartsheet") and !eq(u8, local, "slide") and !eq(u8, local, "sharedStrings")) return;
+        if (!eq(u8, local, "worksheet") and !eq(u8, local, "chartsheet") and !eq(u8, local, "slide") and !eq(u8, local, "sharedStrings") and !eq(u8, local, "styles") and !eq(u8, local, "notesSlide")) return;
         const key = el.attr(.none, "Id") orelse return error.InvalidDocument;
         if (self.rels.contains(key)) return error.InvalidDocument;
         try self.rels.put(self.a, try self.a.dupe(u8, key), .{ .kind = try self.a.dupe(u8, local), .target = try resolvePart(self.a, self.source, el.attr(.none, "Target") orelse return error.InvalidDocument) });
     }
 };
 
+/// The relationships of `source`, or none when it has no relationship part.
+fn relations(a: Allocator, parts: *Parts, source: []const u8) !Relations {
+    const slash = if (std.mem.lastIndexOfScalar(u8, source, '/')) |i| i + 1 else 0;
+    const path = try std.fmt.allocPrint(a, "{s}_rels/{s}.rels", .{ source[0..slash], source[slash..] });
+    var rels: RelationReader = .{ .a = a, .source = source };
+    if (try parts.has(path)) try parts.visit(path, .package_rel, "Relationships", &rels);
+    return rels.rels;
+}
+
+fn related(rels: Relations, kind: []const u8) ?[]const u8 {
+    var it = rels.valueIterator();
+    while (it.next()) |r| if (eq(u8, r.kind, kind)) return r.target;
+    return null;
+}
+
 const Listing = struct {
     a: Allocator,
     slides: bool,
     rels: Relations,
-    parts: std.ArrayList(struct { path: []const u8, name: []const u8 }) = .empty,
+    parts: std.ArrayList(struct { path: []const u8, name: []const u8, hidden: bool }) = .empty,
+    date1904: bool = false,
 
-    pub fn start(self: *@This(), el: xml.Element, _: usize) !void {
+    pub fn start(self: *@This(), el: xml.Element, depth: usize) !void {
+        if (!self.slides and depth == 2 and el.name.is(.sheet, "workbookPr")) {
+            const value = el.attr(.none, "date1904") orelse "0";
+            self.date1904 = eq(u8, value, "1") or eq(u8, value, "true");
+        }
         if (!(if (self.slides) el.name.is(.presentation, "sldId") else el.name.is(.sheet, "sheet"))) return;
         const rel = self.rels.get(el.attr(.rel, "id") orelse return error.InvalidDocument) orelse return error.InvalidDocument;
         if (!self.slides and eq(u8, rel.kind, "chartsheet")) return;
         if (!eq(u8, rel.kind, if (self.slides) "slide" else "worksheet")) return error.InvalidDocument;
         const name = if (self.slides) "" else el.attr(.none, "name") orelse return error.InvalidDocument;
         if (name.len > 256) return error.InvalidDocument;
-        try self.parts.append(self.a, .{ .path = rel.target, .name = try self.a.dupe(u8, name) });
+        const state = el.attr(.none, "state") orelse "visible";
+        try self.parts.append(self.a, .{ .path = rel.target, .name = try self.a.dupe(u8, name), .hidden = !eq(u8, state, "visible") });
     }
 };
+
+/// The envelope around a page's main array, reserved before entries.
+const Envelope = struct {
+    format: []const u8,
+    head: []const u8,
+    key: []const u8,
+    warnings: []const u8,
+
+    fn reserved(e: Envelope) usize {
+        // {"status":"ok","format":"F",HEAD"KEY":[ ... ],"nextCursor":"…","warnings":[…]}
+        return "{\"status\":\"ok\",\"format\":\"\",".len + e.format.len + e.head.len + e.key.len + "\"\":[".len +
+            "],\"nextCursor\":\"\"".len + pages.cursor_len + ",\"warnings\":".len + e.warnings.len + "}".len;
+    }
+
+    fn write(e: Envelope, allocator: Allocator, page: *const Page, next: ?[pages.cursor_len]u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "{{\"status\":\"ok\",\"format\":\"{s}\",{s}\"{s}\":[", .{ e.format, e.head, e.key });
+        try page.writeEntries(&out, allocator);
+        try out.appendSlice(allocator, "],\"nextCursor\":");
+        if (next) |token| try out.print(allocator, "\"{s}\"", .{&token}) else try out.appendSlice(allocator, "null");
+        try out.print(allocator, ",\"warnings\":{s}}}", .{e.warnings});
+        std.debug.assert(out.items.len <= pages.max_response_bytes);
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+const max_overview_entries = 256;
+const max_overview_bytes = 8192;
+
+fn readWorkbook(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position) !Result {
+    const slash = if (std.mem.lastIndexOfScalar(u8, main, '/')) |i| i + 1 else 0;
+    var rels: RelationReader = .{ .a = a, .source = main };
+    try parts.visit(try std.fmt.allocPrint(a, "{s}_rels/{s}.rels", .{ main[0..slash], main[slash..] }), .package_rel, "Relationships", &rels);
+    var listing: Listing = .{ .a = a, .slides = false, .rels = rels.rels };
+    try parts.visit(main, .sheet, "workbook", &listing);
+    var strings: sheets.Strings = .{ .a = a };
+    var styles: sheets.Styles = .{ .a = a };
+    var it = rels.rels.valueIterator();
+    while (it.next()) |r| {
+        if (eq(u8, r.kind, "sharedStrings")) try parts.visit(r.target, .sheet, "sst", &strings);
+        if (eq(u8, r.kind, "styles")) try parts.visit(r.target, .sheet, "styleSheet", &styles);
+    }
+    const list = listing.parts.items;
+    var selected: ?u32 = null;
+    if (args.sheet) |name| {
+        for (list, 0..) |part, i| if (eq(u8, part.name, name)) {
+            selected = @intCast(i);
+            break;
+        };
+        if (selected == null) for (list, 0..) |part, i| if (std.ascii.eqlIgnoreCase(part.name, name)) {
+            selected = @intCast(i);
+            break;
+        };
+        if (selected == null) return error.NotFound;
+        if (args.cursor != null and start.part != selected.?) return error.InvalidCursor;
+    }
+    const filter: sheets.Filter = .{ .area = if (args.range) |range| try sheets.parseArea(range) else .{}, .find = args.find };
+    const overview = args.cursor == null and args.sheet == null and args.range == null and args.find == null;
+
+    // A first page lists every sheet, so it scans them all once and keeps
+    // their merged ranges for the content pass.
+    var head: std.ArrayList(u8) = .empty;
+    const merges = try a.alloc(?[]const sheets.Area, list.len);
+    @memset(merges, null);
+    if (overview) {
+        var entries: std.ArrayList(u8) = .empty;
+        var truncated = false;
+        for (list, 0..) |part, i| {
+            var scan: sheets.Sheet = .{ .a = a, .mode = .scan, .summarize = true, .strings = &strings, .styles = &styles, .date1904 = listing.date1904 };
+            try parts.visit(part.path, .sheet, "worksheet", &scan);
+            merges[i] = scan.merges.items;
+            if (truncated) continue;
+            var entry: std.ArrayList(u8) = .empty;
+            try entry.appendSlice(a, "{\"name\":");
+            try pages.writeString(&entry, a, part.name);
+            if (scan.summary.used) |used| {
+                var range: [32]u8 = undefined;
+                var w = std.Io.Writer.fixed(&range);
+                try writeAreaText(&w, used);
+                try entry.print(a, ",\"range\":\"{s}\"", .{w.buffered()});
+            }
+            try entry.print(a, ",\"rows\":{d}", .{scan.summary.rows});
+            if (part.hidden) try entry.appendSlice(a, ",\"hidden\":true");
+            try entry.append(a, '}');
+            if (i >= max_overview_entries or entries.items.len + entry.items.len + 1 > max_overview_bytes) {
+                truncated = true;
+                continue;
+            }
+            if (entries.items.len != 0) try entries.append(a, ',');
+            try entries.appendSlice(a, entry.items);
+        }
+        try head.print(a, "\"sheets\":[{s}],", .{entries.items});
+        if (truncated) try head.appendSlice(a, "\"sheetsTruncated\":true,");
+    }
+    // Reserve room for the longer warnings; the shorter set replaces them
+    // when no block lists shared formulas.
+    var env: Envelope = .{ .format = "xlsx", .head = head.items, .key = "blocks", .warnings = warnings_xlsx_shared };
+    var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
+    var shared = false;
+    const first: u32 = selected orelse start.part;
+    const last: usize = if (selected) |i| i + 1 else list.len;
+    var i: usize = first;
+    while (i < last and page.next == null) : (i += 1) {
+        const part = list[i];
+        const merged = merges[i] orelse blk: {
+            var scan: sheets.Sheet = .{ .a = a, .mode = .scan, .strings = &strings, .styles = &styles, .date1904 = listing.date1904 };
+            try parts.visit(part.path, .sheet, "worksheet", &scan);
+            break :blk scan.merges.items;
+        };
+        var sheet: sheets.Sheet = .{
+            .a = a,
+            .mode = .content,
+            .strings = &strings,
+            .styles = &styles,
+            .date1904 = listing.date1904,
+            .page = &page,
+            .index = @intCast(i),
+            .name_json = try pages.stringAlloc(a, part.name),
+            .filter = filter,
+        };
+        try sheet.prepare(merged);
+        try parts.visit(part.path, .sheet, "worksheet", &sheet);
+        try sheet.finish();
+        shared = shared or sheet.used_shared;
+    }
+    if (!shared) env.warnings = warnings_xlsx;
+    return .{ .page = page, .env = env };
+}
+
+fn writeAreaText(w: *std.Io.Writer, area: sheets.Area) !void {
+    var a: [3]u8 = undefined;
+    var b: [3]u8 = undefined;
+    try w.print("{s}{d}:{s}{d}", .{ sheets.columnName(&a, area.c1), area.r1, sheets.columnName(&b, area.c2), area.r2 });
+}
+
+const warning_common = "Text and saved values only. Images and embedded objects are omitted.";
+const warnings_xlsx = "[\"" ++ warning_common ++ "\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\"]";
+/// Added when a page lists shared formulas.
+const warnings_xlsx_shared = "[\"" ++ warning_common ++ "\",\"Empty cells are skipped. Numbers are returned as stored; cells formatted as dates are shown as dates. A merged range shows its value in its first cell. Comments are omitted.\",\"In each sharedFormulas range, the first cell's formula is filled down; the other cells show saved values only.\"]";
+
+const Result = struct { page: Page, env: Envelope };
+
+fn readDocument(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position) !Result {
+    var styles: paras.Styles = .{ .a = a };
+    if (related(try relations(a, parts, main), "styles")) |path| try parts.visit(path, .word, "styles", &styles);
+    const filter: paras.Filter = .{ .span = if (args.range) |range| try paras.parseSpan(range) else .{}, .find = args.find };
+    var head: std.ArrayList(u8) = .empty;
+    if (args.cursor == null and args.range == null and args.find == null) {
+        // A first page carries the outline, so the body is read once more.
+        var outline: paras.Outline = .{ .a = a };
+        var scan: paras.Document = .{ .a = a, .styles = &styles, .outline = &outline };
+        try parts.visit(main, .word, "document", &scan);
+        try head.print(a, "\"outline\":{{\"paragraphs\":{d},\"tables\":{d},\"headings\":[{s}]", .{ scan.ordinal, scan.tables, outline.headings.items });
+        if (outline.truncated) try head.appendSlice(a, ",\"truncated\":true");
+        try head.appendSlice(a, "},");
+    }
+    const env: Envelope = .{ .format = "docx", .head = head.items, .key = "items", .warnings = warnings_docx };
+    var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
+    var body: paras.Document = .{ .a = a, .styles = &styles, .page = &page, .filter = filter };
+    try parts.visit(main, .word, "document", &body);
+    return .{ .page = page, .env = env };
+}
+
+fn readPresentation(a: Allocator, parts: *Parts, main: []const u8, args: tool.Arguments, start: pages.Position) !Result {
+    var listing: Listing = .{ .a = a, .slides = true, .rels = try relations(a, parts, main) };
+    try parts.visit(main, .presentation, "presentation", &listing);
+    const list = listing.parts.items;
+    const span: paras.Span = if (args.range) |range| try paras.parseSpan(range) else .{};
+    var head: std.ArrayList(u8) = .empty;
+    if (args.cursor == null and args.range == null and args.find == null) try head.print(a, "\"slideCount\":{d},", .{list.len});
+    const env: Envelope = .{ .format = "pptx", .head = head.items, .key = "slides", .warnings = warnings_pptx };
+    var page: Page = .{ .a = a, .start = start, .limit = args.limit, .budget = pages.max_response_bytes - env.reserved() };
+    var i: usize = start.part;
+    while (i < list.len and page.next == null) : (i += 1) {
+        const number: u32 = @intCast(i + 1);
+        if (number < span.first or number > span.last) continue;
+        var body: slides.Reader = .{ .a = a };
+        try parts.visit(list[i].path, .presentation, "sld", &body);
+        var notes: ?[]const u8 = null;
+        if (related(try relations(a, parts, list[i].path), "notesSlide")) |path| {
+            var reader: slides.Reader = .{ .a = a, .notes = true };
+            try parts.visit(path, .presentation, "notes", &reader);
+            notes = try reader.joined();
+        }
+        const slide = try slides.Slide.init(a, number, &body, notes);
+        if (args.find) |needle| if (!slide.contains(needle)) continue;
+        slide.add(&page, @intCast(i)) catch |err| switch (err) {
+            error.PageFull => break,
+            else => return err,
+        };
+    }
+    return .{ .page = page, .env = env };
+}
+
+const warnings_docx = "[\"" ++ warning_common ++ "\",\"Empty paragraphs are skipped. Headers, footers, footnotes, endnotes and comments are omitted.\"]";
+const warnings_pptx = "[\"" ++ warning_common ++ "\",\"Comments are omitted.\"]";
 
 fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cancel: *const Cancel) ![]u8 {
     if (!args.valid()) return error.InvalidArguments;
     if (cancel.load(.acquire)) return error.Cancelled;
     const kind = output.OfficeKind.fromPath(args.path) orelse return error.UnsupportedFormat;
+    // A sheet belongs to a workbook, and a cell range to a sheet.
+    if (args.sheet != null and kind != .excel) return error.InvalidArguments;
+    if (args.range != null and kind == .excel and args.sheet == null) return error.InvalidArguments;
     const stat = file.stat(io) catch return error.ReadFailed;
     if (stat.kind != .file or stat.size > 100_000_000) return error.SizeLimit;
-    const cursor = pages.Cursor.init(key, args.path, stat);
+    const scope: pages.Scope = .{ .sheet = args.sheet, .range = args.range, .find = args.find, .limit = args.limit };
+    const cursor = pages.Cursor.init(key, args.path, stat, scope);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var page: Page = .{ .allocator = a, .start = if (args.cursor) |token| try cursor.decode(token) else .{}, .limit = args.limit };
+    const start: pages.Position = if (args.cursor) |token| try cursor.decode(token) else .{};
     var storage: [4096]u8 = undefined;
     var reader = file.reader(io, &storage);
     var parts: Parts = .{ .a = a, .reader = &reader, .cancel = cancel, .directory = try std.zip.Iterator.init(&reader) };
@@ -200,138 +429,25 @@ fn extract(io: std.Io, allocator: Allocator, file: std.Io.File, args: tool.Argum
     const main = try output.officeMainPart(try parts.bytes("_rels/.rels"));
     const content_type = try output.officeContentType(try parts.bytes("[Content_Types].xml"), main);
     if (!eq(u8, content_type, kind.contentType())) return error.UnsupportedFormat;
-    const paras = @import("paragraphs.zig");
-    const sheets = @import("worksheet.zig");
-    switch (kind) {
-        .word => {
-            var body = paras.Paragraphs.init(a, &page, null);
-            try parts.visit(main, .word, "document", &body);
-        },
-        .powerpoint, .excel => {
-            const slides = kind == .powerpoint;
-            const start = if (std.mem.lastIndexOfScalar(u8, main, '/')) |i| i + 1 else 0;
-            var rels: RelationReader = .{ .a = a, .source = main };
-            try parts.visit(try std.fmt.allocPrint(a, "{s}_rels/{s}.rels", .{ main[0..start], main[start..] }), .package_rel, "Relationships", &rels);
-            var listing: Listing = .{ .a = a, .slides = slides, .rels = rels.rels };
-            try parts.visit(main, if (slides) .presentation else .sheet, if (slides) "presentation" else "workbook", &listing);
-            var strings: sheets.Strings = .{ .a = a };
-            if (!slides) {
-                var it = rels.rels.valueIterator();
-                while (it.next()) |r| if (eq(u8, r.kind, "sharedStrings")) {
-                    try parts.visit(r.target, .sheet, "sst", &strings);
-                };
-            }
-            for (listing.parts.items, 0..) |part, i| {
-                if (page.next != null) break;
-                if (slides) {
-                    var body = paras.Paragraphs.init(a, &page, i + 1);
-                    try parts.visit(part.path, .presentation, "sld", &body);
-                } else {
-                    var sheet: sheets.Worksheet = .{ .a = a, .page = &page, .sheet = part.name, .strings = &strings };
-                    try parts.visit(part.path, .sheet, "worksheet", &sheet);
-                }
-            }
-        },
-    }
+    const result = switch (kind) {
+        .excel => try readWorkbook(a, &parts, main, args, start),
+        .word => try readDocument(a, &parts, main, args, start),
+        .powerpoint => try readPresentation(a, &parts, main, args, start),
+    };
+    try unchanged(io, file, key, args.path, scope, cursor, cancel);
+    return result.env.write(allocator, &result.page, if (result.page.next) |pos| cursor.encode(pos) else null);
+}
+
+/// The file must not have changed while it was read.
+fn unchanged(io: std.Io, file: std.Io.File, key: [32]u8, path: []const u8, scope: pages.Scope, cursor: pages.Cursor, cancel: *const Cancel) !void {
     const current = file.stat(io) catch return error.ReadFailed;
-    if (!std.mem.eql(u8, &cursor.identity, &pages.Cursor.init(key, args.path, current).identity)) return error.SourceChanged;
+    if (!eq(u8, &cursor.identity, &pages.Cursor.init(key, path, current, scope).identity)) return error.SourceChanged;
     if (cancel.load(.acquire)) return error.Cancelled;
-    const next = if (page.next) |pos| cursor.encode(pos) else null;
-    const format = switch (kind) {
-        .word => "docx",
-        .powerpoint => "pptx",
-        .excel => "xlsx",
-    };
-    const scope = switch (kind) {
-        .word => "Headers, footers, footnotes, endnotes and comments are omitted.",
-        .excel => "Dates and numbers are returned as stored. Comments are omitted.",
-        .powerpoint => "Speaker notes and comments are omitted.",
-    };
-    // Keep null nextCursor explicit while omitting unused per-format item fields.
-    const items = try std.json.Stringify.valueAlloc(a, page.items.items, .{ .emit_null_optional_fields = false });
-    const response = try std.fmt.allocPrint(allocator, "{{\"status\":\"ok\",\"format\":\"{s}\",\"items\":{s},\"nextCursor\":{s},\"warnings\":[\"Text and stored values only. Images and embedded objects are omitted.\",\"{s}\"]}}", .{ format, items, if (next) |token| try std.json.Stringify.valueAlloc(a, @as([]const u8, &token), .{}) else "null", scope });
-    std.debug.assert(response.len <= 32768);
-    return response;
 }
 
-fn fixtures() !std.Io.Dir {
-    const path = try std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_READ_OFFICE_FIXTURES");
-    defer std.testing.allocator.free(path);
-    return std.Io.Dir.openDirAbsolute(std.testing.io, path, .{});
-}
-
-const TestPage = struct {
-    items: []const struct { address: []const u8, text: []const u8 },
-    nextCursor: ?[]const u8,
-};
-
-fn expectCells(a: Allocator, file: std.Io.File, args: tool.Arguments, key: [32]u8, cells: []const [2][]const u8) !?[]const u8 {
-    const result = read(std.testing.io, a, file, args, key, &.init(false));
-    try std.testing.expect(result == .page);
-    const page = try std.json.parseFromSliceLeaky(TestPage, a, result.page, .{ .ignore_unknown_fields = true });
-    try std.testing.expectEqual(cells.len, page.items.len);
-    for (cells, page.items) |expected, item| {
-        try std.testing.expectEqualStrings(expected[0], item.address);
-        try std.testing.expectEqualStrings(expected[1], item.text);
-    }
-    return page.nextCursor;
-}
-
-test "ReadOffice reads a dense 5000 by 20 worksheet before and after the cursor" {
-    const io = std.testing.io;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var dir = try fixtures();
-    defer dir.close(io);
-    const file = try dir.openFile(io, "dense.xlsx", .{});
-    defer file.close(io);
-    const key: [32]u8 = @splat(19);
-    var args: tool.Arguments = .{ .path = "dense.xlsx", .limit = 2 };
-    try std.testing.expect(try expectCells(arena.allocator(), file, args, key, &.{
-        .{ "A1", "text-A1" }, .{ "B1", "102" },
-    }) != null);
-    // Seed the penultimate page to keep this regression linear in sheet size.
-    // The actual reader issues the cursor used to reach the last page.
-    const near_end = pages.Cursor.init(key, args.path, try file.stat(io)).encode(.{ .item = 99996 });
-    args.cursor = &near_end;
-    args.cursor = (try expectCells(arena.allocator(), file, args, key, &.{
-        .{ "Q5000", "text-Q5000" }, .{ "R5000", "500018" },
-    })) orelse return error.MissingCursor;
-    try std.testing.expect(try expectCells(arena.allocator(), file, args, key, &.{
-        .{ "S5000", "text-S5000" }, .{ "T5000", "500020" },
-    }) == null);
-}
-
-test "ReadOffice enforces per-part and aggregate decompressed byte limits" {
-    const io = std.testing.io;
-    var dir = try fixtures();
-    defer dir.close(io);
-    for ([_][]const u8{ "over-part-limit.xlsx", "over-total-limit.xlsx" }) |name| {
-        const file = try dir.openFile(io, name, .{});
-        defer file.close(io);
-        const result = read(io, std.testing.allocator, file, .{ .path = name }, @splat(17), &.init(false));
-        try std.testing.expectEqual(tool.Failure.size_limit, result.failed);
-    }
-}
-
-test "ReadOffice warnings name the omitted parts and stored number semantics" {
-    const io = std.testing.io;
-    var dir = try fixtures();
-    defer dir.close(io);
-    for ([_][2][]const u8{
-        .{ "pages.docx", "Headers, footers, footnotes, endnotes and comments are omitted." },
-        .{ "pages.xlsx", "Dates and numbers are returned as stored. Comments are omitted." },
-        .{ "pages.pptx", "Speaker notes and comments are omitted." },
-    }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const file = try dir.openFile(io, case[0], .{});
-        defer file.close(io);
-        const result = read(io, arena.allocator(), file, .{ .path = case[0], .limit = 1 }, @splat(5), &.init(false));
-        try std.testing.expect(result == .page);
-        const parsed = try std.json.parseFromSliceLeaky(struct { warnings: []const []const u8 }, arena.allocator(), result.page, .{ .ignore_unknown_fields = true });
-        for (parsed.warnings) |warning| {
-            if (eq(u8, warning, case[1])) break;
-        } else return error.MissingScopeWarning;
-    }
+test {
+    _ = pages;
+    _ = sheets;
+    _ = paras;
+    _ = @import("reader_test.zig");
 }

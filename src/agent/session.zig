@@ -2955,7 +2955,7 @@ pub const Session = struct {
         };
         const origin: log.Origin = switch (T) {
             read_office.Failure => switch (reason) {
-                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .invalid_cursor, .cancelled => .user,
+                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
                 .source_changed, .read_failed => .environment,
                 .unavailable => .unknown,
                 .capacity => .internal,
@@ -3300,7 +3300,7 @@ pub const Session = struct {
         const outcome = self.performOffice(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL);
         const bytes = switch (outcome) {
             .page => |page| page,
-            .failed => |reason| std.json.Stringify.valueAlloc(runtime.allocator, .{ .status = reason }, .{}) catch return wire.HOST_FATAL,
+            .failed => |reason| read_office.failureJson(runtime.allocator, reason) catch return wire.HOST_FATAL,
         };
         result.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
         return if (outcome == .failed) self.toolFailed(raw_run.?.run_id, outcome.failed) else wire.HOST_OK;
