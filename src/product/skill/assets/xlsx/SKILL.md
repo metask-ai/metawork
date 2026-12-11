@@ -1,6 +1,6 @@
 ---
 name: xlsx
-description: Create, read, edit, clean, and format spreadsheets with formulas and saved values. Use for .xlsx, .csv, .tsv, Excel, formulas, charts, tabular data, financial models, and spreadsheet deliverables. Do not use for Word documents or Google Sheets API integration.
+description: "Create, edit, clean and format spreadsheets, and calculate over spreadsheet data with scripts: count, sum, group, sort, filter or compare rows and sheets. Use for .xlsx, .csv, .tsv, Excel, formulas, charts, tabular data, financial models and spreadsheet deliverables. To read or summarize a .xlsx, call ReadOffice instead. Do not use for Word documents or Google Sheets API integration."
 ---
 
 # XLSX creation, editing and analysis
