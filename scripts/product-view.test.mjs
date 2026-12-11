@@ -26,6 +26,40 @@ test("Product view decodes the exact Host fixture without reconstructing missing
   assert.equal(view.scheduledTasks, null);
 });
 
+test("archived reply time decodes from the Host summary and requires an archived task", () => {
+  const archived = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/bridge/__fixtures__/archived-task-summary.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const view = structuredClone(fixture);
+  view.taskIndex.push(archived);
+  assert.equal(
+    decodeAppSnapshot(view).taskIndex.at(-1).lastReplyAtUnixMs,
+    "1000",
+  );
+  for (const invalid of ["0", "8640000000000001", 1000, null]) {
+    assert.throws(() =>
+      decodeAppSnapshot({
+        ...view,
+        taskIndex: [
+          ...fixture.taskIndex,
+          { ...archived, lastReplyAtUnixMs: invalid },
+        ],
+      }),
+    );
+  }
+  archived.archived = false;
+  assert.throws(
+    () => decodeAppSnapshot(view),
+    /invalid archived reply timestamp/,
+  );
+});
+
 test("Product view rejects mixed commits, wrong associations and malformed pages", () => {
   for (const mutate of [
     (view) => {

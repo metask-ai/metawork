@@ -395,7 +395,7 @@ test("global search consumes only the current Host page and drops stale queries"
   snapshot.workspaces = [];
   assert.deepEqual(searchApp(snapshot, "audit"), []);
   snapshot.taskIndex[0].archived = true;
-  assert.equal(searchApp(snapshot, "audit")[0].archived, true);
+  assert.deepEqual(searchApp(snapshot, "audit"), []);
   snapshot.searchIndex.stale = true;
   assert.deepEqual(searchApp(snapshot, "audit"), []);
 });

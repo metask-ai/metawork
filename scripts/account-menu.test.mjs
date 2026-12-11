@@ -169,7 +169,10 @@ function assertFocused(target) {
   );
 }
 
-function renderAboutSettings(props = {}, locale = "en-US") {
+function renderAboutSettings(
+  { automaticErrorReports, ...aboutProps } = {},
+  locale = "en-US",
+) {
   return render(
     createElement(
       I18nContext.Provider,
@@ -190,10 +193,11 @@ function renderAboutSettings(props = {}, locale = "en-US") {
           modelTest: false,
         },
         focusTarget: "title",
+        automaticErrorReports,
         aboutContent: createElement(AboutSettingsContent, {
           updates: { ...snapshot.updates, checkState: "unchecked" },
           updateControls,
-          ...props,
+          ...aboutProps,
         }),
       }),
     ),
@@ -535,9 +539,15 @@ test("closing an update check ignores its late response and allows a fresh check
   await screen.findByText(translate("en-US", "updates.action_unavailable"));
 });
 
-test("the menu disables update checks while the bridge is unavailable", async () => {
+test("the menu offers settings and feedback while update checks are unavailable", async () => {
   const user = userEvent.setup({ document: dom.window.document });
-  renderIdentity({ updateControls: { ...updateControls, disabled: true } });
+  let feedbackRequests = 0;
+  renderIdentity({
+    updateControls: { ...updateControls, disabled: true },
+    onFeedback: () => {
+      feedbackRequests += 1;
+    },
+  });
   await user.click(
     screen.getByRole("button", { name: "Account and application menu" }),
   );
@@ -546,6 +556,8 @@ test("the menu disables update checks while the bridge is unavailable", async ()
   });
   assert.equal(item.getAttribute("aria-disabled"), "true");
   assert.ok(screen.getByRole("menuitem", { name: "Settings" }));
+  await user.click(screen.getByRole("menuitem", { name: "Send feedback" }));
+  assert.equal(feedbackRequests, 1);
 });
 
 test("About follows Archived tasks in settings and shows offline metadata in the content pane", async () => {
@@ -575,11 +587,14 @@ test("About follows Archived tasks in settings and shows offline metadata in the
   assert.equal(rows.length, 2);
   assert.ok(within(rows[0]).getByText("当前版本"));
   assert.ok(within(rows[0]).getByText(`v${productVersion}`));
-  assert.equal(
-    within(rows[0]).getByRole("button", { name: "检查更新" }).disabled,
-    true,
-  );
-  assert.ok(within(rows[1]).getByText("关于 MetaWork"));
+  const check = within(rows[0]).getByRole("button", { name: "检查更新" });
+  const download = within(rows[0]).getByRole("button", {
+    name: "在浏览器下载",
+  });
+  assert.ok(check.parentElement === download.parentElement);
+  assert.equal(check.disabled, true);
+  assert.ok(within(rows[1]).getByText("关于我们"));
+  assert.equal(within(rows[1]).getAllByRole("button").length, 2);
   assert.equal(
     within(rows[1]).getByRole("button", { name: "前往官网" }).disabled,
     true,
@@ -588,8 +603,51 @@ test("About follows Archived tasks in settings and shows offline metadata in the
     within(rows[1]).getByRole("button", { name: "联系我们" }).disabled,
     true,
   );
+  assert.equal(
+    within(section).queryByRole("button", { name: "反馈建议" }),
+    null,
+  );
   await user.click(screen.getByRole("link", { name: "通用" }));
   assert.equal(screen.queryByRole("region", { name: "关于 MetaWork" }), null);
+});
+
+test("General settings owns the automatic diagnostic reporting preference", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const changes = [];
+  renderAboutSettings(
+    {
+      automaticErrorReports: {
+        enabled: true,
+        set: (enabled) => changes.push(enabled),
+      },
+    },
+    "zh-CN",
+  );
+  const diagnostics = screen.getByRole("region", { name: "隐私与诊断" });
+  const toggle = within(diagnostics).getByRole("switch", {
+    name: "自动发送诊断报告",
+    checked: true,
+  });
+  assert.equal(within(diagnostics).queryByRole("list"), null);
+  await user.click(within(diagnostics).getByText("查看上报内容"));
+  const reportContents = await within(diagnostics).findByRole("list");
+  const items = within(reportContents).getAllByRole("listitem");
+  assert.equal(items.length, 3);
+  assert.ok(within(items[0]).getByText("模型错误"));
+  assert.ok(within(items[1]).getByText("异常退出"));
+  assert.ok(within(items[2]).getByText("每份报告都包含"));
+  const exclusions = within(diagnostics).getByText(
+    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
+  );
+  assert.ok(reportContents.nextElementSibling === exclusions);
+  await user.click(toggle);
+  assert.deepEqual(changes, [false]);
+
+  await user.click(screen.getByRole("link", { name: "关于", exact: true }));
+  assert.equal(
+    screen.queryByRole("switch", { name: "自动发送诊断报告" }),
+    null,
+  );
 });
 
 test("authorization without cancellation keeps app actions available without an empty group", async () => {

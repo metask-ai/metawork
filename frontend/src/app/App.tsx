@@ -181,7 +181,6 @@ import {
   MediaLightbox,
   type MediaViewerTarget,
 } from "../components/MediaLightbox.tsx";
-import { ProjectSelector } from "../features/tasks/ProjectSelector.tsx";
 import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
 import {
@@ -419,9 +418,6 @@ export default function App() {
   const inputRetryActions = useRef(new Set<string>());
   const [appState, dispatchApp] = useReducer(appReducer, initialAppState);
   const [archivedQuery, setArchivedQuery] = useState("");
-  const archiveView = useRef<{ scrollTop: number; focusTaskId: string | null }>(
-    { scrollTop: 0, focusTaskId: null },
-  );
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeValue | null>(
     null,
   );
@@ -3488,6 +3484,7 @@ export default function App() {
   ) {
     if (
       appMutationDisabled ||
+      task.archived ||
       task.historyReadOnly ||
       task.lifecycle !== "open" ||
       task.deletionStatus === "deleting"
@@ -3619,6 +3616,12 @@ export default function App() {
     await refreshSnapshot().catch(() => undefined);
   }
   function openTask(taskId: string) {
+    if (
+      snapshot.taskIndex.some((task) => task.id === taskId && task.archived)
+    ) {
+      openSettings("archived");
+      return;
+    }
     setHandoffId(null);
     setHandoffNotice(null);
     pendingTaskSelection.current = null;
@@ -6840,33 +6843,18 @@ export default function App() {
                 updates={snapshot.updates}
                 updateControls={updateControls}
                 onOpenExternalLink={openExternalLink}
-                onFeedback={feedback.suggest}
-                automaticErrorReports={{
-                  enabled: feedback.automaticErrorReports,
-                  set: feedback.setAutomaticErrorReports,
-                }}
               />
             }
+            automaticErrorReports={{
+              enabled: feedback.automaticErrorReports,
+              set: feedback.setAutomaticErrorReports,
+            }}
             globalInstructions={globalInstructions}
             // The model settings hold only what the person typed; a security
             // epoch replaces the Host facts they are shown with, not the form.
             modelContext={bridgeGeneration}
             archiveManagement={{
               tasks: snapshot.taskIndex,
-              workspaces: snapshot.workspaces,
-              renderProject: (task, disabled) => (
-                <>
-                  <ProjectSelector
-                    projectId={task.projectId}
-                    workspaces={snapshot.workspaces}
-                    disabled={disabled}
-                    onSelect={(projectId) =>
-                      void changeTaskProject(task, projectId)
-                    }
-                  />
-                  {renderProjectFeedback(task)}
-                </>
-              ),
               query: archivedQuery,
               pending: taskPending,
               errors: taskArchiveErrors,
@@ -6889,16 +6877,6 @@ export default function App() {
               ),
               synchronized: !bridgeUnavailable,
               onQuery: setArchivedQuery,
-              scrollTop: archiveView.current.scrollTop,
-              focusTaskId: archiveView.current.focusTaskId,
-              onScroll: (scrollTop) => {
-                archiveView.current.scrollTop = scrollTop;
-              },
-              onOpen: (task) => {
-                archiveView.current.focusTaskId = task.id;
-                setSettingsOpen(false);
-                openTask(task.id);
-              },
               onRestore: (task) => void setArchived(false, task),
               onDelete: requestTaskDeletion,
             }}
@@ -7363,46 +7341,7 @@ export default function App() {
                   }
                 : undefined
             }
-            composer={
-              activeTask?.archived ? (
-                <div className="archived-task-banner">
-                  <p>{t("archive.reading")}</p>
-                  <div className="archived-task-actions">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => openSettings("archived")}
-                    >
-                      {t("archive.back")}
-                    </Button>
-                    <Button
-                      size="sm"
-                      disabled={
-                        taskMutationDisabled ||
-                        selectedTaskSummary?.archiveBlocker !== null
-                      }
-                      title={
-                        selectedTaskSummary?.archiveBlocker
-                          ? t(
-                              taskActionBlockerMessageId(
-                                selectedTaskSummary.archiveBlocker,
-                              ),
-                            )
-                          : undefined
-                      }
-                      onClick={() => {
-                        if (selectedTaskSummary)
-                          void setArchived(false, selectedTaskSummary);
-                      }}
-                    >
-                      {t("archive.restore")}
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                composerFooter
-              )
-            }
+            composer={composerFooter}
             pendingContent={pendingMessages}
             taskContent={
               <TaskContent
@@ -7586,10 +7525,6 @@ export default function App() {
             `task:${noticeTask.id}` in taskPending
           }
           onDismiss={() => setArchiveNotice(null)}
-          onView={() => {
-            setArchiveNotice(null);
-            openSettings("archived");
-          }}
           onUndo={() => {
             const taskId = archiveNotice.taskId;
             const task = latestSnapshotRef.current?.taskIndex.find(

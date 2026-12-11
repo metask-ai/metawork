@@ -1,55 +1,44 @@
-import { useEffect, useRef, type ReactNode } from "react";
-import type { TaskSummary, WorkspaceView } from "../../bridge/contracts.ts";
+import { useEffect, useRef } from "react";
+import type { TaskActionBlocker, TaskSummary } from "../../bridge/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { Tooltip } from "../../components/ui/tooltip.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { taskActionBlockerMessageId } from "../../i18n/formatters.ts";
+import {
+  formatDateTime,
+  taskActionBlockerMessageId,
+} from "../../i18n/formatters.ts";
 
 export type ArchivedTasksProps = {
   tasks: TaskSummary[];
-  workspaces: WorkspaceView[];
   query: string;
   pending: Record<string, string>;
   errors?: Record<string, string>;
   diagnostics?: Record<string, string>;
   synchronized: boolean;
-  scrollTop?: number;
-  focusTaskId?: string | null;
-  onScroll?: (scrollTop: number) => void;
   onQuery: (query: string) => void;
-  onOpen: (task: TaskSummary) => void;
   onRestore: (task: TaskSummary) => void;
   onDelete: (task: TaskSummary) => void;
-  renderProject?: (task: TaskSummary, disabled: boolean) => ReactNode;
 };
 
 export function ArchivedTasks({
   tasks,
-  workspaces,
   query,
   pending,
   errors = {},
   diagnostics = {},
   synchronized,
-  focusTaskId = null,
   onQuery,
-  onOpen,
   onRestore,
   onDelete,
-  renderProject,
 }: ArchivedTasksProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const heading = useRef<HTMLHeadingElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const lastFocusedTask = useRef<string | null>(null);
   useEffect(() => {
-    const row = focusTaskId
-      ? document.querySelector<HTMLElement>(
-          `[data-archived-task-id="${CSS.escape(focusTaskId)}"] button`,
-        )
-      : null;
-    (row ?? heading.current)?.focus();
+    heading.current?.focus();
   }, []);
   const archived = tasks
     .filter((task) => task.archived)
@@ -70,7 +59,7 @@ export function ArchivedTasks({
       document.activeElement === document.body
     ) {
       (
-        list.current?.querySelector<HTMLElement>(".archived-task-title") ??
+        list.current?.querySelector<HTMLElement>("button:not(:disabled)") ??
         heading.current
       )?.focus();
       lastFocusedTask.current = null;
@@ -118,9 +107,9 @@ export function ArchivedTasks({
           aria-label={t("settings.archived_tasks")}
         >
           {visible.map((task) => {
-            const workspace = workspaces.find(
-              (entry) => entry.id === task.workspaceId,
-            );
+            const replyTime = task.lastReplyAtUnixMs
+              ? new Date(Number(task.lastReplyAtUnixMs))
+              : null;
             const busy = !synchronized || `task:${task.id}` in pending;
             return (
               <li
@@ -132,26 +121,15 @@ export function ArchivedTasks({
                 data-archived-task-id={task.id}
               >
                 <div className="archived-task-copy">
-                  <button
-                    type="button"
-                    className="archived-task-title focus-ring"
-                    onClick={() => onOpen(task)}
-                    disabled={!synchronized}
-                  >
+                  <span className="archived-task-title">
                     {task.title || t("task.item", { id: task.id })}
-                  </button>
-                  {workspace && (
-                    <p className="archived-task-directory">
-                      {t("workspace.working_directory")} ·{" "}
-                      {workspace.displayName}
+                  </span>
+                  {replyTime && (
+                    <p className="archived-task-time">
+                      <time dateTime={replyTime.toISOString()}>
+                        {formatDateTime(locale, replyTime)}
+                      </time>
                     </p>
-                  )}
-                  {renderProject?.(
-                    task,
-                    !synchronized ||
-                      task.historyReadOnly ||
-                      task.lifecycle !== "open" ||
-                      task.deletionStatus === "deleting",
                   )}
                   {errors[task.id] && <p role="alert">{errors[task.id]}</p>}
                   {diagnostics[task.id] && (
@@ -177,36 +155,24 @@ export function ArchivedTasks({
                   )}
                 </div>
                 <div className="archived-task-actions">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || task.archiveBlocker !== null}
-                    title={
-                      task.archiveBlocker
-                        ? t(taskActionBlockerMessageId(task.archiveBlocker))
-                        : undefined
-                    }
+                  <ArchivedTaskAction
+                    icon="archive-restore"
+                    label={t("task.restore")}
+                    busy={busy}
+                    blocker={task.archiveBlocker}
                     onClick={() => onRestore(task)}
-                  >
-                    {t("task.restore")}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy || task.deleteBlocker !== null}
-                    title={
-                      task.deleteBlocker
-                        ? t(taskActionBlockerMessageId(task.deleteBlocker))
-                        : undefined
-                    }
-                    onClick={() => onDelete(task)}
-                  >
-                    {t(
+                  />
+                  <ArchivedTaskAction
+                    icon="trash"
+                    label={t(
                       task.deletionStatus === "failed"
                         ? "task.delete_retry"
                         : "task.delete",
                     )}
-                  </Button>
+                    busy={busy}
+                    blocker={task.deleteBlocker}
+                    onClick={() => onDelete(task)}
+                  />
                 </div>
               </li>
             );
@@ -220,5 +186,48 @@ export function ArchivedTasks({
         )}
       </div>
     </section>
+  );
+}
+
+function ArchivedTaskAction({
+  icon,
+  label,
+  busy,
+  blocker,
+  onClick,
+}: {
+  icon: "archive-restore" | "trash";
+  label: string;
+  busy: boolean;
+  blocker: TaskActionBlocker | null;
+  onClick: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="text-base pointer-coarse:size-11"
+            aria-label={label}
+            disabled={busy || blocker !== null}
+            onClick={onClick}
+          />
+        }
+      >
+        <Icon name={icon} />
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Positioner side="top" className="z-[60]">
+          <Tooltip.Popup role="tooltip">
+            {label}
+            {blocker && <div>{t(taskActionBlockerMessageId(blocker))}</div>}
+          </Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   );
 }

@@ -6012,6 +6012,7 @@ pub const Runtime = struct {
     pub fn setProject(self: *Runtime, task_id: u64, project_id: ?u64) MutationError!bool {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (task.read_only_history != null) return error.TaskReadOnly;
+        if (task.durable.archived) return error.TaskBusy;
         if (task.deletion == .deleting or task.runtime.close_requested) return error.TaskBusy;
         if (task.durable.project_id == project_id) return false;
         task.durable.project_id = project_id;
@@ -6064,6 +6065,7 @@ pub const Runtime = struct {
         };
         if (task.durable.archived == archived) return false;
         task.durable.archived = archived;
+        self.noteSearchChange();
         if (archived) {
             _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
             _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
@@ -7887,7 +7889,7 @@ pub const Runtime = struct {
                 units += 1;
                 continue;
             };
-            if (cursor.run > task.durable.runs.len) {
+            if (task.durable.archived or cursor.run > task.durable.runs.len) {
                 cursor.task += 1;
                 cursor.run = 0;
                 cursor.part = 0;
@@ -14987,8 +14989,7 @@ test "Host search pages bounded matching work without copying history or exposin
     var runtime = try Runtime.init(allocator, 1);
     defer runtime.deinitStorage();
     var task = testModelIntentTask();
-    task.durable.archived = true;
-    task.durable.title = @constCast("archived task");
+    task.durable.title = @constCast("searchable task");
     const input = try allocator.alloc(u8, 3 * search_work_limit + 64);
     defer allocator.free(input);
     @memset(input, 'x');
@@ -15157,20 +15158,20 @@ test "Host search retains readable Skill attachment and paragraph boundaries acr
     }
 }
 
-test "Host search traverses more than one full result page exactly once including sparse and archived history" {
+test "Host search traverses multiple result pages exactly once and skips archived history" {
     const allocator = std.testing.allocator;
-    var runtime = try Runtime.init(allocator, 4);
+    var runtime = try Runtime.init(allocator, 5);
     defer runtime.deinitStorage();
     defer @memset(runtime.tasks, null);
-    const histories = try allocator.alloc([16]?task_state.RunRecord, 4);
+    const histories = try allocator.alloc([16]?task_state.RunRecord, 5);
     defer allocator.free(histories);
-    var task_records: [4]task_state.Task = undefined;
+    var task_records: [5]task_state.Task = undefined;
     for (histories, 0..) |*runs, t| {
         for (runs, 1..) |*entry, id| entry.* = reviewHistoryTestRun(id, "needle");
         var task = testModelIntentTask();
         task.durable.id = t + 1;
         task.durable.title = @constCast("unrelated");
-        task.durable.archived = t == 3;
+        task.durable.archived = t == 4;
         task.durable.runs = runs;
         task_records[t] = task;
         runtime.tasks[t] = &task_records[t];
@@ -15178,7 +15179,7 @@ test "Host search traverses more than one full result page exactly once includin
     histories[1][3] = null;
     var additional = [_]?task_state.AdditionalInput{ null, .{ .id = 1, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("needle extra"), .redacted = false, .state = .adopted } };
     histories[0][0].?.additional_inputs = &additional;
-    var seen: [4][16][2]bool = @splat(@splat(@splat(false)));
+    var seen: [5][16][2]bool = @splat(@splat(@splat(false)));
     var cursor: ?SearchCursor = null;
     var total: usize = 0;
     var pages: usize = 0;
@@ -15209,7 +15210,46 @@ test "Host search traverses more than one full result page exactly once includin
     try std.testing.expect(pages >= 1 and pages < 8);
     try std.testing.expectEqual(@as(usize, 64), total);
     try std.testing.expect(!seen[1][3][0]);
-    try std.testing.expect(seen[0][0][1] and seen[3][15][0]);
+    try std.testing.expect(seen[0][0][1]);
+    for (seen[4]) |parts| try std.testing.expect(!parts[0] and !parts[1]);
+}
+
+test "archived summary projects the last visible terminal reply time" {
+    var task = testModelIntentTask();
+    task.durable.archived = true;
+    var runs = [_]?task_state.RunRecord{
+        reviewHistoryTestRun(1, "first"),
+        reviewHistoryTestRun(2, "later"),
+    };
+    task.durable.runs = &runs;
+    for (&runs, 1..) |*entry, id| {
+        const run = &entry.*.?;
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+        run.terminal_publication.store(.published, .release);
+        run.terminal_observed = true;
+        run.event_stream_finalized = true;
+        run.finished_at_unix_ms = @as(u64, id) * 1000;
+    }
+    runs[0].?.assistant_output_start = 0;
+    runs[0].?.assistant_output_kind = .final;
+    runs[0].?.assistant.list.items = @constCast("reply");
+    runs[0].?.assistant.committed_len = 5;
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try task_view.writeSummary(&writer, &task, searchTestProjection(&task), null, null);
+    try std.testing.expectEqualStrings(
+        std.mem.trim(u8, @import("task_view_fixture").archived_task_summary, "\r\n"),
+        writer.buffered(),
+    );
+
+    runs[1].?.assistant_output_start = 0;
+    runs[1].?.assistant_output_kind = .partial;
+    runs[1].?.assistant.list.items = @constCast("text");
+    runs[1].?.assistant.committed_len = 4;
+    runs[1].?.finished_at_unix_ms = null;
+    writer = std.Io.Writer.fixed(&storage);
+    try task_view.writeSummary(&writer, &task, searchTestProjection(&task), null, null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"lastReplyAtUnixMs\"") == null);
 }
 
 test "search revision exhaustion cannot wrap into a reusable cursor identity" {

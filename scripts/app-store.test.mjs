@@ -472,7 +472,7 @@ test("security invalidation clears Host content while preserving the selected ro
   );
 });
 
-test("settings can explicitly read archived orphan history without restoring Workspace navigation", () => {
+test("archived history requires both restoration and a navigable workspace", () => {
   const accepted = appReducer(initialAppState, {
     type: "snapshot.accepted",
     receivedAt: 0,
@@ -483,13 +483,13 @@ test("settings can explicitly read archived orphan history without restoring Wor
     type: "task.selected",
     taskId: "2",
   });
-  assert.equal(selected.activeTaskId, "2");
+  assert.equal(selected.activeTaskId, null);
   const refreshed = appReducer(selected, {
     type: "snapshot.accepted",
     receivedAt: 1,
     snapshot: snapshot("2", [task("2", "1", true)], []),
   });
-  assert.equal(refreshed.activeTaskId, "2");
+  assert.equal(refreshed.activeTaskId, null);
   assert.deepEqual(navigableTasks(refreshed.snapshot), []);
   const restored = appReducer(refreshed, {
     type: "snapshot.accepted",

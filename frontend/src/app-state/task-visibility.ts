@@ -21,10 +21,8 @@ export function selectableTask(
   const task = snapshot.taskIndex.find((candidate) => candidate.id === taskId);
   if (
     task &&
-    (task.archived ||
-      snapshot.workspaces.some(
-        (workspace) => workspace.id === task.workspaceId,
-      ))
+    !task.archived &&
+    snapshot.workspaces.some((workspace) => workspace.id === task.workspaceId)
   )
     return task;
 }

@@ -122,6 +122,7 @@ async function renderApp(
   ctx,
   {
     archivedTask = {},
+    lastReplyAtUnixMs,
     workspace = {},
     emptyProject = false,
     historyRuns = [],
@@ -207,7 +208,13 @@ async function renderApp(
         const searchIndex = await searchPage(scope);
         return productStateFixture({ ...snapshot, searchIndex }, scope);
       }
-      return productStateFixture(snapshot, scope);
+      const view = productStateFixture(snapshot, scope);
+      const archivedSummary = view.taskIndex.find(
+        (item) => item.id === "4" && item.archived,
+      );
+      if (archivedSummary && lastReplyAtUnixMs)
+        archivedSummary.lastReplyAtUnixMs = lastReplyAtUnixMs;
+      return view;
     },
     renameTask: async (taskId, title) => {
       const result = await new Promise((resolve) =>
@@ -406,16 +413,8 @@ test("Global search restores the opener on cancellation and focuses an accepted 
   snapshot.searchIndex.results[0].taskId = "4";
   await user.click(launcher);
   await user.type(query(), "earlier");
-  await screen.findByRole("option", { name: /Earlier archive/ });
-  await user.keyboard("{Enter}");
-  const archived = await screen.findByRole("group", {
-    name: "Earlier archive",
-  });
-  await waitFor(() => assertFocused(archived));
-  assert.equal(
-    within(archived).queryByRole("combobox", { name: /instruction/i }),
-    null,
-  );
+  await screen.findByText("No matching work found.");
+  assert.equal(screen.queryByRole("option", { name: /Earlier archive/ }), null);
 });
 
 test("Global search skips filtered pages and discards a closed search session", async (ctx) => {
@@ -437,6 +436,7 @@ test("Global search skips filtered pages and discards a closed search session", 
   const requests = [];
   let resolveLate;
   const { user } = await renderApp(ctx, {
+    archivedTask: { archived: false },
     searchPage({ searchQuery, searchCursor }) {
       requests.push([searchQuery, searchCursor?.task ?? null]);
       if (searchQuery === "late") {
@@ -914,14 +914,14 @@ test("archive hides Task from Recent and Projects and settings manages the same 
   await app.settle({ archived: true });
   await waitFor(() => assert.equal(taskRows("3").length, 0));
   await app.openArchives();
-  assert.ok(screen.getByRole("button", { name: "Archive target" }));
-  assert.ok(screen.getByRole("button", { name: "Earlier archive" }));
+  assert.ok(screen.getByText("Archive target"));
+  assert.ok(screen.getByText("Earlier archive"));
   await app.user.type(
     screen.getByRole("searchbox", { name: "Search archived tasks" }),
     "Earlier",
   );
-  assert.equal(screen.queryByRole("button", { name: "Archive target" }), null);
-  assert.ok(screen.getByRole("button", { name: "Earlier archive" }));
+  assert.equal(screen.queryByText("Archive target"), null);
+  assert.ok(screen.getByText("Earlier archive"));
   const search = screen.getByRole("searchbox", {
     name: "Search archived tasks",
   });
@@ -929,7 +929,7 @@ test("archive hides Task from Recent and Projects and settings manages the same 
   await screen.findByText("No matching tasks.");
   assert.ok(screen.getByText("0 of 2"));
   await app.user.clear(search);
-  assert.ok(screen.getByRole("button", { name: "Archive target" }));
+  assert.ok(screen.getByText("Archive target"));
 });
 
 test("settings restore keeps its page and returns the same Task to navigation", async (ctx) => {
@@ -981,9 +981,17 @@ test("settings deletes an archived Task without leaving settings or restoring it
   await app.user.click(
     screen.getByRole("button", { name: "Permanently delete", exact: true }),
   );
-  await screen.findByRole("alertdialog");
+  const confirmation = await screen.findByRole("alertdialog");
+  assert.ok(
+    within(confirmation).getByRole("heading", {
+      name: "Delete task “Earlier archive”?",
+    }),
+  );
   await app.user.click(
-    screen.getByRole("button", { name: "Permanently delete", exact: true }),
+    within(confirmation).getByRole("button", {
+      name: "Permanently delete",
+      exact: true,
+    }),
   );
   await waitFor(() => assert.deepEqual(app.deletions, ["4"]));
   await screen.findByText("Archived tasks will appear here.");
@@ -1013,15 +1021,21 @@ for (const archived of [false, true]) {
   });
 }
 
-test("confirmed archive offers undo for its exact Task and keeps the history read-only", async (ctx) => {
+test("confirmed archive leaves the conversation and offers undo for its exact Task", async (ctx) => {
   const app = await renderApp(ctx);
   await app.invoke("3", "Archive");
   await app.settle({ archived: true });
   await screen.findByText(
     "Task archived. Find it in Settings → Archived tasks.",
   );
-  assert.ok(screen.getByText("This task is archived. Restore it to continue."));
-  assert.equal(screen.queryByRole("textbox"), null);
+  assert.equal(
+    document.querySelector(".workbench-view")?.dataset.view,
+    "new-task",
+  );
+  assert.equal(
+    screen.queryByRole("button", { name: "View", exact: true }),
+    null,
+  );
   assert.equal(taskRows("3").length, 0);
   await app.user.click(
     screen.getByRole("button", { name: "Undo", exact: true }),
@@ -1039,42 +1053,38 @@ test("confirmed archive offers undo for its exact Task and keeps the history rea
   );
 });
 
-test("archive notice View opens the archived settings section", async (ctx) => {
-  const app = await renderApp(ctx);
+test("archived rows show static titles and recorded reply times beside restore and delete", async (ctx) => {
+  const timestamp = Date.UTC(2026, 11, 10, 6, 35);
+  const app = await renderApp(ctx, { lastReplyAtUnixMs: String(timestamp) });
   await app.invoke("3", "Archive");
   await app.settle({ archived: true });
-  await app.user.click(
-    await screen.findByRole("button", { name: "View", exact: true }),
-  );
-  await screen.findByRole("heading", { name: "Archived tasks" });
-  assert.ok(screen.getByRole("button", { name: "Archive target" }));
-});
-
-test("archived history returns to settings with query, scroll and focus preserved", async (ctx) => {
-  const app = await renderApp(ctx);
   await app.openArchives();
-  await app.user.type(
-    screen.getByRole("searchbox", { name: "Search archived tasks" }),
-    "Earlier",
-  );
-  const content = document.querySelector(".settings-content");
-  content.scrollTop = 240;
-  fireEvent.scroll(content);
-  await app.user.click(screen.getByRole("button", { name: "Earlier archive" }));
-  await screen.findByText("This task is archived. Restore it to continue.");
-  assert.equal(screen.queryByRole("textbox"), null);
-  await app.user.click(
-    screen.getByRole("button", { name: "Back to archived tasks" }),
-  );
-  await screen.findByRole("heading", { name: "Archived tasks" });
+  const dated = screen.getByText("Earlier archive").closest("li");
+  const undated = screen.getByText("Archive target").closest("li");
   assert.equal(
-    screen.getByRole("searchbox", { name: "Search archived tasks" }).value,
-    "Earlier",
+    dated.querySelector("time").dateTime,
+    new Date(timestamp).toISOString(),
   );
-  assert.equal(document.querySelector(".settings-content").scrollTop, 240);
-  await waitFor(() =>
-    assert.equal(document.activeElement.textContent, "Earlier archive"),
+  assert.equal(undated.querySelector("time"), null);
+  const [restore, remove] = within(dated).getAllByRole("button");
+  assert.equal(restore.getAttribute("aria-label"), "Restore");
+  assert.equal(remove.getAttribute("aria-label"), "Permanently delete");
+  assert.equal(restore.textContent + remove.textContent, "");
+  assert.ok(restore.querySelector(".lucide-archive-restore"));
+  assert.ok(remove.querySelector(".lucide-trash-2"));
+
+  await app.user.hover(remove);
+  assert.ok(await screen.findByRole("tooltip", { name: "Permanently delete" }));
+  await app.user.unhover(remove);
+  act(() =>
+    screen.getByRole("searchbox", { name: "Search archived tasks" }).focus(),
   );
+  await app.user.tab();
+  assert.equal(document.activeElement.getAttribute("aria-label"), "Restore");
+  assert.ok(await screen.findByRole("tooltip", { name: "Restore" }));
+  assert.equal(within(dated).queryByRole("combobox"), null);
+  await app.user.click(within(dated).getByText("Earlier archive"));
+  assert.ok(screen.getByRole("heading", { name: "Archived tasks" }));
 });
 
 test("archive timeout shows success only when canonical archive is confirmed", async (ctx) => {
@@ -1110,7 +1120,6 @@ test("archive notice pauses dismissal while hovered or keyboard-focused", async 
         notice: { id: 1, taskId: "3", kind: "archived" },
         disabled: false,
         onUndo() {},
-        onView() {},
         onDismiss() {
           dismissed++;
         },
@@ -1144,14 +1153,14 @@ test("restore failure stays actionable on the archived settings row", async (ctx
   await waitFor(() => assert.equal(app.requests.length, 1));
   await app.settle({ error: new Error("Host refused restore") });
   await screen.findByText("The task could not be restored. Try again.");
-  assert.ok(screen.getByRole("button", { name: "Earlier archive" }));
+  assert.ok(screen.getByText("Earlier archive"));
   assert.equal(
     within(list).getByRole("button", { name: "Restore", exact: true }).disabled,
     false,
   );
 });
 
-test("newer-version archived history remains readable without mutation controls", async (ctx) => {
+test("newer-version archived records remain listed with disabled actions", async (ctx) => {
   const app = await renderApp(ctx, {
     archivedTask: {
       continuationUnavailableReason: "history_read_only",
@@ -1172,10 +1181,7 @@ test("newer-version archived history remains readable without mutation controls"
     }).disabled,
     true,
   );
-  assert.equal(
-    within(list).getByRole("button", { name: "Earlier archive" }).disabled,
-    false,
-  );
+  assert.ok(within(list).getByText("Earlier archive"));
 });
 
 test("deleting another Task in settings preserves the selected conversation", async (ctx) => {
@@ -2593,7 +2599,7 @@ test("project selection is keyboard accessible and returns focus to the same cha
   assert.equal(snapshot.tasks[0].workspaceId, "1");
 });
 
-test("opening archived history with revoked directory never requests its files", async (ctx) => {
+test("archived records remain listed after the workspace is revoked", async (ctx) => {
   const fixture = await renderApp(ctx);
   fixture.snapshot.workspaces = [];
   await fixture.publishTask("4", {});
@@ -2611,26 +2617,8 @@ test("opening archived history with revoked directory never requests its files",
     return { state: "missing" };
   });
   await fixture.openArchives();
-  await fixture.user.click(
-    screen.getByRole("button", { name: "Earlier archive", exact: true }),
-  );
-  await waitFor(() =>
-    assert.equal(
-      document.querySelector(".workbench-view").dataset.view,
-      "task",
-    ),
-  );
-  await fixture.user.click(
-    screen.getByRole("button", { name: "Open side panel", exact: true }),
-  );
-  const show = screen.queryByRole("button", {
-    name: "Show file tree",
-    exact: true,
-  });
-  if (show) await fixture.user.click(show);
-  await screen.findByText(
-    "Select a task with an available workspace to browse files.",
-  );
+  assert.ok(screen.getByText("Earlier archive"));
+  assert.equal(screen.queryByRole("button", { name: "Earlier archive" }), null);
   assert.deepEqual(requests, []);
 });
 

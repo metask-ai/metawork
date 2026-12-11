@@ -6259,7 +6259,9 @@ function decodeRunManifest(value: unknown, path: string): RunManifest {
   };
 }
 function decodeTaskSummary(value: unknown, path: string): TaskSummary {
-  const item = object(value, path, [
+  const item = record(value, path);
+  const hasReplyTime = Object.hasOwn(item, "lastReplyAtUnixMs");
+  exactKeys(item, path, [
     "id",
     "signal",
     "archiveBlocker",
@@ -6280,6 +6282,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "lastCompactPhase",
     "latestTerminal",
     "unreadCompletionRunId",
+    ...(hasReplyTime ? ["lastReplyAtUnixMs"] : []),
   ]);
   const operation =
     item.activeOperation === null
@@ -6378,6 +6381,13 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
             `${path}.unreadCompletionRunId`,
           ),
   };
+  if (hasReplyTime) {
+    const timestampPath = `${path}.lastReplyAtUnixMs`;
+    const timestamp = positiveWireId(item.lastReplyAtUnixMs, timestampPath);
+    if (!summary.archived || BigInt(timestamp) > 8640000000000000n)
+      fail(timestampPath, "invalid archived reply timestamp");
+    summary.lastReplyAtUnixMs = timestamp;
+  }
   if (summary.deletionStatus === "deleting" && summary.lifecycle !== "closing")
     fail(path, "invalid deletion facts");
   if (

@@ -289,7 +289,23 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"unreadCompletionRunId\":") catch return error.SnapshotTooLarge;
     if (task_policy.unreadCompletionRunId(task)) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (task.durable.archived) {
+        if (lastReplyTime(task)) |timestamp|
+            writer.print(",\"lastReplyAtUnixMs\":\"{d}\"", .{timestamp}) catch return error.SnapshotTooLarge;
+    }
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+fn lastReplyTime(task: *const task_state.Task) ?u64 {
+    var last_reply: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        const start = run.assistant_output_start orelse continue;
+        if (start >= run.assistant.committed_len or task_state.productTerminalFacts(run) == null) continue;
+        if (!task_policy.runProjected(task, run)) continue;
+        if (last_reply == null or run.id > last_reply.?.id) last_reply = run;
+    }
+    return if (last_reply) |run| run.finished_at_unix_ms else null;
 }
 
 fn writeActionBlocker(writer: *std.Io.Writer, comptime field: []const u8, blocker: ?ActionBlocker) Error!void {
