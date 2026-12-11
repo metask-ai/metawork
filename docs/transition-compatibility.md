@@ -19,7 +19,7 @@
 - 按 Storage 合同追加的 SQL 迁移。已应用的迁移记录必须是当前迁移序列的精确前缀，迁移属于常规的 schema 演进，不能删除；迁移之外为读取旧的非 SQL 格式而写的一次性步骤仍按本文登记；
 - 同一安装包内 Renderer 与 Host 之间的 wire 兼容。两端总是一起发布，不需要兼容旧形状。
 
-旧形式没有对外版本写出过，或写出的数据到不了新版本时，不需要兼容。这类读取路径属于 [AGENTS.md](../AGENTS.md) 所说的无要求的兼容层，直接删除，不登记。
+旧形式没有对外版本写出过，或写出的数据到不了新版本时，不需要兼容。这类读取路径属于 [AGENTS.md](../AGENTS.md) 所说的无要求的兼容层，可以删除，不登记。
 
 ## 规则
 
@@ -28,6 +28,8 @@
 每一项集中在一个独立模块里，只有一个入口。旧身份、旧格式、旧文件名、旧协议常量这类字面量只出现在该模块及其测试中。architecture guard 登记该模块与这些字面量，拒绝它们出现在模块以外，并用违规样本证明 guard 生效。打包输入按同样的规则隔离在独立文件里。
 
 模块的头部注释写明它对应的登记项和删除条件，与本文一致。
+
+隔离和 guard 规则只约束新增的过渡兼容。现有条目的情况见[现有条目的已知情况](#现有条目的已知情况)。
 
 ### 登记
 
@@ -44,7 +46,7 @@
 
 ### 删除
 
-删除条件满足后，在同一个变更里删除模块、入口、guard 条目和测试，改写引用它的真源，并删除本文的登记项。CHANGELOG 写明升级路径的变化：哪些旧版本不能再直接升级、应先升级到哪个版本；同时写明删除后仍会留在用户机器上的文件、目录、注册表项或凭据。
+删除条件满足只表示可以删除；真要删除之前，由用户再评估一次。评估后决定删除的，在同一个变更里删除模块、入口、guard 条目和测试，改写引用它的真源，并删除本文的登记项。CHANGELOG 写明升级路径的变化：哪些旧版本不能再直接升级、应先升级到哪个版本；同时写明删除后仍会留在用户机器上的文件、目录、注册表项或凭据。
 
 ### 长期规则
 
@@ -62,7 +64,7 @@
 | [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
 | [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
-| [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 过渡 | 待核实 |
+| [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
 | [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
 | [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
 
@@ -72,7 +74,7 @@
 - **代码**：`packaging/windows/migration.ps1`；`packaging/windows/migration.nsh` 中的 `MetaWorkFindLegacy`、`MetaWorkSelectDirectory`、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`、`NATIVE_HOOK_POSTUNINSTALL` 及 `MW_INNO`、`MW_RECOVERY`。入口是 `app.zon` 的 `installer.hooks`。测试是 `scripts/ci/windows-migration.ps1` 的 Inno 场景，它下载并核验 0.3.4 安装器；`scripts/ci/windows-migration-hooks.nsi` 检查钩子的 include 位置。没有 guard。
 - **owner**：Windows 分发。
 - **为什么需要**：0.1.2–0.3.4 的 Windows 安装器是 Inno，0.3.5 起是 Native SDK 生成的 NSIS。
-- **删除条件**：待定。建议与其他过渡项一起在 0.4.0 删除；若正式版身份切换早于 0.4.0 发布，就在切换的版本删除，免得为新身份重写迁移脚本和钩子里的 `com.metask.metawork.dev`。
+- **删除条件**：在 0.4.0 删除；如果正式版身份切换先于 0.4.0 发布，就在切换的那个版本删除，免得为新身份重写迁移脚本和钩子里的 `com.metask.metawork.dev`。
 - **删除后旧版本用户怎么升级**：先安装最后一个仍含迁移的版本，再升级。直接运行删除后的安装器不会识别 Inno 安装，会与它并存（推断）。旧目录下的 `bin\metawork.exe.WebView2` 备份和 `%LOCALAPPDATA%\com.metask.metawork.dev\migration.log` 留在用户机器上；中断过的迁移留下的 `HKCU\Software\Metask\MetaWork\InnoMigration` 也不再被卸载程序清除。
 
 ### 单实例旧协议对端
@@ -90,7 +92,7 @@
 - **代码**：`src/app/history_store.zig` 中 `Store.load` 的导入分支、`publish` 对旧 store 的处理、`removeImport` 和 `hasSqlRecoveryEvidence`；framed 解码在 `src/product/task/persistence.zig` 的 `file_name`、`decodeRecovering`、`normalizeRecoveredDefaults`，以及只为导入记录存在的 `LegacyWorkspaceWire`、`TaskWire.lastLiveProfileRunId` 的回退、`approval_revision` 默认值和 `default_approval_mode`。入口是 `src/app/stores.zig` 对 `Store.load` 的调用。测试在 `history_store.zig` 和 `tests/product/history_schema_test.zig`。guard 禁止业务写入调用旧 store 的 commit 或 recover。
 - **owner**：Application 拥有文件与导入发布，Product Control 拥有 framed 解码。
 - **为什么需要**：0.1.0–0.2.7 用 framed store 保存历史，0.2.8 起用 SQLite。
-- **删除条件**：待定。建议在 0.4.0 删除，0.3.x 最后一版作为中间版本。
+- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：0.2.7 及更早的用户先安装任一 0.2.8–0.3.x 版本并启动一次，再升级。直接升级时新版本找不到 SQL 库，会以空历史启动（推断）。`workbench/workbench-history.store` 及 `.bak` 留在用户机器上。
 
 ### Metask 来源代次改写
@@ -99,7 +101,7 @@
 - **代码**：入口是 `src/product/control/runtime.zig` 的 `adoptMetaskSourceNoFail`，由 `startCustomProviders` 和 `resetModelsStore` 调用；`src/product/models/runtime.zig` 的 `pendingMetaskAdoption`、`adoptMetaskGeneration` 及 `persistMetaskSource` 对旧代次的判断；`src/product/schedule/runtime.zig` 的 `rebindSourceNoFail`。测试在这三个文件里。没有 guard。
 - **owner**：Product Control，涉及 Models 和 Schedule aggregate。
 - **为什么需要**：0.2.10–0.2.14 写入随机代次，0.3.0 起改为派生。
-- **删除条件**：待定。建议在 0.4.0 删除，0.3.x 最后一版作为中间版本。
+- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：0.2.10–0.2.14 的用户先安装任一 0.3.x 并启动一次。直接升级时，仍绑定旧代次的定时任务无法解析来源（推断）。
 
 ### MCP 配置 schema 2 迁移
@@ -108,7 +110,7 @@
 - **代码**：`src/product/mcp/configuration.zig` 的 `migrateSchemaTwo` 及其分派；入口是 `src/app/mcp_startup.zig` 的配置读取。测试在 `configuration.zig`。没有 guard。
 - **owner**：Product Control 持有的 MCP aggregate。
 - **为什么需要**：0.1.0–0.2.10 写 schema 2，0.2.11 起写 schema 3。
-- **删除条件**：待定。建议在 0.4.0 删除，0.3.x 最后一版作为中间版本。
+- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：先安装任一 0.2.11–0.3.x 版本并启动一次。直接升级时 schema 2 配置按无法解码处理：原字节隔离、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
 
 ### Models 退役格式识别
@@ -117,7 +119,7 @@
 - **代码**：`src/product/models/providers.zig` 的 `isRetiredCanonical`，由 `src/product/models/runtime.zig` 的启动与重置路径调用。没有 guard。
 - **owner**：Models aggregate。
 - **为什么需要**：`models.json` 从 0.1.6 开始存在，0.1.6–0.2.9 写 schema 1、2，0.2.10 起写 schema 3。旧内容不迁移，这一项只决定旧文件是自动隔离还是走需要用户确认的恢复。
-- **删除条件**：待定。建议在 0.4.0 删除。
+- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：可以直接升级。旧文件按当前格式损坏处理，用户需要在界面里显式重置 Models；先启动任一 0.2.10–0.3.x 版本一次则无需重置。已隔离的旧文件留在用户机器上。
 
 ### 定时任务退役格式识别
@@ -126,7 +128,7 @@
 - **代码**：`src/product/schedule/persistence.zig` 的 `isRetiredStore`，由 `src/product/schedule/runtime.zig` 的启动路径调用。没有 guard。
 - **owner**：Schedule aggregate。
 - **为什么需要**：这些形状由 0.1.0–0.2.9 写出，0.2.10 起不再写。
-- **删除条件**：待定。建议在 0.4.0 删除。
+- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：同 [Models 退役格式识别](#models-退役格式识别)：直接升级时需要显式恢复，先启动任一 0.2.10–0.3.x 版本一次则不需要。
 
 ### 定时任务计时边界补建
@@ -135,17 +137,17 @@
 - **代码**：`src/product/schedule/state.zig` 恢复快照时的补建分支。测试在 `src/product/schedule/persistence.zig`。没有 guard。
 - **owner**：Schedule aggregate。
 - **为什么需要**：0.1.7–0.2.11 的记录没有这个字段，0.2.12 起写入。
-- **删除条件**：待定。建议在 0.4.0 删除；删除前先核实补建结果在哪一次提交中落盘。
+- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本；删除前先核实补建结果在哪一次提交中落盘。
 - **删除后旧版本用户怎么升级**：先在任一 0.2.12–0.3.x 版本中让每个启用的定时任务至少完成一次提交（推断）。
 
 ### MCP 静态请求头旧值
 
+- **类型**：长期。
 - **做什么**：系统凭据库里保存的静态请求头值带首尾空白或只有空白时，去掉 SP/HTAB 后发送，只剩空串时发送空字段。
 - **代码**：`src/product/mcp/configuration.zig` 的 `storedStaticHeaderValue`，由同文件和 `src/app/mcp_platform.zig` 调用。测试在 `tests/agent/mcp_interop_test.zig`。没有 guard。
 - **owner**：MCP aggregate。
 - **为什么需要**：保存时的严格校验加入之前写入的值。哪些版本写出过这类值待核实。
-- **删除条件**：待定。建议改标为长期：凭据库里的值不随升级改写，没有一次性收口的时机。
-- **删除后旧版本用户怎么升级**：受影响的连接器需要用户重新填写请求头。
+- **边界**：只作用于发送前读出的已保存静态请求头值，只去掉首尾的 SP 和 HTAB；空值，或去掉空白后仍不是合法请求头值的，连接器不可用。保存新值时仍按严格校验拒绝空值和首尾空白，去空白不扩展到其他凭据或保存路径。凭据库里的值不随升级改写，没有一次性收口的时机，所以长期保留。
 
 ### 历史中位置未知的旧记录
 
@@ -165,17 +167,19 @@
 - **为什么需要**：0.1.0–0.2.11 可以新建固定间隔的定时任务，0.2.12 起新建菜单不再提供。
 - **边界**：只对已存在的固定间隔定义显示该种类，新建时不提供。用户保存的定义不随升级改写，所以长期保留。
 
-## 后续收口
+## 现有条目的已知情况
 
-现有登记项还不满足[隔离](#隔离)规则：
+[隔离](#隔离)和 guard 规则只约束新增的过渡兼容。现有条目不为隔离改造，按各自的删除条件到期删除。下面记录它们不满足隔离规则的事实，作为已知情况：
 
 - **Inno 安装迁移**：`migration.nsh` 同时承载长期钩子（安装日志、`close-running.nsh` 的 include）和迁移，没有独立模块；Inno 卸载键与 `InnoMigration` 字面量没有 guard；`scripts/ci/windows-migration.ps1` 把 NSIS 安装、修复、卸载测试和迁移场景混在一起；钩子与脚本里的 `com.metask.metawork.dev` 是写死的。
 - **单实例旧协议对端**：分散在协议、协调器和提示文字三个文件中，revision 1 字面量没有 guard。
-- **历史库一次性导入**：`Store.legacy` 的 `wire.FileStore` 同时持有数据根写锁和所有 SQL 文件操作的目录句柄；framed 编解码还被大量测试当作序列化工具。删除前要先把这两项移出。现有 guard 只管旧 store 的 commit 和 recover，不限制 `workbench-history.store` 字面量。
+- **历史库一次性导入**：`Store.legacy` 的 `wire.FileStore` 同时持有数据根写锁和所有 SQL 文件操作的目录句柄；framed 编解码还被大量测试当作序列化工具。删除时要先把这两项移出。现有 guard 只管旧 store 的 commit 和 recover，不限制 `workbench-history.store` 字面量。
 - **其余过渡项**：都写在各自 store 的现行模块里，没有独立模块和 guard。
 - **所有登记项**：模块注释都没有写删除条件。
 
-以下代码服务的旧形式没有对外版本写出过，或写出的数据到不了新版本，按[范围](#范围)直接删除，不登记：
+## 删除时评估的残留
+
+以下代码服务的旧形式没有对外版本写出过，或写出的数据到不了新版本。按[范围](#范围)它们不是过渡兼容，不登记；可以删除，删除前按[删除](#删除)规则由用户评估：
 
 - Renderer 草稿的旧键 `metawork.task-draft.` 和只做清理的 `metawork.task-draft-version.v1.`：旧键在 0.1.0 之前已被替换；版本键由 0.2.4–0.2.5 写在 sessionStorage 里，不会跨过升级所需的重启（推断）。
 - 没有 `skillPolicyKey` 的 Skill 草稿重绑：这类草稿只由 0.2.8 及更早的版本写在 sessionStorage 里（推断）。删除前核实现行代码不会产生无键草稿。
