@@ -1473,7 +1473,12 @@ pub const UiRecord = struct {
     kind: UiRecordKind,
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
-    answered_by: ?enum { user, reviewer } = null,
+    /// `policy`: MetaWork's own decision layer answered without a person,
+    /// from a remembered grant or a hard limit.
+    answered_by: ?enum { user, reviewer, policy } = null,
+    /// The Task grant this record created (a remembered user answer) or that
+    /// answered it (`policy`). Null for answers that touch no grant.
+    grant_id: ?u64 = null,
     review_authority: ?ReviewAuthority = null,
     review: ?Review = null,
     review_reason: [ui_record_detail_capacity]u8 = undefined,
@@ -1497,6 +1502,74 @@ pub const UiRecord = struct {
 
     pub fn reviewReason(self: *const UiRecord) ?[]const u8 {
         return if (self.review_reason_len == 0) null else self.review_reason[0..self.review_reason_len];
+    }
+};
+
+/// Most remembered answers one Task keeps. When full the card stops offering
+/// to remember, so a remembered answer is never silently dropped.
+pub const permission_grant_capacity: usize = 64;
+/// Longest grant key: a canonical arguments digest, or a normalized file path.
+pub const permission_grant_key_capacity: usize = 4096;
+
+/// A remembered answer that holds for one Task: MetaWork's replacement for
+/// AgentCore's Session grants, which Core clears on every rule update and on
+/// a mode switch. Matched only by Product's decision layer; Core only ever
+/// receives allow_once or deny_once.
+pub const PermissionGrant = struct {
+    pub const Effect = enum { allow, deny };
+    /// `exact_call`: the same tool with the same canonical arguments digest.
+    /// `file_target`: the same tool changing the same file.
+    pub const Kind = enum { exact_call, file_target };
+
+    id: u64,
+    effect: Effect,
+    kind: Kind,
+    tool_namespace: agent.PermissionToolNamespace,
+    tool_name: [permission_summary_field_capacity]u8 = undefined,
+    tool_name_len: usize = 0,
+    tool_binding: [permission_summary_field_capacity]u8 = undefined,
+    tool_binding_len: usize = 0,
+    /// Digest for `exact_call`; normalized path key for `file_target`.
+    key: []u8,
+    /// The answer that created it.
+    run_id: u64,
+    request_id: u64,
+
+    pub fn toolName(self: *const PermissionGrant) []const u8 {
+        return self.tool_name[0..self.tool_name_len];
+    }
+
+    pub fn toolBinding(self: *const PermissionGrant) []const u8 {
+        return self.tool_binding[0..self.tool_binding_len];
+    }
+
+    /// Text a grant may hold and history restores unchanged: valid UTF-8
+    /// within capacity, no control characters.
+    pub fn storableText(value: []const u8, capacity: usize, allow_empty: bool) bool {
+        if ((!allow_empty and value.len == 0) or value.len > capacity or !std.unicode.utf8ValidateSlice(value)) return false;
+        for (value) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+        return true;
+    }
+};
+
+/// The Task's remembered answers, deny and allow, in creation order.
+pub const PermissionGrants = struct {
+    items: std.ArrayList(PermissionGrant) = .empty,
+    next_id: u64 = 1,
+
+    pub fn full(self: *const PermissionGrants) bool {
+        return self.items.items.len >= permission_grant_capacity;
+    }
+
+    pub fn find(self: *const PermissionGrants, id: u64) ?*const PermissionGrant {
+        for (self.items.items) |*grant| if (grant.id == id) return grant;
+        return null;
+    }
+
+    pub fn deinit(self: *PermissionGrants, allocator: std.mem.Allocator) void {
+        for (self.items.items) |grant| allocator.free(grant.key);
+        self.items.deinit(allocator);
+        self.* = .{};
     }
 };
 
@@ -1646,6 +1719,8 @@ pub const DurableTaskRecord = struct {
     ui_history: []?UiRecord,
     ui_history_count: usize = 0,
     ui_history_next: usize = 0,
+    /// Remembered answers for this Task; deleted with it.
+    permission_grants: PermissionGrants = .{},
     checkpoint: ?checkpoint_record.Record = null,
     checkpoint_anchor: CheckpointAnchor = .none,
     checkpoint_attempt: CheckpointAttempt = .none,

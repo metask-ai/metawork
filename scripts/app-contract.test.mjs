@@ -346,6 +346,43 @@ test("review audit only describes once-only reviewer decisions and keeps legal o
   assert.throws(() => decodeAppSnapshot(value));
 });
 
+test("a policy answer is one allow or denial, with no reviewer reason or authority", () => {
+  const value = clone(fixture);
+  const record = {
+    requestId: "8",
+    runId: "7",
+    order: "1",
+    kind: "permission",
+    state: "allowed_once",
+    detail: "",
+    itemCount: 0,
+    detailTruncated: false,
+    redacted: false,
+    answeredBy: "policy",
+    review: null,
+    reviewReason: null,
+    agentRequestId: "",
+    permission: null,
+  };
+  value.tasks[0].uiHistory.push(record);
+  assert.equal(
+    decodeAppSnapshot(value).tasks[0].uiHistory.at(-1).answeredBy,
+    "policy",
+  );
+  record.state = "denied";
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
+  for (const state of ["allowed_always", "denied_session", "cancelled"]) {
+    record.state = state;
+    assert.throws(() => decodeAppSnapshot(value));
+  }
+  record.state = "denied";
+  record.reviewReason = "Remembered";
+  assert.throws(() => decodeAppSnapshot(value));
+  record.reviewReason = null;
+  record.reviewAuthority = { approvalRevision: "1", policyGeneration: "1" };
+  assert.throws(() => decodeAppSnapshot(value));
+});
+
 const emptyAccountSummary = {
   operation: "idle",
   usageEligibility: "unknown",

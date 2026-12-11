@@ -67,7 +67,7 @@ pub const Paths = struct {
         const automatic_workspace = native_sdk.app_dirs.join(
             native_sdk.app_dirs.currentPlatform(),
             &self.automatic_workspace_buffer,
-            &.{ self.dataDir(), "workspaces" },
+            &.{ self.dataDir(), automatic_workspace_directory },
         ) catch null;
         self.automatic_workspace_len = if (automatic_workspace) |value| value.len else null;
 
@@ -156,6 +156,45 @@ pub fn dataDirectoryName(os_tag: @TypeOf(builtin.os.tag)) []const u8 {
     return app_identity.dataDirectoryName(os_tag);
 }
 
+/// The automatic Workspace system root's name inside the data directory.
+pub const automatic_workspace_directory = "workspaces";
+
+/// The directories inside the data directory that hold MetaWork's own state:
+/// history, the user's settings, Composer drafts, credentials, MCP
+/// configuration, AgentCore state, the built-in Office Skill, downloaded
+/// installers and fault records. The Agent denies built-in Write and Edit
+/// into each of them, and into every file directly in the data directory.
+/// The automatic Workspace system root
+/// is not among them: Tasks write there. Product's own check covers the
+/// whole data directory less that root, so a directory missing here is still
+/// guarded wherever Product decides.
+pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
+
+/// The Agent's deny patterns for `data_root`: `<data_root>/*` and
+/// `<data_root>/<directory>/**` for each protected directory. Owned by the
+/// caller, one allocation per pattern.
+pub fn protectedWritePatterns(allocator: std.mem.Allocator, data_root: []const u8) std.mem.Allocator.Error![][]u8 {
+    const patterns = try allocator.alloc([]u8, protected_data_directories.len + 1);
+    var made: usize = 0;
+    errdefer {
+        for (patterns[0..made]) |pattern| allocator.free(pattern);
+        allocator.free(patterns);
+    }
+    const root = std.mem.trimEnd(u8, data_root, "/\\");
+    patterns[0] = try std.fmt.allocPrint(allocator, "{s}/*", .{root});
+    made = 1;
+    for (protected_data_directories) |directory| {
+        patterns[made] = try std.fmt.allocPrint(allocator, "{s}/{s}/**", .{ root, directory });
+        made += 1;
+    }
+    return patterns;
+}
+
+pub fn freeProtectedWritePatterns(allocator: std.mem.Allocator, patterns: [][]u8) void {
+    for (patterns) |pattern| allocator.free(pattern);
+    allocator.free(patterns);
+}
+
 fn resolveCanonicalUserHome(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -194,6 +233,21 @@ fn resolveCanonicalDirectory(
 
 fn directoryPermissions() std.Io.File.Permissions {
     return if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+}
+
+test "every state directory Paths makes is protected; the automatic Workspace root is not" {
+    for ([_][]const u8{ "account", "workbench", "mcp" }) |made| {
+        var found = false;
+        for (protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, made);
+        try std.testing.expect(found);
+    }
+    for (protected_data_directories) |directory|
+        try std.testing.expect(!std.mem.eql(u8, directory, automatic_workspace_directory));
+    const patterns = try protectedWritePatterns(std.testing.allocator, "C:\\Data\\");
+    defer freeProtectedWritePatterns(std.testing.allocator, patterns);
+    try std.testing.expectEqualStrings("C:\\Data/*", patterns[0]);
+    try std.testing.expectEqualStrings("C:\\Data/account/**", patterns[1]);
+    try std.testing.expectEqual(protected_data_directories.len + 1, patterns.len);
 }
 
 test "product and automation data roots are compile-time isolated" {

@@ -673,6 +673,14 @@ pub const FakeCore = struct {
     permission_tool_namespace: []const u8 = "builtin",
     permission_tool_name: []const u8 = "Bash",
     permission_session_choices: bool = true,
+    permission_hard_to_undo: bool = false,
+    /// The choice the Host last answered a permission callback with.
+    last_permission_choice: ?sdk.protocol.PermissionChoice = null,
+    /// Answers that asked Core to remember them for the Session.
+    session_choice_answers: usize = 0,
+    /// Permission answers decoded so far; `last_permission_choice` is the
+    /// latest of them.
+    decoded_permission_answers: usize = 0,
     ui_unavailable_callbacks: usize = 0,
     ui_fatal_callbacks: usize = 0,
     permission_response_valid: bool = false,
@@ -2726,6 +2734,14 @@ pub fn sessionRunInput(
                 var provenance_failed = false;
                 const response_valid = switch (decoded_response.value) {
                     .permission => |permission| blk: {
+                        fake_core.lock();
+                        fake_core.last_permission_choice = permission.permission;
+                        fake_core.decoded_permission_answers += 1;
+                        switch (permission.permission) {
+                            .allow_session, .deny_session => fake_core.session_choice_answers += 1,
+                            else => {},
+                        }
+                        fake_core.unlock();
                         const valid = std.mem.eql(
                             u8,
                             permission.request_id,
@@ -3701,6 +3717,7 @@ fn permissionRequestJson(
     const namespace = fake_core.permission_tool_namespace;
     const name = fake_core.permission_tool_name;
     const session_choices = fake_core.permission_session_choices;
+    const hard_to_undo = fake_core.permission_hard_to_undo;
     fake_core.unlock();
     const binding = if (std.mem.eql(u8, namespace, "builtin"))
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -3711,8 +3728,8 @@ fn permissionRequestJson(
     std.json.Stringify.value(arguments, .{}, &writer) catch return error.NoSpaceLeft;
     return std.fmt.bufPrint(
         storage,
-        "{{\"type\":\"permission\",\"hard_to_undo\":false,\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
-        .{ session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
+        "{{\"type\":\"permission\",\"hard_to_undo\":{},\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
+        .{ hard_to_undo, session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
     );
 }
 

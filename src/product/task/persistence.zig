@@ -821,6 +821,8 @@ pub const TaskWire = struct {
     input_submissions: []InputSubmissionWire = &.{},
     compacts: []CompactWire,
     ui_history: []UiRecordWire,
+    /// Remembered answers of this Task, in creation order.
+    permission_grants: []PermissionGrantWire = &.{},
     checkpoint: ?CheckpointWire = null,
     checkpoint_anchor: []const u8 = "none",
     checkpoint_attempt: []const u8 = "none",
@@ -1358,7 +1360,24 @@ pub const UiRecordWire = struct {
     review_reason: ?[]const u8 = null,
     review: ?ReviewWire = null,
     review_authority: ?task_state.UiRecord.ReviewAuthority = null,
+    grant_id: ?u64 = null,
 };
+
+/// One remembered answer. `schema` is the rule schema of the record.
+pub const PermissionGrantWire = struct {
+    schema: u8,
+    id: u64,
+    effect: []const u8,
+    kind: []const u8,
+    tool_namespace: []const u8,
+    tool_name: []const u8,
+    tool_binding: []const u8,
+    key: []const u8,
+    run_id: u64,
+    request_id: u64,
+};
+
+pub const permission_grant_schema: u8 = 1;
 
 pub const PermissionSummaryWire = struct {
     request_id: []const u8,
@@ -1424,6 +1443,7 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
         allocator.free(task.runs);
         allocator.free(task.compacts);
         allocator.free(task.ui_history);
+        allocator.free(task.permission_grants);
         if (task.checkpoint) |checkpoint|
             allocator.free(@constCast(checkpoint.blob.digest));
     }
@@ -1532,6 +1552,7 @@ pub fn projectTask(
             .state = @tagName(record.state),
             .after_output_count = record.after_output_count,
             .answered_by = if (record.answered_by) |source| @tagName(source) else null,
+            .grant_id = record.grant_id,
             .review_reason = record.reviewReason(),
             .review_authority = record.review_authority,
             .review = if (record.review) |*review| .{
@@ -1573,6 +1594,21 @@ pub fn projectTask(
         };
         submission_index += 1;
     }
+
+    const grants = try allocator.alloc(PermissionGrantWire, task.durable.permission_grants.items.items.len);
+    errdefer allocator.free(grants);
+    for (grants, task.durable.permission_grants.items.items) |*target, *grant| target.* = .{
+        .schema = permission_grant_schema,
+        .id = grant.id,
+        .effect = @tagName(grant.effect),
+        .kind = @tagName(grant.kind),
+        .tool_namespace = @tagName(grant.tool_namespace),
+        .tool_name = grant.toolName(),
+        .tool_binding = grant.toolBinding(),
+        .key = grant.key,
+        .run_id = grant.run_id,
+        .request_id = grant.request_id,
+    };
 
     return .{
         .id = task.durable.id,
@@ -1618,6 +1654,7 @@ pub fn projectTask(
         .input_submissions = submissions,
         .compacts = compacts,
         .ui_history = ui_history,
+        .permission_grants = grants,
         .checkpoint = if (checkpoint) |value| .{
             .blob = .{
                 .generation = value.blob.generation,
@@ -2272,6 +2309,18 @@ pub fn restoreTask(
             .blocking_task_id = record.blocking_task_id,
         });
     }
+    var grants: task_state.PermissionGrants = .{};
+    errdefer grants.deinit(projection.allocator);
+    if (wire.permission_grants.len > task_state.permission_grant_capacity) return error.TaskStoreCorrupt;
+    try grants.items.ensureTotalCapacityPrecise(projection.allocator, wire.permission_grants.len);
+    for (wire.permission_grants) |record| {
+        const grant = restorePermissionGrant(projection.allocator, record) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Invalid => error.TaskStoreCorrupt,
+        };
+        grants.items.appendAssumeCapacity(grant);
+        grants.next_id = @max(grants.next_id, grant.id + 1);
+    }
     return .{
         .durable = .{
             .id = wire.id,
@@ -2305,6 +2354,7 @@ pub fn restoreTask(
             .ui_history = ui_history,
             .ui_history_count = wire.ui_history.len,
             .ui_history_next = wire.ui_history.len,
+            .permission_grants = grants,
             .checkpoint = checkpoint,
             .checkpoint_anchor = checkpoint_anchor,
             .checkpoint_attempt = checkpoint_attempt,
@@ -2964,6 +3014,48 @@ fn restoreCompact(
     };
 }
 
+fn restorePermissionGrant(allocator: std.mem.Allocator, wire: PermissionGrantWire) (std.mem.Allocator.Error || error{Invalid})!task_state.PermissionGrant {
+    try validatePermissionGrant(wire);
+    var grant: task_state.PermissionGrant = .{
+        .id = wire.id,
+        .effect = parseEnum(task_state.PermissionGrant.Effect, wire.effect).?,
+        .kind = parseEnum(task_state.PermissionGrant.Kind, wire.kind).?,
+        .tool_namespace = parseEnum(agent.PermissionToolNamespace, wire.tool_namespace).?,
+        .key = undefined,
+        .run_id = wire.run_id,
+        .request_id = wire.request_id,
+    };
+    @memcpy(grant.tool_name[0..wire.tool_name.len], wire.tool_name);
+    grant.tool_name_len = wire.tool_name.len;
+    @memcpy(grant.tool_binding[0..wire.tool_binding.len], wire.tool_binding);
+    grant.tool_binding_len = wire.tool_binding.len;
+    grant.key = try allocator.dupe(u8, wire.key);
+    return grant;
+}
+
+fn validatePermissionGrant(wire: PermissionGrantWire) error{Invalid}!void {
+    if (wire.schema != permission_grant_schema or wire.id == 0 or wire.run_id == 0 or wire.request_id == 0)
+        return error.Invalid;
+    _ = parseEnum(task_state.PermissionGrant.Effect, wire.effect) orelse return error.Invalid;
+    const kind = parseEnum(task_state.PermissionGrant.Kind, wire.kind) orelse return error.Invalid;
+    _ = parseEnum(agent.PermissionToolNamespace, wire.tool_namespace) orelse return error.Invalid;
+    const storable = task_state.PermissionGrant.storableText;
+    if (!storable(wire.tool_name, task_state.permission_summary_field_capacity, false) or
+        !storable(wire.tool_binding, task_state.permission_summary_field_capacity, true) or
+        !storable(wire.key, task_state.permission_grant_key_capacity, false))
+        return error.Invalid;
+    switch (kind) {
+        // Core's canonical arguments digest: SHA-256 in lowercase hex. A
+        // credential scan may have masked part of it (`*` or `?`); such a
+        // grant stays valid history and simply never matches again.
+        .exact_call => {
+            if (wire.key.len != 64) return error.Invalid;
+            for (wire.key) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f') and byte != '*' and byte != '?') return error.Invalid;
+        },
+        .file_target => {},
+    }
+}
+
 fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
     var result: task_state.UiRecord = .{
         .request_id = wire.request_id,
@@ -2977,8 +3069,9 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .redacted = wire.redacted,
     };
     result.review_authority = wire.review_authority;
+    result.grant_id = wire.grant_id;
     if (wire.answered_by) |source| {
-        result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else .user;
+        result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else if (std.mem.eql(u8, source, "policy")) .policy else .user;
     } else if (result.state != .cancelled) {
         // Previously supported history could only contain user answers.
         result.answered_by = .user;
@@ -4168,6 +4261,11 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
+    if (task.permission_grants.len > task_state.permission_grant_capacity) return error.Invalid;
+    for (task.permission_grants, 0..) |grant, index| {
+        try validatePermissionGrant(grant);
+        for (task.permission_grants[0..index]) |previous| if (previous.id == grant.id) return error.Invalid;
+    }
     if (task.model_intent) |intent| {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
@@ -4515,15 +4613,27 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
             if (record.review_reason == null or review.reason == null or !std.mem.eql(u8, record.review_reason.?, review.reason.?)) return error.Invalid;
         }
     }
+    if (record.grant_id) |id| if (id == 0) return error.Invalid;
     const source = record.answered_by orelse {
-        if (record.review_reason != null) return error.Invalid;
+        if (record.review_reason != null or record.grant_id != null) return error.Invalid;
         return;
     };
     if (std.mem.eql(u8, source, "user")) {
         if (record.state.len == 0 or std.mem.eql(u8, record.state, "cancelled") or
             record.review_reason != null) return error.Invalid;
+        // Only a remembered answer creates a grant.
+        if (record.grant_id != null and !oneOf(record.state, &.{ "allowed_always", "denied_session" })) return error.Invalid;
         return;
     }
+    if (std.mem.eql(u8, source, "policy")) {
+        // Answered by MetaWork's decision layer: from a grant, or a hard
+        // limit (no grant). Never remembered, never reviewed.
+        if (!oneOf(record.state, &.{ "allowed_once", "denied" }) or record.review_reason != null or
+            record.review != null or record.review_authority != null) return error.Invalid;
+        if (std.mem.eql(u8, record.state, "allowed_once") and record.grant_id == null) return error.Invalid;
+        return;
+    }
+    if (record.grant_id != null) return error.Invalid;
     if (!std.mem.eql(u8, source, "reviewer") or
         !oneOf(record.state, &.{ "allowed_once", "denied" })) return error.Invalid;
     const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
@@ -6289,6 +6399,104 @@ test "permission review audit restores bounded reviewer reasons and rejects inva
         wire.answered_by = source;
         try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
     }
+}
+
+test "remembered grants and policy answers restore exactly and reject what history cannot hold" {
+    const a = std.testing.allocator;
+    var runs = [_]RunWire{reviewTestRun()};
+    var task = reviewTestTask();
+    task.runs = &runs;
+    const grants = [_]PermissionGrantWire{
+        .{ .schema = permission_grant_schema, .id = 3, .effect = "deny", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Bash", .tool_binding = "", .key = "3" ** 64, .run_id = 1, .request_id = 1 },
+        .{ .schema = permission_grant_schema, .id = 4, .effect = "allow", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = 1, .request_id = 2 },
+    };
+    for (grants) |grant| {
+        const json = try std.json.Stringify.valueAlloc(a, grant, .{});
+        defer a.free(json);
+        var parsed = try std.json.parseFromSlice(PermissionGrantWire, a, json, .{});
+        defer parsed.deinit();
+        const restored = try restorePermissionGrant(a, parsed.value);
+        defer a.free(restored.key);
+        try std.testing.expectEqual(grant.id, restored.id);
+        try std.testing.expectEqualStrings(grant.key, restored.key);
+        try std.testing.expectEqualStrings(grant.tool_name, restored.toolName());
+        try std.testing.expectEqualStrings(grant.effect, @tagName(restored.effect));
+        try std.testing.expectEqualStrings(grant.kind, @tagName(restored.kind));
+    }
+    // A credential scan may mask part of a digest: still history, never a match.
+    var masked = grants[0];
+    masked.key = "3" ** 60 ++ "****";
+    try validatePermissionGrant(masked);
+    const Mutation = struct { field: enum { schema, id, effect, kind, namespace, name, key }, text: []const u8 = "" };
+    for ([_]Mutation{
+        .{ .field = .schema },                      .{ .field = .id },
+        .{ .field = .effect, .text = "always" },    .{ .field = .kind, .text = "folder" },
+        .{ .field = .namespace, .text = "plugin" }, .{ .field = .name, .text = "" },
+        .{ .field = .key, .text = "3" ** 63 },      .{ .field = .key, .text = "G" ** 64 },
+        .{ .field = .key, .text = "" },
+    }) |mutation| {
+        var bad = grants[0];
+        switch (mutation.field) {
+            .schema => bad.schema = permission_grant_schema + 1,
+            .id => bad.id = 0,
+            .effect => bad.effect = mutation.text,
+            .kind => bad.kind = mutation.text,
+            .namespace => bad.tool_namespace = mutation.text,
+            .name => bad.tool_name = mutation.text,
+            .key => bad.key = mutation.text,
+        }
+        try std.testing.expectError(error.Invalid, validatePermissionGrant(bad));
+    }
+    var control_key = grants[1];
+    control_key.key = "c:/w/a\nb";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(control_key));
+
+    var wire = UiRecordWire{
+        .request_id = 2,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "allowed_once",
+        .detail = "Write",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+        .answered_by = "policy",
+        .grant_id = 4,
+        .after_output_count = 1,
+    };
+    try validateReviewAudit(wire, task);
+    const json = try std.json.Stringify.valueAlloc(a, wire, .{});
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(UiRecordWire, a, json, .{});
+    defer parsed.deinit();
+    const record = restoreUiRecord(parsed.value);
+    try std.testing.expectEqual(.policy, record.answered_by.?);
+    try std.testing.expectEqual(@as(?u64, 4), record.grant_id);
+    // A hard limit denies without a grant; an allow always names one.
+    wire.state = "denied";
+    wire.grant_id = null;
+    try validateReviewAudit(wire, task);
+    wire.state = "allowed_once";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.grant_id = 4;
+    for ([_][]const u8{ "allowed_always", "denied_session", "cancelled" }) |state| {
+        wire.state = state;
+        try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    }
+    wire.state = "allowed_once";
+    wire.review_reason = "Remembered";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.review_reason = null;
+    wire.grant_id = 0;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    // Only the user's remembered answer creates a grant.
+    wire.answered_by = "user";
+    wire.grant_id = 4;
+    wire.state = "allowed_always";
+    try validateReviewAudit(wire, task);
+    wire.state = "allowed_once";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
 }
 
 test "input anchors require explicit history fields but may outlive discarded output" {

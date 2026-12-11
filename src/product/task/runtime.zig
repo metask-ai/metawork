@@ -31,6 +31,7 @@ const recovery_job = @import("product_task_recovery_job");
 pub const approval_job = @import("product_task_approval_job");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const permission_review = @import("product_permission_review");
+const permission_decision = @import("product_permission_decision");
 pub const product_instructions = @import("metawork_product_instructions").source;
 
 pub const DurableCommit = task_persistence.Commit;
@@ -1085,10 +1086,19 @@ pub const PreparedUiResponse = struct {
     previous_pending_order: u64,
     previous_activity_order: u64,
     history_inserted: bool,
+    /// The remembered answer this response added as the Task's last grant.
+    grant_installed: bool = false,
     active: bool = true,
 
     pub fn rollback(self: *PreparedUiResponse) void {
         std.debug.assert(self.active);
+        if (self.grant_installed) {
+            const grants = &self.task.durable.permission_grants;
+            const grant = grants.items.pop().?;
+            self.runtime.allocator.free(grant.key);
+            grants.next_id = grant.id;
+            self.grant_installed = false;
+        }
         if (self.history_inserted) {
             rollbackUiRecord(
                 self.task,
@@ -1122,7 +1132,7 @@ pub const PreparedUiResponse = struct {
         self.access.respondPermission(
             self.run_id,
             self.request_id,
-            permissionChoice(self.response.permission),
+            coreAnswer(self.response.permission),
         ) catch |err| {
             self.rollback();
             return err;
@@ -1522,6 +1532,13 @@ pub const Runtime = struct {
     /// may judge.
     metask_unauthorized: ?MetaskUnauthorizedSink = null,
     held_create: ?struct { slot: usize, task: *task_state.Task } = null,
+    /// Key of MetaWork's own data directory. A built-in Write or Edit into
+    /// it is denied however the Task answers (permission hard limit). Null
+    /// when Composition named none or the path cannot be keyed.
+    protected_write_root_key: ?[]u8 = null,
+    /// Key of the automatic Workspace root inside that directory, which stays
+    /// writable.
+    writable_root_key: ?[]u8 = null,
 
     pub const testing = if (@import("builtin").is_test) struct {
         pub fn findTask(self: *Runtime, task_id: u64) ?*task_state.Task {
@@ -2432,7 +2449,27 @@ pub const Runtime = struct {
         self.failures.deinit(self.allocator);
         self.clearRetained();
         self.retained.deinit(self.allocator);
+        if (self.protected_write_root_key) |key| self.allocator.free(key);
+        if (self.writable_root_key) |key| self.allocator.free(key);
         self.* = undefined;
+    }
+
+    /// Composition names MetaWork's data directory, and the automatic
+    /// Workspace root kept inside it, once before any Task.
+    pub fn setProtectedWriteRoot(self: *Runtime, data_root: []const u8, writable_root: ?[]const u8) std.mem.Allocator.Error!void {
+        var buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+        // An absolute data root always keys; one that does not is left unguarded
+        // here and still covered by the Agent's deny rules.
+        const key = permission_decision.pathKey(&buffer, data_root, null, .{}) orelse return;
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        var writable_buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+        const writable_key = if (writable_root) |root| permission_decision.pathKey(&writable_buffer, root, null, .{}) else null;
+        const writable_owned = if (writable_key) |value| try self.allocator.dupe(u8, value) else null;
+        if (self.protected_write_root_key) |previous| self.allocator.free(previous);
+        if (self.writable_root_key) |previous| self.allocator.free(previous);
+        self.protected_write_root_key = owned;
+        self.writable_root_key = writable_owned;
     }
 
     fn find(self: *Runtime, task_id: u64) ?*task_state.Task {
@@ -4364,7 +4401,87 @@ pub const Runtime = struct {
                 .cancelled => .cancelled,
             }),
             .tool_namespace = record.log_namespace,
+            .grant_id = record.grant_id,
         });
+    }
+
+    /// Answers the request Product is adopting when MetaWork's own decision
+    /// settles it without a person: a hard limit, or an answer this Task
+    /// remembered. Core receives allow_once or deny_once and the history
+    /// records the source. Every other outcome, and every failure here,
+    /// leaves the request to the reviewer or the card.
+    fn answerFromPolicy(
+        self: *Runtime,
+        task: *task_state.Task,
+        access: *task_agent_session.Access,
+        observation: agent.SessionPort.PendingUiObservation,
+    ) bool {
+        // A Task changing approval mode, stopping or closing decides by hand;
+        // a request raised under the previous policy also stays a person's.
+        if (task.approval_change != null or task.runtime.cancel_requested or
+            task.runtime.close_requested or task.deletion != .idle or
+            task.runtime.active_run_id != observation.run_id)
+            return false;
+        const run = task_state.findRun(task.durable.runs, observation.run_id) orelse return false;
+        if (run.prior_policy_request_id == observation.request_id or
+            task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none)
+            return false;
+        var pending = access.copyPendingUiRequest(self.allocator) catch return false;
+        defer {
+            std.crypto.secureZero(u8, pending.json);
+            pending.deinit();
+        }
+        if (pending.run_id != observation.run_id or pending.request_id != observation.request_id) return false;
+        var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch return false;
+        defer {
+            std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
+            parsed.deinit();
+        }
+        const request = parsed.value();
+        if (request.run_id != observation.run_id) return false;
+        var keys: PolicyKeys = .{};
+        const decision_request = keys.request(self.allocator, task.durable.workspace_root, request) catch return false;
+        var roots: [1][]const u8 = undefined;
+        var writable: [1][]const u8 = undefined;
+        var grants: [task_state.permission_grant_capacity]permission_decision.Grant = undefined;
+        const outcome = permission_decision.decide(decision_request, .{
+            .mode = switch (task.durable.permission_profile) {
+                .approval_required => .approval_required,
+                .full_access => .full_access,
+            },
+            .protected_roots = if (self.protected_write_root_key) |key| blk: {
+                roots[0] = key;
+                break :blk &roots;
+            } else &.{},
+            .writable_roots = if (self.writable_root_key) |key| blk: {
+                writable[0] = key;
+                break :blk &writable;
+            } else &.{},
+            .grants = decisionGrants(&task.durable.permission_grants, &grants),
+        });
+        const Answer = struct { choice: agent.PermissionChoice, state: task_state.UiRecordState, grant_id: ?u64 };
+        const answer: Answer = switch (outcome) {
+            .ask => return false,
+            .allow => |source| .{ .choice = .allow_once, .state = .allowed_once, .grant_id = sourceGrant(source) },
+            .deny => |source| .{ .choice = .deny_once, .state = .denied, .grant_id = sourceGrant(source) },
+        };
+        if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, answer.choice) == null) return false;
+        ensureUiHistory(self.allocator, task) catch return false;
+        var record = task_state.UiRecord{
+            .request_id = observation.request_id,
+            .run_id = observation.run_id,
+            .kind = .permission,
+            .state = answer.state,
+            .answered_by = .policy,
+            .grant_id = answer.grant_id,
+        };
+        fillUiRecord(&record, request, run.redactionSecrets());
+        access.respondPermission(observation.run_id, observation.request_id, answer.choice) catch return false;
+        // Classified as new by the caller in this same pass.
+        const inserted = pushUiRecord(task, record);
+        std.debug.assert(inserted == .inserted);
+        self.recordPermissionAnswer(task.durable.id, &record);
+        return true;
     }
 
     pub fn cancelRun(
@@ -4434,6 +4551,7 @@ pub const Runtime = struct {
             return error.NoPendingUiRequest;
         if (pending.run_id != run_id or pending.request_id != request_id)
             return error.StaleUiResponse;
+        var grant: ?task_state.PermissionGrant = null;
         const record = try prepareUiRecord(
             self,
             task,
@@ -4442,8 +4560,11 @@ pub const Runtime = struct {
             request_id,
             response,
             run_record.redactionSecrets(),
+            &grant,
         );
+        defer if (grant) |value| self.allocator.free(value.key);
         try ensureUiHistory(self.allocator, task);
+        if (grant != null) try task.durable.permission_grants.items.ensureUnusedCapacity(self.allocator, 1);
         const history_slot = task.durable.ui_history_next;
         const previous_history_record = task.durable.ui_history[history_slot];
         const previous_history_next = task.durable.ui_history_next;
@@ -4460,6 +4581,18 @@ pub const Runtime = struct {
                 failUiRequestIdentityCollision(task, &access, run_id);
                 return error.UiRequestIdentityCollision;
             },
+        }
+        // Installed with the history record it belongs to, so the next
+        // request of this Run already sees it; rollback removes both.
+        const grant_installed = insertion == .inserted and grant != null;
+        if (grant_installed) {
+            const grants = &task.durable.permission_grants;
+            var value = grant.?;
+            grant = null;
+            value.id = grants.next_id;
+            grants.next_id += 1;
+            grants.items.appendAssumeCapacity(value);
+            task.durable.ui_history[history_slot].?.grant_id = value.id;
         }
         return .{
             .runtime = self,
@@ -4478,6 +4611,7 @@ pub const Runtime = struct {
             .previous_pending_order = previous_pending_order,
             .previous_activity_order = previous_activity_order,
             .history_inserted = insertion == .inserted,
+            .grant_installed = grant_installed,
         };
     }
 
@@ -8616,6 +8750,17 @@ pub const Runtime = struct {
                     result.changed = true;
                 },
             };
+            // Decided at adoption, before the request is counted, ranked,
+            // notified or projected: an answer here never shows a card.
+            if (pending) |observation| {
+                if (task.runtime.pending_ui_request_id != observation.request_id and
+                    self.answerFromPolicy(task, &observation_access.?, observation))
+                {
+                    pending = null;
+                    result.changed = true;
+                    result.durable_changed = true;
+                }
+            }
             const pending_request_id = if (pending) |value| value.request_id else 0;
             if (task.runtime.pending_ui_request_id != pending_request_id) {
                 if (task.runtime.pending_ui_order != 0) {
@@ -10070,7 +10215,10 @@ fn writePendingUiProjection(
         pending.run_id,
         task.runtime.pending_ui_order,
         parsed.value(),
-        run.prior_policy_request_id == pending.request_id,
+        .{
+            .previous_policy = run.prior_policy_request_id == pending.request_id,
+            .remember = rememberAvailable(task, run, pending.request_id, parsed.value()),
+        },
     ) catch |err| return err;
 }
 
@@ -12552,6 +12700,7 @@ fn prepareUiRecord(
     request_id: u64,
     response: UiResponse,
     secrets: []const []const u8,
+    grant: *?task_state.PermissionGrant,
 ) ControlError!task_state.UiRecord {
     var record = task_state.UiRecord{
         .request_id = request_id,
@@ -12584,12 +12733,164 @@ fn prepareUiRecord(
     switch (response.permission) {
         .allow_session, .deny_session => {
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
-            if (request.candidate == null or run.prior_policy_request_id == request_id) return error.InvalidUiResponse;
+            if (!rememberAvailable(task, run, request_id, request)) return error.InvalidUiResponse;
+            grant.* = try newPermissionGrant(self.allocator, task.durable.workspace_root, run_id, request_id, response, request) orelse
+                return error.InvalidUiResponse;
         },
         .allow_once, .deny_once => {},
     }
     fillUiRecord(&record, request, secrets);
     return record;
+}
+
+/// Whether a card may offer to remember its answer for the Task. Core must
+/// also have offered its Session choice, which it never does for its own
+/// safety ceiling. Product keeps every hard-to-undo request, and every
+/// request raised under the previous policy, to a single answer, and stops
+/// at the Task's grant capacity.
+pub fn rememberAvailable(
+    task: *const task_state.Task,
+    run: *const task_state.RunRecord,
+    request_id: u64,
+    request: agent.PermissionRequest,
+) bool {
+    return request.candidate != null and !request.hard_to_undo and
+        run.prior_policy_request_id != request_id and
+        !task.durable.permission_grants.full();
+}
+
+/// The Task grant a remembered answer creates. Null when the request cannot
+/// be keyed or its text cannot be stored and restored unchanged; the card
+/// then answers once only.
+fn newPermissionGrant(
+    allocator: std.mem.Allocator,
+    workspace_root: []const u8,
+    run_id: u64,
+    request_id: u64,
+    response: UiResponse,
+    request: agent.PermissionRequest,
+) std.mem.Allocator.Error!?task_state.PermissionGrant {
+    const candidate = request.candidate orelse return null;
+    var buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+    const kind: task_state.PermissionGrant.Kind, const key = switch (candidate.scope) {
+        .exact_arguments => .{ .exact_call, request.canonical_arguments_digest },
+        .file_target => .{ .file_target, permission_decision.pathKey(&buffer, candidate.target orelse return null, workspace_root, .{}) orelse return null },
+    };
+    const storable = task_state.PermissionGrant.storableText;
+    if (!storable(request.tool.name, task_state.permission_summary_field_capacity, false) or
+        !storable(request.tool.binding, task_state.permission_summary_field_capacity, true) or
+        !storable(key, task_state.permission_grant_key_capacity, false))
+        return null;
+    var grant: task_state.PermissionGrant = .{
+        .id = 0,
+        .effect = switch (response.permission) {
+            .allow_session => .allow,
+            .deny_session => .deny,
+            .allow_once, .deny_once => unreachable,
+        },
+        .kind = kind,
+        .tool_namespace = request.tool.namespace,
+        .key = try allocator.dupe(u8, key),
+        .run_id = run_id,
+        .request_id = request_id,
+    };
+    @memcpy(grant.tool_name[0..request.tool.name.len], request.tool.name);
+    grant.tool_name_len = request.tool.name.len;
+    @memcpy(grant.tool_binding[0..request.tool.binding.len], request.tool.binding);
+    grant.tool_binding_len = request.tool.binding.len;
+    return grant;
+}
+
+/// Keys one request for `permission_decision`, in buffers that outlive the
+/// decision.
+const PolicyKeys = struct {
+    file_target: [task_state.permission_grant_key_capacity]u8 = undefined,
+    write_target: [task_state.permission_grant_key_capacity]u8 = undefined,
+
+    fn request(
+        self: *PolicyKeys,
+        allocator: std.mem.Allocator,
+        workspace_root: []const u8,
+        permission: agent.PermissionRequest,
+    ) std.mem.Allocator.Error!permission_decision.Request {
+        const candidate_target: ?[]const u8 = if (permission.candidate) |candidate| switch (candidate.scope) {
+            .file_target => candidate.target,
+            .exact_arguments => null,
+        } else null;
+        const writes_file = permission.tool.namespace == .builtin and
+            (std.mem.eql(u8, permission.tool.name, "Write") or std.mem.eql(u8, permission.tool.name, "Edit"));
+        return .{
+            .tool_namespace = permission.tool.namespace,
+            .tool_name = permission.tool.name,
+            .tool_binding = permission.tool.binding,
+            .arguments_digest = permission.canonical_arguments_digest,
+            .hard_to_undo = permission.hard_to_undo,
+            .writes_file = writes_file,
+            .file_target_key = if (candidate_target) |target| permission_decision.pathKey(&self.file_target, target, workspace_root, .{}) else null,
+            .write_target_key = if (!writes_file) null else if (candidate_target) |target|
+                permission_decision.pathKey(&self.write_target, target, workspace_root, .{})
+            else
+                try writeArgumentKey(&self.write_target, allocator, workspace_root, permission),
+        };
+    }
+};
+
+/// The path argument a built-in Write or Edit reads (Write falls back to the
+/// historical `path`), keyed from the Workspace root. Null when the
+/// arguments are not one unambiguous object with a string path.
+fn writeArgumentKey(
+    buffer: []u8,
+    allocator: std.mem.Allocator,
+    workspace_root: []const u8,
+    permission: agent.PermissionRequest,
+) std.mem.Allocator.Error!?[]const u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, permission.arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return null,
+    };
+    const write = std.mem.eql(u8, permission.tool.name, "Write");
+    const value = object.get("file_path") orelse (if (write) object.get("path") else null) orelse return null;
+    return switch (value) {
+        .string => |path| permission_decision.pathKey(buffer, path, workspace_root, .{}),
+        else => null,
+    };
+}
+
+fn decisionGrants(
+    grants: *const task_state.PermissionGrants,
+    buffer: *[task_state.permission_grant_capacity]permission_decision.Grant,
+) []const permission_decision.Grant {
+    const items = grants.items.items[0..@min(grants.items.items.len, buffer.len)];
+    for (items, buffer[0..items.len]) |*grant, *target| target.* = .{
+        .id = grant.id,
+        .effect = switch (grant.effect) {
+            .allow => .allow,
+            .deny => .deny,
+        },
+        .kind = switch (grant.kind) {
+            .exact_call => .exact_call,
+            .file_target => .file_target,
+        },
+        .tool_namespace = grant.tool_namespace,
+        .tool_name = grant.toolName(),
+        .tool_binding = grant.toolBinding(),
+        .key = grant.key,
+    };
+    return buffer[0..items.len];
+}
+
+fn sourceGrant(source: permission_decision.Source) ?u64 {
+    return switch (source) {
+        .hard_limit => null,
+        .grant => |id| id,
+    };
 }
 
 fn prepareCancelledUiRecord(
@@ -12755,6 +13056,16 @@ fn rollbackUiRecord(
     task.runtime.pending_ui_request_id = previous_request_id;
     task.runtime.pending_ui_order = previous_pending_order;
     run_record.next_activity_order = previous_activity_order;
+}
+
+/// What Core receives. A remembered answer lives in the Task's grants; Core
+/// only ever answers this one call, so a rule update or mode switch in Core
+/// never clears what the user chose.
+fn coreAnswer(choice: PermissionChoice) agent.PermissionChoice {
+    return switch (choice) {
+        .allow_once, .allow_session => .allow_once,
+        .deny_once, .deny_session => .deny_once,
+    };
 }
 
 fn permissionChoice(choice: PermissionChoice) agent.PermissionChoice {
@@ -12927,6 +13238,7 @@ fn deinitTask(
         deinitCompact(self, effects, compact);
     self.allocator.free(task.durable.compacts);
     self.allocator.free(task.durable.ui_history);
+    task.durable.permission_grants.deinit(self.allocator);
     if (task.durable.model_intent) |*intent| intent.deinit(self.allocator);
     releaseProjectedSlice(self, effects, task.durable.execution_model);
     if (task.durable.handoff) |link| link.deinit(self.allocator);

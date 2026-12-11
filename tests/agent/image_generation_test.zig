@@ -3491,6 +3491,25 @@ const OfficeFixtureReader = struct {
     }
 };
 
+test "protected write patterns deny a built-in Write there without asking, in every mode" {
+    var h: Harness = undefined;
+    try h.init("restore", .{});
+    defer h.deinit();
+    try h.runtime.shutdown();
+    h.runtime.deinit();
+    // The fixture writes checkpoint-grant.txt directly under the root, so the
+    // one-segment pattern names it; the Session still opens with the rules.
+    const pattern = try std.fmt.allocPrint(std.testing.allocator, "{s}/*", .{h.root});
+    defer std.testing.allocator.free(pattern);
+    const patterns = [_][]const u8{pattern};
+    h.runtime = try agent.Runtime.initImageGenerationForTesting(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .protected_write_patterns = &patterns }, .{ .transport = h.network.transport() });
+    for ([_]agent.PermissionMode{ .default, .full_access }) |mode| {
+        const session = try h.session(mode, false);
+        try std.testing.expectEqual(@as(usize, 0), try permissionRunText(h.runtime, session, "Write the checkpoint fixture.", .allow_once, false));
+        try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(std.testing.io, "checkpoint-grant.txt", .{}));
+    }
+}
+
 test "ReadOffice checkpoint from the earlier declaration restores complete under the current one" {
     var h: Harness = undefined;
     try h.init("office-restore", .{});

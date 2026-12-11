@@ -4128,6 +4128,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   const answeredBy = nullableEnum(item.answeredBy, `${path}.answeredBy`, [
     "user",
     "reviewer",
+    "policy",
   ] as const);
   let reviewAuthority: UiRecord["reviewAuthority"];
   if ("reviewAuthority" in item) {
@@ -4162,7 +4163,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   if (
     (state === "cancelled") !== (answeredBy === null) ||
     (answeredBy === "reviewer") !== (reviewReason !== null) ||
-    (answeredBy === "reviewer" &&
+    ((answeredBy === "reviewer" || answeredBy === "policy") &&
       state !== "allowed_once" &&
       state !== "denied") ||
     (reviewReason !== null &&

@@ -10942,6 +10942,53 @@ test("file Session approval names the tool and target in both locales and submit
   }
 });
 
+test("same-operation Session approval says on the card that it stays with this task, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const source = {
+      runs: [run()],
+      currentRunId: "7",
+      permissionReviewState: "needs_user",
+    };
+    setRepeatedPermissionSource(source);
+    source.uiHistory = [];
+    source.pendingUi.availableChoices = [
+      "deny_once",
+      "deny_session",
+      "allow_once",
+      "allow_session",
+    ];
+    render(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale,
+            setLocale() {},
+            t: (id, values) => translate(locale, id, values),
+          },
+        },
+        createElement(ApprovalPanel, {
+          pending: source.pendingUi,
+          task: source,
+          busy: false,
+          responsePhase: "idle",
+          respond() {},
+        }),
+      ),
+    );
+    assert.ok(
+      screen.getByText(translate(locale, "approval.scope_session_available")),
+    );
+    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
+    assert.ok(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.allow_session"),
+      }),
+    );
+    cleanup();
+  }
+});
+
 test("App exposes one compact sync recovery, retains draft and never marks a pending recovery ready", async (ctx) => {
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,

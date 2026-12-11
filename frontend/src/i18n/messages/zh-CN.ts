@@ -1700,7 +1700,7 @@ export const zhCN: Record<MessageId, string> = {
   "approval.more_allow_options": "更多授权选项",
   "approval.scope_once": "只允许当前这一次操作",
   "approval.scope_session_available": "操作内容必须与本次完全一致。",
-  "approval.session_expiry": "当前会话结束后失效，不会用于新对话。",
+  "approval.session_expiry": "只对当前任务有效，不会用于其他任务。",
   "approval.why_again": "为什么 MetaWork 再次询问",
   "approval.reason_allowed_once": "上次批准仅对当次请求有效。",
   "approval.reason_denied_once": "上次拒绝仅对当次请求有效。",
