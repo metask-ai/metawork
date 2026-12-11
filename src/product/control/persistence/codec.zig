@@ -629,6 +629,7 @@ fn writeState(batch: *Batch, v: wire.StateWire) !void {
         .next_workspace_recent_order = try batch.u(v.next_workspace_recent_order),
         .next_task_id = try batch.u(v.next_task_id),
         .next_task_recent_order = try batch.u(v.next_task_recent_order),
+        .owned_task_floor = try batch.u(v.owned_task_floor),
         .failures_json = try batch.json(v.failures),
     });
 }
@@ -641,6 +642,7 @@ fn readState(row: Record) !wire.StateWire {
     v.next_workspace_recent_order = try row.u("next_workspace_recent_order");
     v.next_task_id = try row.u("next_task_id");
     v.next_task_recent_order = try row.u("next_task_recent_order");
+    v.owned_task_floor = try row.u("owned_task_floor");
     v.workspaces = &.{};
     v.tasks = &.{};
     v.failures = try row.json([]wire.TaskFailureWire, "failures_json");
@@ -959,7 +961,7 @@ fn readCheckpoint(row: Record) !?wire.CheckpointWire {
 }
 
 comptime {
-    if (std.meta.fields(wire.StateWire).len != 9) @compileError("Review every history SQL field mapping after StateWire changes");
+    if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
     if (std.meta.fields(wire.TaskWire).len != 32) @compileError("Review every history SQL field mapping after TaskWire changes");

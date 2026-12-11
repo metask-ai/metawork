@@ -183,7 +183,11 @@ pub const Store = struct {
 
     /// Called before Product ingress. A published SQL file always wins; never
     /// silently fall back to legacy history after an SQL failure.
-    pub fn load(self: *Store, allocator: std.mem.Allocator) !?wire.RecoveredState {
+    /// `new_history_floor` is the owned Task floor of a history published
+    /// here for the first time: no SQL file, no recovery evidence and no
+    /// legacy store, or a legacy store that lost a record. An imported
+    /// legacy store that kept every record owns every number.
+    pub fn load(self: *Store, allocator: std.mem.Allocator, new_history_floor: u64) !?wire.RecoveredState {
         self.restore_failed = true;
         self.initial_migrations_applied = 0;
         self.legacy_import_failed = false;
@@ -204,9 +208,12 @@ pub const Store = struct {
                 defer recovered.deinit();
                 const defaults_degraded = wire.normalizeRecoveredDefaults(&recovered.value);
                 self.import_degraded = recovered.degraded or defaults_degraded;
+                // A store that lost a record cannot name every Task it held:
+                // it owns no directory already on disk, whichever Task wrote it.
+                if (recovered.lost_records) recovered.value.owned_task_floor = new_history_floor;
                 try self.publish(recovered.value, recovered.preserved, false, try self.newToken());
             } else {
-                try self.publish(.{ .next_workspace_id = 1, .next_workspace_recent_order = 1, .next_task_id = 1, .next_task_recent_order = 1, .workspaces = &.{}, .tasks = &.{} }, .{}, false, try self.newToken());
+                try self.publish(.{ .next_workspace_id = 1, .next_workspace_recent_order = 1, .next_task_id = 1, .next_task_recent_order = 1, .owned_task_floor = new_history_floor, .workspaces = &.{}, .tasks = &.{} }, .{}, false, try self.newToken());
             }
         }
         if (self.database == null) try self.open();
@@ -226,7 +233,7 @@ pub const Store = struct {
     }
 
     fn loadFixtureAlloc(self: *Store, allocator: std.mem.Allocator) !?[]u8 {
-        var restored = (try self.load(allocator)) orelse return null;
+        var restored = (try self.load(allocator, 1)) orelse return null;
         defer restored.deinit();
         return try wire.encodeAlloc(allocator, restored.value, restored.preserved, self.limits);
     }
@@ -948,7 +955,7 @@ test "SQLite history typed load owns its data and retries partial oversized page
     var store = try Store.init(std.testing.io, a, directory);
     var store_live = true;
     defer if (store_live) store.deinit();
-    if (try store.load(a)) |value| {
+    if (try store.load(a, 1)) |value| {
         var owned = value;
         owned.deinit();
     }
@@ -965,7 +972,7 @@ test "SQLite history typed load owns its data and retries partial oversized page
         try std.testing.expectEqual(i + 1, run.id);
         try std.testing.expectEqualStrings("body\x00preserved", run.assistant);
     }
-    var restored = (try store.load(a)).?;
+    var restored = (try store.load(a, 1)).?;
     defer restored.deinit();
     store.deinit();
     store_live = false;
@@ -1240,7 +1247,7 @@ test "SQLite history exceeding the old store size commits and survives restart" 
     }
     var store = try Store.init(std.testing.io, a, directory);
     defer store.deinit();
-    var restored = (try store.load(a)).?;
+    var restored = (try store.load(a, 1)).?;
     defer restored.deinit();
     try std.testing.expect(!restored.degraded);
     try std.testing.expectEqualDeep(candidate.value, restored.value);
@@ -1283,7 +1290,7 @@ test "SQLite history restores legacy directories and admits another directory" {
     const Restore = struct {
         fn load(context: ?*anyopaque) !?wire.RecoveredState {
             const history: *Store = @ptrCast(@alignCast(context.?));
-            return history.load(std.testing.allocator);
+            return history.load(std.testing.allocator, 1);
         }
     };
     const control = try a.create(product.Runtime);
@@ -1457,7 +1464,7 @@ test "SQLite history keeps all 1000 Tool records of a Run through commit and reo
     // A new Store reads every record back from SQLite, as a cold start does.
     var store = try Store.init(std.testing.io, a, directory);
     defer store.deinit();
-    var restored = (try store.load(a)).?;
+    var restored = (try store.load(a, 1)).?;
     defer restored.deinit();
     const run = restored.value.tasks[0].runs[0];
     try std.testing.expectEqual(@as(usize, 1000), run.tools.len);
@@ -1595,13 +1602,36 @@ test "SQLite history import ignores legacy recovery temp beside a valid legacy s
     const legacy_temp = ".workbench-history.recovery.interrupted.tmp";
     try store.legacy.dir.writeFile(std.testing.io, .{ .sub_path = legacy_temp, .data = "legacy staged bytes" });
     try std.testing.expect(!try store.hasSqlRecoveryEvidence());
-    var restored = (try store.load(a)).?;
+    var restored = (try store.load(a, 1)).?;
     defer restored.deinit();
     try std.testing.expectEqualStrings("import me", restored.value.tasks[0].runs[0].assistant);
     try std.testing.expect(try store.exists(legacy_temp));
     const legacy = (try store.legacy.loadAlloc(a)).?;
     defer a.free(legacy);
     try std.testing.expectEqualSlices(u8, bytes, legacy);
+}
+
+test "SQLite history import of a legacy store that lost a record owns no directory already on disk" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |damaged| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+        defer a.free(directory);
+        var store = try Store.init(std.testing.io, a, directory);
+        defer store.deinit();
+        const intact = try wire.encodeAlloc(arena.allocator(), try testHistory(arena.allocator(), 1, 1, "import me"), .{}, store.limits);
+        // A frame whose header no longer reads: whatever Task it held is
+        // named nowhere.
+        const bytes = if (damaged) try std.mem.concat(arena.allocator(), u8, &.{ intact, "MWTF" ++ [_]u8{0xaa} ** 32 }) else intact;
+        try store.legacy.commit(bytes);
+        var restored = (try store.load(a, 42)).?;
+        defer restored.deinit();
+        try std.testing.expectEqualStrings("import me", restored.value.tasks[0].runs[0].assistant);
+        try std.testing.expectEqual(@as(u64, if (damaged) 42 else 1), restored.value.owned_task_floor);
+    }
 }
 
 test "SQLite history staged recovery cannot be mistaken for legacy recovery or empty history" {
@@ -1618,7 +1648,7 @@ test "SQLite history staged recovery cannot be mistaken for legacy recovery or e
     defer if (legacy) |bytes| a.free(bytes);
     try std.testing.expect(legacy == null);
     try std.testing.expect(try store.hasSqlRecoveryEvidence());
-    try std.testing.expectError(error.RecoveryPending, store.load(a));
+    try std.testing.expectError(error.RecoveryPending, store.load(a, 1));
     try std.testing.expect(!try store.exists(file_name));
     try std.testing.expect(try store.exists(sql_temp));
 }

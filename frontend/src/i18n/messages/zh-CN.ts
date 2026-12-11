@@ -1848,9 +1848,9 @@ export const zhCN: Record<MessageId, string> = {
   "settings.models_reset_action": "恢复模型配置",
   "settings.models_reset_dialog_title": "恢复模型配置？",
   "settings.models_reset_dialog_body":
-    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，其中能识别的自定义模型 Key 会从系统凭据库删除；账户、Task、Workspace 与对话会保留。",
+    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，原文件里的自定义模型 Key 仍保留在系统凭据库中；账户、Task、Workspace 与对话会保留。",
   "settings.models_credentials_retained":
-    "可能仍有凭据未清理：原配置文件里有本版本识别不了的自定义模型 Key，它们可能还在系统凭据库中。原文件已另存。",
+    "原配置文件已另存，其中的自定义模型 Key 仍在系统凭据库中。",
   "settings.models_reset_confirm": "恢复并继续",
   "settings.models_reset_pending": "正在恢复…",
   "settings.models_reset_failed": "模型配置恢复结果尚未确认",

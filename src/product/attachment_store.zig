@@ -277,7 +277,56 @@ pub const FileStore = struct {
         const path = std.fmt.bufPrint(&buffer, "{d}", .{task_id}) catch return;
         self.root.deleteTree(self.io, path) catch {};
     }
+
+    /// The highest Task number that names an entry of this store, or 0.
+    /// Any entry counts, whatever it is: a later Task with that number would
+    /// share its path.
+    pub fn highestTaskNumber(self: *FileStore) Error!u64 {
+        var root = self.root.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch return error.DirectoryUnavailable;
+        defer root.close(self.io);
+        var iterator = root.iterate();
+        var highest: u64 = 0;
+        while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+            const task_id = parseTaskDirectory(entry.name) orelse continue;
+            highest = @max(highest, task_id);
+        }
+        return highest;
+    }
+
+    /// Deletes the directory of every Task numbered from `owned_floor` up
+    /// that `referenced` does not name: a Task deleted before its files
+    /// were. Lower numbers belong to an earlier history and stay.
+    pub fn cleanupOrphanTasks(self: *FileStore, allocator: std.mem.Allocator, owned_floor: u64, referenced: []const u64) Error!void {
+        var orphans: std.ArrayList(u64) = .empty;
+        defer orphans.deinit(allocator);
+        {
+            var root = self.root.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch return error.DirectoryUnavailable;
+            defer root.close(self.io);
+            var iterator = root.iterate();
+            while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+                if (entry.kind != .directory) continue;
+                const task_id = parseTaskDirectory(entry.name) orelse continue;
+                if (task_id < owned_floor or std.mem.indexOfScalar(u64, referenced, task_id) != null) continue;
+                try orphans.append(allocator, task_id);
+            }
+        }
+        for (orphans.items) |task_id| {
+            var buffer: [32]u8 = undefined;
+            const path = std.fmt.bufPrint(&buffer, "{d}", .{task_id}) catch unreachable;
+            self.root.deleteTree(self.io, path) catch return error.DeleteFailed;
+        }
+    }
 };
+
+/// A Task directory's number, only from its canonical decimal name. The
+/// staging directory `0` is no Task.
+fn parseTaskDirectory(name: []const u8) ?u64 {
+    const task_id = std.fmt.parseInt(u64, name, 10) catch return null;
+    if (task_id == 0) return null;
+    var buffer: [32]u8 = undefined;
+    const canonical = std.fmt.bufPrint(&buffer, "{d}", .{task_id}) catch return null;
+    return if (std.mem.eql(u8, canonical, name)) task_id else null;
+}
 
 fn directoryPermissions() std.Io.File.Permissions {
     return if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o700);
@@ -365,4 +414,35 @@ test "owned suffix preserves document types without admitting user paths" {
         try std.testing.expectEqualStrings("bin", ext.slice());
     }
     try std.testing.expectError(error.UnsupportedType, Extension.fromSuffix("../zip"));
+}
+
+test "attachment store removes unnamed Task directories only from the owned floor" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buffer);
+    var store = try FileStore.init(io, std.testing.allocator, path_buffer[0..path_len]);
+    defer store.deinit();
+    // The staging directory holds no Task.
+    _ = try store.begin(4);
+    try std.testing.expectEqual(@as(u64, 0), try store.highestTaskNumber());
+
+    var files: [3]File = undefined;
+    for ([_]u64{ 3, 7, 9 }, &files) |task_id, *file| {
+        file.* = try store.put("original");
+        try store.move(file, task_id);
+    }
+    for ([_][]const u8{ "007", "abc" }) |name|
+        (try store.root.createDirPathOpen(io, name, .{})).close(io);
+    try store.root.writeFile(io, .{ .sub_path = "11", .data = "not a directory" });
+    try std.testing.expectEqual(@as(u64, 11), try store.highestTaskNumber());
+
+    // 3 is below the floor, 7 is named by the history, 9 is neither.
+    try store.cleanupOrphanTasks(std.testing.allocator, 5, &.{7});
+    var bytes: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 8), try store.read(files[0], 0, &bytes));
+    try std.testing.expectEqual(@as(usize, 8), try store.read(files[1], 0, &bytes));
+    try std.testing.expectError(error.ReadFailed, store.read(files[2], 0, &bytes));
+    for ([_][]const u8{ "007", "abc", "11" }) |name| try store.root.access(io, name, .{});
 }

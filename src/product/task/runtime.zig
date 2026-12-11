@@ -1423,6 +1423,7 @@ pub const HistoryFrames = struct {
     retained: []const task_persistence.RetainedRecord,
     next_task_id: u64,
     next_recent_order: u64,
+    owned_task_floor: u64,
 
     pub fn deinit(self: *HistoryFrames) void {
         task_persistence.deinitTaskWires(self.allocator, self.tasks);
@@ -1495,6 +1496,9 @@ pub const Runtime = struct {
     retained: std.ArrayList(task_persistence.RetainedRecord) = .empty,
     next_task_id: u64 = 1,
     next_recent_order: u64 = 1,
+    /// Blob directories numbered below this belong to an earlier history;
+    /// no deletion here touches them.
+    owned_task_floor: u64 = 1,
     next_restore_attempt_id: u64 = 1,
     /// Search positions follow retained title/input/completion content, not Product UI state.
     search_revision: u64 = 1,
@@ -6159,9 +6163,11 @@ pub const Runtime = struct {
                     switch (commit) {
                         .committed => {
                             if (effects.task_deleted_fn) |deleted| deleted(effects.context, task_id);
-                            effects.deleteCheckpointTask(task_id);
-                            effects.deleteFileChangeTask(task_id);
-                            effects.deleteAttachmentTask(task_id);
+                            if (self.ownsTaskStorage(task_id)) {
+                                effects.deleteCheckpointTask(task_id);
+                                effects.deleteFileChangeTask(task_id);
+                                effects.deleteAttachmentTask(task_id);
+                            }
                             deinitTask(self, removed, effects.release);
                             self.allocator.destroy(removed);
                             self.noteSearchChange();
@@ -6343,6 +6349,7 @@ pub const Runtime = struct {
             .retained = self.retained.items,
             .next_task_id = self.next_task_id,
             .next_recent_order = self.next_recent_order,
+            .owned_task_floor = self.owned_task_floor,
         };
     }
 
@@ -6497,9 +6504,48 @@ pub const Runtime = struct {
         self: *Runtime,
         next_task_id: u64,
         next_recent_order: u64,
+        owned_task_floor: u64,
     ) void {
         self.next_task_id = next_task_id;
         self.next_recent_order = next_recent_order;
+        self.owned_task_floor = owned_task_floor;
+    }
+
+    /// Never hands out a number below `lowest_free`: something on disk still
+    /// claims it. Called before the first allocation.
+    pub fn reserveTaskNumbers(self: *Runtime, lowest_free: u64) void {
+        self.next_task_id = @max(self.next_task_id, lowest_free);
+    }
+
+    /// Whether a Task's blob directories belong to this history, and so
+    /// may be deleted with it.
+    pub fn ownsTaskStorage(self: *const Runtime, task_id: u64) bool {
+        return task_id >= self.owned_task_floor;
+    }
+
+    /// Every Task number this history still names, restored or not. A
+    /// directory under one of them is never an orphan.
+    pub fn historyTaskIds(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
+        var ids: std.ArrayList(u64) = .empty;
+        errdefer ids.deinit(allocator);
+        for (self.tasks) |entry| if (entry) |task| try ids.append(allocator, task.durable.id);
+        try self.appendUnrestoredTaskIds(allocator, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// Task numbers this history holds but could not restore: a record kept
+    /// as it is, or a failure record naming it. Which blobs they reference
+    /// cannot be read, so their whole directories count as referenced.
+    pub fn unrestoredTaskIds(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
+        var ids: std.ArrayList(u64) = .empty;
+        errdefer ids.deinit(allocator);
+        try self.appendUnrestoredTaskIds(allocator, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    fn appendUnrestoredTaskIds(self: *const Runtime, allocator: std.mem.Allocator, ids: *std.ArrayList(u64)) std.mem.Allocator.Error!void {
+        for (self.retained.items) |record| if (record.kind == .task) try ids.append(allocator, record.id);
+        for (self.failures.items) |failure| try ids.append(allocator, failure.task_id);
     }
 
     pub fn takeRecentOrder(self: *Runtime) u64 {
@@ -7077,7 +7123,12 @@ pub const Runtime = struct {
                 references[index] = record.blob;
                 index += 1;
             };
-        store.cleanupOrphans(self.allocator, references) catch |err| {
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch {
+            health.store(.unavailable, .release);
+            return;
+        };
+        defer self.allocator.free(unrestored);
+        store.cleanupOrphans(self.allocator, references, self.owned_task_floor, unrestored) catch |err| {
             health.store(
                 if (err == error.PersistenceOutcomeUnknown)
                     .outcome_unknown
@@ -7128,7 +7179,9 @@ pub const Runtime = struct {
                 }
             }
         }
-        store.cleanupOrphans(self.allocator, references, max_bytes) catch return;
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
+        defer self.allocator.free(unrestored);
+        store.cleanupOrphans(self.allocator, references, max_bytes, self.owned_task_floor, unrestored) catch return;
     }
 
     fn syncCheckpointPostprocess(
@@ -7365,6 +7418,7 @@ pub const Runtime = struct {
         std.debug.assert(self.taskCount() == 0);
         self.next_task_id = 1;
         self.next_recent_order = 1;
+        self.owned_task_floor = 1;
     }
 
     pub fn taskCount(self: *const Runtime) usize {

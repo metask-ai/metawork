@@ -25,6 +25,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 20, .name = "run_budget_causes", .sql = @embedFile("migrations/0020_run_budget_causes.sql") },
     .{ .version = 21, .name = "task_project_pinning", .sql = @embedFile("migrations/0021_task_project_pinning.sql") },
     .{ .version = 22, .name = "run_environment_fault", .sql = @embedFile("migrations/0022_run_environment_fault.sql") },
+    .{ .version = 23, .name = "owned_task_floor", .sql = @embedFile("migrations/0023_owned_task_floor.sql") },
 };
 
 pub const codec = @import("codec.zig");

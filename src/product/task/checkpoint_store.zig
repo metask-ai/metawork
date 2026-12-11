@@ -206,10 +206,34 @@ pub const FileStore = struct {
         _ = syncDirectory(self.io, self.root, null);
     }
 
+    /// The highest Task number that names an entry of this store, or 0.
+    /// Any entry counts, whatever it is: a later Task with that number would
+    /// share its path.
+    pub fn highestTaskNumber(self: *FileStore) Error!u64 {
+        var root_iterable = self.root.openDir(self.io, ".", .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch return error.DirectoryUnavailable;
+        defer root_iterable.close(self.io);
+        var iterator = root_iterable.iterate();
+        var highest: u64 = 0;
+        while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+            const task_id = parseTaskDirectory(entry.name) orelse continue;
+            highest = @max(highest, task_id);
+        }
+        return highest;
+    }
+
+    /// Deletes what no reference names, only in directories numbered from
+    /// `owned_floor` up: lower ones belong to an earlier history. The
+    /// directories of `held_tasks` are referenced whole: their history
+    /// holds those Tasks without knowing which blobs they use.
     pub fn cleanupOrphans(
         self: *FileStore,
         allocator: std.mem.Allocator,
         referenced: []const Identity,
+        owned_floor: u64,
+        held_tasks: []const u64,
     ) Error!void {
         const capacity = max_task_directories * max_blobs_per_task;
         var entries: std.ArrayList(StoredEntry) = .empty;
@@ -228,6 +252,7 @@ pub const FileStore = struct {
             if (entry.kind == .file and std.mem.eql(u8, entry.name, lock_file_name)) continue;
             if (entry.kind != .directory) continue;
             const task_id = parseTaskDirectory(entry.name) orelse continue;
+            if (task_id < owned_floor or std.mem.indexOfScalar(u64, held_tasks, task_id) != null) continue;
             if (task_count == max_task_directories) return error.ResourceLimit;
             task_count += 1;
             try task_ids.append(allocator, task_id);
@@ -660,7 +685,7 @@ test "checkpoint store is immutable, exclusive, and cleans only unreferenced blo
         .data = "leave me too",
     });
     task_dir.close(std.testing.io);
-    try store.cleanupOrphans(std.testing.allocator, &.{first});
+    try store.cleanupOrphans(std.testing.allocator, &.{first}, 1, &.{});
     try store.verify(first);
     try std.testing.expectError(error.BlobMissing, store.verify(orphan));
     var foreign_root = try store.root.openFile(
@@ -709,4 +734,40 @@ test "committing a writer nothing was written into is refused, which is the net 
         error.InvalidIdentity,
         writer.commit(3, @splat(0xAB), 15),
     );
+}
+
+test "checkpoint store reports the highest Task number and cleans only owned, unheld directories" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_storage);
+    var store = try FileStore.init(io, root_storage[0..root_len]);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(u64, 0), try store.highestTaskNumber());
+
+    var blobs: [3]Identity = undefined;
+    for ([_]u64{ 3, 8, 10 }, &blobs) |task_id, *blob| {
+        var digest: [digest_bytes]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("unreferenced", &digest, .{});
+        var writer = try store.begin(task_id, 1024);
+        defer writer.deinit();
+        try writer.write("unreferenced");
+        blob.* = try writer.commit(1, digest, 12);
+    }
+    // Only a canonical decimal name is a Task number. Any entry with one
+    // counts; names past the u64 range or with a sign or leading zero do not.
+    for ([_][]const u8{ "007", "abc", "+9", "18446744073709551616" }) |name|
+        (try store.root.createDirPathOpen(io, name, .{})).close(io);
+    try store.root.writeFile(io, .{ .sub_path = "12", .data = "not a directory" });
+    try std.testing.expectEqual(@as(u64, 12), try store.highestTaskNumber());
+
+    // 3 is below the floor, 10 is held by the history, 8 is neither.
+    try store.cleanupOrphans(std.testing.allocator, &.{}, 5, &.{10});
+    try store.verify(blobs[0]);
+    try std.testing.expectError(error.BlobMissing, store.verify(blobs[1]));
+    try store.verify(blobs[2]);
+
+    (try store.root.createDirPathOpen(io, "18446744073709551614", .{})).close(io);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), try store.highestTaskNumber());
 }

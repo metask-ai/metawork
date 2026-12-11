@@ -2093,9 +2093,9 @@ export const enUS = {
   "settings.models_reset_action": "Recover model configuration",
   "settings.models_reset_dialog_title": "Recover model configuration?",
   "settings.models_reset_dialog_body":
-    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared and the custom model keys it can identify are removed from the system credential store; your account, Tasks, Workspaces, and conversations stay intact.",
+    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared; the custom model keys it names stay in the system credential store, and your account, Tasks, Workspaces, and conversations stay intact.",
   "settings.models_credentials_retained":
-    "Some credentials may not have been cleaned up: the original configuration named custom model keys this version could not identify, and they may still be in the system credential store. The original file was saved aside.",
+    "The original configuration was saved aside. The custom model keys it names are still in the system credential store.",
   "settings.models_reset_confirm": "Recover and continue",
   "settings.models_reset_pending": "Recovering…",
   "settings.models_reset_failed":

@@ -1849,6 +1849,8 @@ pub const Runtime = struct {
         attachment_executor_owned = false;
         attachment_lane_owned = false;
         preview_executor_owned = false;
+        // The next Task number of the history read from disk, restored or not.
+        var history_next_task_id: ?u64 = null;
         if (control.task_persistence_health == .ready or control.task_persistence_health == .degraded) {
             if (configuration.task_persistence.restore_fn) |restore| {
                 const loaded = restore(configuration.task_persistence.context) catch |err| failed: {
@@ -1859,6 +1861,7 @@ pub const Runtime = struct {
                 if (loaded) |value| {
                     var recovered = value;
                     defer recovered.deinit();
+                    history_next_task_id = recovered.value.next_task_id;
                     control.restoreTaskState(&recovered) catch |err| {
                         control.clearRestoredTaskStateNoFail();
                         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1869,8 +1872,10 @@ pub const Runtime = struct {
         }
         control.workspace.validateRestoredAutomaticRoot();
         control.task_persistence.restore_fn = null;
+        control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
         control.cleanupFileChangeStoreNoFail();
+        control.cleanupAttachmentStoreNoFail();
         // Skill records name Workspace ids; the allocator must never hand out
         // an id they still claim, whatever history survived.
         control.workspace.reserveIdentity(control.skill.maxWorkspaceId());
@@ -9292,6 +9297,7 @@ pub const Runtime = struct {
         self.task_runtime.restoreIdentityState(
             recovered.value.next_task_id,
             recovered.value.next_task_recent_order,
+            recovered.value.owned_task_floor,
         );
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
             self.setTaskPersistenceHealth(.degraded, .unknown);
@@ -9334,6 +9340,39 @@ pub const Runtime = struct {
             store,
             self.limits.max_file_change_diff_bytes,
         );
+    }
+
+    /// A Task's attachments go with it. Their directory outlives it only when
+    /// deletion stopped between the history commit and the files.
+    fn cleanupAttachmentStoreNoFail(self: *Runtime) void {
+        if (self.task_persistence_health != .ready) return;
+        const referenced = self.task_runtime.historyTaskIds(self.allocator) catch return;
+        defer self.allocator.free(referenced);
+        self.attachments.cleanupOrphanTaskFiles(self.task_runtime.owned_task_floor, referenced);
+    }
+
+    /// Before the first Task number is handed out: a number stays with
+    /// whatever on disk still claims it, whichever history survived. The blob
+    /// directories, the schedule's occurrence records and the history read
+    /// from disk each claim the numbers they hold. When the history on disk
+    /// could not be restored, any history recovery publishes from this
+    /// process starts here: it owns the directories from the first number
+    /// nothing claims, or none when a blob store went unread.
+    fn reserveTaskNumbersNoFail(self: *Runtime, history_next_task_id: ?u64) void {
+        var reservation: task_persistence.TaskNumberReservation = .{
+            .next = @max(self.task_runtime.next_task_id, history_next_task_id orelse 1),
+        };
+        reservation.claim(if (self.checkpoint_store) |store| store.highestTaskNumber() catch null else null);
+        reservation.claim(if (self.file_change_store) |store| store.highestTaskNumber() catch null else null);
+        reservation.claim(self.attachments.highestTaskNumber());
+        // Occurrence records name Tasks but hold no directory, so records
+        // that cannot be read hide none: the reservation stays complete.
+        if (self.schedule.highestOccurrenceTaskId()) |highest| reservation.claim(highest);
+        self.task_runtime.reserveTaskNumbers(reservation.next);
+        switch (self.task_persistence_health) {
+            .read_failed, .corrupt => self.task_runtime.owned_task_floor = reservation.newHistoryFloor(),
+            .ready, .degraded, .unavailable, .write_failed, .outcome_unknown => {},
+        }
     }
 
     fn clearRestoredTaskStateNoFail(self: *Runtime) void {
@@ -9405,6 +9444,7 @@ pub const Runtime = struct {
                 .next_workspace_recent_order = identity.next_recent_order,
                 .next_task_id = task_frames.next_task_id,
                 .next_task_recent_order = task_frames.next_recent_order,
+                .owned_task_floor = task_frames.owned_task_floor,
                 .workspaces = workspaces[0..workspace_index],
                 .tasks = task_frames.tasks,
                 .failures = task_frames.failures,
@@ -16033,9 +16073,9 @@ test "resetting the Models store stops the plans on the Custom Providers it remo
     try std.testing.expect(fixture.control.resetModelsStore(fixture.control.currentRevision()).accepted);
     try std.testing.expectEqual(product_schedule.Health.needs_attention, fixture.stored(custom).health);
     try std.testing.expectEqual(product_schedule.Health.ready, fixture.stored(metask).health);
-    // The key Models knew is cleaned; the unreadable file may have named
-    // others, which is said rather than assumed away.
-    try std.testing.expect(!fixture.vault.present);
+    // The file set aside may name the key Models knew: the key stays, and
+    // the reset says so.
+    try std.testing.expect(fixture.vault.present);
     try std.testing.expectEqual(models_contract.ModelsError.credentials_retained, fixture.control.modelsView().error_code);
 }
 
@@ -22142,6 +22182,34 @@ test "Runtime cleans file change orphans only from healthy task history" {
     const restored = try store.readAlloc(std.testing.allocator, preserved, 1024);
     defer std.testing.allocator.free(restored);
     try std.testing.expectEqualStrings("preserved", restored);
+}
+
+test "Runtime removes the attachments of an unnamed Task only from healthy task history" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
+    defer store.deinit();
+    var history_storage: [256 * 1024]u8 = undefined;
+    var bytes: [8]u8 = undefined;
+    for ([_]TaskPersistenceHealth{ .degraded, .unavailable, .ready }) |health| {
+        var file = try store.put("original");
+        try store.move(&file, 5);
+        var history = TestTaskPersistence{ .storage = &history_storage };
+        var capability = history.capability(null);
+        capability.restore_degraded = health == .degraded;
+        var control = try testRuntimeWith(.{
+            .task_persistence = if (health == .unavailable) .{} else capability,
+            .attachment_store = &store,
+        });
+        control.deinit();
+        if (health == .ready)
+            try std.testing.expectError(error.ReadFailed, store.read(file, 0, &bytes))
+        else
+            try std.testing.expectEqual(@as(usize, 8), try store.read(file, 0, &bytes));
+        store.deleteTask(5);
+    }
 }
 
 test "Task deletion waits for FileChange workers before removing retained artifacts" {
