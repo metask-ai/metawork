@@ -1,4 +1,4 @@
-import type { PendingUi, WorkbenchSnapshot } from "../../bridge/contracts.ts";
+import type { PendingUi, AppSnapshot } from "../../bridge/contracts.ts";
 
 export type UiRequestIdentity = {
   taskId: string;
@@ -94,7 +94,7 @@ export function failUiResponse(
 }
 
 export function snapshotHasUiRequest(
-  snapshot: WorkbenchSnapshot,
+  snapshot: AppSnapshot,
   identity: UiRequestIdentity,
 ): boolean {
   const pending = snapshot.tasks.find(
@@ -108,7 +108,7 @@ export function snapshotHasUiRequest(
 
 export function observeUiResponseSnapshot(
   states: UiResponseStates,
-  snapshot: WorkbenchSnapshot,
+  snapshot: AppSnapshot,
 ): UiResponseStates {
   let next: Record<string, UiResponseEntry> | null = null;
   for (const [key, entry] of Object.entries(states)) {

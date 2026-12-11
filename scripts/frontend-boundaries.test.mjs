@@ -40,17 +40,17 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   assert.equal(paths.has(`app${sep}App.tsx`), true);
   assert.equal(
     [...paths].some(
-      (path) => path.startsWith(`workbench${sep}`) && path.endsWith(".tsx"),
+      (path) => path.startsWith(`app-state${sep}`) && path.endsWith(".tsx"),
     ),
     false,
-    "workbench/ owns projection consumption, not React product views",
+    "app-state/ owns projection consumption, not React product views",
   );
 
   for (const file of files) {
     const source = await readFile(file, "utf8");
     const parts = sourceParts(file);
     const layer = parts[0];
-    if (layer === "workbench")
+    if (layer === "app-state")
       assert.equal(
         /from\s+["']react/.test(source),
         false,
@@ -67,13 +67,13 @@ test("Renderer modules preserve the approved dependency direction", async () => 
       const targetParts = sourceParts(resolve(dirname(file), specifier));
       if (layer === "bridge")
         assert.equal(
-          ["app", "features", "workbench", "components", "i18n"].includes(
+          ["app", "features", "app-state", "components", "i18n"].includes(
             targetParts[0],
           ),
           false,
           `${relative(sourceRoot, file)} imports product layer ${specifier}`,
         );
-      if (layer === "workbench")
+      if (layer === "app-state")
         assert.equal(
           ["app", "features", "components", "i18n"].includes(targetParts[0]),
           false,
@@ -81,7 +81,7 @@ test("Renderer modules preserve the approved dependency direction", async () => 
         );
       if (layer === "components")
         assert.equal(
-          ["app", "features", "bridge", "workbench"].includes(targetParts[0]),
+          ["app", "features", "bridge", "app-state"].includes(targetParts[0]),
           false,
           `${relative(sourceRoot, file)} is not a reusable UI primitive`,
         );
@@ -122,7 +122,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
 
     assert.doesNotMatch(
       source,
-      /from\s+["']\.\.\/(?:features|bridge|workbench|app)\//,
+      /from\s+["']\.\.\/(?:features|bridge|app-state|app)\//,
       `${path} must not import product or transport owners`,
     );
     assert.doesNotMatch(
@@ -215,7 +215,7 @@ test("Account states never replace or reinterpret the Workbench", async () => {
 test("Task persistence failure remains diagnostic without blocking mutations", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const store = await readFile(
-    resolve(sourceRoot, "workbench", "store.ts"),
+    resolve(sourceRoot, "app-state", "store.ts"),
     "utf8",
   );
   const taskList = await readFile(
@@ -226,16 +226,13 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
     resolve(sourceRoot, "components", "ConfirmationNotice.tsx"),
     "utf8",
   );
-  assert.match(app, /const workbenchMutationDisabled =\s*bridgeUnavailable;/);
+  assert.match(app, /const appMutationDisabled =\s*bridgeUnavailable;/);
   assert.doesNotMatch(app, /taskHistoryMutationBlocked/);
   assert.doesNotMatch(store, /taskHistoryMutationBlocked/);
+  assert.match(app, /const taskMutationDisabled =\s*appMutationDisabled \|\|/);
   assert.match(
     app,
-    /const taskMutationDisabled =\s*workbenchMutationDisabled \|\|/,
-  );
-  assert.match(
-    app,
-    /actionDisabled=\{workbenchMutationDisabled \|\| workspaceBusy\}/,
+    /actionDisabled=\{appMutationDisabled \|\| workspaceBusy\}/,
   );
   assert.match(app, /<TaskList[\s\S]*tasks=\{navigableTaskItems\}/);
   assert.match(taskList, /className="task-list-item focus-ring"/);
@@ -269,8 +266,8 @@ test("draft Workspace selection stays local until Task creation", async () => {
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
   const [app, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "workbench", "store.ts"), "utf8"),
-    readFile(resolve(sourceRoot, "workbench", "selectors.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "app-state", "store.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "app-state", "selectors.ts"), "utf8"),
   ]);
   assert.doesNotMatch(app, /navigationWorkspaceId|activeWorkspaceId/);
   assert.doesNotMatch(store, /activeWorkspaceId/);
@@ -282,7 +279,7 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   );
   assert.match(
     app,
-    /const selectedTaskSummary = snapshot\.taskIndex\.find\(\s*\(task\) => task\.id === workbench\.activeTaskId/,
+    /const selectedTaskSummary = snapshot\.taskIndex\.find\(\s*\(task\) => task\.id === appState\.activeTaskId/,
   );
 });
 

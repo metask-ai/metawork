@@ -3528,7 +3528,7 @@ async function assertSentAttachmentMedia(taskId, run) {
 
 async function invokeBridge(command, payload) {
   const responseTimeoutMs = nativeDialogsOnly
-    ? command.startsWith("metawork.workbench.snapshot")
+    ? command.startsWith("metawork.app.snapshot")
       ? 1500
       : 180_000
     : commandTimeoutMs;
@@ -3609,7 +3609,7 @@ async function invokeBridge(command, payload) {
 function productDeliveryEmitCount() {
   return (
     output.match(
-      /metawork\.product_delivery\.emit event=metawork:workbench-changed main_thread=true/g,
+      /metawork\.product_delivery\.emit event=metawork:app-changed main_thread=true/g,
     ) ?? []
   ).length;
 }
@@ -3747,8 +3747,8 @@ async function snapshot(options) {
       return await readSnapshot(options);
     } catch (error) {
       const stale =
-        (error?.bridgeCommand === "metawork.workbench.snapshot" ||
-          error?.bridgeCommand === "metawork.workbench.snapshot.chunk") &&
+        (error?.bridgeCommand === "metawork.app.snapshot" ||
+          error?.bridgeCommand === "metawork.app.snapshot.chunk") &&
         error?.bridgeResponseError?.code === "handler_failed" &&
         error?.bridgeResponseError?.message === "StaleSnapshot";
       const lastAttempt = stale && approvalOnly ? 9 : 2;

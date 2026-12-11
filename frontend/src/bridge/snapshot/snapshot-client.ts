@@ -13,9 +13,9 @@ import {
   cloneViewScope,
   sameViewScope,
   type ViewScope,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
 } from "../contracts.ts";
-import { decodeWorkbenchSnapshot } from "../decode-contracts.ts";
+import { decodeAppSnapshot } from "../decode-contracts.ts";
 
 type SnapshotJson =
   | null
@@ -95,11 +95,11 @@ function decodeBase64(value: string) {
   return bytes;
 }
 
-export async function fetchWorkbenchSnapshot(
+export async function fetchAppSnapshot(
   invoke: SnapshotInvoke,
   scope: ViewScope = initialViewScope,
   cache: ViewCache = new ViewCache(),
-): Promise<WorkbenchSnapshot> {
+): Promise<AppSnapshot> {
   const requested = cloneViewScope(scope);
   const captured = cache.capture(requested);
   let response = await invoke(commands.snapshot, {
@@ -173,7 +173,7 @@ export async function fetchWorkbenchSnapshot(
   }
   try {
     const candidate = cache.materialize(parsed, requested, captured);
-    const next = decodeWorkbenchSnapshot(candidate.wire);
+    const next = decodeAppSnapshot(candidate.wire);
     if (!sameViewScope(next.scope, requested))
       invalidSnapshot("Product view scope mismatch");
     candidate.install(next);

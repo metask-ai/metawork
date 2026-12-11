@@ -843,7 +843,7 @@ const completeModelCapabilities = {
 const presetModels = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",

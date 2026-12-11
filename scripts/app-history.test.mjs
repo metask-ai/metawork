@@ -5,11 +5,11 @@ import {
   historyProgress,
   earlierHistoryGoal,
   narrowHistoryGoals,
-} from "../frontend/src/workbench/history.ts";
+} from "../frontend/src/app-state/history.ts";
 import {
-  initialWorkbenchState,
-  workbenchReducer,
-} from "../frontend/src/workbench/store.ts";
+  initialAppState,
+  appReducer,
+} from "../frontend/src/app-state/store.ts";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 const wire = JSON.parse(
   readFileSync(
@@ -33,14 +33,14 @@ function scenario(count) {
     workspaces: wire.workspaces,
     tasks: [{ ...structuredClone(template), id: "1", runs }],
   };
-  let state = { ...initialWorkbenchState, activeTaskId: "1" };
+  let state = { ...initialAppState, activeTaskId: "1" };
   const read = (cursor = null) => {
     const scope = {
-      ...initialWorkbenchState.snapshot.scope,
+      ...initialAppState.snapshot.scope,
       taskId: "1",
       beforeRunId: cursor,
     };
-    state = workbenchReducer(state, {
+    state = appReducer(state, {
       type: "snapshot.accepted",
       snapshot: productStateFixture(source, scope),
       receivedAt: 1,
@@ -115,7 +115,7 @@ test("unmounted Task bodies recover to the saved reading goal using bounded page
     historyPage: null,
     tasks: [],
   };
-  s.state = workbenchReducer(s.state, {
+  s.state = appReducer(s.state, {
     type: "snapshot.accepted",
     snapshot: unloaded,
     receivedAt: 2,

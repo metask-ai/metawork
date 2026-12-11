@@ -1,11 +1,11 @@
-import type { TaskSummary, WorkbenchSnapshot } from "../bridge/contracts.ts";
+import type { TaskSummary, AppSnapshot } from "../bridge/contracts.ts";
 
 /**
  * A Task participates in active navigation only while its owning Workspace is
  * present in the same canonical snapshot. Workspace removal preserves history
  * but deliberately removes that history from active navigation.
  */
-export function navigableTasks(snapshot: WorkbenchSnapshot): TaskSummary[] {
+export function navigableTasks(snapshot: AppSnapshot): TaskSummary[] {
   const workspaceIds = new Set(
     snapshot.workspaces.map((workspace) => workspace.id),
   );
@@ -15,7 +15,7 @@ export function navigableTasks(snapshot: WorkbenchSnapshot): TaskSummary[] {
 }
 
 export function selectableTask(
-  snapshot: WorkbenchSnapshot,
+  snapshot: AppSnapshot,
   taskId: string,
 ): TaskSummary | undefined {
   const task = snapshot.taskIndex.find((candidate) => candidate.id === taskId);

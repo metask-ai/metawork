@@ -1,13 +1,13 @@
 import { decodeSkillScope } from "../frontend/src/bridge/decode-contracts.ts";
 // Verification-only aggregation over the current scoped data plane. This is not
 // a Renderer state or atomic Product snapshot; command authority remains Host-owned.
-import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
 import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
 import { decodeRunProcessPage } from "../frontend/src/bridge/decode-contracts.ts";
 import {
-  initialWorkbenchState,
-  workbenchReducer,
-} from "../frontend/src/workbench/store.ts";
+  initialAppState,
+  appReducer,
+} from "../frontend/src/app-state/store.ts";
 
 function retryable(message) {
   return Object.assign(new Error(message), { retryableSnapshotRead: true });
@@ -122,7 +122,7 @@ export async function readProbeProductState(
       throw new Error("Host credential reached a projection probe");
   }
   async function read(scope) {
-    const next = await fetchWorkbenchSnapshot(async (command, payload) => {
+    const next = await fetchAppSnapshot(async (command, payload) => {
       const result = await invoke(command, payload);
       if (result === null)
         throw retryable("Probe snapshot response was unavailable");
@@ -153,7 +153,7 @@ export async function readProbeProductState(
     if (taskId !== undefined && summary.id !== taskId) continue;
     let retained;
     for (let attempt = 0; attempt < 3; attempt++) {
-      let state = initialWorkbenchState;
+      let state = initialAppState;
       let cursor = null;
       do {
         const view = await read({
@@ -161,7 +161,7 @@ export async function readProbeProductState(
           taskId: summary.id,
           beforeRunId: cursor,
         });
-        state = workbenchReducer(state, {
+        state = appReducer(state, {
           type: "snapshot.accepted",
           snapshot: view,
           receivedAt: performance.now(),

@@ -5,7 +5,7 @@ import {
   sameViewScope,
   sameViewPageScope,
   type ViewScope,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
 } from "./contracts.ts";
 import { BridgeClient } from "./client.ts";
 import {
@@ -13,33 +13,29 @@ import {
   type RendererBridgeContractErrorCode,
 } from "./contract-error.ts";
 
-export class WorkbenchScopeSupersededError extends MetaWorkError {
+export class AppScopeSupersededError extends MetaWorkError {
   constructor() {
-    super(
-      "WorkbenchScopeSupersededError",
-      "Product consumer scope changed",
-      true,
-    );
-    this.name = "WorkbenchScopeSupersededError";
+    super("AppScopeSupersededError", "Product consumer scope changed", true);
+    this.name = "AppScopeSupersededError";
   }
 }
 
-export type WorkbenchConnectionCallbacks = {
-  onSnapshot: (snapshot: WorkbenchSnapshot, generation: string) => void;
-  onStatus: (status: WorkbenchConnectionStatus) => void;
+export type AppConnectionCallbacks = {
+  onSnapshot: (snapshot: AppSnapshot, generation: string) => void;
+  onStatus: (status: AppConnectionStatus) => void;
   onReady: (ready: boolean) => void;
   onViewSyncFailed: (failed: boolean) => void;
   onGeneration?: (generation: string) => void;
   onSecurityInvalidated?: (securityEpoch: string, generation: string) => void;
 };
 
-export type WorkbenchConnectionFailure =
+export type AppConnectionFailure =
   | "bootstrap_failed"
   | "connection_unavailable"
   | "snapshot_sync_failed"
   | "snapshot_contract_failed";
 
-export type WorkbenchConnectionStatus =
+export type AppConnectionStatus =
   | { kind: "connected"; recovered: boolean }
   | { kind: "recovering" }
   | {
@@ -93,7 +89,7 @@ type ConnectionReadState = {
 
 const retryDelays = [100, 250, 500, 1000];
 
-export class WorkbenchConnection {
+export class AppConnection {
   private scope: ViewScope = { ...initialViewScope };
   private scopeGeneration = 0;
   private state: ConnectionReadState | null = null;
@@ -106,13 +102,13 @@ export class WorkbenchConnection {
   private contractFault: RendererBridgeContractError | null = null;
   private pendingRevision = 0n;
   private securityEpoch = 0n;
-  private removeWorkbench: (() => void) | null = null;
+  private removeApp: (() => void) | null = null;
   private removeHostSignal: (() => void) | null = null;
 
   private readonly client: BridgeClient;
-  private readonly callbacks: WorkbenchConnectionCallbacks;
+  private readonly callbacks: AppConnectionCallbacks;
 
-  constructor(client: BridgeClient, callbacks: WorkbenchConnectionCallbacks) {
+  constructor(client: BridgeClient, callbacks: AppConnectionCallbacks) {
     this.client = client;
     this.callbacks = callbacks;
   }
@@ -126,7 +122,7 @@ export class WorkbenchConnection {
     if (pageChanged) {
       for (const waiter of this.state.waiters) {
         if (!waiter.scopeBound) continue;
-        waiter.reject(new WorkbenchScopeSupersededError());
+        waiter.reject(new AppScopeSupersededError());
         this.state.waiters.delete(waiter);
       }
     }
@@ -140,7 +136,7 @@ export class WorkbenchConnection {
       this.failConnection("bootstrap_failed", error);
       throw error;
     }
-    this.removeWorkbench ??= this.client.onWorkbenchRevision(
+    this.removeApp ??= this.client.onAppRevision(
       (revision, securityEpoch) => this.notify(revision, securityEpoch),
       (error) => this.failContract("revision", error),
     );
@@ -207,9 +203,9 @@ export class WorkbenchConnection {
     if (this.stopped) return;
     this.stopped = true;
     this.operation++;
-    this.removeWorkbench?.();
+    this.removeApp?.();
     this.removeHostSignal?.();
-    this.removeWorkbench = this.removeHostSignal = null;
+    this.removeApp = this.removeHostSignal = null;
     await this.disconnectCurrent(new Error("Workbench connection is stopped"));
   }
 
@@ -497,10 +493,7 @@ export class WorkbenchConnection {
   }
 
   private failContract(
-    source: Extract<
-      WorkbenchConnectionStatus,
-      { kind: "contract_failed" }
-    >["source"],
+    source: Extract<AppConnectionStatus, { kind: "contract_failed" }>["source"],
     error: unknown,
   ) {
     if (this.stopped || this.contractFault) return;

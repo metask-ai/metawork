@@ -1,7 +1,7 @@
 import {
-  initialWorkbenchState,
-  workbenchReducer,
-} from "../frontend/src/workbench/store.ts";
+  initialAppState,
+  appReducer,
+} from "../frontend/src/app-state/store.ts";
 import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
@@ -141,13 +141,13 @@ const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 // Complete asynchronous setup before registering tests so root cleanup cannot
 // dispose Vite/JSDOM while later tests are still being registered.
-const workbenchFixture = JSON.parse(
+const appSnapshotFixture = JSON.parse(
   await readFile(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+    "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
     "utf8",
   ),
 );
-const taskInformationModels = workbenchFixture.models;
+const taskInformationModels = appSnapshotFixture.models;
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -1121,15 +1121,15 @@ test("a streamed snapshot renders only the changing Run across history and the c
       }),
     ],
   });
-  let state = initialWorkbenchState;
+  let state = initialAppState;
   function accept(version) {
     const fresh = structuredClone(page);
     if (version === "2") fresh.runs.at(-1).output.provisional += " second";
-    state = workbenchReducer(state, {
+    state = appReducer(state, {
       type: "snapshot.accepted",
       receivedAt: Number(version),
       snapshot: {
-        ...initialWorkbenchState.snapshot,
+        ...initialAppState.snapshot,
         revision: version,
         taskPage: {
           task: fresh,
@@ -4594,7 +4594,7 @@ test("Bridge-valid Metask busy, balance and Custom 401 failures share their card
     },
   ];
   for (const { error, feedback, action, reason } of scenarios) {
-    const state = structuredClone(workbenchFixture);
+    const state = structuredClone(appSnapshotFixture);
     const sourceTask = state.tasks[0];
     Object.assign(sourceTask, {
       currentRunId: "0",
@@ -8065,7 +8065,7 @@ async function renderAppFixture(
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   let snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -8127,7 +8127,7 @@ async function renderAppFixture(
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       onRevision = callback;
       return () => {};
     },

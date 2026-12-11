@@ -76,7 +76,7 @@ test("busy Tasks can select the next model but an unknown save waits for Host re
 function modelsWithCustomSource() {
   const { models } = JSON.parse(
     readFileSync(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );

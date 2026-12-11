@@ -7,7 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
-import { decodeWorkbenchSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeAppSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
 import {
   createRailPosition,
   pendingRailJumpValid,
@@ -90,7 +90,7 @@ const wire = JSON.parse(
     "utf8",
   ),
 );
-const decoded = decodeWorkbenchSnapshot(wire).taskPage;
+const decoded = decodeAppSnapshot(wire).taskPage;
 const manifestEntry = (id, excerpt = `message ${id}`, time = null) => ({
   ...structuredClone(decoded.runManifest[0]),
   id,

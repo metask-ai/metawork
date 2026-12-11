@@ -65,7 +65,7 @@ test.after(async () => {
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -1324,7 +1324,7 @@ test("Primary tools and plugin categories reuse the Skills, MCP and Scheduled ta
   assert.match(source, /<McpPage[\s\S]*?management=\{snapshot\.mcp\}/);
   assert.doesNotMatch(
     source,
-    /route === "mcp"\s*&&\s*!workbench\.snapshot\.capabilities\.mcpManagement/,
+    /route === "mcp"\s*&&\s*!appState\.snapshot\.capabilities\.mcpManagement/,
   );
 });
 

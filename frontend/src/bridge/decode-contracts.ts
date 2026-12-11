@@ -182,7 +182,7 @@ import {
   type FilePreviewResponse,
   type FileChangeDiffResult,
   type UiRecord,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
   type AutomaticWorkspaceRootMutationResult,
   type WorkspaceChoice,
   type WorkspaceOpenResult,
@@ -6573,7 +6573,7 @@ export function decodeUpdateWebsiteResult(value: unknown) {
     ] as const),
   };
 }
-export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
+export function decodeAppSnapshot(value: unknown): AppSnapshot {
   const view = object(value, "$", [
     "revision",
     "securityEpoch",
@@ -7039,7 +7039,7 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     "$.taskIndex",
     decodeTaskSummary,
   );
-  let taskPage: WorkbenchSnapshot["taskPage"] = null;
+  let taskPage: AppSnapshot["taskPage"] = null;
   if (view.taskPage !== null) {
     const page = object(view.taskPage, "$.taskPage", [
       "beforeRunId",
@@ -7093,7 +7093,7 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
   }
   if (scope.taskId === null && taskPage !== null)
     fail("$.taskPage", "unsolicited Task page");
-  let historyPage: WorkbenchSnapshot["historyPage"] = null;
+  let historyPage: AppSnapshot["historyPage"] = null;
   if (view.historyPage !== null) {
     if (!taskPage || scope.beforeRunId === null)
       fail("$.historyPage", "unsolicited history page");

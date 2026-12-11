@@ -14,7 +14,7 @@ import type {
   MenuFile,
 } from "../../components/FileMenu.tsx";
 import type { MessageId } from "../../i18n/context.ts";
-import { findRunFileReference } from "../../workbench/run-file-references.ts";
+import { findRunFileReference } from "../../app-state/run-file-references.ts";
 /** `edit_reported`: it failed, and the Composer already says why. */
 export type FileReferenceResult =
   "edit_prepared" | "cancelled" | "edit_reported" | "edit_unavailable";

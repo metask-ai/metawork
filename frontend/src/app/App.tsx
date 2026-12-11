@@ -33,7 +33,7 @@ import {
   earlierHistoryGoal,
   narrowHistoryGoals,
   type HistoryGoal,
-} from "../workbench/history.ts";
+} from "../app-state/history.ts";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import {
@@ -148,7 +148,7 @@ import { WorkspaceDirectoryFact } from "../features/workspaces/WorkspaceDirector
 import { ScheduledTasksPage } from "../features/scheduled-tasks/ScheduledTasksPage.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
-import { findRunFileReference } from "../workbench/run-file-references.ts";
+import { findRunFileReference } from "../app-state/run-file-references.ts";
 import { TaskPanel } from "../features/task-panel/TaskPanel.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
@@ -233,7 +233,7 @@ import {
   BridgeCommandTimeoutError,
   RendererBridgeContractError,
 } from "../bridge/client.ts";
-import { WorkbenchConnection } from "../bridge/connection.ts";
+import { AppConnection } from "../bridge/connection.ts";
 import {
   AttachmentCleanupError,
   type AttachmentAddOperation,
@@ -264,28 +264,28 @@ import type {
   FileChangeDiffResult,
   FileChangeView,
   ApprovalMode,
-  WorkbenchSnapshot,
+  AppSnapshot,
   UiResponsePayload,
   ReasoningEffort,
 } from "../bridge/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
 import {
-  searchWorkbench,
+  searchApp,
   boundedSearchQuery,
   selectActiveTask,
   orderedProjects,
   pendingInputContinuation,
   taskDisplayState,
   type SearchResult,
-} from "../workbench/selectors.ts";
+} from "../app-state/selectors.ts";
 import { WorkspaceRemovalMenu } from "../features/workspaces/WorkspaceRemovalMenu.tsx";
-import { initialWorkbenchState, workbenchReducer } from "../workbench/store.ts";
+import { initialAppState, appReducer } from "../app-state/store.ts";
 import {
   navigableTasks,
   selectableTask,
-} from "../workbench/task-visibility.ts";
-import { PendingScopes } from "../workbench/pendingScopes.ts";
+} from "../app-state/task-visibility.ts";
+import { PendingScopes } from "../app-state/pendingScopes.ts";
 import {
   readyModelOptions,
   modelOptionId,
@@ -301,7 +301,7 @@ import {
   modelSetupNotice,
   supportsCustomProviders,
   type ModelSetupAction,
-} from "../workbench/model-setup.ts";
+} from "../app-state/model-setup.ts";
 import {
   ModelSetupDialog,
   ModelSetupNotice,
@@ -417,10 +417,7 @@ function handoffInput(draft: ComposerDraft, handoff?: HandoffDraft) {
 export default function App() {
   const { locale, t } = useI18n();
   const inputRetryActions = useRef(new Set<string>());
-  const [workbench, dispatchWorkbench] = useReducer(
-    workbenchReducer,
-    initialWorkbenchState,
-  );
+  const [appState, dispatchApp] = useReducer(appReducer, initialAppState);
   const [archivedQuery, setArchivedQuery] = useState("");
   const archiveView = useRef<{ scrollTop: number; focusTaskId: string | null }>(
     { scrollTop: 0, focusTaskId: null },
@@ -435,7 +432,7 @@ export default function App() {
     Record<string, string>
   >({});
   const [route, setRoute] = useState<ShellRoute>("workbench");
-  const inboxAvailable = workbench.snapshot.inbox.state !== "unavailable";
+  const inboxAvailable = appState.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
   if (inboxOpen && !inboxAvailable) setRoute("workbench");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -626,7 +623,7 @@ export default function App() {
   const [approvalRequests, setApprovalRequests] = useState(
     approvalRequestsRef.current.view(),
   );
-  const latestSnapshotRef = useRef<WorkbenchSnapshot | null>(null);
+  const latestSnapshotRef = useRef<AppSnapshot | null>(null);
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
   const [reasoningEffortPending, setReasoningEffortPending] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
@@ -660,7 +657,7 @@ export default function App() {
     taskId: string;
   } | null>(null);
   const notificationRequest = useRef(0);
-  const connection = useRef<WorkbenchConnection | null>(null);
+  const connection = useRef<AppConnection | null>(null);
   const pendingTaskSelection = useRef<string | null>(null);
   const pendingTaskDraftSource = useRef<{
     taskId: string;
@@ -704,7 +701,7 @@ export default function App() {
   localSubmissionsRef.current = localSubmissions;
   const submissionReconciliation = useRef<{
     running: boolean;
-    pending: { snapshot: WorkbenchSnapshot; generation: string } | null;
+    pending: { snapshot: AppSnapshot; generation: string } | null;
     attempted: Map<string, string>;
     confirmed: Map<string, string>;
   }>({
@@ -714,7 +711,7 @@ export default function App() {
     confirmed: new Map(),
   });
   function reconcileSubmissionProjection(
-    next: WorkbenchSnapshot,
+    next: AppSnapshot,
     generation: string,
   ) {
     const queue = submissionReconciliation.current;
@@ -998,7 +995,7 @@ export default function App() {
     return audience.scope === "execution";
   }
   function observeAccountFeedback(
-    account: WorkbenchSnapshot["account"],
+    account: AppSnapshot["account"],
     announce: boolean,
     force = false,
   ) {
@@ -1104,7 +1101,7 @@ export default function App() {
     stopFeedbackController.current.clearDiagnostics();
     updateFeedbackState(clearSecurityFeedback);
   }
-  const snapshot = workbench.snapshot;
+  const snapshot = appState.snapshot;
   const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
     client,
     bridgeReady,
@@ -1156,7 +1153,7 @@ export default function App() {
     ],
   );
 
-  const snapshotLoaded = workbench.snapshotReceivedAt !== null;
+  const snapshotLoaded = appState.snapshotReceivedAt !== null;
   useEffect(() => {
     stopFeedbackController.current.observe(snapshot);
   }, [snapshot]);
@@ -1171,7 +1168,7 @@ export default function App() {
   );
   const newTaskApprovalMode =
     newTaskApprovalOverride ?? snapshot.permissions.defaultMode;
-  const activeTask = useMemo(() => selectActiveTask(workbench), [workbench]);
+  const activeTask = useMemo(() => selectActiveTask(appState), [appState]);
   const [taskReadingMemory] = useState(createTaskReadingMemory);
   const [inputHistoryReader] = useState(createTaskInputHistoryReader);
   useEffect(() => {
@@ -1215,18 +1212,18 @@ export default function App() {
   }
   const history = historyProgress(
     snapshot,
-    workbench.activeTaskId,
-    historyRequests[workbench.activeTaskId ?? ""] ?? null,
+    appState.activeTaskId,
+    historyRequests[appState.activeTaskId ?? ""] ?? null,
   );
   const historyCursor = history.beforeRunId;
   const historyLoading =
-    history.loading || snapshot.scope.taskId !== workbench.activeTaskId;
+    history.loading || snapshot.scope.taskId !== appState.activeTaskId;
   const nextHistoryCursor = history.nextBeforeRunId;
   const selectedTaskSummary = snapshot.taskIndex.find(
-    (task) => task.id === workbench.activeTaskId,
+    (task) => task.id === appState.activeTaskId,
   );
   const activeTaskIdRef = useRef<string | null>(null);
-  activeTaskIdRef.current = workbench.activeTaskId;
+  activeTaskIdRef.current = appState.activeTaskId;
   const panelFocusFrame = useRef(0);
   function focusTaskPanelTab(tabId: string) {
     window.cancelAnimationFrame(panelFocusFrame.current);
@@ -1495,7 +1492,7 @@ export default function App() {
   }
   useEffect(() => {
     clearFileChanges();
-  }, [workbench.activeTaskId]);
+  }, [appState.activeTaskId]);
   useEffect(() => {
     setFileChanges((current) => {
       if (current.kind === "closed") return current;
@@ -1605,7 +1602,7 @@ export default function App() {
     [client],
   );
   const filePreviewTabs = useFilePreviewTabs(
-    route === "workbench" ? workbench.activeTaskId : null,
+    route === "workbench" ? appState.activeTaskId : null,
     previewTabIds,
     loadFilePreview,
   );
@@ -1734,7 +1731,7 @@ export default function App() {
     setSearchCursor(null);
   }, [snapshot.securityEpoch, bridgeGeneration]);
   const searchQueryReady = searchOpen && searchQuery.trim() === searchHostQuery;
-  function matchesSearchPage(view: WorkbenchSnapshot) {
+  function matchesSearchPage(view: AppSnapshot) {
     return (
       searchQueryReady &&
       view.scope.search &&
@@ -1748,7 +1745,7 @@ export default function App() {
     ? null
     : (searchPage?.nextCursor ?? null);
   const searchResults = useMemo(
-    () => (searchCurrent ? searchWorkbench(snapshot, searchHostQuery) : []),
+    () => (searchCurrent ? searchApp(snapshot, searchHostQuery) : []),
     [searchHostQuery, snapshot, searchCurrent],
   );
   useEffect(() => {
@@ -1759,7 +1756,7 @@ export default function App() {
     if (
       !searchOpen ||
       route !== "workbench" ||
-      workbench.activeTaskId !== searchSelection ||
+      appState.activeTaskId !== searchSelection ||
       !latestSnapshotRef.current ||
       !selectableTask(latestSnapshotRef.current, searchSelection)
     ) {
@@ -1774,15 +1771,15 @@ export default function App() {
     route,
     searchOpen,
     searchSelection,
-    workbench.activeTaskId,
+    appState.activeTaskId,
   ]);
   useEffect(() => {
     if (nextSearchCursor && searchResults.length === 0)
       setSearchCursor(nextSearchCursor);
   }, [nextSearchCursor, searchResults.length]);
-  const taskDrafts = useTaskDrafts(workbench.activeTaskId);
+  const taskDrafts = useTaskDrafts(appState.activeTaskId);
   const newTaskDraftActive =
-    workbench.draftOpen || workbench.activeTaskId === null;
+    appState.draftOpen || appState.activeTaskId === null;
   const showingNewTaskDraft = route === "workbench" && newTaskDraftActive;
   const handoff = newTaskDraftActive
     ? handoffDrafts.find(
@@ -1794,7 +1791,7 @@ export default function App() {
   const handoffLocked = Boolean(handoff?.pendingWorkspace || handoffBusy);
   const newTaskDraftId = handoff
     ? handoffDraftKey(handoff.operationId)
-    : newTaskDraftStorageId(newTaskDraftActive, workbench.draftProjectId);
+    : newTaskDraftStorageId(newTaskDraftActive, appState.draftProjectId);
   const newTaskDrafts = useNewTaskDrafts(newTaskDraftId);
   const composerDraft = newTaskDraftActive
     ? newTaskDrafts.draft
@@ -1806,7 +1803,7 @@ export default function App() {
   composerDraftRef.current = composerDraft;
   const composerDraftScope = newTaskDraftActive
     ? `new-task:${newTaskDraftId ?? unscopedNewTaskDraftId}:${newTaskSubmissionInstances.current.get(newTaskDraftId ?? unscopedNewTaskDraftId) ?? 0}`
-    : `task:${workbench.activeTaskId ?? "missing"}`;
+    : `task:${appState.activeTaskId ?? "missing"}`;
   const composerDraftScopeRef = useRef(composerDraftScope);
   composerDraftScopeRef.current = composerDraftScope;
   useEffect(() => {
@@ -1955,7 +1952,7 @@ export default function App() {
       current = false;
     };
   }, [client, completionAcknowledgement?.key]);
-  const workbenchMutationDisabled = bridgeUnavailable;
+  const appMutationDisabled = bridgeUnavailable;
   const currentTaskScope = activeTask ? `task:${activeTask.id}` : "new-task";
   const taskMutationPending =
     currentTaskScope in taskPending ||
@@ -1963,7 +1960,7 @@ export default function App() {
       activeTask &&
       (activeTask.approvalChange || approvalRequests[activeTask.id]),
     );
-  const taskMutationDisabled = workbenchMutationDisabled || taskMutationPending;
+  const taskMutationDisabled = appMutationDisabled || taskMutationPending;
   const renameTarget = renameEditor
     ? snapshot.taskIndex.find((task) => task.id === renameEditor.taskId)
     : null;
@@ -2010,7 +2007,7 @@ export default function App() {
     handoff?.pendingWorkspace ??
     (newTaskDrafts.directory.kind === "explicit"
       ? newTaskDrafts.directory.workspaceId
-      : workbench.draftProjectId);
+      : appState.draftProjectId);
   const composerWorkspaceId = newTaskDraftActive
     ? draftDirectoryId
     : (activeTask?.workspaceId ?? selectedTaskSummary?.workspaceId);
@@ -2054,7 +2051,7 @@ export default function App() {
     bridgeGeneration,
     snapshot.securityEpoch,
     snapshot.historyEpoch,
-    workbench.activeTaskId,
+    appState.activeTaskId,
     newTaskDraftActive,
   ]);
   useEffect(() => () => inputHistoryReader.clear(), [inputHistoryReader]);
@@ -2444,7 +2441,7 @@ export default function App() {
   ]);
   useEffect(() => {
     let cancelled = false;
-    const current = new WorkbenchConnection(client, {
+    const current = new AppConnection(client, {
       onSnapshot: (next, generation) => {
         if (!cancelled) {
           observeUiResponseSnapshot(next);
@@ -2528,7 +2525,7 @@ export default function App() {
             )
               releaseNewTaskSubmission(key);
           }
-          dispatchWorkbench({
+          dispatchApp({
             type: "snapshot.accepted",
             snapshot: next,
             receivedAt: performance.now(),
@@ -2549,7 +2546,7 @@ export default function App() {
               pendingTaskDraftSource.current = null;
             }
             pendingTaskSelection.current = null;
-            dispatchWorkbench({
+            dispatchApp({
               type: "task.selected",
               taskId: pendingTaskId,
             });
@@ -2591,7 +2588,7 @@ export default function App() {
         );
         filePreviewTabs.clear();
         clearFileChanges();
-        dispatchWorkbench({
+        dispatchApp({
           type: "security.invalidated",
           securityEpoch,
           generation,
@@ -2615,7 +2612,7 @@ export default function App() {
               .cancel()
               .catch(() => undefined);
           }
-          dispatchWorkbench({ type: "generation.started", generation });
+          dispatchApp({ type: "generation.started", generation });
           setBridgeGeneration(generation);
         }
       },
@@ -2649,7 +2646,7 @@ export default function App() {
             : "none";
     void connection.current
       ?.setScope({
-        taskId: route === "workbench" ? workbench.activeTaskId : null,
+        taskId: route === "workbench" ? appState.activeTaskId : null,
         beforeRunId: route === "workbench" ? historyCursor : null,
         runLimit: 4,
         management,
@@ -2668,7 +2665,7 @@ export default function App() {
       .catch(() => undefined);
   }, [
     route,
-    workbench.activeTaskId,
+    appState.activeTaskId,
     bridgeGeneration,
     searchOpen,
     localSubmissions,
@@ -2685,16 +2682,16 @@ export default function App() {
   }, [localSubmissions, bridgeGeneration]);
   const moveNewTaskDraft = newTaskDrafts.moveDraft;
   useEffect(() => {
-    if (!workbench.activeTaskId || workbench.draftOpen) return;
+    if (!appState.activeTaskId || appState.draftOpen) return;
     for (const [key, session] of submissionSessions.current) {
       if (
         !key.includes(":new-task:") ||
-        session.targetTaskId !== workbench.activeTaskId
+        session.targetTaskId !== appState.activeTaskId
       )
         continue;
       releaseNewTaskSubmission(key);
     }
-  }, [workbench.activeTaskId, workbench.draftOpen]);
+  }, [appState.activeTaskId, appState.draftOpen]);
   const openNewTaskDraft = useCallback(
     (projectId: string | null) => {
       setHandoffId(null);
@@ -2721,7 +2718,7 @@ export default function App() {
           reportDraftPreserved(projectKey);
       }
       setRoute("workbench");
-      dispatchWorkbench({ type: "task.draft.opened", projectId });
+      dispatchApp({ type: "task.draft.opened", projectId });
       if (session?.targetTaskId) {
         pendingTaskSelection.current = session.targetTaskId;
         pendingTaskDraftSource.current = {
@@ -2771,23 +2768,23 @@ export default function App() {
   }, [bridgeUnavailable, client, renameEditor]);
   useEffect(() => {
     taskPanelOpeners.current.clear();
-  }, [workbench.activeTaskId]);
+  }, [appState.activeTaskId]);
   useEffect(() => {
     if (
       !snapshot.newTaskAdmission.available ||
-      workbench.activeTaskId !== null ||
-      workbench.draftOpen
+      appState.activeTaskId !== null ||
+      appState.draftOpen
     )
       return;
-    dispatchWorkbench({
+    dispatchApp({
       type: "task.draft.opened",
       projectId: null,
     });
     window.requestAnimationFrame(() => composer.current?.focus());
   }, [
-    workbench.activeTaskId,
+    appState.activeTaskId,
     snapshot.newTaskAdmission.available,
-    workbench.draftOpen,
+    appState.draftOpen,
   ]);
   function focusPendingRequest() {
     const requestId = activeTask?.pendingUi?.requestId;
@@ -3349,7 +3346,7 @@ export default function App() {
       `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
     );
     return (
-      !workbenchMutationDisabled &&
+      !appMutationDisabled &&
       !handoffLocked &&
       !(session && !session.creationUnknown) &&
       !workspaceBusyRef.current
@@ -3438,7 +3435,7 @@ export default function App() {
     window.requestAnimationFrame(() => composer.current?.focus());
   }
   async function addProject() {
-    if (workbenchMutationDisabled || workspaceBusyRef.current) return;
+    if (appMutationDisabled || workspaceBusyRef.current) return;
     const token = beginOperationFeedback("workspace:add-project", {
       scope: "workspace",
       workspaceId: null,
@@ -3469,7 +3466,7 @@ export default function App() {
     projectId: string | null,
   ) {
     if (
-      workbenchMutationDisabled ||
+      appMutationDisabled ||
       task.historyReadOnly ||
       task.lifecycle !== "open" ||
       task.deletionStatus === "deleting"
@@ -3512,7 +3509,7 @@ export default function App() {
   }
   async function setTaskPinned(task: TaskSummary, pinned: boolean) {
     if (
-      workbenchMutationDisabled ||
+      appMutationDisabled ||
       task.historyReadOnly ||
       task.lifecycle !== "open" ||
       task.deletionStatus === "deleting"
@@ -3554,7 +3551,7 @@ export default function App() {
     await refreshSnapshot().catch(() => undefined);
   }
   async function setProjectPinned(workspace: WorkspaceView, pinned: boolean) {
-    if (workbenchMutationDisabled) return;
+    if (appMutationDisabled) return;
     const audience = {
       scope: "workspace" as const,
       workspaceId: workspace.id,
@@ -3605,9 +3602,9 @@ export default function App() {
     setHandoffNotice(null);
     pendingTaskSelection.current = null;
     setRoute("workbench");
-    dispatchWorkbench({ type: "task.selected", taskId });
+    dispatchApp({ type: "task.selected", taskId });
   }
-  function openWorkbenchPage(destination: ShellRoute) {
+  function openAppPage(destination: ShellRoute) {
     if (route === destination) return;
     pendingTaskSelection.current = null;
     setRoute(destination);
@@ -3683,7 +3680,7 @@ export default function App() {
     setHandoffId(draft.operationId);
     setNewTaskApprovalOverride(null);
     setNewTaskRequestedModel(draft.model);
-    dispatchWorkbench({ type: "task.draft.opened", projectId: null });
+    dispatchApp({ type: "task.draft.opened", projectId: null });
     setRoute("workbench");
   }
   function startHandoffDraft(
@@ -4858,7 +4855,7 @@ export default function App() {
       task.archived ||
       task.historyReadOnly ||
       task.deletionStatus === "deleting" ||
-      workbenchMutationDisabled ||
+      appMutationDisabled ||
       `task:${task.id}` in taskPending ||
       renameComposing.current ||
       !editor.draft.trim()
@@ -4918,7 +4915,7 @@ export default function App() {
   }
   async function setArchived(archived: boolean, task: TaskSummary) {
     if (
-      workbenchMutationDisabled ||
+      appMutationDisabled ||
       `task:${task.id}` in taskPending ||
       task.archiveBlocker !== null
     )
@@ -5003,7 +5000,7 @@ export default function App() {
   async function deleteTask(task = deleteTarget) {
     if (
       !task ||
-      workbenchMutationDisabled ||
+      appMutationDisabled ||
       `task:${task.id}` in taskPending ||
       task.deleteBlocker !== null
     )
@@ -5064,7 +5061,7 @@ export default function App() {
     if (
       !latest ||
       !matchesSearchPage(latest) ||
-      !searchWorkbench(latest, searchHostQuery).some(
+      !searchApp(latest, searchHostQuery).some(
         (candidate) => candidate.key === result.key,
       )
     ) {
@@ -5102,7 +5099,7 @@ export default function App() {
     } else if (
       route === "workbench" &&
       !settingsOpen &&
-      workbench.activeTaskId === destination.taskId
+      appState.activeTaskId === destination.taskId
     ) {
       searchFocusTarget(taskStage.current)?.focus({ preventScroll: true });
     }
@@ -5409,7 +5406,7 @@ export default function App() {
     (entry) =>
       (newTaskDraftActive
         ? entry.scope === composerDraftScope
-        : entry.taskId === workbench.activeTaskId) &&
+        : entry.taskId === appState.activeTaskId) &&
       !taskHasSubmission(activeTask ?? undefined, entry.operationId),
   );
   const localReadingInputs = visibleSubmissions.map((entry) => ({
@@ -5722,7 +5719,7 @@ export default function App() {
       )}
       {skillReadFailure(composerSkills)}
       <ComposerFooter
-        onOpenConnectors={() => openWorkbenchPage("mcp")}
+        onOpenConnectors={() => openAppPage("mcp")}
         contextHeader={
           handoff && (
             <>
@@ -5784,7 +5781,7 @@ export default function App() {
                   : []
               }
               approvalMode={newTaskApprovalMode}
-              disabled={workbenchMutationDisabled}
+              disabled={appMutationDisabled}
               onApprovalModeChange={setNewTaskApprovalOverride}
             />
           ) : activeTask ? (
@@ -5996,7 +5993,7 @@ export default function App() {
             )}
           </>
         }
-        actionDisabled={workbenchMutationDisabled || workspaceBusy}
+        actionDisabled={appMutationDisabled || workspaceBusy}
         stopAction={
           taskOperationInFlight || localSubmissionCount > 0 ? "run" : null
         }
@@ -6218,7 +6215,7 @@ export default function App() {
                 workspaceDirectory={
                   <WorkspaceDirectoryFact
                     workspace={composerWorkspace}
-                    disabled={workbenchMutationDisabled}
+                    disabled={appMutationDisabled}
                     onOpen={
                       composerWorkspace
                         ? () =>
@@ -6381,7 +6378,7 @@ export default function App() {
                 aria-label={t("app.workbench")}
                 aria-current={route === "workbench" ? "page" : undefined}
                 onClick={() => {
-                  openWorkbenchPage("workbench");
+                  openAppPage("workbench");
                   dismissDrawer();
                 }}
               >
@@ -6400,7 +6397,7 @@ export default function App() {
               <MessageNavigationItem
                 active={inboxOpen}
                 unread={inboxUnread(snapshot.inbox)}
-                onOpen={() => openWorkbenchPage("inbox")}
+                onOpen={() => openAppPage("inbox")}
               />
             )}
             {(
@@ -6428,7 +6425,7 @@ export default function App() {
                         : undefined
                     }
                     onClick={() => {
-                      openWorkbenchPage(
+                      openAppPage(
                         destination === "skills" && route === "mcp"
                           ? "mcp"
                           : destination,
@@ -6554,7 +6551,7 @@ export default function App() {
                         tasks={navigableTaskItems}
                         workspaces={snapshot.workspaces}
                         activeTaskId={
-                          route === "workbench" ? workbench.activeTaskId : null
+                          route === "workbench" ? appState.activeTaskId : null
                         }
                         suppressedCompletionTaskId={suppressedCompletionTaskId}
                         onSelectTask={(id) => {
@@ -6589,7 +6586,7 @@ export default function App() {
                                   !workspace.projectPinned,
                                 )
                               }
-                              openDisabled={workbenchMutationDisabled}
+                              openDisabled={appMutationDisabled}
                               onNewTask={() => {
                                 dismissDrawer();
                                 openNewTaskDraft(workspace.id);
@@ -6617,7 +6614,7 @@ export default function App() {
                             {renderProjectPinFeedback(workspace)}
                           </>
                         )}
-                        taskMutationDisabled={workbenchMutationDisabled}
+                        taskMutationDisabled={appMutationDisabled}
                         synchronized={!bridgeUnavailable}
                         retainedTaskCount={Number(
                           snapshot.capabilities.retainedTaskHistoryCount,
@@ -7029,14 +7026,14 @@ export default function App() {
           <InboxMain
             inbox={snapshot.inbox}
             controller={inboxPage}
-            onOpenConnectors={() => openWorkbenchPage("mcp")}
+            onOpenConnectors={() => openAppPage("mcp")}
           />
         </InboxHandoffProvider>
       ) : route === "skills" ? (
         snapshot.skillManagement ? (
           <SkillsPage
             pluginNavigation={
-              <PluginNavigation active="skills" onChange={openWorkbenchPage} />
+              <PluginNavigation active="skills" onChange={openAppPage} />
             }
             readFailure={skillReadFailure(managementSkills)}
             management={
@@ -7120,13 +7117,13 @@ export default function App() {
             onDetail={(installId) => client.skillDetail(installId)}
           />
         ) : (
-          <PluginLoadingPage active="skills" onChange={openWorkbenchPage} />
+          <PluginLoadingPage active="skills" onChange={openAppPage} />
         )
       ) : route === "mcp" ? (
         snapshot.mcp ? (
           <McpPage
             pluginNavigation={
-              <PluginNavigation active="mcp" onChange={openWorkbenchPage} />
+              <PluginNavigation active="mcp" onChange={openAppPage} />
             }
             management={snapshot.mcp}
             installationOperations={snapshot.mcpInstallation.operations}
@@ -7218,7 +7215,7 @@ export default function App() {
             onRefresh={refreshMcpCatalog}
           />
         ) : (
-          <PluginLoadingPage active="mcp" onChange={openWorkbenchPage} />
+          <PluginLoadingPage active="mcp" onChange={openAppPage} />
         )
       ) : route === "scheduled-tasks" ? (
         snapshot.scheduledTasks ? (
@@ -7364,10 +7361,10 @@ export default function App() {
                   available: Boolean(nextHistoryCursor),
                   loading: historyLoading,
                   onLoad: () => {
-                    if (nextHistoryCursor && workbench.activeTaskId) {
+                    if (nextHistoryCursor && appState.activeTaskId) {
                       const goal = earlierHistoryGoal(
                         snapshot,
-                        workbench.activeTaskId,
+                        appState.activeTaskId,
                         nextHistoryCursor,
                       );
                       if (goal)
@@ -7378,19 +7375,19 @@ export default function App() {
                     }
                   },
                   onRequest: (runId) => {
-                    if (workbench.activeTaskId)
-                      retainTaskHistory(workbench.activeTaskId, runId);
+                    if (appState.activeTaskId)
+                      retainTaskHistory(appState.activeTaskId, runId);
                   },
                   onRelease: releaseTaskHistory,
                 }}
                 runManifest={
-                  snapshot.taskPage?.task.id === workbench.activeTaskId
+                  snapshot.taskPage?.task.id === appState.activeTaskId
                     ? snapshot.taskPage.runManifest
                     : undefined
                 }
                 localSubmissions={localReadingInputs}
                 webLink={markdownWebLink}
-                snapshotReceivedAt={workbench.snapshotReceivedAt}
+                snapshotReceivedAt={appState.snapshotReceivedAt}
                 synchronized={!bridgeUnavailable}
                 requestingStop={Boolean(
                   stopRequestPending &&
@@ -7418,7 +7415,7 @@ export default function App() {
                 }
                 onEditInput={editRunInput}
                 onOpenSettings={openSettings}
-                onOpenConnectors={() => openWorkbenchPage("mcp")}
+                onOpenConnectors={() => openAppPage("mcp")}
                 connectorName={(namespace) =>
                   snapshot.mcp?.servers.find(
                     (server) => server.namespace === namespace,
@@ -7638,7 +7635,7 @@ export default function App() {
                   type="submit"
                   disabled={
                     renamePending ||
-                    workbenchMutationDisabled ||
+                    appMutationDisabled ||
                     !renameEditor?.draft.trim()
                   }
                 >
@@ -7682,7 +7679,7 @@ export default function App() {
                   variant="danger"
                   size="md"
                   disabled={
-                    workbenchMutationDisabled ||
+                    appMutationDisabled ||
                     `task:${deleteTarget.id}` in taskPending ||
                     deleteTarget.deleteBlocker !== null
                   }

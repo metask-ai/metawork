@@ -1,7 +1,7 @@
 // Bundled separately and injected only into the desktop timing fixture.
 import { commands } from "../frontend/src/bridge/commands.ts";
 import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
-import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
 
 const viewportSelector = ".ai-conversation-viewport";
 const provisional = '[data-output-disposition="provisional"]';
@@ -38,7 +38,7 @@ async function taskFactory() {
   check(chosen?.selected, "The automation Workspace choice failed");
   const { workspaceId } = chosen;
   const snapshot = await waitFor("fixture model and Workspace", async () => {
-    const view = await fetchWorkbenchSnapshot(invoke);
+    const view = await fetchAppSnapshot(invoke);
     const workspace = view.workspaces.find((item) => item.id === workspaceId);
     return view.models.customProviders[0]?.models.length &&
       workspace?.authorization === "available"
@@ -82,7 +82,7 @@ async function send(taskId, operationId) {
 
 async function completedRun(taskId, runId, history, label) {
   return waitFor(label, async () => {
-    const { taskPage } = await fetchWorkbenchSnapshot(invoke, {
+    const { taskPage } = await fetchAppSnapshot(invoke, {
       ...initialViewScope,
       taskId,
     });

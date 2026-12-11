@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { buildAutomationDebugArtifact, nativeCli } from "./build.mjs";
 import { allocateWebViewTestPort } from "./window-top-resize-paint.mjs";
-import { probeWorkbenchSyncRecovery } from "./workbench-sync-vertical.mjs";
+import { probeAppSyncRecovery } from "./app-sync-vertical.mjs";
 if (process.platform !== "win32")
-  throw new Error("Workbench sync desktop probe requires Windows");
+  throw new Error("App sync desktop probe requires Windows");
 const root = resolve(import.meta.dirname, "..");
 await buildAutomationDebugArtifact(root);
 const fixture = await mkdtemp(join(tmpdir(), "metawork-sync-probe-"));
@@ -38,9 +38,9 @@ const exited = new Promise((resolve, reject) => {
   app.once("error", reject);
 });
 try {
-  await probeWorkbenchSyncRecovery(
+  await probeAppSyncRecovery(
     port,
-    join(root, ".zig-cache", "workbench-sync-evidence"),
+    join(root, ".zig-cache", "app-sync-evidence"),
   );
   await promisify(execFile)(
     process.execPath,

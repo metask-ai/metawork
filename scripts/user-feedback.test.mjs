@@ -23,7 +23,7 @@ const connected = {
   attachmentInput: { mode: "native_paths", maxChunkBytes: "131072" },
 };
 
-test("a connection failure is reported without a Workbench connection or a session", async () => {
+test("a connection failure is reported without an App connection or a session", async () => {
   const calls = [];
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {

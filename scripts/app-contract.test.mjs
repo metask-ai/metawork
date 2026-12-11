@@ -1,11 +1,11 @@
-import { decodeWorkbenchSnapshot as decodeScopedSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeAppSnapshot as decodeScopedSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 import {
   initialViewScope,
   modelErrorCategories,
 } from "../frontend/src/bridge/contracts.ts";
 import {
-  decodeProductStateFixture as decodeWorkbenchSnapshot,
+  decodeProductStateFixture as decodeAppSnapshot,
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
 import { decodeSendInputResult } from "../frontend/src/bridge/decode-contracts.ts";
@@ -52,7 +52,7 @@ import {
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -211,7 +211,7 @@ test("Task index and detail require their Host action blockers", () => {
 test("project entry removal is a strict fact independent of Task directory and Workspace authorization", () => {
   const value = clone(fixture);
   value.workspaces[0].projectEntry = false;
-  const decoded = decodeWorkbenchSnapshot(value);
+  const decoded = decodeAppSnapshot(value);
   assert.equal(decoded.workspaces[0].projectEntry, false);
   assert.equal(
     decoded.workspaces[0].authorization,
@@ -220,7 +220,7 @@ test("project entry removal is a strict fact independent of Task directory and W
   assert.equal(decoded.tasks[0].workspaceId, fixture.tasks[0].workspaceId);
   for (const invalid of [undefined, null, "true", 1]) {
     value.workspaces[0].projectEntry = invalid;
-    assert.throws(() => decodeWorkbenchSnapshot(value), /projectEntry/);
+    assert.throws(() => decodeAppSnapshot(value), /projectEntry/);
   }
 });
 
@@ -259,20 +259,20 @@ test("Task and project pins are required Host facts and a project pin needs its 
 test("approval mode defaults and captured Task mode remain separate strict facts", () => {
   const value = clone(fixture);
   value.permissions.defaultMode = "auto_review";
-  assert.equal(decodeWorkbenchSnapshot(value).tasks[0].approvalMode, "manual");
+  assert.equal(decodeAppSnapshot(value).tasks[0].approvalMode, "manual");
   value.tasks[0].approvalMode = "auto_review";
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   for (const invalid of [0, "0", ["auto_review"], "auto"]) {
     const bad = clone(value);
     bad.tasks[0].approvalMode = invalid;
-    assert.throws(() => decodeWorkbenchSnapshot(bad));
+    assert.throws(() => decodeAppSnapshot(bad));
   }
   const wrongProfile = clone(value);
   wrongProfile.tasks[0].approvalMode = "full_access";
-  assert.throws(() => decodeWorkbenchSnapshot(wrongProfile));
+  assert.throws(() => decodeAppSnapshot(wrongProfile));
   const wrongDefault = clone(value);
   wrongDefault.permissions.defaultMode = "full_access";
-  assert.throws(() => decodeWorkbenchSnapshot(wrongDefault));
+  assert.throws(() => decodeAppSnapshot(wrongDefault));
 });
 
 test("manual review explanations are bounded request-only facts with typed failure causes", () => {
@@ -284,7 +284,7 @@ test("manual review explanations are bounded request-only facts with typed failu
     cause: "reviewer_concern",
     reason: "请确认安装来源。",
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   for (const cause of [
     "timeout",
     "call_failed",
@@ -296,17 +296,17 @@ test("manual review explanations are bounded request-only facts with typed failu
     "unavailable",
   ]) {
     task.permissionReviewExplanation = { cause, reason: null };
-    assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+    assert.doesNotThrow(() => decodeAppSnapshot(value));
     task.permissionReviewExplanation.reason = "untrusted failure details";
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
   for (const reason of [" ", "bad\nreason", "字".repeat(171)]) {
     task.permissionReviewExplanation = { cause: "reviewer_concern", reason };
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
   task.permissionReviewExplanation = { cause: "timeout", reason: null };
   task.permissionReviewState = "reviewing";
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
 });
 
 test("review audit only describes once-only reviewer decisions and keeps legal old reasons", () => {
@@ -328,22 +328,22 @@ test("review audit only describes once-only reviewer decisions and keeps legal o
     permission: null,
   };
   value.tasks[0].uiHistory.push(record);
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.reviewReason = "a".repeat(512);
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   for (const reason of [null, " ", "a".repeat(513), "bad\nreason"]) {
     record.reviewReason = reason;
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
   record.reviewReason = "ok";
   for (const state of ["allowed_always", "denied_always", "cancelled"]) {
     record.state = state;
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
   record.state = "denied";
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.answeredBy = "user";
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
 });
 
 const emptyAccountSummary = {
@@ -372,7 +372,7 @@ test("Automatic Workspace root projection and mutation results are strict", () =
     canReset: true,
     canRetry: true,
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
 
   const uncertain = clone(candidate);
   uncertain.automaticWorkspaceRoot = {
@@ -382,12 +382,12 @@ test("Automatic Workspace root projection and mutation results are strict", () =
     health: "outcome_unknown",
     canRetry: false,
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(uncertain), uncertain);
+  assert.deepEqual(decodeAppSnapshot(uncertain), uncertain);
 
   const inactiveWriteFailure = clone(uncertain);
   inactiveWriteFailure.automaticWorkspaceRoot.health = "write_failed";
   assert.deepEqual(
-    decodeWorkbenchSnapshot(inactiveWriteFailure),
+    decodeAppSnapshot(inactiveWriteFailure),
     inactiveWriteFailure,
   );
 
@@ -403,7 +403,7 @@ test("Automatic Workspace root projection and mutation results are strict", () =
   ]) {
     const invalid = clone(candidate);
     mutate(invalid);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 
   assert.deepEqual(
@@ -584,7 +584,7 @@ test("Skill reads validate source checks and inventory against the requested sco
   ]) {
     const next = clone(fixture);
     mutate(next);
-    assert.throws(() => decodeWorkbenchSnapshot(next));
+    assert.throws(() => decodeAppSnapshot(next));
   }
 });
 
@@ -629,12 +629,12 @@ test("Run elapsed time is nullable, bounded, and frozen for terminal history", (
     run.activity = { kind: "thinking" };
     run.terminal = null;
     run.elapsedMs = value;
-    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   }
   for (const value of [undefined, "-1", "01", "18446744073709551616", 1200]) {
     const candidate = clone(fixture);
     candidate.tasks[0].runs[0].elapsedMs = value;
-    assert.throws(() => decodeWorkbenchSnapshot(candidate));
+    assert.throws(() => decodeAppSnapshot(candidate));
   }
   const candidate = clone(fixture);
   const task = candidate.tasks[0];
@@ -647,7 +647,7 @@ test("Run elapsed time is nullable, bounded, and frozen for terminal history", (
   run.output.provisional = "";
   run.terminal = terminal("completed");
   run.elapsedMs = "1200";
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
 });
 
 test("Run finished time is terminal-only, bounded, and lossless", () => {
@@ -663,17 +663,17 @@ test("Run finished time is terminal-only, bounded, and lossless", () => {
   run.terminal = terminal("failed", "timeout");
   run.elapsedMs = null;
   run.finishedAtUnixMs = "1789436313000";
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
 
   for (const value of ["0", "01", "8640000000000001", -1, undefined]) {
     const invalid = clone(candidate);
     invalid.tasks[0].runs[0].finishedAtUnixMs = value;
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
   const active = clone(fixture);
   active.tasks[0].runs[0].finishedAtUnixMs = "1789436313000";
   assert.throws(
-    () => decodeWorkbenchSnapshot(active),
+    () => decodeAppSnapshot(active),
     /active Run cannot expose a finished time/,
   );
 });
@@ -681,12 +681,12 @@ test("Run finished time is terminal-only, bounded, and lossless", () => {
 test("Run submitted time is nullable, bounded, and valid before completion", () => {
   const candidate = clone(fixture);
   candidate.tasks[0].runs[0].submittedAtUnixMs = "1789436300000";
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
 
   for (const value of ["0", "01", "8640000000000001", -1, undefined]) {
     const invalid = clone(candidate);
     invalid.tasks[0].runs[0].submittedAtUnixMs = value;
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 });
 
@@ -719,7 +719,7 @@ test("Run instructions say what each file contributed, and nothing they cannot h
   for (const instructions of valid) {
     const candidate = clone(fixture);
     candidate.tasks[0].runs[0].instructions = instructions;
-    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   }
   const invalid = [
     undefined,
@@ -746,7 +746,7 @@ test("Run instructions say what each file contributed, and nothing they cannot h
   for (const instructions of invalid) {
     const candidate = clone(fixture);
     candidate.tasks[0].runs[0].instructions = instructions;
-    assert.throws(() => decodeWorkbenchSnapshot(candidate));
+    assert.throws(() => decodeAppSnapshot(candidate));
   }
 });
 
@@ -874,7 +874,7 @@ test("model error details accept the Host fixture and reject malformed or author
     },
   };
   assert.deepEqual(
-    decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal.modelError,
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError,
     detail,
   );
   for (const patch of [
@@ -893,10 +893,10 @@ test("model error details accept the Host fixture and reject malformed or author
     { extra: true },
   ]) {
     run.terminal.modelError = { ...detail, ...patch };
-    assert.throws(() => decodeWorkbenchSnapshot(value), /modelError/);
+    assert.throws(() => decodeAppSnapshot(value), /modelError/);
   }
   run.terminal.modelError = { ...detail, source: "custom_provider" };
-  assert.throws(() => decodeWorkbenchSnapshot(value), /Metask/);
+  assert.throws(() => decodeAppSnapshot(value), /Metask/);
   run.terminal = {
     ...terminal("failed", "agent_failure"),
     environmentFault: null,
@@ -907,9 +907,9 @@ test("model error details accept the Host fixture and reject malformed or author
       offerInputPreparation: true,
     },
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   run.terminal.feedback.guidance = "account_settings";
-  assert.throws(() => decodeWorkbenchSnapshot(value), /primary model error/);
+  assert.throws(() => decodeAppSnapshot(value), /primary model error/);
   for (const feedback of [
     { guidance: "unknown", reason: null, offerInputPreparation: false },
     { guidance: "none", reason: null, offerInputPreparation: 1 },
@@ -918,13 +918,13 @@ test("model error details accept the Host fixture and reject malformed or author
     { guidance: "none" },
   ]) {
     run.terminal.feedback = feedback;
-    assert.throws(() => decodeWorkbenchSnapshot(value), /feedback/);
+    assert.throws(() => decodeAppSnapshot(value), /feedback/);
   }
   delete run.terminal.feedback;
-  assert.throws(() => decodeWorkbenchSnapshot(value), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(value), /expected keys/);
   run.terminal = terminal("failed", "provider_failure");
   delete run.terminal.modelError;
-  assert.throws(() => decodeWorkbenchSnapshot(value), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(value), /expected keys/);
 });
 
 test("budget feedback and measured input refusals decode only with the matching evidence", () => {
@@ -947,11 +947,11 @@ test("budget feedback and measured input refusals decode only with the matching 
     offerInputPreparation: false,
     retryUnsent: true,
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   run.terminal.feedback.offerInputPreparation = true;
-  assert.throws(() => decodeWorkbenchSnapshot(value), /budget guidance/);
+  assert.throws(() => decodeAppSnapshot(value), /budget guidance/);
   run.terminal.cause = "max_turns";
-  assert.throws(() => decodeWorkbenchSnapshot(value), /budget-refused/);
+  assert.throws(() => decodeAppSnapshot(value), /budget-refused/);
 
   const response = {
     taskId: "3",
@@ -1001,8 +1001,7 @@ test("settings guidance names only the page that can fix the model error's sourc
       modelError: { ...detail, source, category },
       feedback: { guidance, reason: null, offerInputPreparation: true },
     };
-    return decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal.feedback
-      .guidance;
+    return decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback.guidance;
   };
   const sources = ["metask", "custom_provider", null];
   // What Product produces passes.
@@ -1074,18 +1073,18 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
     feedback: sample.feedback,
   };
   assert.deepEqual(
-    decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal,
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal,
     run.terminal,
   );
   for (const source of ["custom_provider", null]) {
     run.terminal.modelError = { ...sample.modelError, source };
-    assert.throws(() => decodeWorkbenchSnapshot(value), /provider reason/);
+    assert.throws(() => decodeAppSnapshot(value), /provider reason/);
   }
   run.terminal.modelError = null;
-  assert.throws(() => decodeWorkbenchSnapshot(value), /provider reason/);
+  assert.throws(() => decodeAppSnapshot(value), /provider reason/);
   run.terminal.modelError = sample.modelError;
   run.terminal.cause = "agent_failure";
-  assert.throws(() => decodeWorkbenchSnapshot(value), /provider reason/);
+  assert.throws(() => decodeAppSnapshot(value), /provider reason/);
   run.terminal.cause = "provider_failure";
   for (const feedback of [
     { ...sample.feedback, reason: null },
@@ -1094,10 +1093,10 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
     { ...sample.feedback, reason: "future" },
   ]) {
     run.terminal.feedback = feedback;
-    assert.throws(() => decodeWorkbenchSnapshot(value), /feedback/);
+    assert.throws(() => decodeAppSnapshot(value), /feedback/);
   }
   run.terminal.feedback = { guidance: "recharge", offerInputPreparation: true };
-  assert.throws(() => decodeWorkbenchSnapshot(value), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(value), /expected keys/);
 });
 
 test("typed Bash presentation rejects contradictory or malformed detail", () => {
@@ -1133,7 +1132,7 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
     fileRefs: [],
   };
   candidate.tasks[0].runs[0].tools = [tool];
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   for (const mutate of [
     (t) => delete t.bash,
     (t) => (t.name = "Read"),
@@ -1147,7 +1146,7 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
   ]) {
     const invalid = clone(candidate);
     mutate(invalid.tasks[0].runs[0].tools[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 });
 
@@ -1223,7 +1222,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
         fileRefs: [],
       },
     ];
-    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   }
 
   const mismatch = clone(fixture);
@@ -1250,7 +1249,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
     },
   ];
   assert.throws(
-    () => decodeWorkbenchSnapshot(mismatch),
+    () => decodeAppSnapshot(mismatch),
     /presentation does not match tool identity/,
   );
 
@@ -1258,18 +1257,18 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
   invalidError.tasks[0].runs[0].tools[0].presentation = null;
   invalidError.tasks[0].runs[0].tools[0].errorDetail = "failed";
   assert.throws(
-    () => decodeWorkbenchSnapshot(invalidError),
+    () => decodeAppSnapshot(invalidError),
     /error detail requires a failed tool/,
   );
 });
 
-test("the canonical Workbench fixture decodes without normalization", () => {
-  assert.deepEqual(decodeWorkbenchSnapshot(fixture), fixture);
+test("the canonical App fixture decodes without normalization", () => {
+  assert.deepEqual(decodeAppSnapshot(fixture), fixture);
 
   const inconsistentPersistence = clone(fixture);
   inconsistentPersistence.capabilities.taskHistoryPersistence = true;
   assert.throws(
-    () => decodeWorkbenchSnapshot(inconsistentPersistence),
+    () => decodeAppSnapshot(inconsistentPersistence),
     /availability and health must agree/,
   );
 
@@ -1277,14 +1276,14 @@ test("the canonical Workbench fixture decodes without normalization", () => {
   recoverableWithoutFileCapability.capabilities.taskHistoryPersistenceHealth =
     "read_failed";
   assert.deepEqual(
-    decodeWorkbenchSnapshot(recoverableWithoutFileCapability),
+    decodeAppSnapshot(recoverableWithoutFileCapability),
     recoverableWithoutFileCapability,
   );
 
   const impossibleRecovery = clone(fixture);
   impossibleRecovery.capabilities.taskHistoryRecoveryAvailable = true;
   assert.throws(
-    () => decodeWorkbenchSnapshot(impossibleRecovery),
+    () => decodeAppSnapshot(impossibleRecovery),
     /recovery requires recoverable persistence health/,
   );
 });
@@ -1292,11 +1291,11 @@ test("the canonical Workbench fixture decodes without normalization", () => {
 test("retained Task history count is a strict wire integer", () => {
   const retained = clone(fixture);
   retained.capabilities.retainedTaskHistoryCount = "3";
-  assert.deepEqual(decodeWorkbenchSnapshot(retained), retained);
+  assert.deepEqual(decodeAppSnapshot(retained), retained);
 
   const invalidCount = clone(fixture);
   invalidCount.capabilities.retainedTaskHistoryCount = 3;
-  assert.throws(() => decodeWorkbenchSnapshot(invalidCount));
+  assert.throws(() => decodeAppSnapshot(invalidCount));
 });
 
 test("read-only Tasks expose one unavailable continuation state", () => {
@@ -1313,7 +1312,7 @@ test("read-only Tasks expose one unavailable continuation state", () => {
   task.continuationAvailable = false;
   task.continuationUnavailableReason = "history_read_only";
   task.continuationRecoveryAvailable = false;
-  assert.deepEqual(decodeWorkbenchSnapshot(readOnly), readOnly);
+  assert.deepEqual(decodeAppSnapshot(readOnly), readOnly);
 });
 
 test("completion receipt is a strict latest terminal completed Run identity", () => {
@@ -1326,7 +1325,7 @@ test("completion receipt is a strict latest terminal completed Run identity", ()
   task.runs[0].activity = null;
   task.runs[0].terminal = terminal("completed");
   task.unreadCompletionRunId = task.runs[0].id;
-  assert.deepEqual(decodeWorkbenchSnapshot(completed), completed);
+  assert.deepEqual(decodeAppSnapshot(completed), completed);
 
   for (const mutate of [
     (candidate) => (candidate.tasks[0].unreadCompletionRunId = "99"),
@@ -1336,7 +1335,7 @@ test("completion receipt is a strict latest terminal completed Run identity", ()
   ]) {
     const invalid = clone(completed);
     mutate(invalid);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 
   assert.deepEqual(
@@ -1364,7 +1363,7 @@ test("Task MCP authority is an exact immutable creation-time fact", () => {
   ]) {
     const candidate = clone(fixture);
     candidate.tasks[0].mcpAuthority = authority;
-    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   }
 
   const mixed = clone(fixture);
@@ -1372,10 +1371,7 @@ test("Task MCP authority is an exact immutable creation-time fact", () => {
     kind: "unavailable",
     selection: "selected",
   };
-  assert.throws(
-    () => decodeWorkbenchSnapshot(mixed),
-    /cannot have a selection/,
-  );
+  assert.throws(() => decodeAppSnapshot(mixed), /cannot have a selection/);
 });
 
 test("durable Metask intent remains decodable when the current catalog is unavailable", () => {
@@ -1407,7 +1403,7 @@ test("durable Metask intent remains decodable when the current catalog is unavai
   };
 
   assert.deepEqual(
-    decodeWorkbenchSnapshot(catalogUnavailable).models,
+    decodeAppSnapshot(catalogUnavailable).models,
     modelsUnavailableFixture,
   );
 });
@@ -1420,7 +1416,7 @@ test("Account publishes no concurrency allowance, wallet or usage totals", () =>
   ]) {
     const invalid = clone(fixture);
     mutate(invalid);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid), /expected keys/);
+    assert.throws(() => decodeAppSnapshot(invalid), /expected keys/);
   }
 });
 
@@ -1435,17 +1431,17 @@ test("Models recovery-required health crosses the strict snapshot decoder", () =
     metask: "none",
   };
 
-  assert.deepEqual(decodeWorkbenchSnapshot(recoveryRequired), recoveryRequired);
+  assert.deepEqual(decodeAppSnapshot(recoveryRequired), recoveryRequired);
   const retained = clone(fixture);
   retained.models.errorCode = "credentials_retained";
-  assert.deepEqual(decodeWorkbenchSnapshot(retained), retained);
+  assert.deepEqual(decodeAppSnapshot(retained), retained);
   // Only the whole store has keys a reset left behind.
   const retainedByProvider = clone(fixture);
   retainedByProvider.models.providers[0].errorCode = "credentials_retained";
-  assert.throws(() => decodeWorkbenchSnapshot(retainedByProvider), /errorCode/);
+  assert.throws(() => decodeAppSnapshot(retainedByProvider), /errorCode/);
   const suspended = clone(fixture);
   suspended.models.providers[0].errorCode = "account_suspended";
-  assert.deepEqual(decodeWorkbenchSnapshot(suspended), suspended);
+  assert.deepEqual(decodeAppSnapshot(suspended), suspended);
 });
 
 test("attachment results enforce opaque grants and atomic typed outcomes", () => {
@@ -1518,20 +1514,20 @@ test("a multimodal message's selected Skill decodes from the independent Host fi
       "utf8",
     ),
   );
-  assert.deepEqual(decodeWorkbenchSnapshot(snapshot), snapshot);
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
   assert.equal(snapshot.tasks[0].runs[0].input.skill.invocationName, "xlsx");
 
   // The Skill key is required, holds exactly its four facts, and never
   // carries the Skill's arguments: the text is the user's message.
   const missing = clone(snapshot);
   delete missing.tasks[0].runs[0].input.skill;
-  assert.throws(() => decodeWorkbenchSnapshot(missing), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(missing), /expected keys/);
   const extended = clone(snapshot);
   extended.tasks[0].runs[0].input.skill.argumentValues = ["x"];
-  assert.throws(() => decodeWorkbenchSnapshot(extended), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(extended), /expected keys/);
   const nameless = clone(snapshot);
   nameless.tasks[0].runs[0].input.skill.invocationName = "";
-  assert.throws(() => decodeWorkbenchSnapshot(nameless), /invocationName/);
+  assert.throws(() => decodeAppSnapshot(nameless), /invocationName/);
 });
 
 test("multimodal Run history keeps only ordered safe attachment metadata", () => {
@@ -1560,24 +1556,24 @@ test("multimodal Run history keeps only ordered safe attachment metadata", () =>
     skill: null,
     redacted: false,
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(snapshot), snapshot);
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
 
   const leaked = clone(snapshot);
   leaked.tasks[0].runs[0].input.attachments[0].path = "/tmp/diagram.png";
-  assert.throws(() => decodeWorkbenchSnapshot(leaked), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(leaked), /expected keys/);
 
   // Whether a chip has media to ask for is a required fact, and it is a fact
   // about an image: a file attachment never carries it, and neither carries
   // the identity itself.
   const unstated = clone(snapshot);
   delete unstated.tasks[0].runs[0].input.attachments[0].media;
-  assert.throws(() => decodeWorkbenchSnapshot(unstated), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(unstated), /expected keys/);
   const identity = clone(snapshot);
   identity.tasks[0].runs[0].input.attachments[0].media = {
     originalName: "0".repeat(32),
   };
   assert.throws(
-    () => decodeWorkbenchSnapshot(identity),
+    () => decodeAppSnapshot(identity),
     /attachments\[0\].media: expected boolean/,
   );
 
@@ -1585,20 +1581,20 @@ test("multimodal Run history keeps only ordered safe attachment metadata", () =>
   retiredPdf.tasks[0].runs[0].input.attachments[1].kind = "pdf";
   retiredPdf.tasks[0].runs[0].input.attachments[1].format = "pdf";
   assert.throws(
-    () => decodeWorkbenchSnapshot(retiredPdf),
+    () => decodeAppSnapshot(retiredPdf),
     /attachments\[1\].kind: unexpected value for enum/,
   );
 });
 
-test("Workbench snapshot hard cut rejects retired provider fields", () => {
+test("App snapshot hard cut rejects retired provider fields", () => {
   const retiredApiKey = clone(fixture);
   retiredApiKey.models.providers[0].apiKeys = [];
-  assert.throws(() => decodeWorkbenchSnapshot(retiredApiKey), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(retiredApiKey), /expected keys/);
 
   const retiredBinding = clone(fixture);
   retiredBinding.tasks[0].binding.provider = "anthropic";
   delete retiredBinding.tasks[0].binding.protocol;
-  assert.throws(() => decodeWorkbenchSnapshot(retiredBinding), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(retiredBinding), /expected keys/);
 
   const retiredExecutionRoot = clone(fixture);
   retiredExecutionRoot.execution = {
@@ -1610,10 +1606,7 @@ test("Workbench snapshot hard cut rejects retired provider fields", () => {
     errorCode: "none",
   };
   delete retiredExecutionRoot.newTaskAdmission;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(retiredExecutionRoot),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(retiredExecutionRoot), /expected keys/);
 });
 
 test("model metadata preserves nullable declarations and exact positive u64 limits", () => {
@@ -1630,7 +1623,7 @@ test("model metadata preserves nullable declarations and exact positive u64 limi
     metadata.maxInputTokens =
       declaration === null ? null : "18446744073709551615";
     metadata.maxOutputTokens = declaration === null ? null : "1";
-    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   }
 });
 
@@ -1643,7 +1636,7 @@ test("a catalog model's reasoning effort is Host's offered efforts and its choic
   ]) {
     const candidate = clone(fixture);
     candidate.models.providers[0].models[0].reasoningEffort = reasoningEffort;
-    assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   }
   for (const reasoningEffort of [
     undefined,
@@ -1659,7 +1652,7 @@ test("a catalog model's reasoning effort is Host's offered efforts and its choic
     const model = candidate.models.providers[0].models[0];
     if (reasoningEffort === undefined) delete model.reasoningEffort;
     else model.reasoningEffort = reasoningEffort;
-    assert.throws(() => decodeWorkbenchSnapshot(candidate));
+    assert.throws(() => decodeAppSnapshot(candidate));
   }
 });
 
@@ -1720,7 +1713,7 @@ test("model metadata rejects missing fields, coercion and overflowing limits", (
   for (const change of changes) {
     const candidate = clone(fixture);
     change(candidate.models.providers[0].models[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(candidate), /metadata/);
+    assert.throws(() => decodeAppSnapshot(candidate), /metadata/);
   }
 });
 
@@ -1754,11 +1747,11 @@ test("file references expose only preview identity and presentation", () => {
       ],
     },
   ];
-  assert.deepEqual(decodeWorkbenchSnapshot(referenced), referenced);
+  assert.deepEqual(decodeAppSnapshot(referenced), referenced);
 
   const legacyShape = clone(referenced);
   legacyShape.tasks[0].runs[0].tools[0].fileRefs[0].kind = "read";
-  assert.throws(() => decodeWorkbenchSnapshot(legacyShape), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(legacyShape), /expected keys/);
 });
 
 test("file preview response is exact and non-ready states cannot carry bytes", () => {
@@ -1823,7 +1816,7 @@ test("resource-limited Run terminal crosses the Host to Renderer contract", () =
   task.runs[0].activity = null;
   task.runs[0].terminal = terminal("stopped", "resource_limit");
 
-  assert.deepEqual(decodeWorkbenchSnapshot(resourceLimited), resourceLimited);
+  assert.deepEqual(decodeAppSnapshot(resourceLimited), resourceLimited);
 });
 
 test("typed Agent failures cross the Host to Renderer contract", () => {
@@ -1844,7 +1837,7 @@ test("typed Agent failures cross the Host to Renderer contract", () => {
     task.runs[0].activity = null;
     task.runs[0].terminal = terminal("failed", cause);
 
-    assert.deepEqual(decodeWorkbenchSnapshot(agentFailure), agentFailure);
+    assert.deepEqual(decodeAppSnapshot(agentFailure), agentFailure);
   }
 });
 
@@ -1859,15 +1852,15 @@ test("recording integrity is explicit and independent from successful completion
   run.activity = null;
   run.terminal = { ...terminal("completed"), recordingIncomplete: true };
   assert.equal(
-    decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal.outcome,
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.outcome,
     "completed",
   );
   for (const invalid of [null, "true", 1]) {
     run.terminal.recordingIncomplete = invalid;
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
   delete run.terminal.recordingIncomplete;
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
 });
 
 test("event size and queue capacity retain distinct Host fixture causes", () => {
@@ -1887,7 +1880,7 @@ test("event size and queue capacity retain distinct Host fixture causes", () => 
     task.runs[0].activity = null;
     task.runs[0].terminal = expected;
     assert.deepEqual(
-      decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal,
+      decodeAppSnapshot(value).tasks[0].runs[0].terminal,
       expected,
     );
   }
@@ -1916,7 +1909,7 @@ test("a terminal that shows no environment fault accepts the Host fixture", () =
     task.runs[0].activity = null;
     task.runs[0].terminal = expected;
     assert.deepEqual(
-      decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal,
+      decodeAppSnapshot(value).tasks[0].runs[0].terminal,
       expected,
     );
   }
@@ -1966,7 +1959,7 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
   ]) {
     const value = terminal(fault, guidance);
     assert.deepEqual(
-      decodeWorkbenchSnapshot(value).tasks[0].runs[0].terminal,
+      decodeAppSnapshot(value).tasks[0].runs[0].terminal,
       value.tasks[0].runs[0].terminal,
     );
   }
@@ -1984,10 +1977,10 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
     terminal({ ...folder, tool: "" }, "review_workspace"),
     terminal({ ...folder, code: "x".repeat(65) }, "review_workspace"),
   ])
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   const missing = terminal(null, "prepare_retry");
   delete missing.tasks[0].runs[0].terminal.environmentFault;
-  assert.throws(() => decodeWorkbenchSnapshot(missing), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(missing), /expected keys/);
 });
 
 test("Task model intent is a source-qualified durable fact independent of installed and default models", () => {
@@ -1997,14 +1990,14 @@ test("Task model intent is a source-qualified durable fact independent of instal
     selectionRevision: "9",
     state: "committed",
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(snapshot), snapshot);
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
   assert.notEqual(
     snapshot.tasks[0].modelIntent.modelRef.modelId,
     snapshot.tasks[0].binding.model,
   );
   // A legacy record must not inherit a source from today's global catalog.
   snapshot.tasks[0].modelIntent = null;
-  assert.equal(decodeWorkbenchSnapshot(snapshot).tasks[0].modelIntent, null);
+  assert.equal(decodeAppSnapshot(snapshot).tasks[0].modelIntent, null);
 });
 
 test("Task model intent rejects missing or extended wire shapes and invalid revisions", () => {
@@ -2015,7 +2008,7 @@ test("Task model intent rejects missing or extended wire shapes and invalid revi
   };
   const missing = clone(fixture);
   delete missing.tasks[0].modelIntent;
-  assert.throws(() => decodeWorkbenchSnapshot(missing), /modelIntent/);
+  assert.throws(() => decodeAppSnapshot(missing), /modelIntent/);
   for (const invalid of [
     {},
     { ...valid, modelRef: null },
@@ -2029,7 +2022,7 @@ test("Task model intent rejects missing or extended wire shapes and invalid revi
   ]) {
     const bad = clone(fixture);
     bad.tasks[0].modelIntent = invalid;
-    assert.throws(() => decodeWorkbenchSnapshot(bad), /modelIntent/);
+    assert.throws(() => decodeAppSnapshot(bad), /modelIntent/);
   }
 });
 
@@ -2042,7 +2035,7 @@ test("Task model selection availability is a strict Host-owned projection", () =
   ]) {
     const snapshot = clone(fixture);
     snapshot.tasks[0].modelSelectionAvailability = availability;
-    assert.deepEqual(decodeWorkbenchSnapshot(snapshot), snapshot);
+    assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
   }
 
   for (const retired of [
@@ -2054,24 +2047,18 @@ test("Task model selection availability is a strict Host-owned projection", () =
     const snapshot = clone(fixture);
     snapshot.tasks[0].modelSelectionAvailability = retired;
     assert.throws(
-      () => decodeWorkbenchSnapshot(snapshot),
+      () => decodeAppSnapshot(snapshot),
       /modelSelectionAvailability/,
     );
   }
 
   const missing = clone(fixture);
   delete missing.tasks[0].modelSelectionAvailability;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(missing),
-    /modelSelectionAvailability/,
-  );
+  assert.throws(() => decodeAppSnapshot(missing), /modelSelectionAvailability/);
 
   const unknown = clone(fixture);
   unknown.tasks[0].modelSelectionAvailability = "provider_failed";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(unknown),
-    /modelSelectionAvailability/,
-  );
+  assert.throws(() => decodeAppSnapshot(unknown), /modelSelectionAvailability/);
 });
 
 test("Automatic Workspace current catalog uses the Host authority without project controls", () => {
@@ -2080,9 +2067,9 @@ test("Automatic Workspace current catalog uses the Host authority without projec
   automatic.workspaces[0].projectEntry = false;
   automatic.tasks[0].projectId = null;
   automatic.workspaces[0].recentOrder = "0";
-  assert.deepEqual(decodeWorkbenchSnapshot(automatic), automatic);
+  assert.deepEqual(decodeAppSnapshot(automatic), automatic);
   automatic.workspaces[0].recentOrder = "1";
-  assert.throws(() => decodeWorkbenchSnapshot(automatic), /Task-owned/);
+  assert.throws(() => decodeAppSnapshot(automatic), /Task-owned/);
 });
 
 test("automatic Workspace projection is one-to-one and capability-gated", () => {
@@ -2104,18 +2091,15 @@ test("automatic Workspace projection is one-to-one and capability-gated", () => 
     recentOrder: "2",
     workspaceId: "9",
   });
-  assert.deepEqual(decodeWorkbenchSnapshot(automatic), automatic);
+  assert.deepEqual(decodeAppSnapshot(automatic), automatic);
 
   const missingOwner = clone(automatic);
   missingOwner.tasks.pop();
-  assert.throws(
-    () => decodeWorkbenchSnapshot(missingOwner),
-    /exactly one Task/,
-  );
+  assert.throws(() => decodeAppSnapshot(missingOwner), /exactly one Task/);
 
   const unavailable = clone(automatic);
   unavailable.capabilities.automaticWorkspaces = false;
-  assert.deepEqual(decodeWorkbenchSnapshot(unavailable), unavailable);
+  assert.deepEqual(decodeAppSnapshot(unavailable), unavailable);
 });
 
 test("Skill catalogs and typed Skill history decode without exposing loader internals", () => {
@@ -2139,14 +2123,14 @@ test("Skill catalogs and typed Skill history decode without exposing loader inte
     argumentValues: ["src/main.zig", "correctness"],
     redacted: false,
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(withSkill), withSkill);
+  assert.deepEqual(decodeAppSnapshot(withSkill), withSkill);
   assert.equal(JSON.stringify(withSkill).includes("skillBody"), false);
   assert.equal(JSON.stringify(withSkill).includes("sourcePath"), false);
 
   const staleProjection = clone(withSkill);
   staleProjection.tasks[0].skillCatalog.availability = "unavailable";
   assert.throws(
-    () => decodeWorkbenchSnapshot(staleProjection),
+    () => decodeAppSnapshot(staleProjection),
     /availability and revision must agree/,
   );
 
@@ -2155,7 +2139,7 @@ test("Skill catalogs and typed Skill history decode without exposing loader inte
     clone(duplicateIdentity.tasks[0].skillCatalog.skills[0]),
   );
   assert.throws(
-    () => decodeWorkbenchSnapshot(duplicateIdentity),
+    () => decodeAppSnapshot(duplicateIdentity),
     /identities must be unique/,
   );
 });
@@ -2177,7 +2161,7 @@ test("Host Schedule projection fixture keeps the current Renderer contract", () 
       "utf8",
     ),
   );
-  const decoded = decodeWorkbenchSnapshot(scheduled);
+  const decoded = decodeAppSnapshot(scheduled);
   assert.deepEqual(decoded.scheduledTasks, scheduled.scheduledTasks);
   assert.deepEqual(
     decoded.scheduledTasks.map((task) => task.id),
@@ -2238,7 +2222,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
       ],
     },
   ];
-  assert.deepEqual(decodeWorkbenchSnapshot(scheduled), scheduled);
+  assert.deepEqual(decodeAppSnapshot(scheduled), scheduled);
 
   const blockerHistory = clone(scheduled);
   blockerHistory.scheduledTasks[0].occurrences = JSON.parse(
@@ -2250,14 +2234,14 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
       "utf8",
     ),
   );
-  assert.deepEqual(decodeWorkbenchSnapshot(blockerHistory), blockerHistory);
+  assert.deepEqual(decodeAppSnapshot(blockerHistory), blockerHistory);
   const invalidBlocker = clone(blockerHistory);
   invalidBlocker.scheduledTasks[0].occurrences[1].reason = "capacity_reached";
-  assert.throws(() => decodeWorkbenchSnapshot(invalidBlocker), /blocker Task/);
+  assert.throws(() => decodeAppSnapshot(invalidBlocker), /blocker Task/);
 
   const retiredRevision = clone(scheduled);
   retiredRevision.scheduledTasks[0].binding.selectionRevision = "3";
-  assert.throws(() => decodeWorkbenchSnapshot(retiredRevision));
+  assert.throws(() => decodeAppSnapshot(retiredRevision));
 
   const retiredMigrationShape = clone(scheduled);
   retiredMigrationShape.scheduledTasks[0].enabled = false;
@@ -2274,14 +2258,14 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
   };
   retiredMigrationShape.scheduledTasks[0].nextRunAtUnixSeconds = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(retiredMigrationShape),
+    () => decodeAppSnapshot(retiredMigrationShape),
     /expected keys|unexpected enum value/,
   );
 
   const updatedDefinitionProfile = clone(scheduled);
   updatedDefinitionProfile.scheduledTasks[0].permissionProfile = "full_access";
   assert.deepEqual(
-    decodeWorkbenchSnapshot(updatedDefinitionProfile),
+    decodeAppSnapshot(updatedDefinitionProfile),
     updatedDefinitionProfile,
   );
 
@@ -2293,28 +2277,25 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
   permissionRequired.scheduledTasks[0].occurrences[0].reason =
     "permission_required";
   permissionRequired.scheduledTasks[0].occurrences[0].taskOutcome = "stopped";
-  assert.deepEqual(
-    decodeWorkbenchSnapshot(permissionRequired),
-    permissionRequired,
-  );
+  assert.deepEqual(decodeAppSnapshot(permissionRequired), permissionRequired);
 
   const unavailableTask = clone(scheduled);
   unavailableTask.scheduledTasks[0].occurrences[0].taskOutcome = "unavailable";
-  assert.deepEqual(decodeWorkbenchSnapshot(unavailableTask), unavailableTask);
+  assert.deepEqual(decodeAppSnapshot(unavailableTask), unavailableTask);
   unavailableTask.scheduledTasks[0].occurrences[0].taskCause = "tool_failure";
-  assert.throws(() => decodeWorkbenchSnapshot(unavailableTask));
+  assert.throws(() => decodeAppSnapshot(unavailableTask));
 
   const failedWithCause = clone(scheduled);
   failedWithCause.scheduledTasks[0].occurrences[0].taskOutcome = "failed";
   failedWithCause.scheduledTasks[0].occurrences[0].taskCause =
     "environment_unavailable";
-  assert.deepEqual(decodeWorkbenchSnapshot(failedWithCause), failedWithCause);
+  assert.deepEqual(decodeAppSnapshot(failedWithCause), failedWithCause);
   failedWithCause.scheduledTasks[0].occurrences[0].taskCause = "connector_gone";
-  assert.throws(() => decodeWorkbenchSnapshot(failedWithCause));
+  assert.throws(() => decodeAppSnapshot(failedWithCause));
   const causeWithoutOutcome = clone(scheduled);
   causeWithoutOutcome.scheduledTasks[0].occurrences[0].taskCause =
     "tool_failure";
-  assert.throws(() => decodeWorkbenchSnapshot(causeWithoutOutcome));
+  assert.throws(() => decodeAppSnapshot(causeWithoutOutcome));
 
   const rejectedAfterTaskCreation = clone(scheduled);
   rejectedAfterTaskCreation.scheduledTasks[0].occurrences[0] = {
@@ -2323,23 +2304,20 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     reason: "capacity_reached",
   };
   assert.deepEqual(
-    decodeWorkbenchSnapshot(rejectedAfterTaskCreation),
+    decodeAppSnapshot(rejectedAfterTaskCreation),
     rejectedAfterTaskCreation,
   );
 
   const rejectedWithoutReason = clone(rejectedAfterTaskCreation);
   rejectedWithoutReason.scheduledTasks[0].occurrences[0].reason = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(rejectedWithoutReason),
+    () => decodeAppSnapshot(rejectedWithoutReason),
     /rejected occurrence requires a reason/,
   );
 
   const configuredWorkspace = clone(scheduled);
   configuredWorkspace.scheduledTasks[0].target = { kind: "default" };
-  assert.throws(
-    () => decodeWorkbenchSnapshot(configuredWorkspace),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(configuredWorkspace), /expected keys/);
 
   const textTarget = clone(scheduled);
   textTarget.scheduledTasks[0].input = {
@@ -2347,7 +2325,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     text: "Summarize current work",
     redacted: false,
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(textTarget), textTarget);
+  assert.deepEqual(decodeAppSnapshot(textTarget), textTarget);
 
   const configuredSkill = clone(scheduled);
   configuredSkill.scheduledTasks[0].input = {
@@ -2358,13 +2336,13 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     redacted: false,
   };
   assert.throws(
-    () => decodeWorkbenchSnapshot(configuredSkill),
+    () => decodeAppSnapshot(configuredSkill),
     /unexpected scheduled Task input kind/,
   );
 
   const invalid = clone(scheduled);
   invalid.scheduledTasks[0].recurrence.cron = "* * * * *";
-  assert.throws(() => decodeWorkbenchSnapshot(invalid), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(invalid), /expected keys/);
 });
 
 test("MCP management is capability-gated and identity checked", () => {
@@ -2459,7 +2437,7 @@ test("MCP management is capability-gated and identity checked", () => {
       },
     ],
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(withMcp), withMcp);
+  assert.deepEqual(decodeAppSnapshot(withMcp), withMcp);
 
   for (const limit of [
     undefined,
@@ -2474,29 +2452,26 @@ test("MCP management is capability-gated and identity checked", () => {
   ]) {
     const invalidLimit = clone(withMcp);
     invalidLimit.capabilities.mcpSecretMaxBytes = limit;
-    assert.throws(
-      () => decodeWorkbenchSnapshot(invalidLimit),
-      /mcpSecretMaxBytes/,
-    );
+    assert.throws(() => decodeAppSnapshot(invalidLimit), /mcpSecretMaxBytes/);
   }
   const unavailableWithLimit = clone(fixture);
   unavailableWithLimit.capabilities.mcpSecretMaxBytes = 4096;
   assert.throws(
-    () => decodeWorkbenchSnapshot(unavailableWithLimit),
+    () => decodeAppSnapshot(unavailableWithLimit),
     /mcpSecretMaxBytes/,
   );
 
   const hiddenCatalog = clone(withMcp);
   hiddenCatalog.capabilities.mcpManagement = false;
   assert.throws(
-    () => decodeWorkbenchSnapshot(hiddenCatalog),
+    () => decodeAppSnapshot(hiddenCatalog),
     /MCP secret byte limit must be positive when management is enabled and zero otherwise/,
   );
 
   const duplicateServer = clone(withMcp);
   duplicateServer.mcp.servers.push(clone(duplicateServer.mcp.servers[0]));
   assert.throws(
-    () => decodeWorkbenchSnapshot(duplicateServer),
+    () => decodeAppSnapshot(duplicateServer),
     /server identities must be unique/,
   );
 
@@ -2505,14 +2480,14 @@ test("MCP management is capability-gated and identity checked", () => {
     clone(duplicateTool.mcp.servers[0].tools[0]),
   );
   assert.throws(
-    () => decodeWorkbenchSnapshot(duplicateTool),
+    () => decodeAppSnapshot(duplicateTool),
     /tool names must be unique/,
   );
 
   const falselyReady = clone(withMcp);
   falselyReady.mcp.availability = "ready";
   assert.throws(
-    () => decodeWorkbenchSnapshot(falselyReady),
+    () => decodeAppSnapshot(falselyReady),
     /cannot contain attention states/,
   );
 
@@ -2520,7 +2495,7 @@ test("MCP management is capability-gated and identity checked", () => {
   unavailableLeak.capabilities.mcpManagement = false;
   unavailableLeak.mcp.availability = "unavailable";
   assert.throws(
-    () => decodeWorkbenchSnapshot(unavailableLeak),
+    () => decodeAppSnapshot(unavailableLeak),
     /MCP secret byte limit must be positive when management is enabled and zero otherwise/,
   );
 
@@ -2528,7 +2503,7 @@ test("MCP management is capability-gated and identity checked", () => {
     for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
       const invalid = clone(withMcp);
       invalid.mcp[key] = value;
-      assert.throws(() => decodeWorkbenchSnapshot(invalid), new RegExp(key));
+      assert.throws(() => decodeAppSnapshot(invalid), new RegExp(key));
     }
   }
   const retained = clone(withMcp);
@@ -2543,11 +2518,11 @@ test("MCP management is capability-gated and identity checked", () => {
   disabled.tools.forEach((tool) => {
     tool.availableToNewTasks = false;
   });
-  assert.throws(() => decodeWorkbenchSnapshot(retained), /retained members/);
+  assert.throws(() => decodeAppSnapshot(retained), /retained members/);
   retained.mcp.retainedMemberCount = 1;
-  assert.deepEqual(decodeWorkbenchSnapshot(retained), retained);
+  assert.deepEqual(decodeAppSnapshot(retained), retained);
   retained.mcp.retainedMemberCount = 2; // Deleted retained members have no Desired row.
-  assert.deepEqual(decodeWorkbenchSnapshot(retained), retained);
+  assert.deepEqual(decodeAppSnapshot(retained), retained);
   const failed = clone(withMcp);
   Object.assign(failed.mcp.servers[0], {
     applyStatus: "rejected",
@@ -2556,31 +2531,31 @@ test("MCP management is capability-gated and identity checked", () => {
     newTaskAccess: "unavailable",
     tools: [],
   });
-  assert.throws(() => decodeWorkbenchSnapshot(failed), /failure count/);
+  assert.throws(() => decodeAppSnapshot(failed), /failure count/);
   failed.mcp.applyFailureCount = 1;
-  assert.deepEqual(decodeWorkbenchSnapshot(failed), failed);
+  assert.deepEqual(decodeAppSnapshot(failed), failed);
   failed.mcp.servers[0].applyStatus = "capacity";
-  assert.deepEqual(decodeWorkbenchSnapshot(failed), failed);
+  assert.deepEqual(decodeAppSnapshot(failed), failed);
   failed.mcp.applyFailureCount = 0;
-  assert.throws(() => decodeWorkbenchSnapshot(failed), /failure count/);
+  assert.throws(() => decodeAppSnapshot(failed), /failure count/);
   const disconnected = clone(withMcp);
   disconnected.mcp.availability = "degraded";
   Object.assign(disconnected.mcp.servers[0], {
     runtimeStatus: "disconnected",
     connectionRecovery: "reconnecting",
   });
-  assert.deepEqual(decodeWorkbenchSnapshot(disconnected), disconnected);
+  assert.deepEqual(decodeAppSnapshot(disconnected), disconnected);
   disconnected.mcp.servers[0].connectionRecovery = "stopped";
-  assert.deepEqual(decodeWorkbenchSnapshot(disconnected), disconnected);
+  assert.deepEqual(decodeAppSnapshot(disconnected), disconnected);
   // Reconnection belongs to a disconnected server only, and is never ready.
   disconnected.mcp.servers[0].connectionRecovery = null;
-  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /reconnection/);
+  assert.throws(() => decodeAppSnapshot(disconnected), /reconnection/);
   disconnected.mcp.servers[0].connectionRecovery = "reconnecting";
   disconnected.mcp.servers[0].runtimeStatus = "unreachable";
-  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /reconnection/);
+  assert.throws(() => decodeAppSnapshot(disconnected), /reconnection/);
   disconnected.mcp.servers[0].runtimeStatus = "disconnected";
   disconnected.mcp.availability = "ready";
-  assert.throws(() => decodeWorkbenchSnapshot(disconnected), /attention/);
+  assert.throws(() => decodeAppSnapshot(disconnected), /attention/);
   const recoveryProjections = JSON.parse(
     readFileSync(
       new URL(
@@ -2604,22 +2579,22 @@ test("MCP management is capability-gated and identity checked", () => {
     )
       ? 1
       : 0;
-    assert.deepEqual(decodeWorkbenchSnapshot(recovering), recovering);
+    assert.deepEqual(decodeAppSnapshot(recovering), recovering);
     delete server.canAuthorize;
-    assert.throws(() => decodeWorkbenchSnapshot(recovering), /canAuthorize/);
+    assert.throws(() => decodeAppSnapshot(recovering), /canAuthorize/);
     server.canAuthorize = "yes";
-    assert.throws(() => decodeWorkbenchSnapshot(recovering), /canAuthorize/);
+    assert.throws(() => decodeAppSnapshot(recovering), /canAuthorize/);
   }
   const applying = clone(withMcp);
   applying.mcp.configurationApply = "applying";
   for (const server of applying.mcp.servers) server.applyStatus = "applying";
-  assert.throws(() => decodeWorkbenchSnapshot(applying), /single-member/);
+  assert.throws(() => decodeAppSnapshot(applying), /single-member/);
   const unknownRuntime = clone(withMcp);
   unknownRuntime.mcp.runtimeUncertain = true;
   unknownRuntime.mcp.runtimeAlignment = "unknown";
   unknownRuntime.mcp.availability = "unavailable";
   assert.throws(
-    () => decodeWorkbenchSnapshot(unknownRuntime),
+    () => decodeAppSnapshot(unknownRuntime),
     /unknown Runtime takeover/,
   );
   for (const server of unknownRuntime.mcp.servers)
@@ -2630,13 +2605,13 @@ test("MCP management is capability-gated and identity checked", () => {
       newTaskAccess: "unavailable",
       tools: [],
     });
-  assert.deepEqual(decodeWorkbenchSnapshot(unknownRuntime), unknownRuntime);
+  assert.deepEqual(decodeAppSnapshot(unknownRuntime), unknownRuntime);
 
   const unknownDesired = clone(withMcp);
   unknownDesired.mcp.managementHealth = "outcome_unknown";
   unknownDesired.mcp.desiredGeneration = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(unknownDesired),
+    () => decodeAppSnapshot(unknownDesired),
     /unknown desired state must hide alignment and servers/,
   );
 });
@@ -2656,7 +2631,7 @@ test("Host untrusted MCP projections pass the strict snapshot decoder", () => {
     snapshot.capabilities.mcpManagement = true;
     snapshot.capabilities.mcpSecretMaxBytes = 4096;
     snapshot.mcp = projection;
-    assert.deepEqual(decodeWorkbenchSnapshot(snapshot).mcp, projection);
+    assert.deepEqual(decodeAppSnapshot(snapshot).mcp, projection);
   }
 });
 
@@ -2970,7 +2945,7 @@ test("new Task admission rejects retired execution fields and inconsistent gener
   ]) {
     const snapshot = clone(fixture);
     snapshot.newTaskAdmission[field] = null;
-    assert.throws(() => decodeWorkbenchSnapshot(snapshot), /expected keys/);
+    assert.throws(() => decodeAppSnapshot(snapshot), /expected keys/);
   }
   for (const gate of [
     { available: true, reason: "workspace_unavailable", metask: "none" },
@@ -2981,7 +2956,7 @@ test("new Task admission rejects retired execution fields and inconsistent gener
   ]) {
     const snapshot = clone(fixture);
     snapshot.newTaskAdmission = gate;
-    assert.throws(() => decodeWorkbenchSnapshot(snapshot));
+    assert.throws(() => decodeAppSnapshot(snapshot));
   }
   const snapshot = clone(fixture);
   snapshot.newTaskAdmission = {
@@ -2989,10 +2964,10 @@ test("new Task admission rejects retired execution fields and inconsistent gener
     reason: "shutting_down",
     metask: "none",
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(snapshot), snapshot);
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
   for (const metask of ["recovering", "unreachable"]) {
     snapshot.newTaskAdmission = { available: true, reason: "none", metask };
-    assert.deepEqual(decodeWorkbenchSnapshot(snapshot), snapshot);
+    assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
   }
 });
 
@@ -3056,19 +3031,19 @@ test("Custom Provider readiness survives an isolated failed retest", () => {
     reason: "none",
     metask: "none",
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(snapshot));
+  assert.doesNotThrow(() => decodeAppSnapshot(snapshot));
 
   const neverVerified = clone(snapshot);
   neverVerified.models.customProviders[0].models[0].ready = false;
   assert.throws(
-    () => decodeWorkbenchSnapshot(neverVerified),
+    () => decodeAppSnapshot(neverVerified),
     /ready provider must be verified/,
   );
 
   const impossibleConnected = clone(snapshot);
   impossibleConnected.models.customProviders[0].state = "configuring";
   assert.throws(
-    () => decodeWorkbenchSnapshot(impossibleConnected),
+    () => decodeAppSnapshot(impossibleConnected),
     /only a ready provider can retain model readiness/,
   );
 });
@@ -3087,32 +3062,32 @@ test("Conversation recovery projection is one coherent continuation state", () =
   task.continuationAvailable = false;
   task.continuationUnavailableReason = "session_recovery_required";
   task.continuationRecoveryAvailable = true;
-  assert.deepEqual(decodeWorkbenchSnapshot(recoverable), recoverable);
+  assert.deepEqual(decodeAppSnapshot(recoverable), recoverable);
 
   const restoring = clone(recoverable);
   restoring.tasks[0].activeOperation = { kind: "restore", id: "12" };
   restoring.tasks[0].continuationUnavailableReason =
     "session_recovery_in_progress";
   restoring.tasks[0].continuationRecoveryAvailable = false;
-  assert.deepEqual(decodeWorkbenchSnapshot(restoring), restoring);
+  assert.deepEqual(decodeAppSnapshot(restoring), restoring);
 
   const rebindRequired = clone(recoverable);
   rebindRequired.tasks[0].continuationUnavailableReason =
     "execution_rebind_required";
   rebindRequired.tasks[0].continuationRecoveryAvailable = false;
-  assert.deepEqual(decodeWorkbenchSnapshot(rebindRequired), rebindRequired);
+  assert.deepEqual(decodeAppSnapshot(rebindRequired), rebindRequired);
 
   const retiredReason = clone(rebindRequired);
   retiredReason.tasks[0].continuationUnavailableReason = "execution_mismatch";
   assert.throws(
-    () => decodeWorkbenchSnapshot(retiredReason),
+    () => decodeAppSnapshot(retiredReason),
     /continuationUnavailableReason: unexpected value for enum/,
   );
 
   const missingOperation = clone(restoring);
   missingOperation.tasks[0].activeOperation = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(missingOperation),
+    () => decodeAppSnapshot(missingOperation),
     /requires an active recovery operation/,
   );
 
@@ -3122,7 +3097,7 @@ test("Conversation recovery projection is one coherent continuation state", () =
   contradictory.tasks[0].binding.availability = "available";
   contradictory.tasks[0].binding.unavailableReason = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(contradictory),
+    () => decodeAppSnapshot(contradictory),
     /recovery availability must describe an eligible detached Task/,
   );
 });
@@ -3140,22 +3115,19 @@ test("Task deletion exposes one product-level progress and retry fact", () => {
   deleting.tasks[0].runs[0].terminal = terminal("completed");
   deleting.tasks[0].continuationAvailable = false;
   deleting.tasks[0].continuationUnavailableReason = "closing";
-  assert.deepEqual(decodeWorkbenchSnapshot(deleting), deleting);
+  assert.deepEqual(decodeAppSnapshot(deleting), deleting);
 
   const retryable = clone(deleting);
   retryable.tasks[0].deletionStatus = "failed";
-  assert.deepEqual(decodeWorkbenchSnapshot(retryable), retryable);
+  assert.deepEqual(decodeAppSnapshot(retryable), retryable);
 
   const unarchived = clone(retryable);
   unarchived.tasks[0].archived = false;
-  assert.deepEqual(decodeWorkbenchSnapshot(unarchived), unarchived);
+  assert.deepEqual(decodeAppSnapshot(unarchived), unarchived);
   unarchived.tasks[0].deletionStatus = "deleting";
-  assert.deepEqual(decodeWorkbenchSnapshot(unarchived), unarchived);
+  assert.deepEqual(decodeAppSnapshot(unarchived), unarchived);
   unarchived.tasks[0].lifecycle = "open";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(unarchived),
-    /invalid deletion facts/,
-  );
+  assert.throws(() => decodeAppSnapshot(unarchived), /invalid deletion facts/);
 });
 
 test("Compact projection is append-only and mutually exclusive with Run work", () => {
@@ -3188,14 +3160,14 @@ test("Compact projection is append-only and mutually exclusive with Run work", (
     afterContextTokens: "40",
     usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
   });
-  assert.deepEqual(decodeWorkbenchSnapshot(compacted), compacted);
+  assert.deepEqual(decodeAppSnapshot(compacted), compacted);
 
   const active = clone(compacted);
   active.tasks[0].compacts[0].phase = "compacting";
   active.tasks[0].compacts[0].beforeContextTokens = "0";
   active.tasks[0].compacts[0].afterContextTokens = "0";
   active.tasks[0].activeOperation = { kind: "compact", id: "11" };
-  assert.deepEqual(decodeWorkbenchSnapshot(active), active);
+  assert.deepEqual(decodeAppSnapshot(active), active);
 
   const queueFailure = clone(compacted);
   queueFailure.tasks[0].compacts[0].phase = "failed";
@@ -3208,12 +3180,12 @@ test("Compact projection is append-only and mutually exclusive with Run work", (
     cacheRead: "0",
     cacheCreation: "0",
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(queueFailure), queueFailure);
+  assert.deepEqual(decodeAppSnapshot(queueFailure), queueFailure);
 
   const archivedActive = clone(active);
   archivedActive.tasks[0].archived = true;
   assert.throws(
-    () => decodeWorkbenchSnapshot(archivedActive),
+    () => decodeAppSnapshot(archivedActive),
     /archived Task cannot have an active Compact/,
   );
 
@@ -3222,7 +3194,7 @@ test("Compact projection is append-only and mutually exclusive with Run work", (
   closingActive.tasks[0].continuationAvailable = false;
   closingActive.tasks[0].continuationUnavailableReason = "closing";
   closingActive.tasks[0].compacts[0].phase = "stopping";
-  assert.deepEqual(decodeWorkbenchSnapshot(closingActive), closingActive);
+  assert.deepEqual(decodeAppSnapshot(closingActive), closingActive);
 
   const simultaneous = clone(active);
   simultaneous.tasks[0].runs.push({
@@ -3235,14 +3207,14 @@ test("Compact projection is append-only and mutually exclusive with Run work", (
   simultaneous.tasks[0].currentRunId = "8";
   simultaneous.tasks[0].currentRunPhase = "running";
   assert.throws(
-    () => decodeWorkbenchSnapshot(simultaneous),
+    () => decodeAppSnapshot(simultaneous),
     /inconsistent active Run/,
   );
 
   const invalidCause = clone(compacted);
   invalidCause.tasks[0].compacts[0].cause = "agent_failure";
   assert.throws(
-    () => decodeWorkbenchSnapshot(invalidCause),
+    () => decodeAppSnapshot(invalidCause),
     /phase and cause must describe the same terminal state/,
   );
 });
@@ -3272,18 +3244,15 @@ test("Agent output activity and Conversation context are strict typed facts", ()
       afterTokens: "70",
     },
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(observed), observed);
+  assert.deepEqual(decodeAppSnapshot(observed), observed);
 
   const legacyOutput = clone(fixture);
   legacyOutput.tasks[0].runs[0].assistant = "legacy";
-  assert.throws(() => decodeWorkbenchSnapshot(legacyOutput), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(legacyOutput), /expected keys/);
 
   const flattenedCommentary = clone(fixture);
   flattenedCommentary.tasks[0].runs[0].output.commentary = "legacy";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(flattenedCommentary),
-    /expected array/,
-  );
+  assert.throws(() => decodeAppSnapshot(flattenedCommentary), /expected array/);
 
   const excessiveCommentary = clone(fixture);
   excessiveCommentary.tasks[0].runs[0].output.commentary = Array.from(
@@ -3291,14 +3260,14 @@ test("Agent output activity and Conversation context are strict typed facts", ()
     () => "update",
   );
   assert.throws(
-    () => decodeWorkbenchSnapshot(excessiveCommentary),
+    () => decodeAppSnapshot(excessiveCommentary),
     /too many commentary segments/,
   );
 
   const unclassifiedResponse = clone(fixture);
   unclassifiedResponse.tasks[0].runs[0].output.response = "answer";
   assert.throws(
-    () => decodeWorkbenchSnapshot(unclassifiedResponse),
+    () => decodeAppSnapshot(unclassifiedResponse),
     /unclassified output cannot publish a response/,
   );
 
@@ -3306,36 +3275,36 @@ test("Agent output activity and Conversation context are strict typed facts", ()
   classifiedProvisional.tasks[0].runs[0].output.responseKind = "partial";
   classifiedProvisional.tasks[0].runs[0].output.provisional = "retry";
   assert.throws(
-    () => decodeWorkbenchSnapshot(classifiedProvisional),
+    () => decodeAppSnapshot(classifiedProvisional),
     /classified response cannot retain provisional output/,
   );
 
   const partialRetry = clone(observed);
   partialRetry.tasks[0].runs[0].activity.delayMs = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(partialRetry),
+    () => decodeAppSnapshot(partialRetry),
     /retry details must be either complete or absent/,
   );
 
   const impossiblePressure = clone(observed);
   impossiblePressure.tasks[0].context.pressure.severity = "critical";
   assert.throws(
-    () => decodeWorkbenchSnapshot(impossiblePressure),
+    () => decodeAppSnapshot(impossiblePressure),
     /context severity disagrees with pressure/,
   );
 
   const foreignContext = clone(observed);
   foreignContext.tasks[0].context.lastAutoCompact.sourceRunId = "99";
   assert.throws(
-    () => decodeWorkbenchSnapshot(foreignContext),
+    () => decodeAppSnapshot(foreignContext),
     /must reference projected Run history/,
   );
 });
 
-test("Workbench decoding rejects extra fields and invalid wire values", () => {
+test("App decoding rejects extra fields and invalid wire values", () => {
   const extraField = clone(fixture);
   extraField.compatibility = true;
-  assert.throws(() => decodeWorkbenchSnapshot(extraField), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(extraField), /expected keys/);
 
   const enabledPermissionProfiles = clone(fixture);
   enabledPermissionProfiles.capabilities.permissionProfiles = true;
@@ -3343,52 +3312,49 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     "approval_required",
     "full_access",
   ];
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(enabledPermissionProfiles));
+  assert.doesNotThrow(() => decodeAppSnapshot(enabledPermissionProfiles));
 
   const hiddenPermissionLeak = clone(fixture);
   hiddenPermissionLeak.permissions.availableProfiles = ["approval_required"];
   assert.throws(
-    () => decodeWorkbenchSnapshot(hiddenPermissionLeak),
+    () => decodeAppSnapshot(hiddenPermissionLeak),
     /profile capability and available profiles must agree/,
   );
 
   const switchedDuringRun = clone(fixture);
   switchedDuringRun.tasks[0].runs[0].permissionProfile = "full_access";
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(switchedDuringRun));
+  assert.doesNotThrow(() => decodeAppSnapshot(switchedDuringRun));
 
   const invalidPermissionInteraction = clone(fixture);
   invalidPermissionInteraction.tasks[0].runs[0].permissionInteraction =
     "background";
   assert.throws(
-    () => decodeWorkbenchSnapshot(invalidPermissionInteraction),
+    () => decodeAppSnapshot(invalidPermissionInteraction),
     /unexpected value/,
   );
 
   const invalidId = clone(fixture);
   invalidId.tasks[0].currentRunId = "07";
-  assert.throws(() => decodeWorkbenchSnapshot(invalidId), /wire integer/);
+  assert.throws(() => decodeAppSnapshot(invalidId), /wire integer/);
 
   const invalidState = clone(fixture);
   invalidState.tasks[0].lifecycle = "recovering";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(invalidState),
-    /unexpected value/,
-  );
+  assert.throws(() => decodeAppSnapshot(invalidState), /unexpected value/);
 
   const secretField = clone(fixture);
   secretField.account.apiKey = "must-never-cross-Bridge";
-  assert.throws(() => decodeWorkbenchSnapshot(secretField), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(secretField), /expected keys/);
 
   const legacyRunInput = clone(fixture);
   legacyRunInput.tasks[0].runs[0].user = "inspect";
   delete legacyRunInput.tasks[0].runs[0].input;
-  assert.throws(() => decodeWorkbenchSnapshot(legacyRunInput), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(legacyRunInput), /expected keys/);
 
   const retiredRunTerminalFields = clone(fixture);
   retiredRunTerminalFields.tasks[0].runs[0].outcome = null;
   retiredRunTerminalFields.tasks[0].runs[0].cause = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(retiredRunTerminalFields),
+    () => decodeAppSnapshot(retiredRunTerminalFields),
     /expected keys/,
   );
 
@@ -3396,21 +3362,18 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   retiredTaskTerminalSummary.tasks[0].lastRunOutcome = null;
   retiredTaskTerminalSummary.tasks[0].cause = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(retiredTaskTerminalSummary),
+    () => decodeAppSnapshot(retiredTaskTerminalSummary),
     /expected keys/,
   );
 
   const missingRunExecution = clone(fixture);
   delete missingRunExecution.tasks[0].runs[0].execution;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(missingRunExecution),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(missingRunExecution), /expected keys/);
 
   const invalidExecutionGeneration = clone(fixture);
   invalidExecutionGeneration.tasks[0].runs[0].execution.generation = "0";
   assert.throws(
-    () => decodeWorkbenchSnapshot(invalidExecutionGeneration),
+    () => decodeAppSnapshot(invalidExecutionGeneration),
     /positive wire integer/,
   );
 
@@ -3423,7 +3386,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     "raw",
   );
   assert.throws(
-    () => decodeWorkbenchSnapshot(invalidDiagnosticDisposition),
+    () => decodeAppSnapshot(invalidDiagnosticDisposition),
     /unexpected value/,
   );
 
@@ -3432,14 +3395,14 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   missingTerminal.tasks[0].runs[0].activity = null;
   missingTerminal.tasks[0].runs[0].terminal = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(missingTerminal),
+    () => decodeAppSnapshot(missingTerminal),
     /failed Run phase and outcome must agree/,
   );
 
   const legacyAccountGeneration = clone(fixture);
   legacyAccountGeneration.account.metaskExecutionGeneration = "0";
   assert.throws(
-    () => decodeWorkbenchSnapshot(legacyAccountGeneration),
+    () => decodeAppSnapshot(legacyAccountGeneration),
     /expected keys/,
   );
 
@@ -3450,28 +3413,24 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     metask: "none",
   };
   assert.doesNotThrow(() =>
-    decodeWorkbenchSnapshot(readyAccountWithoutInstalledExecution),
+    decodeAppSnapshot(readyAccountWithoutInstalledExecution),
   );
 
   const retiredKeySelection = clone(fixture);
   retiredKeySelection.models.providers[0].selectedApiKeyId = "missing-key";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(retiredKeySelection),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(retiredKeySelection), /expected keys/);
 
   const modelOutsideCatalog = clone(fixture);
   modelOutsideCatalog.models.defaultSelection.modelId = "missing-model";
   assert.equal(
-    decodeWorkbenchSnapshot(modelOutsideCatalog).models.defaultSelection
-      .modelId,
+    decodeAppSnapshot(modelOutsideCatalog).models.defaultSelection.modelId,
     "missing-model",
   );
 
   const mismatchedCancellation = clone(fixture);
   mismatchedCancellation.account.actions.cancel = true;
   assert.throws(
-    () => decodeWorkbenchSnapshot(mismatchedCancellation),
+    () => decodeAppSnapshot(mismatchedCancellation),
     /cancellation requires active authorization/,
   );
 
@@ -3490,7 +3449,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     },
   });
   assert.deepEqual(
-    decodeWorkbenchSnapshot(unreachableRetry).account,
+    decodeAppSnapshot(unreachableRetry).account,
     unreachableRetry.account,
   );
   const signedOutView = {
@@ -3543,21 +3502,19 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   ]) {
     const snapshot = clone(fixture);
     Object.assign(snapshot.account, account);
-    assert.throws(() => decodeWorkbenchSnapshot(snapshot), rule);
+    assert.throws(() => decodeAppSnapshot(snapshot), rule);
   }
 
   const authenticatedWithoutDisplayName = clone(fixture);
   authenticatedWithoutDisplayName.account.displayName = "";
   authenticatedWithoutDisplayName.account.emailHint = "";
   authenticatedWithoutDisplayName.account.phoneHint = "138****8000";
-  assert.doesNotThrow(() =>
-    decodeWorkbenchSnapshot(authenticatedWithoutDisplayName),
-  );
+  assert.doesNotThrow(() => decodeAppSnapshot(authenticatedWithoutDisplayName));
 
   const diagnosticWithoutError = clone(fixture);
   diagnosticWithoutError.account.safeDiagnostic = "must have an error code";
   assert.throws(
-    () => decodeWorkbenchSnapshot(diagnosticWithoutError),
+    () => decodeAppSnapshot(diagnosticWithoutError),
     /safe diagnostic requires an Account error/,
   );
 
@@ -3594,7 +3551,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
       safeDiagnostic: "",
     },
   };
-  assert.deepEqual(decodeWorkbenchSnapshot(readySummary), readySummary);
+  assert.deepEqual(decodeAppSnapshot(readySummary), readySummary);
   for (const mutate of [
     (value) => (value.account.summary.history.days[0].date = "2026-02-30"),
     (value) => (value.account.summary.history.days[1].date = "2026-09-14"),
@@ -3604,14 +3561,14 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   ]) {
     const invalid = clone(readySummary);
     mutate(invalid);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 
   const refreshingCatalog = clone(fixture);
   refreshingCatalog.models.operation = "refreshing_catalog";
   refreshingCatalog.models.availability = "loading";
   refreshingCatalog.models.providers[0].catalogState = "loading";
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(refreshingCatalog));
+  assert.doesNotThrow(() => decodeAppSnapshot(refreshingCatalog));
 
   const signedOut = clone(fixture);
   signedOut.account = {
@@ -3640,19 +3597,19 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   signedOut.models.providers[0].catalogGeneration = "0";
   signedOut.models.providers[0].sourceGeneration = "0";
   signedOut.models.providers[0].errorCode = "authorization_unavailable";
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(signedOut));
+  assert.doesNotThrow(() => decodeAppSnapshot(signedOut));
 
   const leakedSignedOutPhone = clone(signedOut);
   leakedSignedOutPhone.account.phoneHint = "138****8000";
   assert.throws(
-    () => decodeWorkbenchSnapshot(leakedSignedOutPhone),
+    () => decodeAppSnapshot(leakedSignedOutPhone),
     /must hide identity/,
   );
 
   const leakedSignedOutSummary = clone(signedOut);
   leakedSignedOutSummary.account.summary = readySummary.account.summary;
   assert.throws(
-    () => decodeWorkbenchSnapshot(leakedSignedOutSummary),
+    () => decodeAppSnapshot(leakedSignedOutSummary),
     /must hide its summary/,
   );
 
@@ -3670,53 +3627,44 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     },
   ];
   assert.throws(
-    () => decodeWorkbenchSnapshot(duplicateModel),
+    () => decodeAppSnapshot(duplicateModel),
     /identities must be unique/,
   );
 
   const revisionOneTask = clone(fixture);
   revisionOneTask.tasks[0].workspaceRoot = "/repo/legacy";
   delete revisionOneTask.tasks[0].workspaceId;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(revisionOneTask),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(revisionOneTask), /expected keys/);
 
   const unavailableContinuable = clone(fixture);
   unavailableContinuable.tasks[0].binding.availability = "unavailable";
   unavailableContinuable.tasks[0].binding.unavailableReason =
     "runtime_detached";
   assert.throws(
-    () => decodeWorkbenchSnapshot(unavailableContinuable),
+    () => decodeAppSnapshot(unavailableContinuable),
     /cannot accept future work/,
   );
 
   const leakedTaskIdentity = clone(fixture);
   leakedTaskIdentity.tasks[0].binding.accountId = "retired-account";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(leakedTaskIdentity),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(leakedTaskIdentity), /expected keys/);
 
   const orphanHistory = clone(fixture);
   orphanHistory.workspaces = [];
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(orphanHistory));
+  assert.doesNotThrow(() => decodeAppSnapshot(orphanHistory));
 
   const missingField = clone(fixture);
   delete missingField.tasks[0].runs[0].usage.cacheCreation;
-  assert.throws(() => decodeWorkbenchSnapshot(missingField), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(missingField), /expected keys/);
 
   const missingPrivacyFlag = clone(fixture);
   delete missingPrivacyFlag.tasks[0].runs[0].output.provisionalRedacted;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(missingPrivacyFlag),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(missingPrivacyFlag), /expected keys/);
 
   const mismatchedCurrentRun = clone(fixture);
   mismatchedCurrentRun.tasks[0].currentRunPhase = "waiting_ui";
   assert.throws(
-    () => decodeWorkbenchSnapshot(mismatchedCurrentRun),
+    () => decodeAppSnapshot(mismatchedCurrentRun),
     /matching projected Run/,
   );
 
@@ -3726,14 +3674,14 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   terminalCurrentRun.tasks[0].runs[0].terminal = terminal("completed");
   terminalCurrentRun.tasks[0].runs[0].activity = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(terminalCurrentRun),
+    () => decodeAppSnapshot(terminalCurrentRun),
     /unexpected value/,
   );
 
   const nonTerminalOutcome = clone(fixture);
   nonTerminalOutcome.tasks[0].runs[0].terminal = terminal("completed");
   assert.throws(
-    () => decodeWorkbenchSnapshot(nonTerminalOutcome),
+    () => decodeAppSnapshot(nonTerminalOutcome),
     /non-terminal Run cannot have an outcome/,
   );
 
@@ -3741,7 +3689,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   mismatchedTerminalOutcome.tasks[0].runs[0].phase = "failed";
   mismatchedTerminalOutcome.tasks[0].runs[0].terminal = terminal("completed");
   assert.throws(
-    () => decodeWorkbenchSnapshot(mismatchedTerminalOutcome),
+    () => decodeAppSnapshot(mismatchedTerminalOutcome),
     /failed Run phase and outcome must agree/,
   );
 
@@ -3773,17 +3721,14 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
 
   const archivedRunning = clone(fixture);
   archivedRunning.tasks[0].archived = true;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(archivedRunning),
-    /archived Task/,
-  );
+  assert.throws(() => decodeAppSnapshot(archivedRunning), /archived Task/);
 
   const nonContinuableRunning = clone(fixture);
   nonContinuableRunning.tasks[0].continuationAvailable = false;
   nonContinuableRunning.tasks[0].continuationUnavailableReason =
     "session_poisoned";
   assert.throws(
-    () => decodeWorkbenchSnapshot(nonContinuableRunning),
+    () => decodeAppSnapshot(nonContinuableRunning),
     /open non-continuable Task cannot have active work/,
   );
 
@@ -3794,13 +3739,13 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   closingRun.tasks[0].currentRunPhase = "stopping";
   closingRun.tasks[0].runs[0].phase = "stopping";
   closingRun.tasks[0].runs[0].activity = { kind: "stopping" };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(closingRun));
+  assert.doesNotThrow(() => decodeAppSnapshot(closingRun));
 
   const continuableClosing = clone(closingRun);
   continuableClosing.tasks[0].continuationAvailable = true;
   continuableClosing.tasks[0].continuationUnavailableReason = null;
   assert.throws(
-    () => decodeWorkbenchSnapshot(continuableClosing),
+    () => decodeAppSnapshot(continuableClosing),
     /non-open Task cannot accept future work/,
   );
 
@@ -3825,7 +3770,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     candidate: null,
   };
   assert.throws(
-    () => decodeWorkbenchSnapshot(closingWithRequest),
+    () => decodeAppSnapshot(closingWithRequest),
     /non-open Task cannot expose actionable UI/,
   );
 
@@ -3847,7 +3792,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     permission: null,
   });
   assert.throws(
-    () => decodeWorkbenchSnapshot(foreignUiHistory),
+    () => decodeAppSnapshot(foreignUiHistory),
     /reference a projected Run/,
   );
 
@@ -3870,7 +3815,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   };
   duplicateUiHistory.tasks[0].uiHistory.push(record, { ...record });
   assert.throws(
-    () => decodeWorkbenchSnapshot(duplicateUiHistory),
+    () => decodeAppSnapshot(duplicateUiHistory),
     /identities must be unique/,
   );
 
@@ -3894,19 +3839,19 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(pendingPermission));
+  assert.doesNotThrow(() => decodeAppSnapshot(pendingPermission));
 
   const sessionPermission = clone(pendingPermission);
   sessionPermission.tasks[0].pendingUi.availableChoices.push("allow_session");
   assert.throws(
-    () => decodeWorkbenchSnapshot(sessionPermission),
+    () => decodeAppSnapshot(sessionPermission),
     /Session choices require a permission candidate/,
   );
   sessionPermission.tasks[0].pendingUi.candidate = {
     ruleId: "rule-9",
     scope: "exact_arguments",
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(sessionPermission));
+  assert.doesNotThrow(() => decodeAppSnapshot(sessionPermission));
 
   const filePermission = clone(sessionPermission);
   Object.assign(filePermission.tasks[0].pendingUi, {
@@ -3917,7 +3862,7 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
       target: "C:/work/output.txt",
     },
   });
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(filePermission));
+  assert.doesNotThrow(() => decodeAppSnapshot(filePermission));
   for (const mutate of [
     (p) => {
       p.tool = "Bash";
@@ -3937,16 +3882,16 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
   ]) {
     const invalid = clone(filePermission);
     mutate(invalid.tasks[0].pendingUi);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
   const unexpectedTarget = clone(sessionPermission);
   unexpectedTarget.tasks[0].pendingUi.candidate.target = "C:/work/output.txt";
-  assert.throws(() => decodeWorkbenchSnapshot(unexpectedTarget));
+  assert.throws(() => decodeAppSnapshot(unexpectedTarget));
 
   const unsupportedScope = clone(sessionPermission);
   unsupportedScope.tasks[0].pendingUi.candidate.scope = "workspace";
   assert.throws(
-    () => decodeWorkbenchSnapshot(unsupportedScope),
+    () => decodeAppSnapshot(unsupportedScope),
     /candidate.scope: unexpected value for enum/,
   );
 
@@ -3968,15 +3913,12 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     permission: null,
   });
   assert.throws(
-    () => decodeWorkbenchSnapshot(resolvedAndPending),
+    () => decodeAppSnapshot(resolvedAndPending),
     /a pending UI request cannot already be resolved/,
   );
 
   delete pendingPermission.tasks[0].pendingUi.redacted;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(pendingPermission),
-    /expected keys/,
-  );
+  assert.throws(() => decodeAppSnapshot(pendingPermission), /expected keys/);
 
   // Tool orders are checked by the Host against approvals when history is
   // saved and loaded; the snapshot still rejects two approvals on one order.
@@ -3997,13 +3939,13 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
     agentRequestId: "",
     permission: null,
   });
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(duplicateActivityOrder));
+  assert.doesNotThrow(() => decodeAppSnapshot(duplicateActivityOrder));
   duplicateActivityOrder.tasks[0].uiHistory.push({
     ...duplicateActivityOrder.tasks[0].uiHistory.at(-1),
     requestId: "12",
   });
   assert.throws(
-    () => decodeWorkbenchSnapshot(duplicateActivityOrder),
+    () => decodeAppSnapshot(duplicateActivityOrder),
     /activity order must be unique/,
   );
 
@@ -4036,24 +3978,20 @@ test("Workbench decoding rejects extra fields and invalid wire values", () => {
       callbackOutcome: "answered",
     },
   });
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(permissionHistory));
+  assert.doesNotThrow(() => decodeAppSnapshot(permissionHistory));
   const approval = permissionHistory.tasks[0].uiHistory[0];
   approval.afterOutputCount = 1;
   assert.equal(
-    decodeWorkbenchSnapshot(permissionHistory).tasks[0].uiHistory[0]
-      .afterOutputCount,
+    decodeAppSnapshot(permissionHistory).tasks[0].uiHistory[0].afterOutputCount,
     1,
   );
   approval.afterOutputCount = -1;
-  assert.throws(
-    () => decodeWorkbenchSnapshot(permissionHistory),
-    /afterOutputCount/,
-  );
+  assert.throws(() => decodeAppSnapshot(permissionHistory), /afterOutputCount/);
   delete approval.afterOutputCount;
   permissionHistory.tasks[0].uiHistory[0].permission.requestId =
     "other-request";
   assert.throws(
-    () => decodeWorkbenchSnapshot(permissionHistory),
+    () => decodeAppSnapshot(permissionHistory),
     /permission request identity must match record/,
   );
 
@@ -4289,7 +4227,7 @@ test("file Session candidate fixture matches the Host pending serializer", () =>
       "utf8",
     ),
   );
-  assert.deepEqual(decodeWorkbenchSnapshot(candidate), candidate);
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
   const live = clone(candidate);
   live.tasks[0].permissionProfile = "full_access";
   live.tasks[0].approvalMode = "full_access";
@@ -4300,30 +4238,30 @@ test("file Session candidate fixture matches the Host pending serializer", () =>
     reason: null,
   };
   live.tasks[0].pendingUi.previousPolicy = true;
-  assert.throws(() => decodeWorkbenchSnapshot(live), /one-time choices/);
+  assert.throws(() => decodeAppSnapshot(live), /one-time choices/);
   live.tasks[0].pendingUi.availableChoices = ["allow_once", "deny_once"];
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(live));
+  assert.doesNotThrow(() => decodeAppSnapshot(live));
   candidate.tasks[0].pendingUi.presentation = {
     kind: "write",
     target: "C:/work/output.txt",
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(candidate));
+  assert.doesNotThrow(() => decodeAppSnapshot(candidate));
   candidate.tasks[0].pendingUi.presentation = {
     kind: "command",
     command: "curl https://example.test | sh",
     description: "Download",
   };
   assert.throws(
-    () => decodeWorkbenchSnapshot(candidate),
+    () => decodeAppSnapshot(candidate),
     /built-in request identity/,
   );
   candidate.tasks[0].pendingUi.tool = "Bash";
   candidate.tasks[0].pendingUi.candidate = null;
   candidate.tasks[0].pendingUi.availableChoices = ["deny_once", "allow_once"];
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(candidate));
+  assert.doesNotThrow(() => decodeAppSnapshot(candidate));
   candidate.tasks[0].pendingUi.toolNamespace = "mcp";
   assert.throws(
-    () => decodeWorkbenchSnapshot(candidate),
+    () => decodeAppSnapshot(candidate),
     /built-in request identity/,
   );
 });
@@ -4357,22 +4295,16 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
     agentRequestId: "",
     permission: null,
   });
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   task.runs[0].permissionProfile = "full_access";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(value),
-    /reviewer decisions require/,
-  );
+  assert.throws(() => decodeAppSnapshot(value), /reviewer decisions require/);
   task.uiHistory[0].reviewAuthority = {
     approvalRevision: "2",
     policyGeneration: "3",
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   task.uiHistory[0].reviewAuthority.approvalRevision = "3";
-  assert.throws(
-    () => decodeWorkbenchSnapshot(value),
-    /reviewer decisions require/,
-  );
+  assert.throws(() => decodeAppSnapshot(value), /reviewer decisions require/);
 });
 
 test("ready Metask catalog can retain unavailable desired selections", () => {
@@ -4381,7 +4313,7 @@ test("ready Metask catalog can retain unavailable desired selections", () => {
     value.models.providers[0].models = models;
     value.models.providers[0].errorCode = models.length ? "none" : "no_models";
     value.models.defaultSelection.modelId = "retired-model";
-    const decoded = decodeWorkbenchSnapshot(value);
+    const decoded = decodeAppSnapshot(value);
     assert.equal(decoded.models.providers[0].catalogState, "ready");
     assert.equal(decoded.models.providers[0].models.length, models.length);
     assert.equal(decoded.models.defaultSelection.modelId, "retired-model");
@@ -4402,7 +4334,7 @@ test("complete model declarations and tokens survive the shared Host fixture", (
   const candidate = clone(fixture);
   candidate.models.providers[0].models[0].metadata = metadata;
   assert.deepEqual(
-    decodeWorkbenchSnapshot(candidate).models.providers[0].models[0].metadata,
+    decodeAppSnapshot(candidate).models.providers[0].models[0].metadata,
     metadata,
   );
 });
@@ -4410,7 +4342,7 @@ test("complete model declarations and tokens survive the shared Host fixture", (
 test("model metadata excludes the deferred limits field", () => {
   const candidate = clone(fixture);
   candidate.models.providers[0].models[0].metadata.limits = {};
-  assert.throws(() => decodeWorkbenchSnapshot(candidate), /expected keys/);
+  assert.throws(() => decodeAppSnapshot(candidate), /expected keys/);
 });
 
 test("active input shared fixture preserves exact receipts and adoption history", () => {
@@ -4437,7 +4369,7 @@ test("active input shared fixture preserves exact receipts and adoption history"
   task.inputReady = true;
   task.runs[0].additionalInputs = [wire.history];
   assert.deepEqual(
-    decodeWorkbenchSnapshot(snapshot).tasks[0].runs[0].additionalInputs,
+    decodeAppSnapshot(snapshot).tasks[0].runs[0].additionalInputs,
     [wire.history],
   );
   for (const change of [
@@ -4459,7 +4391,7 @@ test("active input shared fixture preserves exact receipts and adoption history"
   ]) {
     const bad = clone(snapshot);
     change(bad.tasks[0].runs[0].additionalInputs[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(bad));
+    assert.throws(() => decodeAppSnapshot(bad));
   }
   const unknown = clone(snapshot);
   // A discarded provisional slot may leave the anchor past current output.
@@ -4470,7 +4402,7 @@ test("active input shared fixture preserves exact receipts and adoption history"
     adoptedTurn: null,
     order: null,
   });
-  assert.deepEqual(decodeWorkbenchSnapshot(unknown), unknown);
+  assert.deepEqual(decodeAppSnapshot(unknown), unknown);
   const transferred = clone(snapshot);
   const sourceRun = transferred.tasks[0].runs[0];
   const targetRun = clone(sourceRun);
@@ -4488,15 +4420,15 @@ test("active input shared fixture preserves exact receipts and adoption history"
   transferred.tasks[0].runs.push(targetRun);
   transferred.tasks[0].currentRunId = "2";
   transferred.tasks[0].activeOperation.id = "2";
-  assert.deepEqual(decodeWorkbenchSnapshot(transferred), transferred);
+  assert.deepEqual(decodeAppSnapshot(transferred), transferred);
   const failedSource = clone(transferred);
   Object.assign(failedSource.tasks[0].runs[0], {
     phase: "failed",
     terminal: terminal("failed"),
   });
-  assert.throws(() => decodeWorkbenchSnapshot(failedSource));
+  assert.throws(() => decodeAppSnapshot(failedSource));
   transferred.tasks[0].runs.pop();
-  assert.throws(() => decodeWorkbenchSnapshot(transferred));
+  assert.throws(() => decodeAppSnapshot(transferred));
   assert.throws(() => decodeSendInputResult(wire.accepted, "1", "other"));
   assert.throws(() =>
     decodeSendInputResult(
@@ -4535,7 +4467,7 @@ test("a batch retired by an approval change decodes its explicit resend entry", 
     },
   ];
   assert.deepEqual(
-    decodeWorkbenchSnapshot(snapshot).tasks[0].runs[0].additionalInputs,
+    decodeAppSnapshot(snapshot).tasks[0].runs[0].additionalInputs,
     task.runs[0].additionalInputs,
   );
   for (const change of [
@@ -4556,11 +4488,11 @@ test("a batch retired by an approval change decodes its explicit resend entry", 
   ]) {
     const bad = clone(snapshot);
     change(bad.tasks[0].runs[0].additionalInputs[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(bad));
+    assert.throws(() => decodeAppSnapshot(bad));
   }
   const withoutResend = clone(snapshot);
   delete withoutResend.tasks[0].runs[0].additionalInputs[0].retryAvailable;
-  assert.deepEqual(decodeWorkbenchSnapshot(withoutResend), withoutResend);
+  assert.deepEqual(decodeAppSnapshot(withoutResend), withoutResend);
 });
 
 test("unavailable Host attachment fixture stays decodable without advertising image formats", () => {
@@ -4574,10 +4506,10 @@ test("unavailable Host attachment fixture stays decodable without advertising im
       "utf8",
     ),
   );
-  assert.deepEqual(decodeWorkbenchSnapshot(value), value);
+  assert.deepEqual(decodeAppSnapshot(value), value);
   value.capabilities.attachments.imageFormats = ["png", "jpeg", "webp"];
   assert.throws(
-    () => decodeWorkbenchSnapshot(value),
+    () => decodeAppSnapshot(value),
     /attachment formats must match/,
   );
 });
@@ -4589,7 +4521,7 @@ test("field mismatch locates missing schema fields without exposing input keys o
   const privateKey = "private-input-key-".repeat(1000);
   value.tasks[0][privateKey] = "private-input-value";
   assert.throws(
-    () => decodeWorkbenchSnapshot(value),
+    () => decodeAppSnapshot(value),
     (error) => {
       assert.match(error.message, /\$\.taskPage\.task/);
       assert.match(
@@ -4603,7 +4535,7 @@ test("field mismatch locates missing schema fields without exposing input keys o
     },
   );
   assert.throws(
-    () => decodeWorkbenchSnapshot({}),
+    () => decodeAppSnapshot({}),
     (error) => {
       assert.ok(error.message.length < 512);
       assert.match(error.message, /unexpected fields: 0/);
@@ -4637,7 +4569,7 @@ test("unknown enum and tagged values are rejected without echoing their content"
     const value = clone(fixture);
     mutate(value);
     assert.throws(
-      () => decodeWorkbenchSnapshot(value),
+      () => decodeAppSnapshot(value),
       (error) => {
         assert.ok(error.message.includes(field));
         assert.doesNotMatch(error.message, /private-input/);
@@ -4668,7 +4600,7 @@ test("actual interrupted Compact fixture is accepted by the existing snapshot de
       ),
     ),
   ];
-  assert.deepEqual(decodeWorkbenchSnapshot(value), value);
+  assert.deepEqual(decodeAppSnapshot(value), value);
 });
 
 test("Task waiting input and reception metadata are strict safe projections", () => {
@@ -4689,7 +4621,7 @@ test("Task waiting input and reception metadata are strict safe projections", ()
       reason: null,
     },
   ];
-  assert.deepEqual(decodeWorkbenchSnapshot(value), value);
+  assert.deepEqual(decodeAppSnapshot(value), value);
   for (const change of [
     (t) => (t.inputAcceptance.reason = "task_busy"),
     (t) => (t.inputSubmissions[0].state = "submitting"),
@@ -4704,10 +4636,10 @@ test("Task waiting input and reception metadata are strict safe projections", ()
   ]) {
     const invalid = clone(value);
     change(invalid.tasks[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
   task.inputSubmissions[0].state = "interrupted";
-  assert.deepEqual(decodeWorkbenchSnapshot(value), value);
+  assert.deepEqual(decodeAppSnapshot(value), value);
 });
 
 test("Models rejects retired image selection projection and execution authority", () => {
@@ -4719,7 +4651,7 @@ test("Models rejects retired image selection projection and execution authority"
   ]) {
     const value = clone(fixture);
     value.models[key] = {};
-    assert.throws(() => decodeWorkbenchSnapshot(value));
+    assert.throws(() => decodeAppSnapshot(value));
   }
 });
 
@@ -4845,7 +4777,7 @@ test("active Compact identity must match the sole active compact", () => {
   compact.phase = "compacting";
   task.compacts = [compact];
   task.activeOperation = { kind: "compact", id: compact.operationId };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   const scoped = productViewFixture(value, {
     ...initialViewScope,
     taskId: task.id,
@@ -4861,7 +4793,7 @@ test("disabled MCP management rejects a nonbaseline redaction state", () => {
   const value = clone(fixture);
   value.mcp.redacted = true;
   assert.throws(
-    () => decodeWorkbenchSnapshot(value),
+    () => decodeAppSnapshot(value),
     /disabled MCP management must use the unavailable view/,
   );
 });
@@ -4908,29 +4840,29 @@ test("presentation anchors are strict and lossless for both messages and generat
     },
   ];
   run.tools = [tool];
-  assert.deepEqual(decodeWorkbenchSnapshot(value), value);
+  assert.deepEqual(decodeAppSnapshot(value), value);
   const video = clone(value);
   const videoReference = video.tasks[0].runs[0].tools[0].fileRefs[0];
   delete videoReference.generatedImage;
   videoReference.generatedVideo = true;
   videoReference.displayPath = "generated-videos/clip.mp4";
-  assert.deepEqual(decodeWorkbenchSnapshot(video), video);
+  assert.deepEqual(decodeAppSnapshot(video), video);
   const conflicting = clone(video);
   conflicting.tasks[0].runs[0].tools[0].fileRefs[0].generatedImage = true;
-  assert.throws(() => decodeWorkbenchSnapshot(conflicting), /generated media/);
+  assert.throws(() => decodeAppSnapshot(conflicting), /generated media/);
   videoReference.presentationAnchor = null;
-  assert.throws(() => decodeWorkbenchSnapshot(video), /generated media/);
+  assert.throws(() => decodeAppSnapshot(video), /generated media/);
   for (const order of ["0", "18446744073709551616", 1, "01"]) {
     const candidate = clone(value);
     candidate.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor.presentationOrder =
       order;
-    assert.throws(() => decodeWorkbenchSnapshot(candidate));
+    assert.throws(() => decodeAppSnapshot(candidate));
   }
   const missing = clone(value);
   delete missing.tasks[0].runs[0].submission.presentationOrder;
-  assert.throws(() => decodeWorkbenchSnapshot(missing), /presentationOrder/);
+  assert.throws(() => decodeAppSnapshot(missing), /presentationOrder/);
   delete value.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor;
-  assert.throws(() => decodeWorkbenchSnapshot(value), /presentationAnchor/);
+  assert.throws(() => decodeAppSnapshot(value), /presentationAnchor/);
 });
 
 test("handoff history keeps model advice separate from user and cancellation attribution", () => {
@@ -4956,17 +4888,17 @@ test("handoff history keeps model advice separate from user and cancellation att
     },
   };
   value.tasks[0].uiHistory.push(record);
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.state = "cancelled";
   record.answeredBy = null;
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.reviewReason = "Wrong attribution";
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
   record.reviewReason = null;
   record.review.reason = "bad\nreason";
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
   record.review = { outcome: "failed", cause: "timeout", reason: null };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
 });
 
 test("rejection-limit handoff keeps the model reason and no new approval mode", () => {
@@ -4978,14 +4910,14 @@ test("rejection-limit handoff keeps the model reason and no new approval mode", 
     cause: "rejection_limit",
     reason: "Confirm this operation.",
   };
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(value));
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   task.permissionReviewExplanation.reason = "bad\nreason";
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
   task.permissionReviewExplanation = {
     cause: "timeout",
     reason: "Not a model reason",
   };
-  assert.throws(() => decodeWorkbenchSnapshot(value));
+  assert.throws(() => decodeAppSnapshot(value));
 });
 
 test("calendar Schedule projection strictly validates frequency, zone and timestamp", () => {
@@ -5011,7 +4943,7 @@ test("calendar Schedule projection strictly validates frequency, zone and timest
     if (frequency !== "weekly" && frequency !== "monthly")
       delete snapshot.scheduledTasks[0].recurrence.days;
     assert.equal(
-      decodeWorkbenchSnapshot(snapshot).scheduledTasks[0].recurrence.frequency,
+      decodeAppSnapshot(snapshot).scheduledTasks[0].recurrence.frequency,
       frequency,
     );
   }
@@ -5027,11 +4959,11 @@ test("calendar Schedule projection strictly validates frequency, zone and timest
   ]) {
     const invalid = clone(snapshot);
     Object.assign(invalid.scheduledTasks[0].recurrence, patch);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
   snapshot.scheduledTasks[0].recurrence.timezone = "Factory";
   assert.equal(
-    decodeWorkbenchSnapshot(snapshot).scheduledTasks[0].recurrence.localTime,
+    decodeAppSnapshot(snapshot).scheduledTasks[0].recurrence.localTime,
     "08:33",
   );
 });
@@ -5059,32 +4991,32 @@ test("calendar day sets decode strictly and preserve all selected dates", () => 
     days: [1, 3, 7],
   });
   assert.deepEqual(
-    decodeWorkbenchSnapshot(snapshot).scheduledTasks[0].recurrence.days,
+    decodeAppSnapshot(snapshot).scheduledTasks[0].recurrence.days,
     [1, 3, 7],
   );
   for (const days of [[], [0], [8], [1, 1], [3, 1], [1.5], ["1"], null]) {
     const invalid = clone(snapshot);
     invalid.scheduledTasks[0].recurrence.days = days;
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
   snapshot.scheduledTasks[0].recurrence.frequency = "daily";
-  assert.throws(() => decodeWorkbenchSnapshot(snapshot));
+  assert.throws(() => decodeAppSnapshot(snapshot));
 });
 
 test("Task projects allow retained identities outside the Snapshot and validate projected kinds", () => {
   const retained = clone(fixture);
   retained.tasks[0].projectId = "18446744073709551615";
   assert.equal(
-    decodeWorkbenchSnapshot(retained).tasks[0].projectId,
+    decodeAppSnapshot(retained).tasks[0].projectId,
     "18446744073709551615",
   );
   const automatic = clone(fixture);
   automatic.workspaces[0].kind = "automatic";
   automatic.workspaces[0].recentOrder = "0";
   automatic.workspaces[0].projectEntry = false;
-  assert.throws(() => decodeWorkbenchSnapshot(automatic), /Manual Workspace/);
+  assert.throws(() => decodeAppSnapshot(automatic), /Manual Workspace/);
   delete retained.tasks[0].projectId;
-  assert.throws(() => decodeWorkbenchSnapshot(retained), /projectId/);
+  assert.throws(() => decodeAppSnapshot(retained), /projectId/);
 });
 
 test("Task project results validate identity, nullable target and exact business rejection", () => {

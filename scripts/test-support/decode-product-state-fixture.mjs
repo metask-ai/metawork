@@ -1,6 +1,6 @@
 import {
   decodeRunProcessPage,
-  decodeWorkbenchSnapshot,
+  decodeAppSnapshot,
 } from "../../frontend/src/bridge/decode-contracts.ts";
 import { productViewFixture } from "./product-view-fixture.mjs";
 import { initialViewScope } from "../../frontend/src/bridge/contracts.ts";
@@ -39,7 +39,7 @@ function restoreRun(decoded, source) {
 }
 
 export function decodeProductStateFixture(state) {
-  if (!Array.isArray(state.tasks)) return decodeWorkbenchSnapshot(state);
+  if (!Array.isArray(state.tasks)) return decodeAppSnapshot(state);
   const ids = state.tasks.map((task) => task.id);
   if (ids.length === 0) ids.push(null);
   let base;
@@ -48,7 +48,7 @@ export function decodeProductStateFixture(state) {
   let scheduledTasks;
   const tasks = [];
   for (const taskId of ids) {
-    const decoded = decodeWorkbenchSnapshot(
+    const decoded = decodeAppSnapshot(
       productViewFixture(
         state,
         {
@@ -75,7 +75,7 @@ export function decodeProductStateFixture(state) {
       };
       let cursor = decoded.taskPage.nextBeforeRunId;
       while (cursor) {
-        const older = decodeWorkbenchSnapshot(
+        const older = decodeAppSnapshot(
           productViewFixture(
             state,
             {
@@ -92,14 +92,14 @@ export function decodeProductStateFixture(state) {
       tasks.push(task);
     }
   }
-  mcp = decodeWorkbenchSnapshot(
+  mcp = decodeAppSnapshot(
     productViewFixture(
       state,
       { ...initialViewScope, management: "mcp" },
       wireFields,
     ),
   ).mcp;
-  scheduledTasks = decodeWorkbenchSnapshot(
+  scheduledTasks = decodeAppSnapshot(
     productViewFixture(
       state,
       { ...initialViewScope, management: "schedules" },

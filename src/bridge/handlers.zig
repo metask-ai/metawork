@@ -315,7 +315,7 @@ pub const InboxSend = struct {
 /// One feedback report. `diagnostics` carries closed identifiers and
 /// numbers only; `transcriptBytes` names the session staged under `key`.
 /// Without `generation` it comes from the startup window before any
-/// Workbench connection, and then carries no session. `automatic` marks a
+/// App connection, and then carries no session. `automatic` marks a
 /// report MetaWork sends on its own; `taskId` and `runId` name what the user
 /// reported from.
 pub const FeedbackSubmit = struct {

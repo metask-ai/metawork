@@ -6,7 +6,7 @@ import { invokeWebViewBridge } from "./webview-bridge-probe.mjs";
 
 // A real Host withdrawal while Renderer retains its generation. The probe
 // uses only existing commands, mounted UI, and isolated WebView instrumentation.
-export async function probeWorkbenchSyncRecovery(port, evidenceDir) {
+export async function probeAppSyncRecovery(port, evidenceDir) {
   const webview = await connectTestWebView(port, { requestTimeoutMs: 15000 });
   async function until(expression) {
     const deadline = Date.now() + 15000;
@@ -15,7 +15,7 @@ export async function probeWorkbenchSyncRecovery(port, evidenceDir) {
       if (value) return value;
       await new Promise((resolve) => setTimeout(resolve, 40));
     } while (Date.now() < deadline);
-    throw new Error(`Workbench sync probe did not settle: ${expression}`);
+    throw new Error(`App sync probe did not settle: ${expression}`);
   }
   try {
     await webview.send("Page.bringToFront");
@@ -148,7 +148,7 @@ export async function probeWorkbenchSyncRecovery(port, evidenceDir) {
       (c) => c.command === "metawork.events.connect",
     );
     const reads = result.calls.filter(
-      (c) => c.command === "metawork.workbench.snapshot",
+      (c) => c.command === "metawork.app.snapshot",
     );
     assert.equal(connectCalls.length, 1);
     assert.equal(reads.length, 6);
@@ -158,13 +158,13 @@ export async function probeWorkbenchSyncRecovery(port, evidenceDir) {
     assert.equal(
       result.calls
         .slice(0, rebuildIndex)
-        .filter((c) => c.command === "metawork.workbench.snapshot").length,
+        .filter((c) => c.command === "metawork.app.snapshot").length,
       5,
     );
     assert.ok(
       result.calls
         .slice(rebuildIndex)
-        .some((c) => c.command === "metawork.workbench.snapshot"),
+        .some((c) => c.command === "metawork.app.snapshot"),
     );
     assert.ok(result.calls.some((c) => c.command === "metawork.smoke.ping"));
     assert.equal(
@@ -189,7 +189,7 @@ export async function probeWorkbenchSyncRecovery(port, evidenceDir) {
       JSON.stringify(evidence, null, 2),
     );
     process.stdout.write(
-      `Workbench real Host withdrawal recovery passed: ${JSON.stringify(evidence.cases)}\n`,
+      `App real Host withdrawal recovery passed: ${JSON.stringify(evidence.cases)}\n`,
     );
   } catch (error) {
     await mkdir(evidenceDir, { recursive: true });

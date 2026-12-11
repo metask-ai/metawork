@@ -12,7 +12,7 @@ import {
   connectTestWebView,
 } from "./window-top-resize-paint.mjs";
 import { invokeWebViewBridge } from "./webview-bridge-probe.mjs";
-import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
 import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
 import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
 
@@ -206,7 +206,7 @@ try {
     const deadline = Date.now() + 30_000;
     for (;;) {
       try {
-        return await fetchWorkbenchSnapshot(invoke, scope);
+        return await fetchAppSnapshot(invoke, scope);
       } catch (error) {
         if (
           error.bridgeResponseError?.code !== "handler_failed" ||
@@ -310,7 +310,7 @@ try {
     state.post=post;
     transport.postMessage=function(message) {
       const envelope=typeof message==='string'?JSON.parse(message):message;
-      if(envelope.command==='metawork.workbench.snapshot') {if ('preparingSnapshotId' in envelope.payload) state.preparations++; else state.reads.push({taskId:envelope.payload.taskId,beforeRunId:envelope.payload.beforeRunId,management:envelope.payload.management,at:performance.now()});}
+      if(envelope.command==='metawork.app.snapshot') {if ('preparingSnapshotId' in envelope.payload) state.preparations++; else state.reads.push({taskId:envelope.payload.taskId,beforeRunId:envelope.payload.beforeRunId,management:envelope.payload.management,at:performance.now()});}
       return post.call(this,message);
     };
     state.observer=new PerformanceObserver(list=>{for(const item of list.getEntries()) if(state.longTasks.length<2000) state.longTasks.push(item.duration);});

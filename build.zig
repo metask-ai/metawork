@@ -3103,7 +3103,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption(
         []const u8,
         "snapshot",
-        @embedFile("frontend/src/bridge/__fixtures__/workbench-snapshot.fixture"),
+        @embedFile("frontend/src/bridge/__fixtures__/app-snapshot.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,

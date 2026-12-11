@@ -8,10 +8,7 @@ import { createServer } from "vite";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const fixture = JSON.parse(
-  readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
-    "utf8",
-  ),
+  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
 );
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -158,7 +155,7 @@ async function setup(
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       revision = callback;
       return () => {};
     },

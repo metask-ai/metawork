@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   decodeTaskCreateResult,
   decodeTaskRestoreResult,
-  decodeWorkbenchSnapshot,
+  decodeAppSnapshot,
 } from "../frontend/src/bridge/decode-contracts.ts";
 import { TaskSubmissionSession } from "../frontend/src/features/composer/submitTaskInstruction.ts";
 
@@ -187,19 +187,18 @@ test("Queued recovery failure preserves the blocking Task with strict conditiona
   const submission = structuredClone(fixture.submission);
   snapshot.taskPage.task.inputSubmissions = [submission];
   assert.deepEqual(
-    decodeWorkbenchSnapshot(snapshot).taskPage.task.inputSubmissions[0],
+    decodeAppSnapshot(snapshot).taskPage.task.inputSubmissions[0],
     submission,
   );
   for (const reason of ["session_releasing", "session_capacity"]) {
     const { blockingTaskId, ...withoutBlocker } = submission;
     snapshot.taskPage.task.inputSubmissions = [{ ...withoutBlocker, reason }];
     assert.equal(
-      decodeWorkbenchSnapshot(snapshot).taskPage.task.inputSubmissions[0]
-        .reason,
+      decodeAppSnapshot(snapshot).taskPage.task.inputSubmissions[0].reason,
       reason,
     );
     snapshot.taskPage.task.inputSubmissions[0].blockingTaskId = "7";
-    assert.throws(() => decodeWorkbenchSnapshot(snapshot));
+    assert.throws(() => decodeAppSnapshot(snapshot));
   }
   for (const blockingTaskId of [
     undefined,
@@ -211,10 +210,10 @@ test("Queued recovery failure preserves the blocking Task with strict conditiona
     snapshot.taskPage.task.inputSubmissions = [
       { ...submission, blockingTaskId },
     ];
-    assert.throws(() => decodeWorkbenchSnapshot(snapshot));
+    assert.throws(() => decodeAppSnapshot(snapshot));
   }
   for (const state of ["waiting", "cancelled", "interrupted"]) {
     snapshot.taskPage.task.inputSubmissions = [{ ...submission, state }];
-    assert.throws(() => decodeWorkbenchSnapshot(snapshot));
+    assert.throws(() => decodeAppSnapshot(snapshot));
   }
 });

@@ -1141,7 +1141,7 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const value = parsed.value;
         // A connection failure is reported from the startup window before
-        // any Workbench connection exists, and then without a session.
+        // any App connection exists, and then without a session.
         if (value.generation) |generation| {
             try self.requireManagementAuthority(invocation.source.window_id);
             try self.delivery.validateConnection(try handlers.parseWireId(generation), invocation.source.window_id);
@@ -9259,7 +9259,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     var response: [4096]u8 = undefined;
 
     for ([_][]const u8{
-        "{\"id\":\"snapshot-before-contract\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{}}",
+        "{\"id\":\"snapshot-before-contract\",\"command\":\"metawork.app.snapshot\",\"payload\":{}}",
         "{\"id\":\"account-before-contract\",\"command\":\"metawork.account.beginLogin\",\"payload\":{}}",
         "{\"id\":\"task-before-contract\",\"command\":\"metawork.tasks.create\",\"payload\":{\"workspaceGrant\":\"1\"}}",
         "{\"id\":\"link-before-contract\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com\"}}",
@@ -9603,7 +9603,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
         }
         // A connection failure is reported from the startup window with no
-        // Workbench generation, and then never with a session; a session is
+        // App generation, and then never with a session; a session is
         // staged and submitted on the current connection only.
         const submit = native_dispatcher.async_registry.find(commands.feedback_submit).?;
         for ([_]struct { []const u8, native_sdk.platform.WindowId, bool }{
@@ -10936,7 +10936,7 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
             try std.testing.expect(value.object.get("management").?.object.contains("assets"));
         }
     }
-    const begin = "{\"id\":\"s\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{\"taskId\":\"1\",\"beforeRunId\":\"5\",\"runLimit\":4,\"management\":\"none\",\"search\":false,\"searchQuery\":\"\",\"searchCursor\":null,\"receipts\":[],\"known\":{\"securityEpoch\":\"0\",\"versions\":{\"context\":\"0\",\"workspaces\":\"0\",\"taskIndex\":\"0\",\"taskPage\":\"0\",\"historyPage\":\"0\",\"management\":\"0\",\"searchIndex\":\"0\"}}}}";
+    const begin = "{\"id\":\"s\",\"command\":\"metawork.app.snapshot\",\"payload\":{\"taskId\":\"1\",\"beforeRunId\":\"5\",\"runLimit\":4,\"management\":\"none\",\"search\":false,\"searchQuery\":\"\",\"searchCursor\":null,\"receipts\":[],\"known\":{\"securityEpoch\":\"0\",\"versions\":{\"context\":\"0\",\"workspaces\":\"0\",\"taskIndex\":\"0\",\"taskPage\":\"0\",\"historyPage\":\"0\",\"management\":\"0\",\"searchIndex\":\"0\"}}}}";
     var descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(begin, source, response), .{});
     defer descriptor.deinit();
     var result = descriptor.value.object.get("result").?.object;
@@ -10946,7 +10946,7 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     while (result.contains("phase")) {
         try std.testing.expect(preparation_steps < @import("snapshot_contract.zig").max_preparation_steps);
         preparation_steps += 1;
-        const request = try std.fmt.bufPrint(&preparation_request, "{{\"id\":\"prepare\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{{\"preparingSnapshotId\":\"{d}\"}}}}", .{id});
+        const request = try std.fmt.bufPrint(&preparation_request, "{{\"id\":\"prepare\",\"command\":\"metawork.app.snapshot\",\"payload\":{{\"preparingSnapshotId\":\"{d}\"}}}}", .{id});
         descriptor.deinit();
         descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(request, source, response), .{});
         result = descriptor.value.object.get("result").?.object;
@@ -10962,7 +10962,7 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     var request_storage: [256]u8 = undefined;
     var offset: usize = 0;
     while (offset < bytes) : (offset += product_delivery.snapshot_chunk_bytes) {
-        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"chunk\",\"command\":\"metawork.workbench.snapshot.chunk\",\"payload\":{{\"snapshotId\":\"{d}\",\"offset\":\"{d}\"}}}}", .{ id, offset });
+        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"chunk\",\"command\":\"metawork.app.snapshot.chunk\",\"payload\":{{\"snapshotId\":\"{d}\",\"offset\":\"{d}\"}}}}", .{ id, offset });
         if (offset == 0) {
             const rejected = native.dispatch(request, .{ .origin = source.origin, .window_id = 99 }, response);
             try std.testing.expect(std.mem.indexOf(u8, rejected, "\"handler_failed\"") != null);

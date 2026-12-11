@@ -547,7 +547,7 @@ test("Using a skill opens an unsent new draft with the selected skill", async (c
 async function fixture(ctx, configure = () => {}) {
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -579,7 +579,7 @@ async function fixture(ctx, configure = () => {}) {
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     connect: async () => "1",
     disconnect: async () => {},
     ping: async () => {},

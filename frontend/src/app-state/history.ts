@@ -1,10 +1,10 @@
-import type { WorkbenchSnapshot } from "../bridge/contracts.ts";
+import type { AppSnapshot } from "../bridge/contracts.ts";
 
 // A reading goal is a Run identity, not a transport cursor. Cursor lifetime
 // ends with its loaded interval; a lost interval is fetched again in pages.
 export type HistoryGoal = { taskId: string; oldestRunId: string };
 export function historyProgress(
-  snapshot: WorkbenchSnapshot,
+  snapshot: AppSnapshot,
   taskId: string | null,
   goal: HistoryGoal | null,
 ) {
@@ -32,7 +32,7 @@ export function historyProgress(
   };
 }
 export function earlierHistoryGoal(
-  snapshot: WorkbenchSnapshot,
+  snapshot: AppSnapshot,
   taskId: string,
   beforeRunId: string,
 ): HistoryGoal | null {

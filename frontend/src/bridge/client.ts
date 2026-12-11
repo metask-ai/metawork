@@ -142,7 +142,7 @@ import {
 } from "./decode-contracts.ts";
 import { RendererBridgeContractError } from "./contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
-import { fetchWorkbenchSnapshot } from "./snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
 export {
   RendererBridgeContractError,
@@ -249,11 +249,11 @@ export class BridgeClient {
   get attachmentInputMode() {
     return this.attachmentConnection?.mode;
   }
-  onWorkbenchRevision(
+  onAppRevision(
     consume: (revision: string, securityEpoch: string) => void,
     reject: (error: unknown) => void,
   ) {
-    return this.bridge().on<unknown>(events.workbench, (value) => {
+    return this.bridge().on<unknown>(events.app, (value) => {
       try {
         const notification = decodeRevisionNotification(value);
         if (notification.generation !== this.attachmentConnection?.generation)
@@ -340,7 +340,7 @@ export class BridgeClient {
     );
   }
   fetchSnapshot(scope: ViewScope) {
-    return fetchWorkbenchSnapshot(
+    return fetchAppSnapshot(
       (command, payload) => this.invoke(command, payload),
       scope,
       this.viewCache,
@@ -497,7 +497,7 @@ export class BridgeClient {
    * Uploads one report, or with `archive` asks where to save it as a zip.
    * An attached transcript is staged on the Host in bounded parts first, so
    * its size is limited by the Host, not by one Bridge message. A report
-   * without a transcript also works before any Workbench connection, which
+   * without a transcript also works before any App connection, which
    * is how a failed connection is reported.
    */
   async submitFeedback(
@@ -815,7 +815,7 @@ export class BridgeClient {
   async ping() {
     return decodePingResponse(
       await this.invoke(commands.ping, {
-        source: "workbench-renderer",
+        source: "app-renderer",
       }),
     );
   }

@@ -87,10 +87,7 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const initialSnapshot = JSON.parse(
-  readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
-    "utf8",
-  ),
+  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
 );
 
 test.beforeEach(() => {
@@ -198,7 +195,7 @@ async function renderApp(
     }),
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       onRevision = callback;
       return () => {};
     },
@@ -2351,12 +2348,12 @@ test("a loaded empty index confirms the last Task removal and closes its deletio
 });
 
 test("generation replacement isolates old archive replies from a newer operation", async (ctx) => {
-  const { WorkbenchConnection } = await vite.ssrLoadModule(
+  const { AppConnection } = await vite.ssrLoadModule(
     "/src/bridge/connection.ts",
   );
-  const start = WorkbenchConnection.prototype.start;
+  const start = AppConnection.prototype.start;
   let connection;
-  ctx.mock.method(WorkbenchConnection.prototype, "start", function () {
+  ctx.mock.method(AppConnection.prototype, "start", function () {
     connection = this;
     return start.call(this);
   });
