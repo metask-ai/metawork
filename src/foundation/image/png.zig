@@ -109,3 +109,29 @@ test "encoded PNG has valid chunks and Up-filtered zlib rows" {
     const count = try decompressor.reader.readSliceShort(&rows);
     try std.testing.expectEqualSlices(u8, &.{ 2, 10, 30, 50, 255, 2, 251, 30, 0, 0 }, rows[0..count]);
 }
+
+test "PNG output is pinned byte for byte" {
+    // A single pixel, odd sizes, thin strips and a size past one deflate
+    // window of rows; flat, gradient and noisy pixels with varying alpha.
+    const a = std.testing.allocator;
+    const sizes = [_][2]u32{ .{ 1, 1 }, .{ 7, 9 }, .{ 16, 16 }, .{ 17, 33 }, .{ 255, 3 }, .{ 3, 255 }, .{ 300, 200 } };
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    for (sizes) |size| {
+        for (0..3) |pattern| {
+            const rgba = try a.alloc(u8, @as(usize, size[0]) * size[1] * 4);
+            defer a.free(rgba);
+            for (0..size[1]) |y| for (0..size[0]) |x| {
+                const hash = (@as(u64, y) * 65599 + x) *% 0x9e3779b97f4a7c15;
+                rgba[(y * size[0] + x) * 4 ..][0..4].* = switch (pattern) {
+                    0 => .{ 40, 80, 120, 255 },
+                    1 => .{ @truncate(x * 255 / @max(1, size[0] - 1)), @truncate(y * 255 / @max(1, size[1] - 1)), @truncate(x + y), @truncate(255 - y % 256) },
+                    else => .{ @truncate(hash >> 56), @truncate(hash >> 48), @truncate(hash >> 40), @truncate(hash >> 32) },
+                };
+            };
+            const bytes = try encode(a, rgba, size[0], size[1]);
+            defer a.free(bytes);
+            digest.update(bytes);
+        }
+    }
+    try std.testing.expectEqualStrings("3c31e9f571b2b50afcc3844a6c59b8df30141f249867d266015fc13763776568", &std.fmt.bytesToHex(digest.finalResult(), .lower));
+}
