@@ -591,3 +591,40 @@ test "SQLite history owning every number cleans up a deleted Task's blobs as bef
     defer control.deinit();
     try std.testing.expectEqual([3]bool{ false, false, false }, try RecoveryFixture.kept(&stores, orphan));
 }
+
+test "SQLite history startup keeps the blobs of Tasks it holds but cannot restore" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    {
+        // Task 300 is a record this build cannot read, kept as it is; Task
+        // 301 is known only by a failure record. Both are this history's.
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, fixture.paths.workbenchDir());
+        var store = try history_store.Store.init(std.testing.io, a, fixture.paths.workbenchDir());
+        defer store.deinit();
+        var published = (try store.load(a, 1)).?;
+        published.deinit();
+        var failures = [_]product_task.history.TaskFailureWire{.{ .task_id = 301, .recent_order = 301, .reason = "payload_checksum" }};
+        var candidate: product_task.history.Candidate = .{
+            .value = .{ .next_workspace_id = 1, .next_workspace_recent_order = 1, .next_task_id = 302, .next_task_recent_order = 302, .workspaces = &.{}, .tasks = &.{}, .failures = &failures },
+            .preserved = .{ .retained = &.{.{ .kind = .task, .id = 300, .order = 300, .payload = "{\"future\":true}" }} },
+        };
+        try std.testing.expectEqual(product_task.history.Commit.committed, store.commit(&candidate, true));
+    }
+    const unreadable = try fixture.writeBlobs(300);
+    const failed = try fixture.writeBlobs(301);
+    var stores: Stores = undefined;
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try fixture.launch(&stores, control);
+    defer stores.deinit();
+    defer control.deinit();
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual([2][3]bool{ .{ true, true, true }, .{ true, true, true } }, [2][3]bool{
+        try RecoveryFixture.kept(&stores, unreadable),
+        try RecoveryFixture.kept(&stores, failed),
+    });
+}
