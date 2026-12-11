@@ -968,50 +968,36 @@ test("artifact identities preserve development and isolate automation namespaces
     /pub const ArtifactKind = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
   assert.match(identity, /artifact_options\.kind/);
+  // The release identity is the only one written out; the others derive.
   assert.match(
     identity,
-    /automation_runner_bundle_id = bundle_id \+\+ "\.automation"/,
+    /pub const release_bundle_id = "com\.metask\.metawork";/,
   );
-  assert.match(identity, /windows_data_directory_name = "MetaWork"/);
-  assert.match(identity, /macos_data_directory_name = "MetaWork Dev"/);
+  assert.match(identity, /pub const release_data_directory_name = "MetaWork";/);
   assert.match(
     identity,
-    /automation_data_directory_name = "MetaWork Automation"/,
-  );
-  assert.match(
-    identity,
-    /development_account_credential_service = bundle_id \+\+ "\.account"/,
+    /pub const development_bundle_id = release_bundle_id \+\+ "\.dev";/,
   );
   assert.match(
     identity,
-    /automation_account_credential_service = bundle_id \+\+ "\.automation\.account"/,
+    /pub const automation_bundle_id = development_bundle_id \+\+ "\.automation";/,
   );
   assert.match(
     identity,
-    /development_custom_provider_credential_service =[\s\S]*development_account_credential_service \+\+ "\.custom-providers"/,
+    /development_data_directory_name = release_data_directory_name \+\+ " Dev";/,
   );
   assert.match(
     identity,
-    /automation_custom_provider_credential_service =[\s\S]*automation_account_credential_service \+\+ "\.custom-providers"/,
+    /automation_data_directory_name = release_data_directory_name \+\+ " Automation";/,
   );
+  assert.match(identity, /\.release => release_bundle_id \+\+ "\.models",/);
   assert.match(
     identity,
-    /development_mcp_credential_service = bundle_id \+\+ "\.mcp"/,
-  );
-  assert.match(
-    identity,
-    /automation_mcp_credential_service = bundle_id \+\+ "\.automation\.mcp"/,
-  );
-  assert.match(
-    identity,
-    /\.release => @compileError\("MetaWork release identity is not configured"\)/,
+    /comptime accountCredentialServiceFor\(tag\) \+\+ "\.custom-providers"/,
   );
   assert.match(app, /\.bundle_id = app_identity\.runnerBundleId\(\)/);
-  assert.doesNotMatch(
-    app,
-    /\.bundle_id = app_identity\.automation_runner_bundle_id/,
-  );
   assert.match(paths, /app_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(paths, /app_identity\.dataRootSubdirectory\(builtin\.os\.tag\)/);
   assert.doesNotMatch(paths, /@import\("build_options"\)/);
   assert.match(
     accountCredentials,
@@ -1022,7 +1008,8 @@ test("artifact identities preserve development and isolate automation namespaces
     build,
     /const ArtifactOption = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
-  assert.match(build, /release identity is not configured/);
+  // -Dartifact=release compiles; nothing packages it before the switch.
+  assert.doesNotMatch(build, /release identity is not configured/);
 });
 
 test("the root test entry discovers Node tests and reaches the Native graph", () => {
@@ -4964,6 +4951,139 @@ test("transition T6 is imported only by the Application composition", () => {
       [file],
       `the T6 rule must reject ${source} in ${file}`,
     );
+});
+
+/**
+ * Zig source with its `test` blocks removed: test fixtures may spell any
+ * value. Strings, character literals and comments are skipped while
+ * matching braces, so a brace inside them does not end a block early.
+ */
+function zigWithoutTests(source) {
+  let output = "";
+  let index = 0;
+  const testStart = /(^|\n)[ \t]*test\b[^{\n]*\{/g;
+  while (index < source.length) {
+    testStart.lastIndex = index;
+    const match = testStart.exec(source);
+    if (!match) {
+      output += source.slice(index);
+      break;
+    }
+    output += source.slice(index, match.index + match[1].length);
+    let depth = 1;
+    let cursor = match.index + match[0].length;
+    while (cursor < source.length && depth > 0) {
+      const char = source[cursor];
+      if (char === "/" && source[cursor + 1] === "/") {
+        cursor = source.indexOf("\n", cursor);
+        if (cursor === -1) cursor = source.length;
+        continue;
+      }
+      if (char === "\\" && source[cursor + 1] === "\\") {
+        cursor = source.indexOf("\n", cursor);
+        if (cursor === -1) cursor = source.length;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        cursor++;
+        while (cursor < source.length && source[cursor] !== char) {
+          if (source[cursor] === "\\") cursor++;
+          cursor++;
+        }
+        cursor++;
+        continue;
+      }
+      if (char === "{") depth++;
+      else if (char === "}") depth--;
+      cursor++;
+    }
+    index = cursor;
+  }
+  return output;
+}
+
+/**
+ * The development and automation identities derive from the release one
+ * (src/app/identity.zig); production code never spells their values.
+ */
+function spelledIdentityViolations(file, source) {
+  const code = zigWithoutTests(source);
+  const violations = [];
+  for (const [literal] of code.matchAll(
+    /"(?:[^"\\\n]|\\.)*(?:com\.metask\.metawork\.dev|MetaWork (?:Dev|Automation))(?:[^"\\\n]|\\.)*"/g,
+  ))
+    violations.push(`${file}: ${literal}`);
+  return violations;
+}
+
+test("development and automation identities are derived, never spelled", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(spelledIdentityViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    [
+      "src/app/identity.zig",
+      'pub const development_bundle_id = "com.metask.metawork.dev";',
+    ],
+    ["src/app/identity.zig", 'const name = "MetaWork Dev";'],
+    ["src/app/paths.zig", 'const name = "MetaWork Automation";'],
+    [
+      "src/native_sdk_compat/app_single_instance/windows.zig",
+      'const key = literal("Software\\\\Uninstall\\\\com.metask.metawork.dev");',
+    ],
+    [
+      "src/app/mcp_platform.zig",
+      'pub const service = "com.metask.metawork.dev.automation.mcp";',
+    ],
+  ])
+    assert.notDeepEqual(
+      spelledIdentityViolations(file, source),
+      [],
+      `the identity rule must reject ${source} in ${file}`,
+    );
+  for (const source of [
+    'test "pins" {\n    try expect("com.metask.metawork.dev", id);\n    const json = "{\\"x\\":1}";\n}\n',
+    'pub const release_bundle_id = "com.metask.metawork";',
+    "// com.metask.metawork.dev in a comment",
+  ])
+    assert.deepEqual(
+      spelledIdentityViolations("src/app/identity.zig", source),
+      [],
+      `the identity rule must accept ${source}`,
+    );
+});
+
+test("an installed distribution runs as the Bundle ID its installer and signature carry", () => {
+  const identity = read("src/app/identity.zig");
+  const build = read("build.zig");
+  // Runtime: a distribution's runner id must equal app.zon's id.
+  assert.match(
+    identity,
+    /if \(artifact_options\.distribution and !std\.mem\.eql\(u8, runnerBundleIdFor\(artifact_kind\), bundle_id\)\)\s*@compileError\("an installed distribution must run as the Bundle ID app\.zon gives its installer and signature"\)/,
+  );
+  // That refusal is proven: a release distribution before the switch.
+  assert.match(
+    build,
+    /unswitched_release_options\.addOption\(\[\]const u8, "kind", "release"\);[\s\S]*unswitched_release_options\.addOption\(bool, "distribution", true\);[\s\S]*unswitched_release_check\.expect_errors = \.\{ \.contains = "an installed distribution must run as the Bundle ID app\.zon gives its installer and signature" \};/,
+  );
+  // Signature and installer: both carry app.zon's id, checked at packaging.
+  assert.match(
+    read("scripts/package-macos.mjs"),
+    /\["CFBundleIdentifier", localProductIdentity\.bundleId\]/,
+  );
+  assert.match(
+    read("scripts/package-windows.mjs"),
+    /`\.app_id = "\$\{manifest\.identity\.bundleId\}"`/,
+  );
+  // The installed-Host lookup reads the uninstall key of that same app_id.
+  assert.match(
+    read("src/app/single_instance_coordinator.zig"),
+    /installRoot\(product\.bundle_id, &root_buf\)/,
+  );
+  // Local development signs as the development identity.
+  assert.match(
+    read("scripts/dev.mjs"),
+    /options\.identifier \?\? localDevelopmentBundleId/,
+  );
 });
 
 const legacyHandoffImport = "src/product/drafts/legacy_handoff_import.zig";

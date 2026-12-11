@@ -723,6 +723,31 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-completion", "Run Completion codecs and typed failure regressions")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.agent_completion })).step);
+    // The identity table's own tests, and its refusal to compile a
+    // distribution whose runner id differs from the Bundle ID app.zon gives
+    // the installer and the signature: until the release identity switch, a
+    // release build cannot be packaged.
+    const identity_step = b.step("test-identity", "Run the artifact identity table tests and its compile-time refusals");
+    const app_identity_module = existingImport(test_modules.app, "metawork_app_identity");
+    const identity_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-app-identity", .root_module = app_identity_module }));
+    identity_step.dependOn(&identity_tests.step);
+    artifacts.tests.step.dependOn(&identity_tests.step);
+    const unswitched_release_options = b.addOptions();
+    unswitched_release_options.addOption([]const u8, "kind", "release");
+    unswitched_release_options.addOption([]const u8, "commit", "0" ** 40);
+    unswitched_release_options.addOption(bool, "distribution", true);
+    unswitched_release_options.addOption(bool, "automatic_update_checks", false);
+    const unswitched_release_identity = b.createModule(.{
+        .root_source_file = b.path("src/app/identity.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    unswitched_release_identity.addImport("app_manifest_zon", existingImport(app_identity_module, "app_manifest_zon"));
+    unswitched_release_identity.addOptions("metawork_artifact_options", unswitched_release_options);
+    const unswitched_release_check = b.addObject(.{ .name = "identity-unswitched-release-distribution", .root_module = unswitched_release_identity });
+    unswitched_release_check.expect_errors = .{ .contains = "an installed distribution must run as the Bundle ID app.zon gives its installer and signature" };
+    identity_step.dependOn(&unswitched_release_check.step);
+    artifacts.tests.step.dependOn(&unswitched_release_check.step);
     b.step("test-app-paths", "Verify Application canonical path allocation and artifact isolation")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
@@ -3645,8 +3670,6 @@ fn selectedArtifact(b: *std.Build) ArtifactOption {
     ) orelse if (native_automation) .automation else .development;
     if ((artifact == .automation) != native_automation)
         @panic("-Dartifact=automation and -Dautomation=true must be selected together");
-    if (artifact == .release)
-        @panic("MetaWork release identity is not configured; register the release Bundle ID, data directory, and credential services before enabling -Dartifact=release");
     return artifact;
 }
 

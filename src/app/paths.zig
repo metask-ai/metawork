@@ -38,13 +38,22 @@ pub const Paths = struct {
     ) !void {
         self.* = .{ .allocator = allocator };
 
-        const resolved_data = try native_sdk.app_dirs.resolveOne(
+        const resolved_directory = try native_sdk.app_dirs.resolveOne(
             .{ .name = dataDirectoryName(builtin.os.tag) },
             native_sdk.app_dirs.currentPlatform(),
             native_sdk.debug.envFromMap(env_map),
             .data,
             &self.data_buffer,
         );
+        var root_buffer: [path_capacity]u8 = undefined;
+        const resolved_data = if (app_identity.dataRootSubdirectory(builtin.os.tag)) |subdirectory|
+            try native_sdk.app_dirs.join(
+                native_sdk.app_dirs.currentPlatform(),
+                &root_buffer,
+                &.{ resolved_directory, subdirectory },
+            )
+        else
+            resolved_directory;
         const data_dir = try std.Io.Dir.cwd().createDirPathOpen(
             io,
             resolved_data,
@@ -255,24 +264,16 @@ test "product and automation data roots are compile-time isolated" {
         "com.metask.metawork.dev",
         app_identity.bundle_id,
     );
+    for ([_]@TypeOf(builtin.os.tag){ .macos, .windows }) |os| try std.testing.expectEqualStrings(
+        app_identity.dataDirectoryNameFor(app_identity.artifact_kind, os, app_identity.switched_to_release_identity),
+        dataDirectoryName(os),
+    );
     if (app_identity.artifact_kind == .automation) {
-        try std.testing.expectEqualStrings(
-            app_identity.automation_data_directory_name,
-            dataDirectoryName(.macos),
-        );
-        try std.testing.expectEqualStrings(
-            app_identity.automation_data_directory_name,
-            dataDirectoryName(.windows),
-        );
+        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.macos));
+        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.windows));
     } else {
-        try std.testing.expectEqualStrings(
-            app_identity.macos_data_directory_name,
-            dataDirectoryName(.macos),
-        );
-        try std.testing.expectEqualStrings(
-            app_identity.windows_data_directory_name,
-            dataDirectoryName(.windows),
-        );
+        try std.testing.expectEqualStrings("MetaWork Dev", dataDirectoryName(.macos));
+        try std.testing.expectEqualStrings("MetaWork", dataDirectoryName(.windows));
     }
 }
 
