@@ -441,6 +441,7 @@ export const enUS = {
   "about.current_version": "Current version",
   "about.visit_website": "Visit website",
   "about.contact_us": "Contact us",
+  "about.about_us": "About us",
   "report.entry": "Send feedback",
   "report.report_problem": "Report a problem",
   "report.report_error": "Report this error",
@@ -486,6 +487,9 @@ export const enUS = {
   "report.result.cancelled": "Saving was cancelled.",
   "report.result.failed": "The report could not be prepared.",
   "report.automatic_errors": "Report errors and crashes automatically",
+  "report.automatic_errors_summary":
+    "Send diagnostic summaries when a run ends with a model error or MetaWork quits unexpectedly.",
+  "report.automatic_errors_details": "See what is sent",
   "report.automatic_errors_help":
     "When a run ends with a model error, sends the error type, code, HTTP status, request ID, attempt count and model. When MetaWork did not quit cleanly last time, sends a crash summary: the version, process ID and start time, and for a recorded crash the fault type, code addresses and the Task and Run numbers it interrupted. Each report includes the MetaWork and AgentCore versions, build type, system and processor architecture. Never the error message, your conversation, logs or account.",
   "report.attach_recent_session": "Attach a Task's conversation",
@@ -2029,6 +2033,7 @@ export const enUS = {
   "settings.instructions.contains_credential":
     "The file contains a credential MetaWork stores, so it is not shown here. Open the path above in another editor to change it.",
   "settings.general_basics": "Basics",
+  "settings.privacy_diagnostics": "Privacy and diagnostics",
   "settings.automatic_workspace.title": "Automatic Workspace location",
   "settings.automatic_workspace.help":
     "New automatic workspaces use a new random folder inside this location. Existing tasks and conversations do not move.",

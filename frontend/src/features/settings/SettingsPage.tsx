@@ -7,6 +7,8 @@ import type {
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
+import { Switch } from "../../components/ui/switch.tsx";
 import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
 import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
@@ -43,6 +45,7 @@ export function SettingsPage({
   archiveManagement,
   globalInstructions,
   aboutContent,
+  automaticErrorReports,
   account,
   metaskStopTargets,
   accountFeedback,
@@ -77,6 +80,10 @@ export function SettingsPage({
   archiveManagement?: ArchivedTasksProps;
   globalInstructions?: GlobalInstructionsActions;
   aboutContent: ReactNode;
+  automaticErrorReports?: {
+    enabled: boolean;
+    set: (enabled: boolean) => void;
+  };
   account: AccountView;
   metaskStopTargets: number;
   accountFeedback?: ReactNode;
@@ -532,6 +539,48 @@ export function SettingsPage({
                   </div>
                 </div>
               </div>
+              {automaticErrorReports && (
+                <section
+                  className="settings-group"
+                  aria-labelledby="settings-privacy-diagnostics-title"
+                >
+                  <h3
+                    className="settings-group-label"
+                    id="settings-privacy-diagnostics-title"
+                  >
+                    {t("settings.privacy_diagnostics")}
+                  </h3>
+                  <div className="settings-preference-list">
+                    <div className="settings-row">
+                      <div className="min-w-0">
+                        <span
+                          className="settings-row-label"
+                          id="automatic-error-reports"
+                        >
+                          {t("report.automatic_errors")}
+                        </span>
+                        <p id="automatic-error-reports-summary">
+                          {t("report.automatic_errors_summary")}
+                        </p>
+                        <DiagnosticDisclosure
+                          label={t("report.automatic_errors_details")}
+                        >
+                          <p>{t("report.automatic_errors_help")}</p>
+                        </DiagnosticDisclosure>
+                      </div>
+                      <Switch.Root
+                        className="mt-0.5 h-4 w-7 shrink-0 self-start data-checked:bg-(--metask-state-complete)"
+                        aria-labelledby="automatic-error-reports"
+                        aria-describedby="automatic-error-reports-summary"
+                        checked={automaticErrorReports.enabled}
+                        onCheckedChange={automaticErrorReports.set}
+                      >
+                        <Switch.Thumb className="size-3 data-checked:translate-x-3" />
+                      </Switch.Root>
+                    </div>
+                  </div>
+                </section>
+              )}
             </section>
           )}
 

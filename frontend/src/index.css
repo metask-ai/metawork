@@ -909,8 +909,8 @@ summary::-webkit-details-marker {
 }
 
 .settings-about-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   min-height: 52px;
   padding: 8px 16px;
@@ -918,9 +918,13 @@ summary::-webkit-details-marker {
   font-size: var(--text-body);
 }
 
-.settings-about-links {
+.settings-about-actions {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-inline-start: auto;
+  gap: 8px;
 }
 
 .settings-row {

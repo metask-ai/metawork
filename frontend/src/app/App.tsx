@@ -6787,13 +6787,12 @@ export default function App() {
                 updates={snapshot.updates}
                 updateControls={updateControls}
                 onOpenExternalLink={openExternalLink}
-                onFeedback={feedback.suggest}
-                automaticErrorReports={{
-                  enabled: feedback.automaticErrorReports,
-                  set: feedback.setAutomaticErrorReports,
-                }}
               />
             }
+            automaticErrorReports={{
+              enabled: feedback.automaticErrorReports,
+              set: feedback.setAutomaticErrorReports,
+            }}
             globalInstructions={globalInstructions}
             // The model settings hold only what the person typed; a security
             // epoch replaces the Host facts they are shown with, not the form.
