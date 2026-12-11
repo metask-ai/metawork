@@ -5014,6 +5014,11 @@ pub const Runtime = struct {
         return self.findConst(task_id) != null;
     }
 
+    /// Every Task's id, in no particular order.
+    pub fn appendTaskIds(self: *const Runtime, allocator: std.mem.Allocator, out: *std.ArrayList(u64)) std.mem.Allocator.Error!void {
+        for (self.tasks) |entry| if (entry) |task| try out.append(allocator, task.durable.id);
+    }
+
     pub fn workspaceFileTaskMatches(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
         const task = self.findConst(task_id) orelse return false;
         return task.deletion == .idle and !task.runtime.close_requested and task.durable.workspace_id == workspace_id;

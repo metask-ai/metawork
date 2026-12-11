@@ -26,6 +26,20 @@ import {
   type SettingsResult,
 } from "./settings.ts";
 import {
+  decodeDraftImport,
+  decodeDraftRead,
+  decodeDraftsDescription,
+  decodeDraftWrite,
+  type DraftImportOutcome,
+  type DraftRead,
+  type DraftSlot,
+  type DraftsDescription,
+  type DraftValue,
+  type DraftWriteOutcome,
+  type WireHandoffRecord,
+  type WireNewDraft,
+} from "./drafts.ts";
+import {
   decodeSkillScope,
   decodeRunProcessPage,
   decodeFileActionResult,
@@ -210,6 +224,7 @@ export class BridgeClient {
   private nextRunProcessRequest = 1n;
   private nextInboxRequest = 1n;
   private nextFeedbackRequest = 1n;
+  private nextDraftRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
   private readonly previews = new FilePreviewLoader(
     (command, payload) => this.invoke(command, payload),
@@ -601,6 +616,70 @@ export class BridgeClient {
   ): Promise<SettingsResult> {
     return decodeSettingsResult(
       await this.invoke(commands.settingsImportLegacy, { ...values }),
+    );
+  }
+  /** Which drafts the Host keeps for this history, and every handoff record. */
+  async describeDrafts(): Promise<DraftsDescription> {
+    return decodeDraftsDescription(
+      await this.invoke(commands.draftsDescribe, {}),
+    );
+  }
+  private draftRequest() {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextDraftRequest > 18446744073709551615n)
+      throw new Error("Draft request identity exhausted");
+    return {
+      generation: connection.generation,
+      requestId: String(this.nextDraftRequest++),
+    };
+  }
+  async readDraft<S extends DraftSlot>(
+    slot: S,
+  ): Promise<DraftRead<DraftValue<S>>> {
+    const { generation, requestId } = this.draftRequest();
+    return decodeDraftRead(
+      slot,
+      await this.invoke(commands.draftsRead, { generation, requestId, slot }),
+      requestId,
+    );
+  }
+  /** Replaces one draft; null removes it. */
+  async writeDraft<S extends DraftSlot>(
+    slot: S,
+    value: DraftValue<S> | null,
+  ): Promise<DraftWriteOutcome> {
+    const { generation, requestId } = this.draftRequest();
+    return decodeDraftWrite(
+      await this.invoke(commands.draftsWrite, {
+        generation,
+        requestId,
+        slot,
+        value: value as unknown as NativeSdkJson,
+      }),
+      requestId,
+    );
+  }
+  /**
+   * Transition: hands the Host the handoff drafts an older release kept in
+   * this WebView. Each comes back by operation id; one left out did not
+   * decode.
+   */
+  async importLegacyDrafts(
+    items: {
+      operationId: string;
+      record: WireHandoffRecord;
+      content: WireNewDraft | null;
+    }[],
+  ): Promise<Map<string, DraftImportOutcome>> {
+    const { generation, requestId } = this.draftRequest();
+    return decodeDraftImport(
+      await this.invoke(commands.draftsImportLegacy, {
+        generation,
+        requestId,
+        items: items as unknown as NativeSdkJson,
+      }),
+      requestId,
     );
   }
   /** The members a new conversation can start with; read on request only. */

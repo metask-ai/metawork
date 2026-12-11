@@ -12,20 +12,15 @@ import {
 } from "../frontend/src/app/command-bar-status.ts";
 
 import {
-  clearNewTaskDraft,
-  clearTaskDraft,
   newTaskDraftMoveDecision,
   newTaskDraftStorageId,
   unscopedNewTaskDraftId,
   prepareRetryDraft,
-  pruneTaskDrafts,
-  readNewTaskDraft,
-  readNewTaskDraftRecord,
-  writeNewTaskDraftRecord,
-  readTaskDraft,
+  persistedDraft,
+  persistedNewTaskDraft,
+  restoredDraft,
+  restoredNewTaskDraft,
   remainingAttachmentFiles,
-  writeNewTaskDraft,
-  writeTaskDraft,
 } from "../frontend/src/features/composer/drafts.ts";
 import { composerDraftWithinLimits } from "../frontend/src/features/composer/slash.ts";
 import {
@@ -405,44 +400,23 @@ test("global search consumes only the current Host page and drops stale queries"
   assert.deepEqual(searchApp(snapshot, "audit"), []);
 });
 
-test("Composer drafts survive a WebView reload scope and fail safely when storage is unavailable", () => {
-  const values = new Map();
-  globalThis.window = {
-    sessionStorage: {
-      get length() {
-        return values.size;
-      },
-      key: (index) => [...values.keys()][index] ?? null,
-      getItem: (key) => values.get(key) ?? null,
-      setItem: (key, value) => values.set(key, value),
-      removeItem: (key) => values.delete(key),
-    },
-  };
-  values.set("metawork.task-draft.legacy", "Preserve this existing draft");
-  assert.deepEqual(readTaskDraft("legacy"), {
+test("Composer drafts keep their text in the Host's shape and leave attachments to be chosen again", () => {
+  const roundTrip = (draft) => restoredDraft(persistedDraft(draft));
+  assert.deepEqual(persistedDraft({ kind: "text", text: "Follow up" }), {
     kind: "text",
-    text: "Preserve this existing draft",
+    text: "Follow up",
+    attachmentsReloadRequired: false,
   });
-  writeTaskDraft("legacy", {
-    kind: "text",
-    text: "Preserve this existing draft",
-  });
-  assert.equal(values.has("metawork.task-draft.legacy"), false);
-  assert.match(values.get("metawork.task-draft.v1.legacy"), /^\{/);
-  writeTaskDraft("7", {
-    kind: "text",
-    text: "Follow up after this run",
-  });
-  writeTaskDraft("8", { kind: "text", text: "Stale draft" });
+  // An oversized draft stays editable across reloads up to the Host's limit.
   const largeDraft = { kind: "text", text: "界\n".repeat(100 * 1024) };
   assert.equal(composerDraftWithinLimits(largeDraft), false);
-  writeTaskDraft("7", largeDraft);
-  assert.deepEqual(readTaskDraft("7"), largeDraft);
-  writeNewTaskDraft("large", largeDraft);
-  assert.deepEqual(readNewTaskDraft("large"), largeDraft);
-  clearNewTaskDraft("large");
-  writeTaskDraft("7", { kind: "text", text: "Follow up after this run" });
-  writeTaskDraft("media", {
+  assert.deepEqual(roundTrip(largeDraft), largeDraft);
+  // Past it, it is kept in memory only.
+  assert.equal(
+    persistedDraft({ kind: "text", text: "x".repeat(512 * 1024 + 1) }),
+    null,
+  );
+  const media = persistedDraft({
     kind: "multimodal",
     text: "Keep only this text",
     attachments: [
@@ -455,9 +429,8 @@ test("Composer drafts survive a WebView reload scope and fail safely when storag
       },
     ],
   });
-  const persistedMedia = values.get("metawork.task-draft.v1.media");
-  assert.doesNotMatch(persistedMedia, /secret-name|aaaaaaaa/);
-  assert.deepEqual(readTaskDraft("media"), {
+  assert.doesNotMatch(JSON.stringify(media), /secret-name|aaaaaaaa/);
+  assert.deepEqual(restoredDraft(media), {
     kind: "text",
     text: "Keep only this text",
     attachmentsReloadRequired: true,
@@ -474,7 +447,7 @@ test("Composer drafts survive a WebView reload scope and fail safely when storag
     argumentNames: [],
     maxValues: 64,
   };
-  writeTaskDraft("media-skill", {
+  const mediaSkill = persistedDraft({
     kind: "multimodal",
     text: "Summarize by month",
     attachments: [
@@ -487,90 +460,17 @@ test("Composer drafts survive a WebView reload scope and fail safely when storag
     ],
     skill: selection,
   });
-  assert.doesNotMatch(
-    values.get("metawork.task-draft.v1.media-skill"),
-    /secret-sales|bbbbbbbb/,
-  );
-  assert.deepEqual(readTaskDraft("media-skill"), {
+  assert.doesNotMatch(JSON.stringify(mediaSkill), /secret-sales|bbbbbbbb/);
+  assert.deepEqual(restoredDraft(mediaSkill), {
     kind: "skill",
     ...selection,
     argumentValues: ["Summarize by month"],
     attachmentsReloadRequired: true,
   });
-  assert.equal(remainingAttachmentFiles(readTaskDraft("media-skill"), "8"), 8);
-  writeNewTaskDraft(unscopedNewTaskDraftId, {
-    kind: "text",
-    text: "First instruction",
-  });
-  writeNewTaskDraft("/repo/alpha", { kind: "text", text: "Alpha draft" });
-  writeNewTaskDraft("/repo/beta", { kind: "text", text: "Beta draft" });
-  assert.deepEqual(readTaskDraft("7"), {
-    kind: "text",
-    text: "Follow up after this run",
-  });
-  pruneTaskDrafts(new Set(["7"]));
-  assert.deepEqual(readTaskDraft("7"), {
-    kind: "text",
-    text: "Follow up after this run",
-  });
-  assert.deepEqual(readTaskDraft("8"), { kind: "text", text: "" });
-  assert.deepEqual(readNewTaskDraft(unscopedNewTaskDraftId), {
-    kind: "text",
-    text: "First instruction",
-  });
-  assert.deepEqual(readNewTaskDraft("/repo/alpha"), {
-    kind: "text",
-    text: "Alpha draft",
-  });
-  assert.deepEqual(readNewTaskDraft("/repo/beta"), {
-    kind: "text",
-    text: "Beta draft",
-  });
-  clearTaskDraft("7");
-  clearNewTaskDraft(unscopedNewTaskDraftId);
-  clearNewTaskDraft("/repo/alpha");
-  clearNewTaskDraft("/repo/beta");
-  assert.deepEqual(readTaskDraft("7"), { kind: "text", text: "" });
-  assert.deepEqual(readNewTaskDraft(unscopedNewTaskDraftId), {
-    kind: "text",
-    text: "",
-  });
-
-  Object.defineProperty(globalThis.window, "sessionStorage", {
-    get() {
-      throw new Error("storage disabled");
-    },
-  });
-  assert.doesNotThrow(() =>
-    writeTaskDraft("7", { kind: "text", text: "still typeable" }),
-  );
-  assert.doesNotThrow(() =>
-    writeNewTaskDraft(unscopedNewTaskDraftId, {
-      kind: "text",
-      text: "still typeable",
-    }),
-  );
-  assert.deepEqual(readTaskDraft("7"), { kind: "text", text: "" });
-  assert.deepEqual(readNewTaskDraft(unscopedNewTaskDraftId), {
-    kind: "text",
-    text: "",
-  });
-  delete globalThis.window;
+  assert.equal(remainingAttachmentFiles(restoredDraft(mediaSkill), "8"), 8);
 });
 
 test("Skill drafts persist identity, revision, and positional values together", () => {
-  const values = new Map();
-  globalThis.window = {
-    sessionStorage: {
-      get length() {
-        return values.size;
-      },
-      key: (index) => [...values.keys()][index] ?? null,
-      getItem: (key) => values.get(key) ?? null,
-      setItem: (key, value) => values.set(key, value),
-      removeItem: (key) => values.delete(key),
-    },
-  };
   const draft = {
     kind: "skill",
     skillId: "builtin.review",
@@ -583,26 +483,8 @@ test("Skill drafts persist identity, revision, and positional values together", 
     argumentValues: ["src/main.zig"],
     maxValues: 1,
   };
-  writeTaskDraft("7", draft);
-  assert.deepEqual(readTaskDraft("7"), draft);
-
-  values.set(
-    "metawork.task-draft.v1.7",
-    JSON.stringify({ ...draft, argumentValues: ["one", "two"] }),
-  );
-  assert.deepEqual(readTaskDraft("7"), {
-    ...draft,
-    argumentValues: ["one", "two"],
-  });
-  assert.equal(composerDraftWithinLimits(readTaskDraft("7")), false);
-  const { skillPolicyKey, ...legacy } = draft;
-  values.set("metawork.task-draft.v1.7", JSON.stringify(legacy));
-  assert.deepEqual(readTaskDraft("7"), legacy);
-  values.set(
-    "metawork.task-draft.v1.7",
-    JSON.stringify({ ...draft, unexpected: true }),
-  );
-  assert.deepEqual(readTaskDraft("7"), { kind: "text", text: "" });
+  assert.deepEqual(restoredDraft(persistedDraft(draft)), draft);
+  // Values past the run budget are still kept for editing.
   const overRunBudget = {
     ...draft,
     argumentNames: [],
@@ -610,24 +492,22 @@ test("Skill drafts persist identity, revision, and positional values together", 
     maxValues: 2,
   };
   assert.equal(composerDraftWithinLimits(overRunBudget), false);
-  writeTaskDraft("7", overRunBudget);
-  assert.deepEqual(readTaskDraft("7"), overRunBudget);
-  writeTaskDraft("7", {
-    ...draft,
-    argumentNames: [],
-    argumentValues: Array.from({ length: 4 }, () => "界".repeat(16 * 1024)),
-    maxValues: 4,
-  });
-  assert.deepEqual(readTaskDraft("7"), overRunBudget);
-  values.set(
-    "metawork.task-draft.v1.7",
-    JSON.stringify({
-      kind: "text",
-      text: "x".repeat(8 * 1024 * 1024 + 1),
+  assert.deepEqual(restoredDraft(persistedDraft(overRunBudget)), overRunBudget);
+  // Past the draft budget they are not.
+  assert.equal(
+    persistedDraft({
+      ...draft,
+      argumentNames: [],
+      argumentValues: Array.from({ length: 4 }, () => "界".repeat(16 * 1024)),
+      maxValues: 4,
     }),
+    null,
   );
-  assert.deepEqual(readTaskDraft("7"), { kind: "text", text: "" });
-  delete globalThis.window;
+  // A selection rebuilt from an earlier message may lack its logical key; it
+  // is kept as such, to be chosen again.
+  const { skillPolicyKey, ...unconfirmed } = draft;
+  assert.equal(persistedDraft(unconfirmed).skillPolicyKey, null);
+  assert.deepEqual(restoredDraft(persistedDraft(unconfirmed)), unconfirmed);
 });
 
 test("preparing a retry never overwrites an existing Composer draft", () => {
@@ -695,53 +575,45 @@ test("search query byte bound preserves Unicode codepoints", () => {
   assert.equal(boundedSearchQuery("x".repeat(300)).length, 256);
 });
 
-test("project draft records retain an explicit directory with empty content and ignore retired storage", () => {
-  const values = new Map();
-  globalThis.window = {
-    sessionStorage: {
-      getItem: (key) => values.get(key) ?? null,
-      setItem: (key, value) => values.set(key, value),
-      removeItem: (key) => values.delete(key),
-    },
-  };
-  try {
-    values.set(
-      "metawork.new-task-draft.v1.1",
-      JSON.stringify({ kind: "text", text: "Old directory slot" }),
-    );
-    assert.equal(readNewTaskDraft("1").text, "");
-    writeNewTaskDraftRecord("1", {
-      directory: { kind: "explicit", workspaceId: "9" },
-      content: { kind: "text", text: "" },
-    });
-    assert.deepEqual(readNewTaskDraftRecord("1").directory, {
-      kind: "explicit",
-      workspaceId: "9",
-    });
-    writeNewTaskDraft("1", {
-      kind: "text",
-      text: "Keep project 1 in directory 9",
-    });
-    assert.equal(readNewTaskDraft("1").text, "Keep project 1 in directory 9");
-    clearNewTaskDraft("1");
-    assert.deepEqual(readNewTaskDraftRecord("1"), {
-      directory: { kind: "explicit", workspaceId: "9" },
-      content: { kind: "text", text: "" },
-    });
-    assert.equal(
-      newTaskDraftMoveDecision(
-        { kind: "text", text: "" },
-        { kind: "text", text: "" },
-        true,
-        true,
-      ),
-      "preserve_both",
-    );
-    const persisted = JSON.parse(
-      values.get("metawork.new-task-project-draft.v1.1"),
-    );
-    assert.equal(Object.hasOwn(persisted, "projectId"), false);
-  } finally {
-    delete globalThis.window;
-  }
+test("project draft records retain an explicit directory with empty content", () => {
+  const empty = { kind: "text", text: "" };
+  // Nothing to keep: the Host removes the slot.
+  assert.equal(
+    persistedNewTaskDraft({
+      directory: { kind: "project_default" },
+      content: empty,
+    }),
+    null,
+  );
+  const explicit = persistedNewTaskDraft({
+    directory: { kind: "explicit", workspaceId: "9" },
+    content: empty,
+  });
+  assert.deepEqual(explicit, {
+    directory: { kind: "explicit", workspaceId: "9" },
+    draft: { kind: "text", text: "", attachmentsReloadRequired: false },
+    originalMessage: null,
+  });
+  assert.deepEqual(restoredNewTaskDraft(explicit), {
+    directory: { kind: "explicit", workspaceId: "9" },
+    content: empty,
+  });
+  assert.deepEqual(restoredNewTaskDraft(null), {
+    directory: { kind: "project_default" },
+    content: empty,
+  });
+  assert.equal(
+    newTaskDraftMoveDecision(empty, empty, true, true),
+    "preserve_both",
+  );
+  // A handoff's slot keeps the quoted message with its text.
+  const quoted = persistedNewTaskDraft({
+    directory: { kind: "project_default" },
+    content: { kind: "text", text: "Continue #T-1" },
+    originalMessage: { quote: "> hi", included: true },
+  });
+  assert.deepEqual(restoredNewTaskDraft(quoted).originalMessage, {
+    quote: "> hi",
+    included: true,
+  });
 });

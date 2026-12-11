@@ -204,7 +204,32 @@ async function renderApp(
     input: 0,
     select: 0,
   };
+  // The Host keeps drafts across remounts, as Product Control does on disk.
+  const drafts = new Map();
+  const draftKey = (slot) =>
+    `${slot.kind}:${slot.taskId ?? slot.project ?? slot.operationId}`;
   for (const [name, fn] of Object.entries({
+    describeDrafts: async () => ({
+      available: true,
+      store: "c".repeat(32),
+      tasks: [...drafts.keys()]
+        .filter((key) => key.startsWith("task:"))
+        .map((key) => key.slice(5)),
+      projects: [...drafts.keys()]
+        .filter((key) => key.startsWith("new:"))
+        .map((key) => key.slice(4)),
+      handoffs: [],
+    }),
+    readDraft: async (slot) =>
+      drafts.has(draftKey(slot))
+        ? { state: "ready", value: structuredClone(drafts.get(draftKey(slot))) }
+        : { state: "missing", value: null },
+    writeDraft: async (slot, value) => {
+      if (value === null) drafts.delete(draftKey(slot));
+      else drafts.set(draftKey(slot), structuredClone(value));
+      return value === null ? "removed" : "saved";
+    },
+    importLegacyDrafts: async () => new Map(),
     available: () => true,
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
