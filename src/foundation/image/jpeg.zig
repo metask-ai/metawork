@@ -456,11 +456,11 @@ const sample = struct {
 test "output is a baseline JFIF the container parser accepts end to end" {
     const bytes = try sample.encodeAlloc(17, 33, .gradient, 85);
     defer std.testing.allocator.free(bytes);
-    const info = try @import("metawork_image_container").inspect(bytes);
+    const info = try @import("metawork_image_metadata").read(bytes);
     try std.testing.expectEqual(.jpeg, info.format);
-    try std.testing.expectEqual(@as(u32, 17), info.width);
-    try std.testing.expectEqual(@as(u32, 33), info.height);
-    try std.testing.expectEqual(bytes.len, info.container_end);
+    try std.testing.expectEqual(@as(u32, 17), info.size.width);
+    try std.testing.expectEqual(@as(u32, 33), info.size.height);
+    try std.testing.expectEqual(bytes.len, info.encoded_len);
 
     // Marker by marker: SOI, APP0, two DQT, SOF0, four DHT, SOS, scan, EOI.
     try std.testing.expectEqualSlices(u8, "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00", bytes[0..20]);

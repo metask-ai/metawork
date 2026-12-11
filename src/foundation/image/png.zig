@@ -99,8 +99,8 @@ test "encoded PNG has valid chunks and Up-filtered zlib rows" {
     const allocator = std.testing.allocator;
     const bytes = try encode(allocator, &.{ 10, 30, 50, 255, 5, 60, 50, 255 }, 1, 2);
     defer allocator.free(bytes);
-    const info = try @import("metawork_image_container").inspect(bytes);
-    try std.testing.expectEqual(@as(u32, 2), info.height);
+    const info = try @import("metawork_image_metadata").read(bytes);
+    try std.testing.expectEqual(@as(u32, 2), info.size.height);
     const length = std.mem.readInt(u32, bytes[33..37], .big);
     var input = std.Io.Reader.fixed(bytes[41..][0..length]);
     var window: [flate.max_window_len]u8 = undefined;

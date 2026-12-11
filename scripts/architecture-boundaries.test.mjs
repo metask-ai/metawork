@@ -314,8 +314,8 @@ const foundationContracts = [
   "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
-  "metawork_image_container",
   "metawork_image_jpeg",
+  "metawork_image_metadata",
   "metawork_image_pixels",
   "metawork_image_png",
   "metawork_oauth_loopback",
@@ -1587,12 +1587,12 @@ test("Foundation families keep relative imports home and publish no root or forw
 });
 
 /**
- * The image container parser reads the slice it is given and nothing else:
+ * The image metadata reader reads the slice it is given and nothing else:
  * no allocator, no heap and no file-level mutable state. Zig allocates only
- * through an allocator, so this and inspect's one-parameter signature mean a
- * container fact never allocates. Comments are ignored.
+ * through an allocator, so this and read's one-parameter signature mean
+ * reading metadata never allocates. Comments are ignored.
  */
-function imageContainerAllocationViolations(source) {
+function imageMetadataAllocationViolations(source) {
   const code = source.replace(/\/\/.*$/gm, "");
   return [
     /\bAllocator\b/,
@@ -1605,10 +1605,10 @@ function imageContainerAllocationViolations(source) {
     .map(String);
 }
 
-test("the image container parser never allocates or keeps state", () => {
+test("the image metadata reader never allocates or keeps state", () => {
   assert.deepEqual(
-    imageContainerAllocationViolations(
-      read("src/foundation/image/container.zig"),
+    imageMetadataAllocationViolations(
+      read("src/foundation/image/metadata.zig"),
     ),
     [],
   );
@@ -1619,12 +1619,12 @@ test("the image container parser never allocates or keeps state", () => {
     "var cache: [64]u8 = undefined;",
   ])
     assert.equal(
-      imageContainerAllocationViolations(source).length > 0,
+      imageMetadataAllocationViolations(source).length > 0,
       true,
       `the rule must reject ${source}`,
     );
   assert.deepEqual(
-    imageContainerAllocationViolations(
+    imageMetadataAllocationViolations(
       '// no allocator here\nconst std = @import("std");\nfn f() void {\n    var x: u8 = 0;\n    _ = &x;\n}',
     ),
     [],
@@ -1635,13 +1635,14 @@ test("the image container parser never allocates or keeps state", () => {
 const retiredImageModules = [
   "image_container",
   "image_png",
+  "metawork_image_container",
   "metawork_image_scale",
   "metawork_image_orient",
 ];
 
 test("the image family keeps its retired roots and module names out", () => {
   assert.equal(existsSync(new URL("src/image/", root)), false);
-  for (const file of ["scale.zig", "orient.zig"])
+  for (const file of ["container.zig", "scale.zig", "orient.zig"])
     assert.equal(
       existsSync(new URL(`src/foundation/image/${file}`, root)),
       false,

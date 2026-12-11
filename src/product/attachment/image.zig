@@ -1,5 +1,5 @@
 const std = @import("std");
-const container = @import("metawork_image_container");
+const metadata = @import("metawork_image_metadata");
 const png = @import("metawork_image_png");
 const pixels = @import("metawork_image_pixels");
 const attachment = @import("../attachment.zig");
@@ -35,7 +35,7 @@ pub const Decoder = struct {
 pub fn visionFormat(original: []const u8) !attachment.Format {
     const format = attachment.detectFormat(original) orelse return error.UnsupportedType;
     if (format == .webp) {
-        const facts = container.inspect(original) catch return error.UnsupportedType;
+        const facts = metadata.read(original) catch return error.UnsupportedType;
         if (facts.animated) return error.UnsupportedType;
     }
     return format;
@@ -52,11 +52,11 @@ const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height
 
 /// Only containers whose full extent is verified may contribute original bytes.
 fn passthroughPixelBudget(original: []const u8) ?usize {
-    const facts = container.inspect(original) catch return null;
-    if (facts.container_end != original.len or facts.animated or
-        @max(facts.width, facts.height) > attachment.max_image_preview_side or
-        facts.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
-    return attachment.thumbnailPixelBudget(facts.width, facts.height);
+    const facts = metadata.read(original) catch return null;
+    if (facts.encoded_len != original.len or facts.animated or
+        @max(facts.size.width, facts.size.height) > attachment.max_image_preview_side or
+        facts.size.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
+    return attachment.thumbnailPixelBudget(facts.size.width, facts.size.height);
 }
 
 /// One original and one decode buffer per active batch. The lane passes this
@@ -157,9 +157,9 @@ test "attachment model PNG preserves pixels within limits and bounds thin images
         try std.testing.expectEqual(@max(size.width, size.height) <= 2000, work.passthrough);
         if (!work.passthrough) try work.decode(a, .{ .decode_fn = attachment.testing.decode });
         try work.renderModel(a);
-        const result = try container.inspect(work.model);
-        try std.testing.expectEqual(@min(2000, size.width), result.width);
-        try std.testing.expectEqual(@min(2000, size.height), result.height);
+        const result = try metadata.read(work.model);
+        try std.testing.expectEqual(@min(2000, size.width), result.size.width);
+        try std.testing.expectEqual(@min(2000, size.height), result.size.height);
         try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
         if (work.passthrough) try std.testing.expectEqualSlices(u8, original, work.model);
     }

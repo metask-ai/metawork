@@ -2789,9 +2789,9 @@ pub const Runtime = struct {
                 .security_epoch = image.security_epoch,
             };
             if (raw.image_info) |info| {
-                media.media_type = info.mediaType();
-                media.width = info.width;
-                media.height = info.height;
+                media.media_type = info.format.mediaType();
+                media.width = info.size.width;
+                media.height = info.size.height;
             }
             sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
         }

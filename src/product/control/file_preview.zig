@@ -1,7 +1,7 @@
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
-const image_container = @import("metawork_image_container");
+const image_metadata = @import("metawork_image_metadata");
 const file_target = @import("product_control_file_target");
 
 pub const max_in_flight: usize = 8;
@@ -15,7 +15,6 @@ pub const min_video_bytes: u64 = 16;
 pub const max_video_bytes: u64 = 64 * 1024 * 1024;
 pub const media_chunk_bytes: usize = 262143;
 pub const max_media_slots: usize = max_image_slots + 1;
-pub const ImageInfo = image_container.Info;
 /// What a read is of. A Workspace file carries the identity the Renderer
 /// addressed it with, which the owner resolves again before it delivers
 /// anything. `draft_attachment` and `task_attachment` are both Product-owned
@@ -154,7 +153,7 @@ pub const Completion = struct {
     completion_id: u64,
     state: State,
     content: []const u8,
-    image_info: ?ImageInfo = null,
+    image_info: ?image_metadata.Metadata = null,
     truncated: bool,
 };
 
@@ -234,7 +233,7 @@ const Job = struct {
     max_bytes: usize,
     max_lines: usize,
     max_line_bytes: usize,
-    image_info: ?ImageInfo = null,
+    image_info: ?image_metadata.Metadata = null,
     reserved_image_bytes: usize = 0,
     reserved_video: bool = false,
     video: bool = false,
@@ -266,7 +265,7 @@ const Job = struct {
             .ready => .{ .size_bytes = self.size_bytes, .kind = if (self.video)
                 .video
             else if (self.image_info) |info|
-                .{ .image = .{ .width = info.width, .height = info.height } }
+                .{ .image = .{ .width = info.size.width, .height = info.size.height } }
             else
                 .{ .file = .{ .previewable = true } } },
             .unsupported, .image_limit, .animated_image => .{ .size_bytes = self.size_bytes, .kind = .{ .file = .{ .previewable = false } } },
@@ -462,7 +461,7 @@ const Job = struct {
             return .completed;
         }
         if (image) {
-            const info = image_container.inspect(bytes) catch {
+            const info = image_metadata.read(bytes) catch {
                 self.clearContent();
                 self.state = .unsupported;
                 return .completed;
@@ -472,7 +471,7 @@ const Job = struct {
                 self.state = .animated_image;
                 return .completed;
             }
-            if (info.width > max_image_side or info.height > max_image_side or info.pixels() > max_image_pixels) {
+            if (info.size.width > max_image_side or info.size.height > max_image_side or info.size.pixels() > max_image_pixels) {
                 self.clearContent();
                 self.state = .image_limit;
                 return .completed;

@@ -245,7 +245,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = bundle.link_libc,
     });
     image_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
-    image_unit.addImport("metawork_image_container", test_modules.metawork_image_container);
+    image_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
     const image_tests = b.addTest(.{ .name = "metawork-generate-image-unit", .root_module = image_unit });
     const image_unit_run = b.addRunArtifact(image_tests);
     b.step("test-generate-image-unit", "Run GenerateImage codec and argument tests").dependOn(&image_unit_run.step);
@@ -257,7 +257,7 @@ pub fn build(b: *std.Build) void {
     });
     video_unit.addImport("agent_file_delivery", test_modules.agent_file_delivery);
     video_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
-    video_unit.addImport("metawork_image_container", test_modules.metawork_image_container);
+    video_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
     video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
     const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
     b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
@@ -282,8 +282,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = bundle.link_libc,
     });
     image_codec_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
-    image_codec_unit.addImport("metawork_image_container", test_modules.metawork_image_container);
-    artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_container })).step);
+    image_codec_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
+    artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
     const image_codec_tests = b.addTest(.{ .name = "metawork-image-generation-unit", .root_module = image_codec_unit });
     const image_codec_run = b.addRunArtifact(image_codec_tests);
     b.step("test-image-generation-unit", "Run bounded Images Generation tests").dependOn(&image_codec_run.step);
@@ -621,7 +621,7 @@ pub fn build(b: *std.Build) void {
     product_control_step.dependOn(&run_control_view_tests.step);
     artifacts.tests.step.dependOn(&run_control_view_tests.step);
     const file_preview_step = b.step("test-file-preview", "Run image container, preview lane and Product resource tests");
-    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_container })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.bridge, .filters = &.{"file preview"} })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_preview })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
@@ -1227,7 +1227,7 @@ const WiredModules = struct {
     agent_model_binding: *std.Build.Module,
     agent_completion: *std.Build.Module,
     agent_http_transport: *std.Build.Module,
-    metawork_image_container: *std.Build.Module,
+    metawork_image_metadata: *std.Build.Module,
     metawork_image_jpeg: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     agent_session: *std.Build.Module,
@@ -1901,12 +1901,12 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    const metawork_image_container = b.createModule(.{
-        .root_source_file = b.path("src/foundation/image/container.zig"),
+    const metawork_image_metadata = b.createModule(.{
+        .root_source_file = b.path("src/foundation/image/metadata.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    metawork_image_container.addImport("metawork_image_pixels", metawork_image_pixels);
+    metawork_image_metadata.addImport("metawork_image_pixels", metawork_image_pixels);
     agent_completion.addImport("agent_protocol", agent_protocol);
     agent_completion.addImport("agent_model_binding", agent_model_binding);
     agent_completion.addImport("agent_http_transport", agent_http_transport);
@@ -2012,7 +2012,7 @@ fn wireAgentCore(
     agent_contract.addImport("agent_protocol", agent_protocol);
     agent_contract.addImport("agent_file_delivery", agent_file_delivery);
     agent_contract.addImport("agent_http_transport", agent_http_transport);
-    agent_contract.addImport("metawork_image_container", metawork_image_container);
+    agent_contract.addImport("metawork_image_metadata", metawork_image_metadata);
     agent_contract.addImport("agent_model_binding", agent_model_binding);
     agent_contract.addImport("agent_catalog", agent_catalog);
     agent_contract.addImport("agent_mcp_catalog", agent_mcp_catalog);
@@ -2100,7 +2100,7 @@ fn wireAgentCore(
     session.addImport("agent_protocol", agent_protocol);
     session.addImport("agent_model_binding", agent_model_binding);
     session.addImport("agent_http_transport", agent_http_transport);
-    session.addImport("metawork_image_container", metawork_image_container);
+    session.addImport("metawork_image_metadata", metawork_image_metadata);
     session.addImport("event_pump", event_pump);
     session.addImport("agent_catalog", agent_catalog);
     session.addImport("agent_mcp_runtime", agent_mcp_runtime);
@@ -2481,19 +2481,19 @@ fn wireAgentCore(
     product_attachment.addImport("metawork_log_contract", metawork_log_contract);
     product_attachment.addImport("no_follow_file", no_follow_file);
     const metawork_image_png = b.createModule(.{ .root_source_file = b.path("src/foundation/image/png.zig"), .target = target, .optimize = root_module.optimize });
-    metawork_image_png.addImport("metawork_image_container", metawork_image_container);
+    metawork_image_png.addImport("metawork_image_metadata", metawork_image_metadata);
     product_attachment.addImport("metawork_image_png", metawork_image_png);
     product_attachment.addImport("metawork_image_pixels", metawork_image_pixels);
     const metawork_image_jpeg = b.createModule(.{ .root_source_file = b.path("src/foundation/image/jpeg.zig"), .target = target, .optimize = root_module.optimize });
-    metawork_image_jpeg.addImport("metawork_image_container", metawork_image_container);
-    product_attachment.addImport("metawork_image_container", metawork_image_container);
+    metawork_image_jpeg.addImport("metawork_image_metadata", metawork_image_metadata);
+    product_attachment.addImport("metawork_image_metadata", metawork_image_metadata);
     const attachment_staging = b.createModule(.{
         .root_source_file = b.path("src/product/attachment/staging.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     attachment_staging.addImport("metawork_product_attachment", product_attachment);
-    attachment_staging.addImport("metawork_image_container", metawork_image_container);
+    attachment_staging.addImport("metawork_image_metadata", metawork_image_metadata);
     attachment_staging.addImport("metawork_image_pixels", metawork_image_pixels);
 
     const file_preview = b.createModule(.{
@@ -2502,7 +2502,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     file_preview.addImport("no_follow_file", no_follow_file);
-    file_preview.addImport("metawork_image_container", metawork_image_container);
+    file_preview.addImport("metawork_image_metadata", metawork_image_metadata);
     const file_target = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_target.zig"),
         .target = target,
@@ -3437,7 +3437,7 @@ fn wireAgentCore(
         .agent_model_binding = agent_model_binding,
         .agent_completion = agent_completion,
         .agent_http_transport = agent_http_transport,
-        .metawork_image_container = metawork_image_container,
+        .metawork_image_metadata = metawork_image_metadata,
         .metawork_image_jpeg = metawork_image_jpeg,
         .product_permission_review = product_permission_review,
         .agent_session = session,
