@@ -150,10 +150,6 @@ export const zhCN: Record<MessageId, string> = {
 
   "archive.success": "任务已归档，可在“设置 → 已归档任务”中查看。",
   "archive.undo": "撤销",
-  "archive.view": "查看",
-  "archive.reading": "此任务已归档。恢复后可以继续。",
-  "archive.back": "返回已归档任务",
-  "archive.restore": "恢复任务",
 
   "settings.archived_tasks": "已归档任务",
   "archive.search": "搜索已归档任务",

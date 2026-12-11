@@ -28041,6 +28041,21 @@ test "Task project membership is last-writer-wins and keeps execution and hidden
     try std.testing.expectEqual(recent_order, task.durable.recent_order);
 }
 
+test "project membership changes require restoring the archived Task first" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTaskSlots()[0].?;
+    _ = commitTerminal(&task.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
+    finalizeTestTerminalEvents(&control);
+    try control.setTaskProject(3, 1);
+    try control.setTaskArchived(3, true);
+    try std.testing.expectError(error.TaskBusy, control.setTaskProject(3, null));
+    try std.testing.expectEqual(@as(?u64, 1), try control.taskProjectId(3));
+    try control.setTaskArchived(3, false);
+    try control.setTaskProject(3, null);
+    try std.testing.expectEqual(@as(?u64, null), try control.taskProjectId(3));
+}
+
 test "Task pins only organize navigation and survive restart" {
     const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(storage);

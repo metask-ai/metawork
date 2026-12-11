@@ -1730,6 +1730,7 @@ export type TaskSummary = Pick<
   | "activeOperation"
   | "unreadCompletionRunId"
 > & {
+  lastReplyAtUnixMs?: string;
   archiveBlocker: TaskActionBlocker | null;
   deleteBlocker: TaskActionBlocker | null;
   pinned: boolean;

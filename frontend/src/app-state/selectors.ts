@@ -121,7 +121,6 @@ export function taskDisplayState(task: TaskNavigation): TaskDisplayState {
 export type SearchResult = {
   key: string;
   kind: "task" | "instruction" | "completion";
-  archived: boolean;
   taskId: string;
   title: string;
   detail: string;
@@ -146,7 +145,6 @@ export function searchApp(
         key: `${hit.kind}:${hit.taskId}:${hit.runId ?? "title"}:${hit.part}`,
         kind: hit.kind,
         taskId: hit.taskId,
-        archived: task.archived,
         title: task.title,
         detail: hit.detail,
       },

@@ -21,6 +21,13 @@ export function formatInteger(locale: string, value: bigint | number): string {
   );
 }
 
+export function formatDateTime(locale: Locale, date: Date): string {
+  return new Intl.DateTimeFormat(locale === "pseudo" ? "en-US" : locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date);
+}
+
 const sizeUnits = ["B", "KB", "MB", "GB", "TB"];
 
 /** A file size in powers of 1024 with one decimal, as file managers show it. */

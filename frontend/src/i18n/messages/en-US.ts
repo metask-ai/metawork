@@ -185,10 +185,6 @@ export const enUS = {
   "run.model_error.empty": "(empty)",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
-  "archive.view": "View",
-  "archive.reading": "This task is archived. Restore it to continue.",
-  "archive.back": "Back to archived tasks",
-  "archive.restore": "Restore task",
 
   "settings.archived_tasks": "Archived tasks",
   "archive.search": "Search archived tasks",

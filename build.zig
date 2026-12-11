@@ -2946,7 +2946,10 @@ fn wireAgentCore(
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/bridge/__fixtures__/compact-interrupted.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/bridge/__fixtures__/multimodal-skill-input.fixture"));
-    task_view.addOptions("task_view_fixture", task_view_fixture);
+    task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/bridge/__fixtures__/archived-task-summary.fixture"));
+    const task_view_fixture_module = task_view_fixture.createModule();
+    task_view.addImport("task_view_fixture", task_view_fixture_module);
+    task_runtime.addImport("task_view_fixture", task_view_fixture_module);
     task_view.addImport("metawork_agent_contract", agent_contract);
     task_view.addImport("metawork_product_instructions", product_instructions);
     task_view.addImport("metawork_product_skill", product_skill);

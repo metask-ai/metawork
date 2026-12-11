@@ -14,13 +14,11 @@ export function ArchiveNotice({
   notice,
   disabled,
   onUndo,
-  onView,
   onDismiss,
 }: {
   notice: ArchiveNoticeValue;
   disabled: boolean;
   onUndo: () => void;
-  onView: () => void;
   onDismiss: () => void;
 }) {
   const { t } = useI18n();
@@ -66,19 +64,14 @@ export function ArchiveNotice({
         )}
       </p>
       {notice.kind === "archived" && (
-        <div className="archive-notice-actions">
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={disabled}
-            onClick={onUndo}
-          >
-            {t("archive.undo")}
-          </Button>
-          <Button variant="ghost" size="sm" onClick={onView}>
-            {t("archive.view")}
-          </Button>
-        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={disabled}
+          onClick={onUndo}
+        >
+          {t("archive.undo")}
+        </Button>
       )}
       <Button
         variant="ghost"
