@@ -307,11 +307,7 @@ import {
   ModelSetupNotice,
   modelSetupMessage,
 } from "../features/models/ModelSetup.tsx";
-import {
-  readLocalPreference,
-  writeLocalPreference,
-} from "../platform/local-preferences.ts";
-const modelSetupPreferenceKey = "metawork.model-setup-handled";
+import { useHostSettings } from "./host-settings.ts";
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -439,9 +435,8 @@ export default function App() {
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelSetupOpen, setModelSetupOpen] = useState(false);
-  const [modelSetupHandled, setModelSetupHandled] = useState(
-    () => readLocalPreference(modelSetupPreferenceKey) === "true",
-  );
+  // Handled in this window before the Host has recorded it.
+  const [modelSetupDismissed, setModelSetupDismissed] = useState(false);
   const modelSetupReturnFocus = useRef<HTMLElement | null>(null);
   const [modelSetupComposing, setModelSetupComposing] = useState(false);
   const settingsRestoreFocus = useRef<HTMLElement | null>(null);
@@ -643,6 +638,12 @@ export default function App() {
     observeSnapshot: observeUiResponseSnapshot,
   } = useUiResponseStates();
   const client = useMemo(() => new BridgeClient(), []);
+  const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
+  // The Host keeps whether the introduction was handled. Until it answers,
+  // the introduction does not open on its own.
+  const modelSetupHandled =
+    modelSetupDismissed ||
+    (hostSettings.settings?.modelSetupIntroduced ?? true);
   // Stable for the life of the client, so the editor loads once per visit.
   const globalInstructions = useMemo(
     () => ({
@@ -1106,6 +1107,7 @@ export default function App() {
     client,
     bridgeReady,
     snapshot.taskIndex,
+    hostSettings,
   );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
@@ -2218,8 +2220,8 @@ export default function App() {
       : customModelsUnavailableNotice(snapshot.models);
   function rememberModelSetupIntroduction() {
     if (modelSetupHandled) return;
-    setModelSetupHandled(true);
-    writeLocalPreference(modelSetupPreferenceKey, "true");
+    setModelSetupDismissed(true);
+    void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {});
   }
   function finishModelSetupIntroduction() {
     rememberModelSetupIntroduction();

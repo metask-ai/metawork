@@ -83,7 +83,20 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
+// The settings the Host keeps; the Renderer stores none of them.
+let hostSettings;
+let settingsUpdates;
+let settingsAccepted;
+
 test.beforeEach(() => {
+  hostSettings = {
+    displayLanguage: null,
+    automaticErrorReports: true,
+    modelSetupIntroduced: false,
+    available: true,
+  };
+  settingsUpdates = [];
+  settingsAccepted = true;
   window.localStorage.clear();
   window.sessionStorage.clear();
 });
@@ -207,6 +220,16 @@ async function renderApp(
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
+    describeSettings: async () => ({ ...hostSettings }),
+    updateSettings: async (change) => {
+      settingsUpdates.push(change);
+      if (settingsAccepted) Object.assign(hostSettings, change);
+      return { accepted: settingsAccepted, settings: { ...hostSettings } };
+    },
+    importLegacySettings: async () => ({
+      accepted: true,
+      settings: { ...hostSettings },
+    }),
     beginLogin: async () => {
       calls.login++;
       snapshot.account.state = "authorizing";
@@ -256,7 +279,7 @@ async function renderApp(
   await waitFor(() =>
     assert.ok(
       document.querySelector(".composer-model-notice") ||
-        window.localStorage.getItem("metawork.model-setup-handled"),
+        hostSettings.modelSetupIntroduced,
     ),
   );
   return {
@@ -544,6 +567,7 @@ test("first-use setup is dismissible, repeatable manually and remembered across 
     ),
   );
   assert.equal(textarea.value, "Keep this task draft");
+  assert.equal(hostSettings.modelSetupIntroduced, true);
   app.view.unmount();
   app.mount();
   await waitFor(() =>
@@ -831,7 +855,8 @@ test("an existing Task stays selected when model authorization becomes unavailab
   assert.equal(app.calls.create, 0);
 });
 
-test("optional preference storage failure still suppresses repeat setup in this session", async (ctx) => {
+test("a setting the Host cannot record still suppresses repeat setup in this session", async (ctx) => {
+  settingsAccepted = false;
   ctx.mock.method(window.Storage.prototype, "getItem", () => {
     throw new Error("Storage unavailable");
   });
@@ -846,6 +871,8 @@ test("optional preference storage failure still suppresses repeat setup in this 
     }),
   );
   await waitFor(() => assert.ok(!screen.queryByRole("dialog")));
+  assert.deepEqual(settingsUpdates, [{ modelSetupIntroduced: true }]);
+  assert.equal(hostSettings.modelSetupIntroduced, false);
   await app.publish();
   assert.ok(!screen.queryByRole("dialog"));
   assert.ok(screen.getByRole("button", { name: "Get started" }));
@@ -867,7 +894,7 @@ test("Chinese setup and the persistent hint remain actionable", async (ctx) => {
 });
 
 test("a retained Metask choice can reopen alternative setup without changing its source", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = signedOut();
   state.models.defaultSelection = structuredClone(
     fixture.models.defaultSelection,
@@ -934,7 +961,7 @@ test("a saved service with no tested model goes directly to Models", () => {
 });
 
 test("an unconfirmed login offers one retry that waits out the attempt underway", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = signedOut();
   Object.assign(state.account, {
     state: "checking",
@@ -1018,7 +1045,7 @@ test("schedule persistence recovery opens its existing page without starting mod
 });
 
 test("an accepted model reset remains accepted when its own refresh advances security", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = customModels();
   state.models.persistenceHealth = "recovery_required";
   let calls = 0;

@@ -93,7 +93,6 @@ const initialSnapshot = JSON.parse(
 test.beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
 });
 test.afterEach(() => cleanup());
 test.after(async () => {

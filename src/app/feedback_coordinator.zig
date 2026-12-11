@@ -364,6 +364,17 @@ fn readPrefix(io: std.Io, dir: std.Io.Dir, name: []const u8, len: u64, allocator
     return shorter;
 }
 
+/// Whether the user allows automatic reports now (src/app/settings.zig).
+/// Asked for every automatic submission, the launch's crash report too.
+pub const Consent = struct {
+    context: *const anyopaque,
+    allowed_fn: *const fn (*const anyopaque) bool,
+
+    fn allowed(self: Consent) bool {
+        return self.allowed_fn(self.context);
+    }
+};
+
 pub const Coordinator = struct {
     log_sink: ?log.Sink = null,
     allocator: std.mem.Allocator,
@@ -372,6 +383,7 @@ pub const Coordinator = struct {
     environment: feedback.Environment,
     credentials: ?account_contract.CredentialSource,
     host: Host,
+    consent: Consent,
     /// The log directory; null when this launch has none.
     logs: ?Logs = null,
     /// Only a distribution build sends automatic reports: a development
@@ -452,7 +464,7 @@ pub const Coordinator = struct {
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        if (!request.coherent() or (request.automatic and !self.automatic_reports))
+        if (!request.coherent() or (request.automatic and !(self.automatic_reports and self.consent.allowed())))
             return self.reject(responder, bridge_id, request.delivery);
         const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
@@ -647,6 +659,7 @@ pub const Coordinator = struct {
 };
 
 const TestHarness = struct {
+    automatic_consent: bool = true,
     response: [512]u8 = undefined,
     response_len: usize = 0,
     body: [64 * 1024]u8 = undefined,
@@ -723,6 +736,10 @@ const TestHarness = struct {
     fn mainThread(_: ?*anyopaque) bool {
         return true;
     }
+    fn consented(context: *const anyopaque) bool {
+        const self: *const TestHarness = @ptrCast(@alignCast(context));
+        return self.automatic_consent;
+    }
 
     fn coordinator(self: *TestHarness) Coordinator {
         return .{
@@ -732,6 +749,7 @@ const TestHarness = struct {
             .environment = .{ .version = "0.3.2", .build = "development", .os = "macos", .os_version = "26.1", .arch = "aarch64", .agentcore_version = "0.20.0", .abi_revision = 31 },
             .credentials = null,
             .host = .{ .context = self, .wake_fn = wake, .start_timer_fn = timer, .cancel_timer_fn = cancelTimer, .request_dialog_fn = dialog, .cancel_dialog_fn = cancelDialog, .on_main_thread_fn = mainThread },
+            .consent = .{ .context = self, .allowed_fn = consented },
         };
     }
 };
@@ -1326,6 +1344,62 @@ test "feedback logs that would make the request too large are left out, and the 
     try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
     try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "\"logs\":{\"state\":\"omitted\",\"reason\":\"too_large\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+}
+
+test "feedback sends no automatic report the user's settings do not allow, crash or run, and every report the user sends" {
+    var records: log.testing.Records = .{};
+    var harness: TestHarness = .{ .automatic_consent = false };
+    var coordinator = harness.coordinator();
+    coordinator.log_sink = records.sink();
+    defer coordinator.shutdown();
+    coordinator.setCrash("The previous run did not exit cleanly.\n", false);
+    try std.testing.expect(coordinator.describe().automatic_reports);
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true }));
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 4, .kind = .@"error", .description = "", .key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .diagnostics = .{ .source = .run } }));
+    try std.testing.expectEqual(2, records.count);
+    try std.testing.expectEqual(0, harness.body_len);
+    // The crash summary stays for a report the user sends.
+    try std.testing.expect(coordinator.describe().crash_bytes != null);
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
+    settle(&coordinator);
+    try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+}
+
+test "feedback refuses automatic reports once an undecodable settings file was set aside, on this launch and the next" {
+    const settings = @import("settings.zig");
+    const fs_engine = @import("metawork_fs_engine");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        try tmp.dir.createDirPath(std.testing.io, settings.directory_name);
+        var dir = try tmp.dir.openDir(std.testing.io, settings.directory_name, .{});
+        defer dir.close(std.testing.io);
+        // A user who had turned automatic reports off, in a damaged file.
+        try dir.writeFile(std.testing.io, .{ .sub_path = settings.file_name, .data = "{\"schema\":1,\"automatic_error_reports\":fal" });
+    }
+    var engine: fs_engine.Engine = undefined;
+    engine.init(std.testing.io);
+    defer engine.deinit();
+    const Allows = struct {
+        fn allowed(context: *const anyopaque) bool {
+            const store: *const settings.Store = @ptrCast(@alignCast(context));
+            return store.automaticReportsAllowed();
+        }
+    };
+    for (0..2) |_| {
+        var store = settings.Store.open(std.testing.allocator, std.testing.io, engine.files(0), tmp.dir, null);
+        defer store.deinit();
+        var records: log.testing.Records = .{};
+        var harness: TestHarness = .{};
+        var coordinator = harness.coordinator();
+        coordinator.consent = .{ .context = &store, .allowed_fn = Allows.allowed };
+        coordinator.log_sink = records.sink();
+        defer coordinator.shutdown();
+        coordinator.setCrash("The previous run did not exit cleanly.\n", false);
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true }));
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 4, .kind = .@"error", .description = "", .key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .diagnostics = .{ .source = .run } }));
+        try std.testing.expectEqual(0, harness.body_len);
+    }
 }
 
 test "feedback a development build sends no automatic reports, and every report the user sends" {

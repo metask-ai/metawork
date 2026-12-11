@@ -334,6 +334,13 @@ pub const FeedbackSubmit = struct {
     runId: ?[]const u8 = null,
 };
 
+/// A change to the settings the user decides; absent fields are unchanged.
+pub const SettingsChange = struct {
+    displayLanguage: ?[]const u8 = null,
+    automaticErrorReports: ?bool = null,
+    modelSetupIntroduced: ?bool = null,
+};
+
 /// One part of a report's transcript, appended where the staged bytes end.
 pub const FeedbackStage = struct {
     generation: []const u8,

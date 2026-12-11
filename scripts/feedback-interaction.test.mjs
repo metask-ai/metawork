@@ -107,7 +107,6 @@ async function setup(
   errorCode = "metask_service_unavailable",
   account = {},
 ) {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
   const snapshot = structuredClone(fixture);
   snapshot.tasks = [];
   Object.assign(snapshot.account, {
