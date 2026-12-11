@@ -1400,6 +1400,20 @@ test("Foundation families keep relative imports home and publish no root or forw
   );
 });
 
+test("the image family keeps its retired src/image root and module names out", () => {
+  assert.equal(existsSync(new URL("src/image/", root)), false);
+  assert.doesNotMatch(
+    read("build.zig"),
+    /src\/image\/|"image_(?:container|png)"/,
+  );
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    assert.doesNotMatch(
+      read(file),
+      /@import\("image_(?:container|png)"\)/,
+      file,
+    );
+});
+
 test("the Foundation family rules reject synthetic violations", () => {
   for (const [file, source] of [
     [
