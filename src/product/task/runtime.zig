@@ -6529,9 +6529,23 @@ pub const Runtime = struct {
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(allocator);
         for (self.tasks) |entry| if (entry) |task| try ids.append(allocator, task.durable.id);
+        try self.appendUnrestoredTaskIds(allocator, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// Task numbers this history holds but could not restore: a record kept
+    /// as it is, or a failure record naming it. Which blobs they reference
+    /// cannot be read, so their whole directories count as referenced.
+    pub fn unrestoredTaskIds(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
+        var ids: std.ArrayList(u64) = .empty;
+        errdefer ids.deinit(allocator);
+        try self.appendUnrestoredTaskIds(allocator, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    fn appendUnrestoredTaskIds(self: *const Runtime, allocator: std.mem.Allocator, ids: *std.ArrayList(u64)) std.mem.Allocator.Error!void {
         for (self.retained.items) |record| if (record.kind == .task) try ids.append(allocator, record.id);
         for (self.failures.items) |failure| try ids.append(allocator, failure.task_id);
-        return ids.toOwnedSlice(allocator);
     }
 
     pub fn takeRecentOrder(self: *Runtime) u64 {
@@ -7109,7 +7123,12 @@ pub const Runtime = struct {
                 references[index] = record.blob;
                 index += 1;
             };
-        store.cleanupOrphans(self.allocator, references, self.owned_task_floor) catch |err| {
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch {
+            health.store(.unavailable, .release);
+            return;
+        };
+        defer self.allocator.free(unrestored);
+        store.cleanupOrphans(self.allocator, references, self.owned_task_floor, unrestored) catch |err| {
             health.store(
                 if (err == error.PersistenceOutcomeUnknown)
                     .outcome_unknown
@@ -7160,7 +7179,9 @@ pub const Runtime = struct {
                 }
             }
         }
-        store.cleanupOrphans(self.allocator, references, max_bytes, self.owned_task_floor) catch return;
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
+        defer self.allocator.free(unrestored);
+        store.cleanupOrphans(self.allocator, references, max_bytes, self.owned_task_floor, unrestored) catch return;
     }
 
     fn syncCheckpointPostprocess(

@@ -750,6 +750,9 @@ pub const RecoveredState = struct {
     dropped_workspaces: usize = 0,
     dropped_tasks: usize = 0,
     degraded: bool = false,
+    /// A record was dropped without its Task number kept anywhere: the
+    /// recovered history cannot name every Task it held.
+    lost_records: bool = false,
 
     pub fn deinit(self: *@This()) void {
         const allocator = self.arena.child_allocator;
@@ -3501,6 +3504,7 @@ pub fn decodeRecovering(
     var dropped_tasks: usize = 0;
     var dropped_failures: usize = 0;
     var degraded = false;
+    var lost_records = false;
     var metadata_seen = false;
     var saw_frame = false;
     var offset: usize = 0;
@@ -3509,6 +3513,7 @@ pub fn decodeRecovering(
             std.mem.eql(u8, input[offset .. offset + frame_magic.len], frame_magic);
         if (!has_magic) {
             degraded = true;
+            lost_records = true;
             offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         }
@@ -3518,6 +3523,7 @@ pub fn decodeRecovering(
         saw_frame = true;
         if (input.len - offset < frame_header_bytes) {
             degraded = true;
+            lost_records = true;
             break;
         }
         const header = input[offset .. offset + frame_header_bytes];
@@ -3529,6 +3535,7 @@ pub fn decodeRecovering(
         const payload_checksum = std.mem.readInt(u32, header[32..36], .little);
         if (std.hash.Crc32.hash(header[0..28]) != header_checksum) {
             degraded = true;
+            lost_records = true;
             offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         }
@@ -3546,11 +3553,13 @@ pub fn decodeRecovering(
         const payload_start = offset + frame_header_bytes;
         const payload_end = std.math.add(usize, payload_start, payload_len) catch {
             degraded = true;
+            lost_records = true;
             offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         };
         if (header[4] != 0 or payload_len > max_snapshot_bytes or payload_end > input.len) {
             degraded = true;
+            lost_records = true;
             if (payload_end <= input.len) offset = payload_end else offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         }
@@ -3712,7 +3721,10 @@ pub fn decodeRecovering(
                 }
                 try failure_values.append(arena_allocator, failure);
             },
-            else => degraded = true,
+            else => {
+                degraded = true;
+                lost_records = true;
+            },
         }
         offset = payload_end;
     }
@@ -3844,6 +3856,7 @@ pub fn decodeRecovering(
         .dropped_workspaces = dropped_workspaces,
         .dropped_tasks = dropped_tasks,
         .degraded = degraded or dropped_failures != 0 or failure_values.items.len != 0,
+        .lost_records = lost_records or dropped_failures != 0,
     };
 }
 
@@ -3856,9 +3869,12 @@ fn appendTaskFailure(
     reason: []const u8,
 ) !void {
     // A failure record is itself a Task-scoped fact. If the damaged frame no
-    // longer carries a trustworthy identity, retain only degraded health and
-    // never manufacture an invalid record that could poison restore.
-    if (task_id == 0 or recent_order == 0) return;
+    // longer carries a trustworthy identity, count it dropped and never
+    // manufacture an invalid record that could poison restore.
+    if (task_id == 0 or recent_order == 0) {
+        dropped_failures.* += 1;
+        return;
+    }
     if (failures.items.len < max_failure_records) {
         try failures.append(allocator, .{
             .task_id = task_id,
@@ -4983,6 +4999,76 @@ test "damaged current-format frames recover an empty projection" {
     try std.testing.expect(recovered.degraded);
     try std.testing.expectEqual(@as(usize, 1), recovered.dropped_workspaces);
     try std.testing.expectEqual(@as(usize, 1), recovered.dropped_tasks);
+}
+
+test "a Task frame dropped without its number is a lost record; one kept as a failure is not" {
+    var workspaces = [_]WorkspaceWire{.{
+        .id = 1,
+        .epoch = 1,
+        .kind = "manual",
+        .canonical_root = "/tmp/repo",
+        .display_name = "repo",
+        .visible = true,
+        .recent_order = 1,
+    }};
+    var tasks = [_]TaskWire{.{
+        .id = 1,
+        .recent_order = 1,
+        .workspace_id = 1,
+        .workspace_epoch = 1,
+        .workspace_root = "/tmp/repo",
+        .title = "task",
+        .title_redacted = false,
+        .archived = false,
+        .permission_profile = "approval_required",
+        .permission_interaction = "interactive",
+        .binding = .{ .epoch = 1, .execution_generation = 1, .protocol = "openai_chat_completions", .model = "m" },
+        .next_run_generation = 0,
+        .active_operation = null,
+        .runs = &.{},
+        .compacts = &.{},
+        .ui_history = &.{},
+    }};
+    var bytes: [64 * 1024]u8 = undefined;
+    const encoded = try encode(&bytes, .{
+        .next_workspace_id = 2,
+        .next_workspace_recent_order = 2,
+        .next_task_id = 2,
+        .next_task_recent_order = 2,
+        .workspaces = &workspaces,
+        .tasks = &tasks,
+    }, testLimits());
+    var task_frame: ?usize = null;
+    var cursor: usize = 0;
+    while (cursor < encoded.len) {
+        if (bytes[cursor + 5] == record_task) task_frame = cursor;
+        const payload_len = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(encoded[cursor + 24 .. cursor + 28].ptr)), .little);
+        cursor += frame_header_bytes + payload_len;
+    }
+    const frame = task_frame.?;
+    {
+        var clean = try decodeRecovering(std.testing.allocator, encoded, testLimits());
+        defer clean.deinit();
+        try std.testing.expect(!clean.lost_records);
+    }
+    // A damaged payload under an intact header: Task 1 is still named, by a
+    // failure record.
+    bytes[frame + frame_header_bytes] ^= 0xff;
+    {
+        var named = try decodeRecovering(std.testing.allocator, bytes[0..encoded.len], testLimits());
+        defer named.deinit();
+        try std.testing.expect(!named.lost_records);
+        try std.testing.expectEqual(@as(usize, 1), named.value.failures.len);
+        try std.testing.expectEqual(@as(u64, 1), named.value.failures[0].task_id);
+    }
+    bytes[frame + frame_header_bytes] ^= 0xff;
+    // A damaged header: nothing names the Task any more.
+    bytes[frame + 8] ^= 0xff;
+    var lost = try decodeRecovering(std.testing.allocator, bytes[0..encoded.len], testLimits());
+    defer lost.deinit();
+    try std.testing.expect(lost.lost_records);
+    try std.testing.expectEqual(@as(usize, 0), lost.value.tasks.len);
+    try std.testing.expectEqual(@as(usize, 0), lost.value.failures.len);
 }
 
 test "one damaged Task frame does not poison surviving history" {
