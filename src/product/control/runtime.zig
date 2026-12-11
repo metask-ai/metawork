@@ -1470,6 +1470,23 @@ test "Task model credential collection carries more than 128 known values and re
     try std.testing.expect(!harness.complete);
 }
 
+/// Application's drafts store, told when a Task is gone.
+pub const DraftsPort = struct {
+    context: *anyopaque,
+    remove_task_fn: *const fn (*anyopaque, u64) void,
+};
+
+/// What a fully read history has, for removing drafts nothing reaches.
+pub const DraftsLive = struct {
+    task_ids: []u64,
+    workspace_ids: []u64,
+
+    pub fn deinit(self: DraftsLive, allocator: std.mem.Allocator) void {
+        allocator.free(self.task_ids);
+        allocator.free(self.workspace_ids);
+    }
+};
+
 pub const Runtime = struct {
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
@@ -1489,6 +1506,8 @@ pub const Runtime = struct {
     log_sink: ?product_log.Sink,
     task_persistence: TaskPersistence,
     task_persistence_health: TaskPersistenceHealth,
+    /// Set by Application once its drafts store runs.
+    drafts_port: ?DraftsPort = null,
     approval_syncing: bool = false,
     // Deferred lifecycle facts share the approval writer; unknown keeps its
     // exact candidate until an explicit readback decides the canonical record.
@@ -4695,6 +4714,50 @@ pub const Runtime = struct {
         try self.handoffReady();
         const instance = self.task_persistence.instance_fn orelse return error.TaskPersistenceUnavailable;
         return instance(self.task_persistence.context) orelse error.TaskPersistenceUnavailable;
+    }
+
+    /// The history store's identity, which names its drafts directory;
+    /// null while the history's records could not be read.
+    pub fn draftsHistoryIdentity(self: *Runtime) ?[32]u8 {
+        if (!self.task_persistence.enabled) return null;
+        switch (self.task_persistence_health) {
+            .unavailable, .read_failed, .corrupt => return null,
+            else => {},
+        }
+        const instance = self.task_persistence.instance_fn orelse return null;
+        return instance(self.task_persistence.context);
+    }
+
+    pub fn draftsTaskExists(self: *const Runtime, task_id: u64) bool {
+        return self.task_runtime.taskExists(task_id);
+    }
+
+    pub fn draftsWorkspaceExists(self: *const Runtime, workspace_id: u64) bool {
+        return self.workspace.facts(workspace_id) != null;
+    }
+
+    /// Every Task and registered Workspace, ascending, while the history was
+    /// read completely; null otherwise, when nothing may be pruned.
+    pub fn draftsLive(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error!?DraftsLive {
+        if (!self.task_persistence.enabled or self.task_persistence_health != .ready) return null;
+        var tasks: std.ArrayList(u64) = .empty;
+        errdefer tasks.deinit(allocator);
+        try self.task_runtime.appendTaskIds(allocator, &tasks);
+        var workspaces: std.ArrayList(u64) = .empty;
+        errdefer workspaces.deinit(allocator);
+        var index: usize = 0;
+        while (index < self.workspace.records.len) : (index += 1)
+            if (self.workspace.factsAt(index)) |facts| try workspaces.append(allocator, facts.id);
+        std.mem.sort(u64, tasks.items, {}, std.sort.asc(u64));
+        std.mem.sort(u64, workspaces.items, {}, std.sort.asc(u64));
+        const task_ids = try tasks.toOwnedSlice(allocator);
+        errdefer allocator.free(task_ids);
+        return .{ .task_ids = task_ids, .workspace_ids = try workspaces.toOwnedSlice(allocator) };
+    }
+
+    /// Where a deleted Task's draft goes (src/app/drafts_coordinator.zig).
+    pub fn setDraftsPort(self: *Runtime, port: ?DraftsPort) void {
+        self.drafts_port = port;
     }
 
     fn checkHandoffAccount(self: *Runtime, binding: u64, account: []const u8) Error!void {
@@ -9647,6 +9710,8 @@ pub const Runtime = struct {
     fn taskRecordDeleted(context: *anyopaque, task_id: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
+        // The history no longer has the Task, so nothing reaches its draft.
+        if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
     }
 
     fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {

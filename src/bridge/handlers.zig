@@ -341,6 +341,39 @@ pub const SettingsChange = struct {
     modelSetupIntroduced: ?bool = null,
 };
 
+/// Which draft: exactly one id, the one its kind names.
+pub const DraftSlot = struct {
+    kind: []const u8,
+    taskId: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    operationId: ?[]const u8 = null,
+};
+
+pub const DraftRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    slot: DraftSlot,
+};
+
+/// `value` null removes the draft; its shape follows the slot's kind.
+pub const DraftWrite = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    slot: DraftSlot,
+    value: std.json.Value,
+};
+
+/// Transition: handoffs an older release kept in the WebView.
+pub const DraftImport = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    items: []const struct {
+        operationId: []const u8,
+        record: std.json.Value,
+        content: std.json.Value,
+    },
+};
+
 /// One part of a report's transcript, appended where the staged bytes end.
 pub const FeedbackStage = struct {
     generation: []const u8,

@@ -1,29 +1,53 @@
-import { useCallback, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
+import type {
+  DraftSlot,
+  WireNewDraft,
+  WireOriginalMessage,
+} from "../../bridge/drafts.ts";
 import {
-  clearTaskDraft,
   newTaskDraftMoveDecision,
-  pruneTaskDrafts,
-  readNewTaskDraft,
-  readTaskDraft,
-  readNewTaskDraftRecord,
-  writeNewTaskDraftRecord,
+  newTaskDraftSlot,
+  persistedDraft,
+  persistedNewTaskDraft,
+  restoredDraft,
+  restoredNewTaskDraft,
+  taskDraftSlot,
   type NewTaskDirectory,
-  writeTaskDraft,
+  type NewTaskDraftRecord,
 } from "./drafts.ts";
+import type { HostDraftStore } from "./host-drafts.ts";
 import {
+  composerDraftHasContent,
   draftWithoutAttachments,
   emptyComposerDraft,
   type ComposerAttachment,
   type ComposerDraft,
 } from "./slash.ts";
 
+/** Re-renders when the store learns or sends anything. */
+function useDraftStoreVersion(store: HostDraftStore) {
+  return useSyncExternalStore(
+    useCallback((listener) => store.subscribe(listener), [store]),
+    () => store.version,
+    () => store.version,
+  );
+}
+
 function useDrafts(
+  store: HostDraftStore,
   activeId: string | null,
+  slotOf: (id: string) => DraftSlot,
   readDraft: (id: string) => ComposerDraft,
   writeDraft: (id: string, value: ComposerDraft) => void,
-  clearStoredDraft: (id: string) => void,
 ) {
+  useDraftStoreVersion(store);
   const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
   const draftsRef = useRef(drafts);
   const activeRef = useRef(activeId);
@@ -35,6 +59,14 @@ function useDrafts(
   const draft = activeId
     ? (drafts[activeId] ?? readDraft(activeId))
     : emptyComposerDraft();
+  // Leaving a slot sends what it still holds instead of waiting.
+  useEffect(() => {
+    if (!activeId) return;
+    const slot = slotOf(activeId);
+    return () => store.flush(slot);
+  }, [activeId, slotOf, store]);
+  /** Whether the active slot's stored draft is known, so it can be edited. */
+  const ready = activeId ? store.ready(slotOf(activeId)) : true;
   const getDraft = useCallback(
     (id: string) => draftsRef.current[id] ?? readDraft(id),
     [readDraft],
@@ -75,9 +107,26 @@ function useDrafts(
       const next = { ...draftsRef.current };
       delete next[id];
       publish(next);
-      clearStoredDraft(id);
+      writeDraft(id, emptyComposerDraft());
     },
-    [publish, clearStoredDraft],
+    [publish, writeDraft],
+  );
+  /**
+   * A submission took the draft: the Composer shows it empty at once, and
+   * the Host keeps the text until `releaseSubmitted` says how it went.
+   */
+  const holdSubmitted = useCallback(
+    (id: string) => {
+      publish({ ...draftsRef.current, [id]: emptyComposerDraft() });
+      store.hold(slotOf(id));
+    },
+    [publish, slotOf, store],
+  );
+  const releaseSubmitted = useCallback(
+    (id: string, accepted: boolean) => {
+      store.release(slotOf(id), accepted);
+    },
+    [slotOf, store],
   );
   const acknowledgeDraft = useCallback(
     (id: string, submitted: ComposerDraft) => {
@@ -114,11 +163,12 @@ function useDrafts(
       delete next[from];
       if (decision === "move") next[to] = source;
       publish(next);
-      clearStoredDraft(from);
+      // The target goes first: an interruption leaves both, never neither.
       if (decision === "move") writeDraft(to, source);
+      writeDraft(from, emptyComposerDraft());
       return decision;
     },
-    [publish, clearStoredDraft, readDraft, writeDraft],
+    [publish, readDraft, writeDraft],
   );
   const pruneDraftCache = useCallback(
     (validIds: ReadonlySet<string>) => {
@@ -143,78 +193,147 @@ function useDrafts(
         next[id] = draftWithoutAttachments(value, true);
     publish(next);
   }, [publish]);
+  /** Resolves once the slot's stored draft is known. */
+  const loadDraft = useCallback(
+    async (id: string) => {
+      await store.load(slotOf(id));
+      return getDraft(id);
+    },
+    [getDraft, slotOf, store],
+  );
   return {
     draft,
+    ready,
     getDraft,
     currentDraft,
     commitDraft,
     updateDraft,
     setDraft,
     clearDraft,
+    holdSubmitted,
+    releaseSubmitted,
     acknowledgeDraft,
     moveDraft,
     pruneDraftCache,
     invalidateAttachments,
+    loadDraft,
   };
 }
 
-export function useTaskDrafts(activeTaskId: string | null) {
+export function useTaskDrafts(
+  store: HostDraftStore,
+  activeTaskId: string | null,
+) {
+  const readDraft = useCallback(
+    (taskId: string) => {
+      const stored = store.peek({ kind: "task", taskId });
+      return stored ? restoredDraft(stored.draft) : emptyComposerDraft();
+    },
+    [store],
+  );
+  const writeDraft = useCallback(
+    (taskId: string, value: ComposerDraft) => {
+      const slot = { kind: "task" as const, taskId };
+      if (!composerDraftHasContent(value)) {
+        store.set(slot, null);
+        return;
+      }
+      const draft = persistedDraft(value);
+      // A draft past the Host's limits stays in memory only.
+      if (draft) store.set(slot, { draft });
+    },
+    [store],
+  );
   const drafts = useDrafts(
+    store,
     activeTaskId,
-    readTaskDraft,
-    writeTaskDraft,
-    clearTaskDraft,
+    taskDraftSlot,
+    readDraft,
+    writeDraft,
   );
 
+  // The Host deletes a deleted Task's draft itself; this only forgets the
+  // ones held in memory.
   const pruneDrafts = useCallback(
-    (validTaskIds: readonly string[]) => {
-      const valid = new Set(validTaskIds);
-      pruneTaskDrafts(valid);
-      return drafts.pruneDraftCache(valid);
-    },
+    (validTaskIds: readonly string[]) =>
+      drafts.pruneDraftCache(new Set(validTaskIds)),
     [drafts.pruneDraftCache],
   );
 
   return { ...drafts, pruneDrafts };
 }
 
-export function useNewTaskDrafts(activeDraftId: string | null) {
-  const [directories, setDirectories] = useState<
-    Record<string, NewTaskDirectory>
+export function useNewTaskDrafts(
+  store: HostDraftStore,
+  activeDraftId: string | null,
+) {
+  const [records, setRecords] = useState<
+    Record<string, Omit<NewTaskDraftRecord, "content">>
   >({});
-  const directoriesRef = useRef(directories);
-  const getDirectory = useCallback(
+  const recordsRef = useRef(records);
+  const storedRecord = useCallback(
     (id: string) =>
-      directoriesRef.current[id] ?? readNewTaskDraftRecord(id).directory,
-    [],
+      restoredNewTaskDraft(
+        store.peek(newTaskDraftSlot(id)) as WireNewDraft | null,
+      ),
+    [store],
+  );
+  const getRecord = useCallback(
+    (id: string): Omit<NewTaskDraftRecord, "content"> => {
+      const known = recordsRef.current[id];
+      if (known) return known;
+      const { content: _content, ...rest } = storedRecord(id);
+      return rest;
+    },
+    [storedRecord],
   );
   const write = useCallback(
-    (id: string, content: ComposerDraft) => {
-      writeNewTaskDraftRecord(id, { directory: getDirectory(id), content });
+    (id: string, record: NewTaskDraftRecord) => {
+      const value = persistedNewTaskDraft(record);
+      // undefined: past the Host's limits, kept in memory only.
+      if (value !== undefined) store.set(newTaskDraftSlot(id), value);
     },
-    [getDirectory],
+    [store],
   );
-  const clear = useCallback(
-    (id: string) => write(id, emptyComposerDraft()),
-    [write],
+  const readDraft = useCallback(
+    (id: string) => storedRecord(id).content,
+    [storedRecord],
   );
-  const drafts = useDrafts(activeDraftId, readNewTaskDraft, write, clear);
+  const writeDraft = useCallback(
+    (id: string, content: ComposerDraft) => {
+      write(id, { ...getRecord(id), content });
+    },
+    [getRecord, write],
+  );
+  const drafts = useDrafts(
+    store,
+    activeDraftId,
+    newTaskDraftSlot,
+    readDraft,
+    writeDraft,
+  );
+  const setRecordFor = useCallback(
+    (id: string, record: Omit<NewTaskDraftRecord, "content">) => {
+      const next = { ...recordsRef.current, [id]: record };
+      recordsRef.current = next;
+      setRecords(next);
+      write(id, { ...record, content: drafts.getDraft(id) });
+    },
+    [drafts.getDraft, write],
+  );
   const setDirectoryFor = useCallback(
     (id: string, directory: NewTaskDirectory) => {
-      const next = { ...directoriesRef.current, [id]: directory };
-      directoriesRef.current = next;
-      setDirectories(next);
-      writeNewTaskDraftRecord(id, { directory, content: drafts.getDraft(id) });
+      setRecordFor(id, { ...getRecord(id), directory });
     },
-    [drafts.getDraft],
+    [getRecord, setRecordFor],
   );
   const moveDraft = useCallback(
     (from: string, to: string) => {
       if (from === to) return "same" as const;
       const source = drafts.getDraft(from),
         target = drafts.getDraft(to);
-      const sourceDirectory = getDirectory(from),
-        targetDirectory = getDirectory(to);
+      const sourceDirectory = getRecord(from).directory,
+        targetDirectory = getRecord(to).directory;
       const decision = newTaskDraftMoveDecision(
         source,
         target,
@@ -234,22 +353,48 @@ export function useNewTaskDrafts(activeDraftId: string | null) {
       drafts.getDraft,
       drafts.setDraft,
       drafts.clearDraft,
-      getDirectory,
+      getRecord,
       setDirectoryFor,
     ],
   );
   return {
     ...drafts,
     moveDraft,
+    /** Drops the slot: its text, directory and quoted message. */
     discardDraft(id: string) {
       drafts.clearDraft(id);
-      setDirectoryFor(id, { kind: "project_default" });
+      const next = { ...recordsRef.current };
+      delete next[id];
+      recordsRef.current = next;
+      setRecords(next);
+      store.set(newTaskDraftSlot(id), null);
     },
     directory: activeDraftId
-      ? getDirectory(activeDraftId)
+      ? getRecord(activeDraftId).directory
       : ({ kind: "project_default" } as NewTaskDirectory),
     setDirectory: (directory: NewTaskDirectory) => {
       if (activeDraftId) setDirectoryFor(activeDraftId, directory);
+    },
+    /** The inbox message an active handoff slot may quote. */
+    originalMessage: (id: string): WireOriginalMessage | undefined =>
+      getRecord(id).originalMessage,
+    setOriginalMessage: (id: string, message: WireOriginalMessage) => {
+      setRecordFor(id, { ...getRecord(id), originalMessage: message });
+    },
+    /** Starts a handoff's slot with its first text and the quoted message. */
+    startDraft: (
+      id: string,
+      content: ComposerDraft,
+      originalMessage: WireOriginalMessage | undefined,
+    ) => {
+      const record = {
+        directory: { kind: "project_default" } as NewTaskDirectory,
+        ...(originalMessage ? { originalMessage } : {}),
+      };
+      const next = { ...recordsRef.current, [id]: record };
+      recordsRef.current = next;
+      setRecords(next);
+      drafts.setDraft(id, content);
     },
   };
 }

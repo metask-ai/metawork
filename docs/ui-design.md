@@ -836,7 +836,7 @@ Command 只是现有动作的键盘入口。选择后由 `App` action controller
 
 选择 Skill 后，在同一 Composer 输入框内、正文上方显示带图标的紧凑中性标签（32 px 高、12 px 常规字重），不挤占正文行宽。点击标签名称打开技能说明浮层，显示名称、当前目录中的真实说明和调用名，支持关闭和 Escape；独立移除按钮保留，移除后保留正文并回到编辑器。继续用原多行编辑器写消息。`/review src/main.zig` 选择后把尾随文本保留为正文，光标位于标签之后、正文之前。正文起点无选区时，裸 Backspace 一次移除整枚标签并保留正文，其他位置沿用原生删除和输入法行为。Composer、失败提示、重试和历史统一使用标签与正文。发送时正文作为完整值随明确选择提交，适用现有 Skill 输入预算及 Host 校验；每条消息至多一个 Skill，已选 Skill 时“添加技能”禁用并说明这一点。Skill 标签可以与附件 chip 同在一条草稿里，见 [§8.2](#82-文件附件)；已有附件且尚未选 Skill 时，首 token 的 `/` 只列技能，不列命令，因为命令不消费草稿里的附件。已有草稿的历史值按原数据读入并显示为正文，编辑后按完整消息提交。
 
-Skill draft 与 Text draft 一样按 Task/New-task scope 保存在 Renderer session storage；有效输入与失败/未知提交的恢复继续遵守既有草稿合同。草稿按 Core 逻辑 policy key 关联当前候选：参数定义不变时自动更新具体身份和双 revision，保留参数；参数定义改变时保留内容并提示检查，缺失、禁用或冲突时显示真实不可用原因。无关 Skill 更新不使草稿失效。旧 session 草稿没有逻辑 key 时，只能在原 concrete ID 与双 revision 仍精确匹配当前候选后补齐；否则保留参数并要求重选，不能按名称或路径迁移。用户发送后由 Host 接收并串行完成新 Run 的目录查询、恢复与绑定准备，Renderer 不执行“先刷新 Workspace、再刷新 Task”的两步流程，也不自动重放已发送命令。普通文字保持可编辑与可接收；刷新仅作为主动重查与异常恢复动作。
+Skill draft 与 Text draft 一样按 Task/New-task scope 由 Host 保存，重启后仍在（[Product 草稿合同](product-architecture.md#47-composer-草稿)）；有效输入与失败/未知提交的恢复继续遵守既有草稿合同。草稿按 Core 逻辑 policy key 关联当前候选：参数定义不变时自动更新具体身份和双 revision，保留参数；参数定义改变时保留内容并提示检查，缺失、禁用或冲突时显示真实不可用原因。无关 Skill 更新不使草稿失效。从较早消息重建、无法与当前目录确认的选择没有逻辑 key，保留参数并要求重选，不能按名称或路径迁移。用户发送后由 Host 接收并串行完成新 Run 的目录查询、恢复与绑定准备，Renderer 不执行“先刷新 Workspace、再刷新 Task”的两步流程，也不自动重放已发送命令。普通文字保持可编辑与可接收；刷新仅作为主动重查与异常恢复动作。
 
 | Task state                                        | Composer behavior                                   |
 | ------------------------------------------------- | --------------------------------------------------- |
@@ -873,7 +873,7 @@ ready 附件按选择顺序显示可换行的紧凑 chip，包含经过 Host 校
 
 普通消息没有附件且文字为空或全是空白时，发送按钮保持禁用。有 ready 附件时文字可为空，非空文字先于全部附件提交，chip 顺序就是 input part 顺序。经 Host 按[产品输入限制](requirements.md#53-task)接纳的非图片文件以“文件”展示并可与图片混合发送。空文件、超限或无法解码的已识别图片在整批 staging 时以 typed reason 拒绝，不发布部分 chip。附件可以与一个 Skill 同在一条消息：先选 Skill 再加附件时，标签保留，原正文按输入框显示的样子成为消息文字；先加附件再选 Skill 时，附件与文字保留。带附件时正文是用户消息，不作为 Skill 参数，因此 Skill 参数定义变化不阻止发送，适用多模态的文字上限，文字也可留空。移除标签保留文字与附件；移除最后一个附件回到 Skill 草稿，文字成为它的唯一参数值。模型明确声明不支持图片时仍可发送，Host 按下文规则将图片转换成原件引用。
 
-附件 token 与 metadata 只保存在当前 Renderer connection 的内存草稿；Task 切换可以保留，document generation replacement、reload 或 disconnect 后必须清除。Renderer 只允许保存一个不含名称、大小、类型和 token 的 generic marker，使 reload 后能提示“未发送的附件需要重新选择”。文字/Skill 仍按既有 tagged session storage 保存；带 Skill 的附件草稿保存为带该 marker 的 Skill 草稿，文字为其唯一参数值。普通 Composer 提交会话捕获本次附件与文字后清空所属草稿，后续编辑成为独立草稿，不等待实际 Run 启动。New task 创建期间沿用同一有界提交会话，取得 Task identity 后按序交付；旧回执只结算原提交，不清除新草稿。timeout 先 resync snapshot，不自动重放或恢复已消费 token；接收和原件结算见 [Product 附件合同](product-architecture.md#26-文件-attachment-staging)。
+附件 token 与 metadata 只保存在当前 Renderer connection 的内存草稿；Task 切换可以保留，document generation replacement、reload 或 disconnect 后必须清除。Host 保存的草稿只带一个不含名称、大小、类型和 token 的 generic marker，使 reload 或重启后能提示“未发送的附件需要重新选择”。文字/Skill 由 Host 保存；带 Skill 的附件草稿保存为带该 marker 的 Skill 草稿，文字为其唯一参数值。草稿在停止输入 500 ms 后写入，连续输入时至少每 2 s 写入一次；删空立即删除，切换槽位、页面隐藏或卸载、连接结束时立即写入，写入失败按 1–30 s 退避重试；WebView 崩溃或 Host 发起的重载会丢掉最后一次写入之后不到 500 ms 的输入。槽位的已存草稿读到之前，Composer 保持不可编辑，不另加加载提示；Host 无法保存草稿时只在内存中保留，Composer 照常可用。普通 Composer 提交会话捕获本次附件与文字后清空输入框，后续编辑成为独立草稿，不等待实际 Run 启动；Host 保存的草稿在输入被接受后才删除，未被接受或结果未知时保留。New task 创建期间沿用同一有界提交会话，取得 Task identity 后按序交付；旧回执只结算原提交，不清除新草稿。timeout 先 resync snapshot，不自动重放或恢复已消费 token；接收和原件结算见 [Product 附件合同](product-architecture.md#26-文件-attachment-staging)。
 
 图片模型输入可以经过缩放和 PNG 转码，原件仍完整保留；其他文件由 Agent 按需选择工具或 Skill 处理本地原件。内部预览、引用和上下文预算不作为附件类型的另一套文件大小上限展示。
 
