@@ -38,13 +38,14 @@ import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import {
   handoffDraftKey,
+  handoffRecord,
   matchingDrafts,
   newHandoffDraft,
-  readHandoffDrafts,
-  removeHandoffDraft,
-  saveHandoffDraft,
+  restoredHandoffDraft,
   type HandoffDraft,
 } from "../features/inbox/handoff-drafts.ts";
+import type { WireOriginalMessage } from "../bridge/drafts.ts";
+import { useHostDrafts } from "./host-drafts.ts";
 import type {
   HandoffSource,
   InboxMessage,
@@ -404,9 +405,12 @@ function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
     : null;
 }
 
-function handoffInput(draft: ComposerDraft, handoff?: HandoffDraft) {
-  if (!handoff?.originalMessage?.included) return draft;
-  const result = appendHandoffQuote(draft, handoff.originalMessage.quote);
+function handoffInput(
+  draft: ComposerDraft,
+  originalMessage?: WireOriginalMessage,
+) {
+  if (!originalMessage?.included) return draft;
+  const result = appendHandoffQuote(draft, originalMessage.quote);
   return result.kind === "prepared" ? result.draft : null;
 }
 
@@ -562,16 +566,10 @@ export default function App() {
     useState<ApprovalMode | null>(null);
   const [newTaskRequestedModel, setNewTaskRequestedModel] =
     useState<ModelRef | null>(null);
-  const [handoffDrafts, setHandoffDrafts] = useState(readHandoffDrafts);
   const [handoffId, setHandoffId] = useState<string | null>(null);
   const [handoffNotice, setHandoffNotice] = useState<MessageId | null>(null);
   const handoffRequest = useRef<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
-  useEffect(() => {
-    const reload = () => setHandoffDrafts(readHandoffDrafts());
-    window.addEventListener("storage", reload);
-    return () => window.removeEventListener("storage", reload);
-  }, []);
   const composerCatalogRefreshPending = useRef(new Set<string>());
   const skillRefreshPending = useRef(false);
   const [skillRefreshRequest, setSkillRefreshRequest] = useState<{
@@ -639,6 +637,7 @@ export default function App() {
   } = useUiResponseStates();
   const client = useMemo(() => new BridgeClient(), []);
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
+  const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // The Host keeps whether the introduction was handled. Until it answers,
   // the introduction does not open on its own.
   const modelSetupHandled =
@@ -1779,7 +1778,22 @@ export default function App() {
     if (nextSearchCursor && searchResults.length === 0)
       setSearchCursor(nextSearchCursor);
   }, [nextSearchCursor, searchResults.length]);
-  const taskDrafts = useTaskDrafts(appState.activeTaskId);
+  const taskDrafts = useTaskDrafts(draftStore, appState.activeTaskId);
+  const handoffDrafts = useMemo(
+    () =>
+      draftStore
+        .handoffRecords()
+        .map(({ operationId, record }) =>
+          restoredHandoffDraft(
+            operationId,
+            draftStore.storeIdentity ?? "",
+            record,
+          ),
+        ),
+    // The store's version names every change to its records.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draftStore, draftStore.version],
+  );
   const newTaskDraftActive =
     appState.draftOpen || appState.activeTaskId === null;
   const showingNewTaskDraft = route === "workbench" && newTaskDraftActive;
@@ -1794,7 +1808,7 @@ export default function App() {
   const newTaskDraftId = handoff
     ? handoffDraftKey(handoff.operationId)
     : newTaskDraftStorageId(newTaskDraftActive, appState.draftProjectId);
-  const newTaskDrafts = useNewTaskDrafts(newTaskDraftId);
+  const newTaskDrafts = useNewTaskDrafts(draftStore, newTaskDraftId);
   const composerDraft = newTaskDraftActive
     ? newTaskDrafts.draft
     : taskDrafts.draft;
@@ -2066,7 +2080,12 @@ export default function App() {
   const skillDraftCurrent =
     draftSkillSelection(composerDraft) === null ||
     isSkillDraftCurrent(composerDraft, skillCatalog);
-  const outgoingDraft = handoffInput(currentComposerDraft, handoff);
+  const outgoingDraft = handoffInput(
+    currentComposerDraft,
+    handoff
+      ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
+      : undefined,
+  );
   const composerRunInput =
     outgoingDraft && composerDraftToRunInput(outgoingDraft);
   const newTaskModelState = newTaskModelSelectionState(
@@ -3634,14 +3653,23 @@ export default function App() {
     });
   }
   function rememberHandoff(draft: HandoffDraft) {
-    saveHandoffDraft(draft);
-    setHandoffDrafts(readHandoffDrafts());
+    draftStore.set(
+      { kind: "handoff", operationId: draft.operationId },
+      handoffRecord(draft),
+    );
   }
   const verifyDraftAliases = useCallback(
     (source: HandoffSource, storeId: string, title: string) => {
       try {
-        let changed = false;
-        const saved = readHandoffDrafts();
+        const saved = draftStore
+          .handoffRecords()
+          .map(({ operationId, record }) =>
+            restoredHandoffDraft(
+              operationId,
+              draftStore.storeIdentity ?? "",
+              record,
+            ),
+          );
         for (const draft of matchingDrafts(
           saved,
           source.account,
@@ -3659,20 +3687,19 @@ export default function App() {
             draft.title === title
           )
             continue;
-          saveHandoffDraft({
+          rememberHandoff({
             ...draft,
             title,
             aliases,
             source: { ...draft.source, canonical: source.canonical },
           });
-          changed = true;
         }
-        if (changed) setHandoffDrafts(readHandoffDrafts());
       } catch {
         setHandoffNotice("handoff.store_failed");
       }
     },
-    [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draftStore],
   );
   function showHandoffDraft(draft: HandoffDraft) {
     pendingTaskSelection.current = null;
@@ -3691,7 +3718,7 @@ export default function App() {
     task: InboxTaskView,
     message?: InboxMessage,
   ) {
-    const draft = newHandoffDraft(
+    const { draft, originalMessage } = newHandoffDraft(
       newComposerOperationId(),
       source,
       storeId,
@@ -3708,7 +3735,11 @@ export default function App() {
         return;
       }
       rememberHandoff(draft);
-      newTaskDrafts.setDraft(handoffDraftKey(draft.operationId), initial);
+      newTaskDrafts.startDraft(
+        handoffDraftKey(draft.operationId),
+        initial,
+        originalMessage,
+      );
       showHandoffDraft(draft);
     } catch {
       setHandoffNotice("handoff.store_failed");
@@ -3718,25 +3749,30 @@ export default function App() {
     inboxPage.closeTask();
     openTask(id);
   }
-  function finishDraftCreation(
+  async function finishDraftCreation(
     draft: HandoffDraft,
     id: string,
     recovered: boolean,
   ) {
     const key = handoffDraftKey(draft.operationId);
-    // A recovery transfers the unsent input only to an empty composer.
-    // If both drafts have edits, leave the source available for explicit use.
+    // A recovery transfers the unsent input only to an empty composer, so
+    // the Task's own draft is read before it is compared.
+    if (recovered) await taskDrafts.loadDraft(id);
     const recoveredInput = recovered
-      ? handoffInput(newTaskDrafts.getDraft(key), draft)
+      ? handoffInput(
+          newTaskDrafts.getDraft(key),
+          newTaskDrafts.originalMessage(key),
+        )
       : null;
+    // If both drafts have edits, leave the source available for explicit use.
     const keepSource =
       recovered &&
       (!recoveredInput || composerDraftHasContent(taskDrafts.getDraft(id)));
     if (!keepSource) {
+      // The Task's draft first, then the handoff's slot and its record.
       if (recoveredInput) taskDrafts.setDraft(id, recoveredInput);
-      removeHandoffDraft(draft.operationId);
       newTaskDrafts.discardDraft(key);
-      setHandoffDrafts(readHandoffDrafts());
+      draftStore.set({ kind: "handoff", operationId: draft.operationId }, null);
     }
     setHandoffId(null);
     setHandoffNotice(
@@ -3776,7 +3812,7 @@ export default function App() {
         attachmentAudience.current.route !== "workbench"
       )
         return;
-      if (id) finishDraftCreation(draft, id, true);
+      if (id) await finishDraftCreation(draft, id, true);
       else {
         rememberHandoff({ ...draft, pendingWorkspace: null });
         setHandoffNotice("handoff.not_created");
@@ -3798,7 +3834,9 @@ export default function App() {
     const drafted = composerDraftRef.current;
     const submitted = handoffInput(
       reconcileSkillDraft(drafted, skillCatalog),
-      handoff,
+      handoff
+        ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
+        : undefined,
     );
     if (!submitted) return;
     const input = composerDraftToRunInput(submitted);
@@ -3893,7 +3931,17 @@ export default function App() {
           model: newTaskModelState.intent.targetModelRef,
           pendingWorkspace: composerWorkspace.id,
         };
-        rememberHandoff(pending);
+        // The pending mark is on disk before the creation goes out, so a
+        // restart reconciles it instead of creating the Task twice.
+        if (
+          !(await draftStore.persist(
+            { kind: "handoff", operationId: pending.operationId },
+            handoffRecord(pending),
+          ))
+        ) {
+          if (current()) setHandoffNotice("handoff.store_failed");
+          return;
+        }
         issued = true;
         const created = await client.createTask(
           {
@@ -3920,7 +3968,7 @@ export default function App() {
         }
         if (!current()) return;
         taskId = created.taskId;
-        finishDraftCreation(pending, taskId, Boolean(created.existing));
+        await finishDraftCreation(pending, taskId, Boolean(created.existing));
         if (created.existing) return;
       } catch {
         if (current())
@@ -3980,9 +4028,10 @@ export default function App() {
       });
       submissionSessions.current.set(key, session);
     }
-    // The submission owns this draft now. Responses never clear a later draft.
-    if (draftId) newTaskDrafts.clearDraft(draftId);
-    else if (taskId) taskDrafts.clearDraft(taskId);
+    // The submission owns this draft now. Responses never clear a later
+    // draft. The Host keeps the text until the submission is accepted.
+    if (draftId) newTaskDrafts.holdSubmitted(draftId);
+    else if (taskId) taskDrafts.holdSubmitted(taskId);
     composerDraftRef.current = emptyComposerDraft();
     const anchor = localReadingAnchor(
       latestSnapshotRef.current?.tasks.find((task) => task.id === taskId) ??
@@ -4040,6 +4089,10 @@ export default function App() {
         );
       },
     );
+    if (draftId)
+      newTaskDrafts.releaseSubmitted(draftId, result.kind === "accepted");
+    else if (taskId)
+      taskDrafts.releaseSubmitted(taskId, result.kind === "accepted");
     if (bridgeGenerationRef.current !== generation) return;
     const reusableDraft =
       result.kind === "create_rejected" || result.kind === "rejected";
@@ -5598,9 +5651,13 @@ export default function App() {
         : handoff && !composerWorkspace
           ? "handoff.workdir"
           : null);
-  const originalMessage = handoff?.originalMessage;
+  const originalMessage = handoff
+    ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
+    : undefined;
   const composerLocked = Boolean(
     handoffLocked ||
+    // The stored draft is still on its way: editing now would replace it.
+    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
     (selectedTaskSummary &&
       (selectedTaskSummary.archived ||
         selectedTaskSummary.deletionStatus === "deleting" ||
@@ -5745,18 +5802,14 @@ export default function App() {
                       checked={originalMessage.included}
                       disabled={handoffLocked || !taskCanCompose}
                       onChange={(event) => {
-                        try {
-                          rememberHandoff({
-                            ...handoff,
-                            originalMessage: {
-                              ...originalMessage,
-                              included: event.currentTarget.checked,
-                            },
-                          });
-                          setHandoffNotice(null);
-                        } catch {
-                          setHandoffNotice("handoff.store_failed");
-                        }
+                        newTaskDrafts.setOriginalMessage(
+                          handoffDraftKey(handoff.operationId),
+                          {
+                            ...originalMessage,
+                            included: event.currentTarget.checked,
+                          },
+                        );
+                        setHandoffNotice(null);
                       }}
                     />
                     {t("handoff.quote")}

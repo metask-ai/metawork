@@ -65,6 +65,7 @@
 | [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
 | [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0 至 `<R0>` 的前一个版本 |
+| [交接草稿的一次性导入](#交接草稿的一次性导入)         | 过渡 | 0.3.0 至 `<D>` 的前一个版本  |
 | [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
 | [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
 | [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
@@ -156,6 +157,21 @@
 - **删除条件**：`<V>` 之后再发出两个对外版本。`<V>` 是正式版身份切换所在的对外版本。`<R0>` 和 `<V>` 在各自发布时填入。
 - **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，并打开一次，再升级。直接升级会失去这三项旧值：语言回到跟随系统；自动上报回到默认开启，用户以前关掉的会重新打开；模型设置引导会再出现一次。三个旧的 localStorage 键留在 WebView profile 里。
 
+### 交接草稿的一次性导入
+
+- **做什么**：Composer 草稿由 Host 保存以前，收件箱交接的草稿存在 WebView 的 localStorage 里：交接记录和它的 New task 槽位各一个键，引用的原文在记录里。Renderer 每次连上 Host 时先看这两类旧键：读得懂、属于当前历史库的，按当前形状交给 Host 一次（引用的原文改放到内容槽位），Host 只填补它还没有的交接；Host 记录了或已经有了，Renderer 删除旧键。读不懂的、属于别的历史库的（今天也永远匹配不上），直接删除。行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#composer-草稿)和 [Product 草稿合同](product-architecture.md#47-composer-草稿)。普通 Task 草稿和 New task 草稿过去存在 sessionStorage，升级所需的重启会清掉它们，不需要导入。
+- **代码**：
+  - Renderer：`frontend/src/app/legacy-handoff-drafts-import.ts` 的 `importLegacyHandoffDrafts`，入口是 `frontend/src/app/host-drafts.ts` 的 `useHostDrafts`。旧键前缀只出现在这个模块里。
+  - Host：`src/product/drafts/legacy_handoff_import.zig` 的 `prepare` 与 `import`，只由 `src/product/drafts.zig` 引入，经 `src/app/drafts_coordinator.zig` 的 `Coordinator.importLegacy` 接到 `metawork.drafts.importLegacy`。这条命令登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/bridge/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `beginDraftImport` 处理，Renderer 经 `frontend/src/bridge/client.ts` 的 `importLegacyDrafts` 调用。
+  - guard：`scripts/frontend-boundaries.test.mjs` 的 `the handoff drafts import keeps the old draft keys and its call in one module`，以及 `scripts/architecture-boundaries.test.mjs` 的 `the handoff drafts import is reached only through its command`，都用违规样本证明生效。
+  - 测试：`src/app/drafts_coordinator.zig` 的 `legacy handoff import fills only what the store does not have` 与 `drafts coordinator imports old handoffs and lists them`；`src/bridge/dispatcher.zig` 里 `metawork.drafts.importLegacy` 的断言。
+- **owner**：Product Control（Composer 草稿，`src/product/drafts.zig`）。
+- **为什么需要**：
+  - 交接草稿从 0.3.0 起写在 localStorage（`c1fb5d99`）。从 `<D>` 起，所有草稿由 Host 保存。
+  - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 `<D>` 直接装上切换后版本的用户，也要靠这一项把交接草稿带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 `<D>` 及以后版本的用户能带过来。
+- **删除条件**：与[用户设置的一次性导入](#用户设置的一次性导入)相同，`<V>` 之后再发出两个对外版本，可以在同一个变更里一起删除。`<D>` 在发布时填入。
+- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，并打开一次，再升级。直接升级会失去还没完成的交接草稿，包括「已发出创建、结果未知」的标记：创建如果已经在 Host 成功，Task 本身还在，只是收件箱里不再显示「继续草稿」。旧的 localStorage 键留在 WebView profile 里。
+
 ### MCP 静态请求头旧值
 
 - **类型**：长期。
@@ -197,8 +213,6 @@
 
 以下代码服务的旧形式没有对外版本写出过，或写出的数据到不了新版本。按[范围](#范围)它们不是过渡兼容，不登记；可以删除，删除前按[删除](#删除)规则由用户评估：
 
-- Renderer 草稿的旧键 `metawork.task-draft.` 和只做清理的 `metawork.task-draft-version.v1.`：旧键在 0.1.0 之前已被替换；版本键由 0.2.4–0.2.5 写在 sessionStorage 里，不会跨过升级所需的重启（推断）。
-- 没有 `skillPolicyKey` 的 Skill 草稿重绑：这类草稿只由 0.2.8 及更早的版本写在 sessionStorage 里（推断）。删除前核实现行代码不会产生无键草稿。
 - MCP 配置 schema 1 迁移，以及只由它产生的「未批准」连接状态和批准命令链：0.1.0 已经写 schema 2。
 - 历史中 `generated_video` 呈现值的转换：旧值和新值在同一个版本（0.2.12）中引入。
 - Models 退役字段 `metadata.limits` 的读取：字段在同一个版本（0.2.3）中加入和退役。

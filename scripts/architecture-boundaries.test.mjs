@@ -5085,3 +5085,74 @@ test("an installed distribution runs as the Bundle ID its installer and signatur
     /options\.identifier \?\? localDevelopmentBundleId/,
   );
 });
+
+const legacyHandoffImport = "src/product/drafts/legacy_handoff_import.zig";
+
+/**
+ * The handoff drafts import: its file is imported only by the drafts module
+ * root, and only the drafts coordinator and the Bridge command reach it.
+ */
+function legacyHandoffImportViolations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/drafts.zig" &&
+    file !== legacyHandoffImport &&
+    /@import\("[^"]*legacy_handoff_import\.zig"\)/.test(source)
+  )
+    violations.push(`${file} imports ${legacyHandoffImport}`);
+  if (
+    ![
+      "src/product/drafts.zig",
+      legacyHandoffImport,
+      "src/app/drafts_coordinator.zig",
+      "src/app.zig",
+      "src/bridge/dispatcher.zig",
+    ].includes(file) &&
+    /\blegacy_handoff_import\b/.test(source)
+  )
+    violations.push(`${file} reaches legacy_handoff_import`);
+  if (
+    // The module's own comment lists the command among what to remove.
+    ![
+      "src/bridge/commands.zig",
+      "src/bridge/dispatcher.zig",
+      legacyHandoffImport,
+    ].includes(file) &&
+    /metawork\.drafts\.importLegacy|drafts_import_legacy/.test(source)
+  )
+    violations.push(`${file} names the importLegacy command`);
+  return violations;
+}
+
+test("the handoff drafts import is reached only through its command", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      legacyHandoffImportViolations(file, read(file)),
+      [],
+      `${file} may not reach ${legacyHandoffImport}`,
+    );
+  assert.ok(existsSync(new URL(legacyHandoffImport, root)));
+  assert.match(
+    read("src/product/drafts.zig"),
+    /@import\("drafts\/legacy_handoff_import\.zig"\)/,
+  );
+  for (const [file, source] of [
+    [
+      "src/product/drafts/store.zig",
+      'const legacy = @import("legacy_handoff_import.zig");',
+    ],
+    [
+      "src/product/control/runtime.zig",
+      "_ = drafts.legacy_handoff_import.import(store, item);",
+    ],
+    [
+      "src/app/inbox_coordinator.zig",
+      'const name = "metawork.drafts.importLegacy";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyHandoffImportViolations(file, source),
+      [],
+      `the handoff import rule must reject ${source} in ${file}`,
+    );
+});

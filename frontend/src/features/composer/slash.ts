@@ -18,7 +18,8 @@ export type ComposerAttachment = AttachmentDescriptor & {
 
 /** One exact Skill selection, as a Skill draft and an attachment draft hold it. */
 export type ComposerSkillSelection = {
-  // Older session drafts acquire this only from an exact valid selection.
+  // Absent when a selection rebuilt from an earlier message could not be
+  // confirmed against the current catalog; it must be chosen again.
   skillPolicyKey?: string;
   skillId: string;
   invocationName: string;
@@ -209,14 +210,12 @@ function selectedSkill(
 ) {
   if (catalog.availability !== "ready" && catalog.availability !== "degraded")
     return undefined;
+  // Without its logical key a selection is never matched by name or path.
   return draft.skillPolicyKey
     ? catalog.skills.find(
         (skill) => skill.skillPolicyKey === draft.skillPolicyKey,
       )
-    : catalog.revision === draft.catalogRevision &&
-        catalog.selectionRevision === draft.selectionRevision
-      ? catalog.skills.find((skill) => skill.skillId === draft.skillId)
-      : undefined;
+    : undefined;
 }
 
 function sameArguments(
