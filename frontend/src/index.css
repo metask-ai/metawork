@@ -7357,9 +7357,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .approval-panel {
+  min-width: 0;
   padding: 16px;
   border: 1px solid color-mix(in srgb, var(--ui-border) 65%, transparent);
-  border-radius: 12px;
+  border-radius: 20px;
   background: var(--ui-surface-panel);
 }
 
@@ -7401,15 +7402,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-unavailable {
   color: var(--ui-content-muted);
   font-size: var(--text-label);
-}
-
-.approval-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  margin-top: 4px;
 }
 
 .approval-operation {
@@ -7478,18 +7470,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .approval-request-details p,
-.approval-choice-note p {
+.approval-session-scope p {
   margin: 0;
-}
-
-.approval-panel .ai-intervention-actions {
-  display: flex;
-  margin-left: auto;
-}
-
-.approval-panel .ai-intervention-actions button {
-  font-size: var(--text-control);
-  font-weight: 400;
 }
 
 .approval-panel .approval-request-details .code-block-preview {
@@ -7499,30 +7481,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font-size: 12px;
   font-weight: 400;
   line-height: 1.65;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .approval-panel .ai-intervention-actions button {
-    height: 36px;
-    min-height: 36px;
-    padding-inline: 14px;
-  }
-
-  .approval-panel .approval-action-cluster,
-  .approval-panel .approval-details-toggle {
-    min-height: 36px;
-  }
-
-  .approval-panel .ai-intervention-actions .approval-split-trigger {
-    width: 32px;
-    min-width: 32px;
-    padding-inline: 0;
-  }
-}
-
-.approval-panel .ai-intervention-actions > button,
-.approval-panel .approval-action-cluster {
-  width: auto;
 }
 
 .approval-diagnostic {
@@ -7542,74 +7500,132 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font-weight: 500;
 }
 
-.approval-action-cluster {
-  display: inline-flex;
-  min-height: 44px;
-  border-radius: 7px;
+.approval-frame {
+  position: relative;
+  min-width: 0;
+  width: 100%;
 }
 
-.approval-action-cluster .approval-split-main {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+.approval-panel .approval-actions {
+  display: grid;
+  grid-template-columns: repeat(var(--approval-action-count), minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+  margin-top: 4px;
 }
 
-.approval-split-trigger {
+.approval-frame .approval-choice {
   display: inline-flex;
-  width: 44px;
-  min-width: 44px;
-  min-height: 44px;
   align-items: center;
   justify-content: center;
-  border-radius: 0 7px 7px 0;
-}
-
-.approval-action-cluster[data-variant="primary"] .approval-split-trigger {
-  border-left: 1px solid
-    color-mix(in srgb, var(--ui-content-on-primary) 24%, transparent);
-  background: var(--ui-action-primary);
-  color: var(--ui-content-on-primary);
-}
-
-.approval-action-cluster[data-variant="primary"] .approval-split-trigger:hover {
-  background: var(--ui-action-primary-hover);
-}
-
-.approval-split-trigger:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-
-.approval-choice-menu {
-  width: max-content;
-  max-width: min(320px, calc(100vw - 24px));
-  padding: 6px;
-  font-size: var(--text-control);
-  font-weight: 400;
-  line-height: 1.5;
-}
-
-.approval-choice-menu-item {
+  min-width: 0;
+  height: 44px;
   min-height: 44px;
-  padding: 8px 10px;
-  font-size: 14px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  font-family: inherit;
+  font-size: 13px;
   font-weight: 400;
-  line-height: 1.5;
-  white-space: normal;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 
-.approval-choice-note {
+.approval-choice-label {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-frame .approval-primary {
+  background: #171717;
+  color: #fff;
+}
+
+.approval-frame .approval-primary:hover {
+  background: #262626;
+}
+
+.approval-frame[data-layout="compact"] .approval-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.approval-frame[data-layout="compact"]
+  .approval-actions
+  > [data-choice="allow_once"] {
+  margin-right: auto;
+}
+
+.approval-frame[data-layout="vertical"] .approval-actions {
+  display: grid;
+  grid-template-columns: minmax(
+    0,
+    min(100%, var(--approval-option-width, 220px))
+  );
+  justify-content: center;
+}
+
+.approval-frame[data-layout="vertical"] .ai-intervention-header,
+.approval-frame[data-layout="vertical"] .approval-purpose,
+.approval-frame[data-layout="vertical"] .approval-target,
+.approval-frame[data-layout="vertical"] .approval-concern,
+.approval-frame[data-layout="vertical"] .approval-unavailable,
+.approval-frame[data-layout="vertical"] .approval-session-scope {
+  text-align: center;
+}
+
+.approval-session-scope {
   display: grid;
   gap: 4px;
-  padding: 8px 10px 6px;
   color: var(--ui-content-muted);
   font-size: var(--text-label);
-  font-weight: 400;
-  line-height: 1.5;
+  line-height: 1.55;
   overflow-wrap: anywhere;
 }
 
+.approval-information {
+  min-width: 0;
+}
+
+.approval-information .approval-details-toggle {
+  min-height: 36px;
+  padding-inline: 0;
+  background: transparent;
+  color: var(--ui-content-muted);
+}
+
+.approval-frame[data-layout="vertical"] .approval-information {
+  text-align: center;
+}
+
+.approval-measure-host {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.approval-measure {
+  display: flex;
+  width: max-content;
+}
+
+.approval-measure .approval-choice {
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+}
+
+.approval-measure .approval-choice[data-primary="true"] {
+  border-width: 0;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .approval-choice-menu-item {
+  .approval-frame .approval-choice {
+    height: 36px;
     min-height: 36px;
   }
 }
@@ -7619,20 +7635,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     display: grid;
     grid-template-columns: 1fr;
   }
-
-  .ai-intervention-actions > button,
-  .approval-action-cluster {
+  .ai-intervention-actions > button {
     width: 100%;
-  }
-
-  .approval-action-cluster .approval-split-main {
-    flex: 1 1 0;
-    min-width: 0;
-    width: auto;
-  }
-
-  .approval-split-trigger {
-    flex-shrink: 0;
   }
 }
 

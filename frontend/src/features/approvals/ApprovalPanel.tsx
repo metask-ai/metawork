@@ -1,8 +1,7 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { CodeBlock, Intervention } from "../../components/ai/index.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
-import { Menu } from "../../components/ui/menu.tsx";
 import type {
   PendingUi,
   PermissionChoice,
@@ -12,6 +11,10 @@ import type {
 import { useI18n } from "../../i18n/context.ts";
 import { diagnoseRepeatedPermission } from "./permission-diagnostics.ts";
 import type { UiResponsePhase } from "./response-state.ts";
+import {
+  resolveApprovalLayout,
+  type ApprovalLayout,
+} from "./approval-layout.ts";
 
 // A literal excerpt of Host-projected request data, never a Shell summary.
 function requestPreview(value: string) {
@@ -28,13 +31,7 @@ function requestPreview(value: string) {
   return `${head}\n…\n${tail}`;
 }
 
-export function ApprovalPanel({
-  pending,
-  task,
-  busy,
-  responsePhase,
-  respond,
-}: {
+type ApprovalPanelProps = {
   pending: PendingUi;
   task: Pick<
     TaskView,
@@ -47,15 +44,37 @@ export function ApprovalPanel({
   busy: boolean;
   responsePhase: UiResponsePhase;
   respond: (payload: UiResponsePayload) => void;
-}) {
+};
+
+export function ApprovalPanel(props: ApprovalPanelProps) {
+  if (props.task.permissionReviewState === "reviewing") return null;
+  return <ApprovalPanelContent {...props} />;
+}
+
+function ApprovalPanelContent({
+  pending,
+  task,
+  busy,
+  responsePhase,
+  respond,
+}: ApprovalPanelProps) {
   const { t } = useI18n();
   const [expandedRequest, setExpandedRequest] = useState<string | null>(null);
-  if (task.permissionReviewState === "reviewing") return null;
 
   const responseInFlight =
     responsePhase === "sending" || responsePhase === "awaiting_snapshot";
   const actionDisabled = busy || responseInFlight;
-  const choices = new Set(pending.availableChoices);
+  const candidateAvailable =
+    !pending.previousPolicy &&
+    (pending.candidate?.scope === "exact_arguments" ||
+      pending.candidate?.scope === "file_target");
+  const choices = new Set(
+    pending.availableChoices.filter(
+      (choice) =>
+        candidateAvailable ||
+        (choice !== "allow_session" && choice !== "deny_session"),
+    ),
+  );
   const sessionChoiceAvailable =
     choices.has("allow_session") || choices.has("deny_session");
   const fileCandidate =
@@ -102,6 +121,77 @@ export function ApprovalPanel({
   const detailsOpen = expandedRequest === pending.requestId;
   const detailsId = `ui-request-${pending.requestId}-details`;
 
+  const hasExplanation = Boolean(
+    pending.previousPolicy ||
+    shownTarget ||
+    description?.trim() ||
+    concern ||
+    handoffCause ||
+    preview ||
+    sessionChoiceAvailable,
+  );
+  const primaryChoice = choices.has("allow_session")
+    ? "allow_session"
+    : choices.has("allow_once")
+      ? "allow_once"
+      : null;
+  const labels: Record<PermissionChoice, string> = {
+    allow_once: t("approval.allow_once"),
+    allow_session: allowSessionLabel,
+    deny_once: t("approval.deny"),
+    deny_session: denySessionLabel,
+  };
+  const [layout, setLayout] = useState<ApprovalLayout>(
+    hasExplanation ? "horizontal" : "compact",
+  );
+  const [optionWidth, setOptionWidth] = useState(220);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<HTMLDivElement>(null);
+  const optionKey = JSON.stringify(
+    [...choices].map((choice) => labels[choice]),
+  );
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    const actions = actionsRef.current;
+    const measure = measureRef.current;
+    if (!frame || !actions || !measure) return;
+    const update = () => {
+      const optionWidths = Array.from(
+        measure.children,
+        (element) => element.getBoundingClientRect().width,
+      );
+      const next = resolveApprovalLayout({
+        hasExplanation,
+        availableWidth: actions.clientWidth,
+        optionWidths,
+        gap: Number.parseFloat(getComputedStyle(actions).columnGap) || 0,
+      });
+      const nextWidth = Math.max(220, ...optionWidths.map(Math.ceil));
+      setOptionWidth((previous) =>
+        previous === nextWidth ? previous : nextWidth,
+      );
+      setLayout((previous) => (previous === next ? previous : next));
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(frame);
+    observer.observe(measure);
+    return () => observer.disconnect();
+  }, [
+    hasExplanation,
+    optionKey,
+    pending.requestId,
+    task.permissionReviewState,
+  ]);
+
+  const order: PermissionChoice[] =
+    layout === "compact"
+      ? ["allow_once", "deny_once", "deny_session", "allow_session"]
+      : ["allow_session", "allow_once", "deny_once", "deny_session"];
+  const orderedChoices = order.filter((choice) => choices.has(choice));
+
   const respondPermission = (permission: PermissionChoice) =>
     respond({ kind: "permission", permission });
 
@@ -121,237 +211,183 @@ export function ApprovalPanel({
     );
 
   return (
-    <Intervention
-      id={`ui-request-${pending.requestId}`}
-      tabIndex={-1}
-      kind="permission"
-      busy={responseInFlight}
-      className="approval-panel"
-      label={null}
-      title={
-        isCommand
-          ? t("approval.action.command")
-          : presentation
-            ? t(`approval.action.${presentation.kind}`, {
-                target: targetName ?? "",
-              })
-            : t("approval.allow_tool", { tool: pending.tool })
+    <div
+      className="approval-frame"
+      ref={frameRef}
+      data-layout={layout}
+      style={
+        {
+          "--approval-option-width": optionWidth + "px",
+          "--approval-action-count": orderedChoices.length,
+        } as CSSProperties
       }
-      status={status}
     >
-      {pending.previousPolicy && (
-        <p role="status">{t("approval.previous_policy")}</p>
-      )}
-      {shownTarget !== null && <p className="approval-target">{shownTarget}</p>}
-      {isCommand && description?.trim() && (
-        <p className="approval-purpose">
-          <span>{t("approval.agent_purpose")}</span> {description}
-        </p>
-      )}
-      {isCommand && !command && (
-        <p className="approval-unavailable">
-          {t("approval.command_unavailable")}
-        </p>
-      )}
-      {concern && (
-        <p className="approval-concern" role="status" aria-live="polite">
-          <span>{t("approval.reviewer_note")}</span> {concern}
-        </p>
-      )}
-      {handoffCause && (
-        <p className="approval-unavailable" role="status" aria-live="polite">
-          {t(`approval.handoff.${handoffCause}`)}
-        </p>
-      )}
-      {preview !== null && (
-        <div className="approval-operation">
-          <CodeBlock
-            className="approval-operation-preview"
-            aria-label={t(command ? "approval.command" : "approval.arguments")}
-            value={preview}
-          />
-          {partialPreview && (
-            <p className="approval-preview-note">
-              {t("approval.partial_preview")}
-            </p>
-          )}
-        </div>
-      )}
-      <div className="approval-footer">
-        <button
-          type="button"
-          className="approval-details-toggle"
-          aria-expanded={detailsOpen}
-          aria-controls={detailsId}
-          onClick={() =>
-            setExpandedRequest(detailsOpen ? null : pending.requestId)
-          }
-        >
-          {t(detailsOpen ? "approval.hide_request" : "approval.full_request")}
-          <Icon name="chevron" aria-hidden="true" />
-        </button>
-        <div className="ai-intervention-actions">
-          {choices.has("deny_once") && (
-            <Button
-              variant="secondary"
-              size="lg"
-              disabled={actionDisabled}
-              onClick={() => respondPermission("deny_once")}
-            >
-              {t("approval.deny")}
-            </Button>
-          )}
-          {!choices.has("allow_once") && choices.has("deny_session") && (
-            <Button
-              variant="secondary"
-              size="lg"
-              disabled={actionDisabled}
-              onClick={() => respondPermission("deny_session")}
-            >
-              {denySessionLabel}
-            </Button>
-          )}
-          {choices.has("allow_once") ? (
-            <div className="approval-action-cluster" data-variant="primary">
-              <Button
-                className={
-                  sessionChoiceAvailable ? "approval-split-main" : undefined
-                }
-                variant="primary"
-                size="lg"
-                disabled={actionDisabled}
-                onClick={() => respondPermission("allow_once")}
-              >
-                {t("approval.allow_once")}
-              </Button>
-              {sessionChoiceAvailable && (
-                <Menu.Root key={pending.requestId}>
-                  <Menu.Trigger
-                    className="approval-split-trigger"
-                    aria-label={t("approval.more_allow_options")}
-                    disabled={actionDisabled}
-                  >
-                    <Icon name="chevron" />
-                  </Menu.Trigger>
-                  <Menu.Portal>
-                    <Menu.Positioner
-                      side="top"
-                      align="end"
-                      collisionPadding={8}
-                    >
-                      <Menu.Popup
-                        className="approval-choice-menu"
-                        aria-label={t("approval.more_allow_options")}
-                      >
-                        {choices.has("allow_session") && (
-                          <Menu.Item
-                            className="approval-choice-menu-item"
-                            onClick={() => respondPermission("allow_session")}
-                          >
-                            {allowSessionLabel}
-                          </Menu.Item>
-                        )}
-                        {choices.has("deny_session") && (
-                          <Menu.Item
-                            className="approval-choice-menu-item"
-                            onClick={() => respondPermission("deny_session")}
-                          >
-                            {denySessionLabel}
-                          </Menu.Item>
-                        )}
-                        {fileCandidate ? (
-                          <div className="approval-choice-note">
-                            <p>
-                              {t("approval.scope_file_session", {
-                                tool: pending.tool,
-                              })}
-                            </p>
-                            <p>{fileCandidate.target}</p>
-                            <p>{t("approval.session_expiry")}</p>
-                          </div>
-                        ) : (
-                          <div className="approval-choice-note">
-                            <p>{t("approval.scope_session_available")}</p>
-                            <p>{t("approval.session_expiry")}</p>
-                          </div>
-                        )}
-                      </Menu.Popup>
-                    </Menu.Positioner>
-                  </Menu.Portal>
-                </Menu.Root>
+      <Intervention
+        id={`ui-request-${pending.requestId}`}
+        tabIndex={-1}
+        kind="permission"
+        busy={responseInFlight}
+        className="approval-panel"
+        label={null}
+        title={
+          isCommand
+            ? t("approval.action.command")
+            : presentation
+              ? t(`approval.action.${presentation.kind}`, {
+                  target: targetName ?? "",
+                })
+              : t("approval.allow_tool", { tool: pending.tool })
+        }
+        status={status}
+      >
+        {pending.previousPolicy && (
+          <p role="status">{t("approval.previous_policy")}</p>
+        )}
+        {shownTarget !== null && (
+          <p className="approval-target">{shownTarget}</p>
+        )}
+        {isCommand && description?.trim() && (
+          <p className="approval-purpose">
+            <span>{t("approval.agent_purpose")}</span> {description}
+          </p>
+        )}
+        {isCommand && !command && (
+          <p className="approval-unavailable">
+            {t("approval.command_unavailable")}
+          </p>
+        )}
+        {concern && (
+          <p className="approval-concern" role="status" aria-live="polite">
+            <span>{t("approval.reviewer_note")}</span> {concern}
+          </p>
+        )}
+        {handoffCause && (
+          <p className="approval-unavailable" role="status" aria-live="polite">
+            {t(`approval.handoff.${handoffCause}`)}
+          </p>
+        )}
+        {preview !== null && (
+          <div className="approval-operation">
+            <CodeBlock
+              className="approval-operation-preview"
+              aria-label={t(
+                command ? "approval.command" : "approval.arguments",
               )}
-            </div>
-          ) : (
-            choices.has("allow_session") && (
-              <Button
-                variant="primary"
-                size="lg"
-                disabled={actionDisabled}
-                onClick={() => respondPermission("allow_session")}
-              >
-                {allowSessionLabel}
-              </Button>
-            )
-          )}
+              value={preview}
+            />
+            {partialPreview && (
+              <p className="approval-preview-note">
+                {t("approval.partial_preview")}
+              </p>
+            )}
+          </div>
+        )}
+        {sessionChoiceAvailable && (
+          <div className="approval-session-scope">
+            <p>
+              {fileCandidate
+                ? t("approval.scope_file_session", { tool: pending.tool })
+                : t("approval.scope_session_available")}
+            </p>
+            {fileCandidate && fileCandidate.target !== shownTarget && (
+              <p>{fileCandidate.target}</p>
+            )}
+            <p>{t("approval.session_expiry")}</p>
+          </div>
+        )}
+        <div className="approval-actions" ref={actionsRef}>
+          {orderedChoices.map((choice) => (
+            <Button
+              key={choice}
+              data-choice={choice}
+              className={
+                "approval-choice" +
+                (choice === primaryChoice ? " approval-primary" : "")
+              }
+              variant={choice === primaryChoice ? "primary" : "secondary"}
+              size="lg"
+              disabled={actionDisabled}
+              title={labels[choice]}
+              onClick={() => respondPermission(choice)}
+            >
+              <span className="approval-choice-label">{labels[choice]}</span>
+            </Button>
+          ))}
+        </div>
+        <div className="approval-information">
+          <button
+            type="button"
+            className="approval-details-toggle"
+            aria-expanded={detailsOpen}
+            aria-controls={detailsId}
+            onClick={() =>
+              setExpandedRequest(detailsOpen ? null : pending.requestId)
+            }
+          >
+            {t(detailsOpen ? "approval.hide_request" : "approval.full_request")}
+            <Icon name="chevron" aria-hidden="true" />
+          </button>
+        </div>
+        {detailsOpen && (
+          <div
+            id={detailsId}
+            className="approval-request-details"
+            role="region"
+            aria-label={t("approval.full_request")}
+          >
+            {pending.redacted && <p>{t("privacy.sensitive_hidden")}</p>}
+            {!pending.previousPolicy && !concern && !handoffCause && (
+              <p>
+                {task.approvalMode === "manual"
+                  ? t("approval.manual_mode")
+                  : task.permissionReviewState === "needs_user"
+                    ? t(
+                        `approval.handoff.${explanation?.cause ?? "unavailable"}`,
+                      )
+                    : t("approval.confirm_request")}
+              </p>
+            )}
+            {explanation?.reason && !concern && (
+              <p>
+                {t("approval.reviewer_note")} {explanation.reason}
+              </p>
+            )}
+            {isCommand && <p>{t("approval.command_effects")}</p>}
+            {command && partialPreview && (
+              <CodeBlock aria-label={t("approval.command")} value={command} />
+            )}
+            {(!showArguments || partialPreview) && (
+              <CodeBlock
+                aria-label={t("approval.arguments")}
+                value={pending.args}
+              />
+            )}
+            <p>{t("approval.scope_once")}</p>
+            {diagnostic && (
+              <aside className="approval-diagnostic" role="note">
+                <strong>{t("approval.why_again")}</strong>
+                <span>{t(`approval.reason_${diagnostic.reason}`)}</span>
+                {diagnostic.restoreRulesInvalidated && (
+                  <span>{t("approval.restore_rules_invalidated")}</span>
+                )}
+              </aside>
+            )}
+          </div>
+        )}
+      </Intervention>
+      <div className="approval-measure-host" aria-hidden="true">
+        <div className="approval-measure" ref={measureRef}>
+          {orderedChoices.map((choice) => (
+            <span
+              key={choice}
+              className="approval-choice"
+              data-primary={choice === primaryChoice}
+            >
+              {labels[choice]}
+            </span>
+          ))}
         </div>
       </div>
-      {detailsOpen && (
-        <div
-          id={detailsId}
-          className="approval-request-details"
-          role="region"
-          aria-label={t("approval.full_request")}
-        >
-          {pending.redacted && <p>{t("privacy.sensitive_hidden")}</p>}
-          {!pending.previousPolicy && !concern && !handoffCause && (
-            <p>
-              {task.approvalMode === "manual"
-                ? t("approval.manual_mode")
-                : task.permissionReviewState === "needs_user"
-                  ? t(`approval.handoff.${explanation?.cause ?? "unavailable"}`)
-                  : t("approval.confirm_request")}
-            </p>
-          )}
-          {explanation?.reason && !concern && (
-            <p>
-              {t("approval.reviewer_note")} {explanation.reason}
-            </p>
-          )}
-          {isCommand && <p>{t("approval.command_effects")}</p>}
-          {command && partialPreview && (
-            <CodeBlock aria-label={t("approval.command")} value={command} />
-          )}
-          {(!showArguments || partialPreview) && (
-            <CodeBlock
-              aria-label={t("approval.arguments")}
-              value={pending.args}
-            />
-          )}
-          <p>{t("approval.scope_once")}</p>
-          {sessionChoiceAvailable && (
-            <>
-              <p>
-                {fileCandidate
-                  ? t("approval.scope_file_session", { tool: pending.tool })
-                  : t("approval.scope_session_available")}
-              </p>
-              {fileCandidate && fileCandidate.target !== shownTarget && (
-                <p>{fileCandidate.target}</p>
-              )}
-              <p>{t("approval.session_expiry")}</p>
-            </>
-          )}
-          {diagnostic && (
-            <aside className="approval-diagnostic" role="note">
-              <strong>{t("approval.why_again")}</strong>
-              <span>{t(`approval.reason_${diagnostic.reason}`)}</span>
-              {diagnostic.restoreRulesInvalidated && (
-                <span>{t("approval.restore_rules_invalidated")}</span>
-              )}
-            </aside>
-          )}
-        </div>
-      )}
-    </Intervention>
+    </div>
   );
 }
