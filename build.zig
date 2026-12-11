@@ -216,7 +216,7 @@ pub fn build(b: *std.Build) void {
     office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
     office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
 
-    // The default Agent contract root already runs the media and MCP cases.
+    // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/generate_image.zig"),
         .target = test_modules.agent.resolved_target,
@@ -247,6 +247,13 @@ pub fn build(b: *std.Build) void {
     });
     const mcp_install_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-installation", .root_module = mcp_install_unit }));
     b.step("test-mcp-installation", "Run structured MCP installation request tests").dependOn(&mcp_install_tests.step);
+    const read_office_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/read_office.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const read_office_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-read-office-unit", .root_module = read_office_unit }));
+    b.step("test-read-office-unit", "Run ReadOffice argument, schema and failure message tests").dependOn(&read_office_unit_run.step);
     const image_codec_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/image_generation.zig"),
         .target = test_modules.agent.resolved_target,
