@@ -619,6 +619,20 @@ pub fn build(b: *std.Build) void {
         const readback = b.addRunArtifact(b.addTest(.{ .name = "metawork-image-jpeg-readback", .root_module = readback_module }));
         attachments_step.dependOn(&readback.step);
         artifacts.tests.step.dependOn(&readback.step);
+        // The attachment decode adapter with the platform decoder behind it.
+        const orientation_module = b.createModule(.{
+            .root_source_file = b.path("tests/integration/attachment_orientation_test.zig"),
+            .target = modules.app.resolved_target,
+            .optimize = test_modules.app.optimize,
+        });
+        orientation_module.addImport("desktop", artifacts.exe.root_module);
+        orientation_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+        orientation_module.addImport("metawork_app", modules.app);
+        orientation_module.addImport("metawork_image_encode", modules.metawork_image_encode);
+        orientation_module.addImport("metawork_image_pixels", existingImport(modules.metawork_image_encode, "metawork_image_pixels"));
+        const orientation = b.addRunArtifact(b.addTest(.{ .name = "metawork-attachment-orientation", .root_module = orientation_module }));
+        attachments_step.dependOn(&orientation.step);
+        artifacts.tests.step.dependOn(&orientation.step);
     }
     for ([_]*std.Build.Module{ test_modules.product_attachment, test_modules.product_attachment_staging }) |module|
         attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
@@ -3415,6 +3429,7 @@ fn wireAgentCore(
     );
 
     app.addImport("metawork_image_pixels", metawork_image_pixels);
+    app.addImport("metawork_image_metadata", metawork_image_metadata);
     app.addImport("metawork_mcp_platform", mcp_platform);
     app.addImport("metawork_mcp_oauth", mcp_oauth);
 

@@ -133,7 +133,7 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒与�
 
 主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费，不属于 compatibility capability。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。Native 就绪前的单实例启动请求仅在调用方期限内保留，由主线程绑定回调时消费。就绪后由主线程执行窗口激活或提交切换提示，再回复监听线程；唤醒失败或请求过期时终止当次转交。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
-Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 和派生缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素一律已按原件的 Exif 方向转正：macOS 的系统解码自行转正，Windows 由 Application 按 `attachment_image_orientation.windows` 补齐。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 和派生缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 可以在本节定义的正常路径或已登记 compatibility 边界内使用。Compatibility 的治理单位是 capability seam，而不是文件或目录；每项 seam 必须：
 
@@ -162,6 +162,7 @@ Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥
 | `office_resource_publish.macos` | 二级       | Application 在自有 Office 资源目录内，通过 `renameatx_np(RENAME_EXCL)` 排他发布本次 stage；仅接受受限兄弟目录名                                      | SDK 提供同卷、排他且原子的目录发布原语并通过竞争与占位对象保留验收                                                                             |
 | `mcp_process.windows`           | 二级       | Application 为 MCP 创建不继承的 kill-on-close Job，将 std.process 挂起创建的 child 纳管后恢复执行；不创建第二套 spawn 或管道实现，不接收任意进程目标 | canonical SDK 提供等价进程树归属、执行前纳管及关闭能力并通过平台验收                                                                           |
 | `mcp_quarantine.macos`          | 二级       | Application 为 Product MCP 的 typed 隔离请求提供同卷、原子且拒绝覆盖目标的文件与目录移动；只借用 MCP FileStore 的目录 handle | canonical SDK 提供等价的 Host 文件能力并通过隔离恢复、竞争与占位对象保留验收 |
+| `attachment_image_orientation.windows` | 一级 | Application 在 Native loop thread 调用公开 `PlatformServices.decodeImage` 后，按原件 Exif 方向用 Foundation image 族的纯函数把附件与 ViewImage 的解码像素转正，再交给 Product；转正用的临时像素清零后释放，读不出方向时保持解码结果 | SDK 在 Windows 上按 Exif 方向输出解码像素、与 macOS 一致，并通过 Windows 验收 |
 
 `office_resource_publish.macos` 补 canonical Native SDK 当前未公开的排他目录发布能力，只由 Application 的 Office 资源 owner 同步调用。调用者拥有父目录 handle、stage 与最终资源核验；seam 不保存 handle、启动线程或创建生命周期状态，返回时没有在途调用，shutdown 无额外工作。目标存在须返回冲突，调用者重新打开并完整核验真实赢家；其他错误沿既有非致命来源失败撤销 Office 来源，不改用普通 rename、硬链接或复制。公开 OS symbol 只允许 `renameatx_np`，不扩展到私有运行时、用户文档或 Product 文件发布。验证覆盖重复发布、空目录/文件/链接占位保留与并发唯一赢家；SDK 等价能力可用并验收后原位替换并删除 seam、allowlist 和专用测试。
 
