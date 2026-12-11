@@ -3493,7 +3493,7 @@ test "ReadOffice rejects tampered cursors and reports changed files and cancella
     try std.testing.expectEqual(.cancelled, read(io, a, file, args, key, &cancel).failed);
 }
 
-test "ReadOffice long paragraphs round trip across UTF-8 boundaries" {
+test "ReadOffice long paragraphs stay whole and keep table text after them" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -3503,26 +3503,19 @@ test "ReadOffice long paragraphs round trip across UTF-8 boundaries" {
     defer dir.close(io);
     const file = try dir.openFile(io, "long.docx", .{});
     defer file.close(io);
-    var text: std.ArrayList(u8) = .empty;
     var args: agent.read_office.Arguments = .{ .path = "long.docx", .limit = 1 };
-    for (0..5) |i| {
-        const page = @import("office_reader").read(io, scratch, file, args, @splat(13), &.init(false));
-        try std.testing.expect(page == .page);
-        try std.testing.expect(page.page.len <= 32768);
-        const parsed = try std.json.parseFromSliceLeaky(struct {
-            items: []const struct { text: []const u8, offset: u32 },
-            nextCursor: ?[]const u8,
-        }, scratch, page.page, .{ .ignore_unknown_fields = true });
-        try std.testing.expectEqual(@as(usize, 1), parsed.items.len);
-        const item = parsed.items[0];
-        if (i < 4) {
-            try std.testing.expectEqual(text.items.len, item.offset);
-            try text.appendSlice(scratch, item.text);
-            args.cursor = parsed.nextCursor orelse return error.MissingCursor;
-        } else {
-            try std.testing.expectEqualStrings("表内", item.text);
-            try std.testing.expect(parsed.nextCursor == null);
-        }
-    }
-    try std.testing.expectEqualStrings("字" ** 5000 ++ "前", text.items);
+    const first = @import("office_reader").read(io, scratch, file, args, @splat(13), &.init(false));
+    try std.testing.expect(first == .page);
+    try std.testing.expect(first.page.len <= 32768);
+    const Item = struct { t: ?[]const u8 = null, cells: ?[]const []const u8 = null };
+    const Page = struct { items: []const Item, nextCursor: ?[]const u8 };
+    const head = try std.json.parseFromSliceLeaky(Page, scratch, first.page, .{ .ignore_unknown_fields = true });
+    // A 15 KB paragraph fits one page whole, so its UTF-8 text is never cut.
+    try std.testing.expectEqualStrings("字" ** 5000 ++ "前", head.items[0].t.?);
+    args.cursor = head.nextCursor orelse return error.MissingCursor;
+    const second = @import("office_reader").read(io, scratch, file, args, @splat(13), &.init(false));
+    try std.testing.expect(second == .page);
+    const tail = try std.json.parseFromSliceLeaky(Page, scratch, second.page, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("表内", tail.items[0].cells.?[0]);
+    try std.testing.expect(tail.nextCursor == null);
 }

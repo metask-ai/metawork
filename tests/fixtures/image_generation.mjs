@@ -281,12 +281,13 @@ const server = createServer(async (request, response) => {
       // One check per page, in reading order.
       const expected = {
         docx: [
-          (page) => page.items?.length === 1 && page.items[0].text === "表前",
           (page) =>
-            page.items?.length === 1 &&
-            page.items[0].text === "表内" &&
-            page.items[0].row === 1 &&
-            page.items[0].column === 1,
+            JSON.stringify(page.outline) ===
+              '{"paragraphs":2,"tables":1,"headings":[]}' &&
+            JSON.stringify(page.items) === '[{"p":1,"t":"表前"}]',
+          (page) =>
+            JSON.stringify(page.items) ===
+            '[{"p":2,"table":1,"r":1,"cells":["表内"]}]',
         ],
         xlsx: [
           (page) =>
@@ -297,13 +298,10 @@ const server = createServer(async (request, response) => {
         ],
         pptx: [
           (page) =>
-            page.items?.length === 1 &&
-            page.items[0].text === "首页" &&
-            page.items[0].slide === 1,
+            page.slideCount === 2 &&
+            JSON.stringify(page.slides) === '[{"slide":1,"text":["首页"]}]',
           (page) =>
-            page.items?.length === 1 &&
-            page.items[0].text === "末页" &&
-            page.items[0].slide === 2,
+            JSON.stringify(page.slides) === '[{"slide":2,"text":["末页"]}]',
         ],
       }[format];
       if (!expected || !payload.tools.some((t) => t.name === "ReadOffice"))
