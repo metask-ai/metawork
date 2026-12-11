@@ -2250,7 +2250,7 @@ export const enUS = {
   "settings.custom_model_image_input.unsupported": "Not supported",
   "settings.custom_model_image_input.unknown": "Not sure",
   "settings.custom_model_image_input_help":
-    "With “Not sure”, MetaWork decides from the model name and treats unknown models as text-only.",
+    "With “Not sure”, MetaWork decides from the model name. When it cannot tell, a message with images reports that the model cannot accept them; choose “Supported” and try again.",
   "settings.custom_model_remove_confirm": "Remove model?",
   "settings.custom_model_remove_description":
     "After removing “{model}”, it will no longer be selectable for new tasks. Existing tasks and their history will be kept.",

@@ -49,6 +49,14 @@ const process_spawn = @import("app_process_spawn");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
 pub const testInstallReceiptStartup = update_coordinator.testInstallReceiptStartup;
+
+/// Decodes through the attachment decode adapter on the calling thread with
+/// the given platform services, for test roots that link a platform decoder.
+pub fn testDecodeAttachmentImage(io: std.Io, services: native_sdk.platform.PlatformServices, bytes: []const u8, buffer: []u8, max_pixels: usize) !@import("metawork_image_pixels").Size {
+    var adapter = app_platform.Adapter.init(io, std.Thread.getCurrentId());
+    adapter.platform_services = services;
+    return attachment_images.decode(&adapter, bytes, buffer, max_pixels);
+}
 const update_http = @import("app/update_http_transport.zig");
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
