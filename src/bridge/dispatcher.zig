@@ -8,6 +8,7 @@ const renderer_errors = @import("renderer_errors.zig");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
+const drafts = @import("metawork_product_drafts");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -25,7 +26,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 29;
+const async_product_handler_count = 32;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -297,6 +298,33 @@ pub const SettingsChange = struct {
     }
 };
 
+/// Product Control's drafts, which Application runs on a thread of its own
+/// (src/app/drafts_coordinator.zig). Reads and writes are answered there.
+pub const DraftsHost = struct {
+    context: *anyopaque,
+    describe_fn: *const fn (*anyopaque, []u8) anyerror![]const u8,
+    read_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, drafts.Slot) bool,
+    /// A null value removes the draft.
+    write_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, drafts.Slot, ?drafts.Value) bool,
+    /// Transition: see src/product/drafts/legacy_handoff_import.zig.
+    import_legacy_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, []const drafts.legacy_handoff_import.Item) bool,
+};
+
+fn draftSlot(wire: handlers.DraftSlot) !drafts.Slot {
+    const kind = std.meta.stringToEnum(enum { task, new, new_handoff, handoff }, wire.kind) orelse return error.InvalidBridgePayload;
+    const ids = @as(u2, @intFromBool(wire.taskId != null)) + @intFromBool(wire.project != null) + @intFromBool(wire.operationId != null);
+    if (ids != 1) return error.InvalidBridgePayload;
+    return switch (kind) {
+        .task => .{ .task = drafts.format.parseId(wire.taskId orelse return error.InvalidBridgePayload) orelse return error.InvalidBridgePayload },
+        .new => .{ .new = if (std.mem.eql(u8, wire.project orelse return error.InvalidBridgePayload, "unscoped"))
+            .unscoped
+        else
+            .{ .workspace = drafts.format.parseId(wire.project.?) orelse return error.InvalidBridgePayload } },
+        .new_handoff => .{ .new = .{ .handoff = drafts.format.parseOperation(wire.operationId orelse return error.InvalidBridgePayload) orelse return error.InvalidBridgePayload } },
+        .handoff => .{ .handoff = drafts.format.parseOperation(wire.operationId orelse return error.InvalidBridgePayload) orelse return error.InvalidBridgePayload },
+    };
+}
+
 pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
@@ -456,6 +484,7 @@ pub const Dispatcher = struct {
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
+    drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
@@ -543,6 +572,10 @@ pub const Dispatcher = struct {
         self.settings_host = host;
     }
 
+    pub fn setDraftsHost(self: *Dispatcher, host: ?DraftsHost) void {
+        self.drafts_host = host;
+    }
+
     pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
         self.updates_host = host;
     }
@@ -602,6 +635,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.settings_describe, .function = describeSettings },
             .{ .name = commands.settings_update, .function = updateSettings },
             .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.drafts_describe, .function = describeDrafts },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -761,6 +795,9 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[25] = self.asyncHandler(commands.inbox_send, beginInboxSend, "Inbox message was not sent");
         self.registered_async_handlers[11] = self.asyncHandler(commands.inbox_list_people, beginInboxPeople, "Inbox members are unavailable");
         self.registered_async_handlers[28] = self.asyncHandler(commands.feedback_submit, beginFeedback, "Feedback was not sent");
+        self.registered_async_handlers[29] = self.asyncHandler(commands.drafts_read, beginDraftRead, "Drafts are unavailable");
+        self.registered_async_handlers[30] = self.asyncHandler(commands.drafts_write, beginDraftWrite, "Drafts are unavailable");
+        self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1307,6 +1344,74 @@ pub const Dispatcher = struct {
         if (change.count() == 0) return error.InvalidBridgePayload;
         const host = self.settings_host orelse return error.InvalidBridgePayload;
         return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    fn describeDrafts(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.drafts_host orelse
+            return std.fmt.bufPrint(output, "{{\"available\":false,\"store\":null,\"tasks\":[],\"projects\":[],\"handoffs\":[]}}", .{});
+        return host.describe_fn(host.context, output);
+    }
+
+    /// The request's connection and id; drafts answer only the current one.
+    fn draftRequest(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, generation: []const u8, request_id: []const u8) !u64 {
+        try self.requireManagementAuthority(invocation.source.window_id);
+        try self.delivery.validateConnection(try handlers.parseWireId(generation), invocation.source.window_id);
+        const id = try handlers.parseWireId(request_id);
+        if (id == 0) return error.InvalidBridgePayload;
+        return id;
+    }
+
+    fn beginDraftRead(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.DraftRead, invocation.request.payload);
+        defer parsed.deinit();
+        const request_id = try self.draftRequest(invocation, parsed.value.generation, parsed.value.requestId);
+        const slot = try draftSlot(parsed.value.slot);
+        const host = self.drafts_host orelse return error.InvalidBridgePayload;
+        if (!host.read_fn(host.context, responder, invocation.request.id, request_id, slot)) return error.InvalidBridgePayload;
+    }
+
+    fn beginDraftWrite(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayloadWithLimit(handlers.DraftWrite, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        const request_id = try self.draftRequest(invocation, parsed.value.generation, parsed.value.requestId);
+        const slot = try draftSlot(parsed.value.slot);
+        const value: ?drafts.Value = if (parsed.value.value == .null) null else drafts.format.decodeWire(parsed.arena.allocator(), slot, parsed.value.value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidDraft => return error.InvalidBridgePayload,
+        };
+        const host = self.drafts_host orelse return error.InvalidBridgePayload;
+        if (!host.write_fn(host.context, responder, invocation.request.id, request_id, slot, value)) return error.InvalidBridgePayload;
+    }
+
+    /// Transition: see src/product/drafts/legacy_handoff_import.zig. Items
+    /// that do not decode are left out; the answer lists the rest.
+    fn beginDraftImport(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayloadWithLimit(handlers.DraftImport, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        const request_id = try self.draftRequest(invocation, parsed.value.generation, parsed.value.requestId);
+        if (parsed.value.items.len == 0 or parsed.value.items.len > drafts.format.max_handoffs) return error.InvalidBridgePayload;
+        const arena = parsed.arena.allocator();
+        var items: std.ArrayList(drafts.legacy_handoff_import.Item) = .empty;
+        for (parsed.value.items) |wire| {
+            const operation = drafts.format.parseOperation(wire.operationId) orelse continue;
+            const record = drafts.format.decodeWire(arena, .{ .handoff = operation }, wire.record) catch continue;
+            const content: ?drafts.format.NewDraft = if (wire.content == .null) null else (drafts.format.decodeWire(arena, .{ .new = .{ .handoff = operation } }, wire.content) catch continue).new;
+            try items.append(arena, .{ .operation = operation, .record = record.handoff, .content = content });
+        }
+        const host = self.drafts_host orelse return error.InvalidBridgePayload;
+        if (!host.import_legacy_fn(host.context, responder, invocation.request.id, request_id, items.items)) return error.InvalidBridgePayload;
     }
 
     fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -9788,6 +9893,100 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expect(settings_harness.imported.?.display_language == null);
         settings_harness.accept = false;
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        // Drafts: describe answers from the host; reads, writes and the
+        // legacy import reach it only for the current connection, with a
+        // slot naming exactly one id and a value of the slot's own shape.
+        const DraftsHarness = struct {
+            reads: usize = 0,
+            writes: usize = 0,
+            removes: usize = 0,
+            imported: usize = 0,
+            last_text: [16]u8 = undefined,
+            last_text_len: usize = 0,
+
+            fn describe(_: *anyopaque, output: []u8) anyerror![]const u8 {
+                return std.fmt.bufPrint(output, "{{\"available\":true,\"store\":\"00112233445566778899aabbccddeeff\",\"tasks\":[\"7\"],\"projects\":[],\"handoffs\":[]}}", .{});
+            }
+            fn read(context: *anyopaque, reply: native_sdk.bridge.AsyncResponder, id: []const u8, request_id: u64, _: drafts.Slot) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.reads += 1;
+                var buffer: [96]u8 = undefined;
+                reply.success(id, std.fmt.bufPrint(&buffer, "{{\"requestId\":\"{d}\",\"state\":\"missing\",\"value\":null}}", .{request_id}) catch unreachable) catch {};
+                return true;
+            }
+            fn write(context: *anyopaque, reply: native_sdk.bridge.AsyncResponder, id: []const u8, request_id: u64, _: drafts.Slot, value: ?drafts.Value) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (value) |v| {
+                    self.writes += 1;
+                    const text = v.task.text.text;
+                    self.last_text_len = @min(text.len, self.last_text.len);
+                    @memcpy(self.last_text[0..self.last_text_len], text[0..self.last_text_len]);
+                } else self.removes += 1;
+                var buffer: [96]u8 = undefined;
+                reply.success(id, std.fmt.bufPrint(&buffer, "{{\"requestId\":\"{d}\",\"outcome\":\"saved\"}}", .{request_id}) catch unreachable) catch {};
+                return true;
+            }
+            fn importLegacy(context: *anyopaque, reply: native_sdk.bridge.AsyncResponder, id: []const u8, _: u64, items: []const drafts.legacy_handoff_import.Item) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.imported += items.len;
+                reply.success(id, "{\"outcomes\":[]}") catch {};
+                return true;
+            }
+        };
+        var drafts_harness: DraftsHarness = .{};
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"drafts\",\"command\":\"metawork.drafts.describe\",\"payload\":{}}", source, &response), "\"available\":false") != null);
+        dispatcher.setDraftsHost(.{ .context = &drafts_harness, .describe_fn = DraftsHarness.describe, .read_fn = DraftsHarness.read, .write_fn = DraftsHarness.write, .import_legacy_fn = DraftsHarness.importLegacy });
+        defer dispatcher.setDraftsHost(null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"drafts\",\"command\":\"metawork.drafts.describe\",\"payload\":{}}", source, &response), "\"tasks\":[\"7\"]") != null);
+        const draft_read = native_dispatcher.async_registry.find(commands.drafts_read).?;
+        const draft_write = native_dispatcher.async_registry.find(commands.drafts_write).?;
+        const draft_import = native_dispatcher.async_registry.find(commands.drafts_import_legacy).?;
+        for ([_]struct { []const u8, bool }{
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"new\",\"project\":\"unscoped\"}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"handoff\",\"operationId\":\"0123456789abcdef0123456789abcdef\"}}", true },
+            .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"0\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"07\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\",\"project\":\"3\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"handoff\",\"operationId\":\"ABCDEF\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"workspace\",\"project\":\"3\"}}", false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try draft_read.invoke_fn(draft_read.context, .{ .request = .{ .id = "draft-read", .command = commands.drafts_read, .payload = payload }, .source = source }, responder);
+            try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"state\":\"missing\"") != null);
+        }
+        try std.testing.expectEqual(@as(usize, 3), drafts_harness.reads);
+        for ([_]struct { []const u8, bool }{
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":null}", true },
+            // A New task value in a Task slot, an unknown key, a missing flag.
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\"}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try draft_write.invoke_fn(draft_write.context, .{ .request = .{ .id = "draft-write", .command = commands.drafts_write, .payload = payload }, .source = source }, responder);
+            try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"outcome\":\"saved\"") != null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), drafts_harness.writes);
+        try std.testing.expectEqual(@as(usize, 1), drafts_harness.removes);
+        try std.testing.expectEqualStrings("hello", drafts_harness.last_text[0..drafts_harness.last_text_len]);
+        {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator,
+                \\{"generation":"GEN","requestId":"3","items":[
+                \\{"operationId":"0123456789abcdef0123456789abcdef","record":{"source":{"account":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","referenced":"T-1","canonical":"T-1"},"title":null,"aliases":["T-1"],"model":null,"pendingWorkspace":null},"content":null},
+                \\{"operationId":"not-an-operation","record":{},"content":null}]}
+            , "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try draft_import.invoke_fn(draft_import.context, .{ .request = .{ .id = "draft-import", .command = commands.drafts_import_legacy, .payload = payload }, .source = source }, responder);
+            try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"outcomes\"") != null);
+            // The item that does not decode never reaches the host.
+            try std.testing.expectEqual(@as(usize, 1), drafts_harness.imported);
+        }
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },

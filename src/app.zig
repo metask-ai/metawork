@@ -63,8 +63,11 @@ const feedback_http = @import("app/feedback_http_transport.zig");
 const app_settings = @import("app/settings.zig");
 const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
 const fs_clients = @import("app/fs_clients.zig");
+const drafts_coordinator = @import("app/drafts_coordinator.zig");
+const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
+const product_drafts = @import("metawork_product_drafts");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
@@ -248,6 +251,11 @@ const App = struct {
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The settings the user decides; null only before run() opens them.
     settings: ?*app_settings.Store = null,
+    /// The fs port and data root the drafts store opens with once Product
+    /// Control has read the history; set by run().
+    drafts_files: ?fs_contract.Files = null,
+    drafts_data_root: ?[]const u8 = null,
+    drafts: ?drafts_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     /// Whether the previous launch ended in a recorded fault.
@@ -627,6 +635,7 @@ const App = struct {
             .update_fn = updateSettings,
             .import_legacy_fn = importLegacySettings,
         });
+        self.startDrafts(control_storage);
 
         if (app_identity.artifact_kind != .automation) {
             const host = self.platform.dispatcherPlatform();
@@ -683,6 +692,72 @@ const App = struct {
             self.startInbox(control_storage, native_runtime.app_active);
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
+    }
+
+    /// Opens the drafts of the history Product Control read, before Bridge
+    /// ingress opens. Without a readable history the drafts stay
+    /// unavailable and the Renderer keeps them in memory only.
+    fn startDrafts(self: *App, control: *product_control.Runtime) void {
+        const files = self.drafts_files orelse return;
+        const data_root_path = self.drafts_data_root orelse return;
+        const host = self.platform.dispatcherPlatform();
+        self.drafts = .{
+            .allocator = std.heap.c_allocator,
+            .io = self.io,
+            .host = .{ .context = host.context, .wake_fn = host.wake_fn, .on_main_thread_fn = host.on_main_thread_fn },
+            .history = .{ .context = control, .identity_fn = draftsIdentity, .task_exists_fn = draftsTaskExists, .workspace_exists_fn = draftsWorkspaceExists },
+            .log_sink = self.control_configuration.log_sink,
+        };
+        const coordinator = &self.drafts.?;
+        const live = control.draftsLive(std.heap.c_allocator) catch null;
+        defer if (live) |value| value.deinit(std.heap.c_allocator);
+        const data_root = std.Io.Dir.openDirAbsolute(self.io, data_root_path, .{ .follow_symlinks = false }) catch |err| {
+            log.storageOpenFailed(self.control_configuration.log_sink, .drafts, err);
+            return;
+        };
+        defer data_root.close(self.io);
+        coordinator.start(files, data_root, if (live) |value| .{ .tasks = value.task_ids, .workspaces = value.workspace_ids } else null);
+        control.setDraftsPort(.{ .context = coordinator, .remove_task_fn = removeTaskDraft });
+        self.dispatcher.?.setDraftsHost(.{
+            .context = coordinator,
+            .describe_fn = describeDrafts,
+            .read_fn = readDraft,
+            .write_fn = writeDraft,
+            .import_legacy_fn = importLegacyDrafts,
+        });
+    }
+
+    fn draftsIdentity(context: *anyopaque) ?[32]u8 {
+        const control: *product_control.Runtime = @ptrCast(@alignCast(context));
+        return control.draftsHistoryIdentity();
+    }
+    fn draftsTaskExists(context: *anyopaque, task_id: u64) bool {
+        const control: *product_control.Runtime = @ptrCast(@alignCast(context));
+        return control.draftsTaskExists(task_id);
+    }
+    fn draftsWorkspaceExists(context: *anyopaque, workspace_id: u64) bool {
+        const control: *product_control.Runtime = @ptrCast(@alignCast(context));
+        return control.draftsWorkspaceExists(workspace_id);
+    }
+    fn removeTaskDraft(context: *anyopaque, task_id: u64) void {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        coordinator.removeTask(task_id);
+    }
+    fn describeDrafts(context: *anyopaque, output: []u8) anyerror![]const u8 {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.describe(output);
+    }
+    fn readDraft(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, slot: product_drafts.Slot) bool {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.read(responder, bridge_id, request_id, slot);
+    }
+    fn writeDraft(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, slot: product_drafts.Slot, value: ?product_drafts.Value) bool {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.write(responder, bridge_id, request_id, slot, value);
+    }
+    fn importLegacyDrafts(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, items: []const product_drafts.legacy_handoff_import.Item) bool {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.importLegacy(responder, bridge_id, request_id, items);
     }
 
     fn startUpdateChecks(coordinator: *update_coordinator.Coordinator) void {
@@ -902,6 +977,10 @@ const App = struct {
         if (self.updates) |*coordinator| coordinator.shutdown();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
+        // Queued draft writes get a bounded wait; every request is answered
+        // before the Bridge proves quiescence.
+        if (self.control) |control| control.setDraftsPort(null);
+        if (self.drafts) |*coordinator| coordinator.shutdown(drafts_coordinator.shutdown_ms);
         if (self.single_instance) |coordinator| coordinator.stopIngress();
         if (self.dispatcher) |dispatcher| dispatcher.stopIngress();
         if (self.control) |control| {
@@ -931,7 +1010,10 @@ const App = struct {
             dispatcher.setUpdatesHost(null);
             dispatcher.setInboxHost(null);
             dispatcher.setFeedbackHost(null);
+            dispatcher.setDraftsHost(null);
         }
+        if (self.drafts) |*coordinator| coordinator.deinit();
+        self.drafts = null;
         if (self.feedback) |*coordinator| coordinator.shutdown();
         if (self.mcp_management) |*coordinator| coordinator.shutdown();
         if (self.mcp_oauth_refresh) |*coordinator| coordinator.shutdown();
@@ -1163,6 +1245,7 @@ const App = struct {
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
+                if (self.drafts) |*coordinator| coordinator.drain();
                 if (self.single_instance) |coordinator|
                     coordinator.queue.dispatch(self, handleInstanceRequest);
                 if (self.account_coordinator) |coordinator|
@@ -1716,6 +1799,8 @@ pub fn run(init: std.process.Init) !void {
     };
     defer settings_state.deinit();
     app.settings = &settings_state;
+    app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
+    app.drafts_data_root = paths_state.dataDir();
     app.inbox_directory = paths_state.dataDir();
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
@@ -2268,6 +2353,7 @@ test {
     std.testing.refAllDecls(app_settings);
     std.testing.refAllDecls(legacy_preferences_import);
     std.testing.refAllDecls(fs_clients);
+    std.testing.refAllDecls(drafts_coordinator);
     std.testing.refAllDecls(office_skills);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);

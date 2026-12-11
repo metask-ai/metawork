@@ -123,6 +123,47 @@ function imageItem(file) {
   return { kind: "file", type: file.type, getAsFile: () => file };
 }
 
+/** A Host that keeps drafts in a map, as Product Control keeps them on disk. */
+function draftKey(slot) {
+  return `${slot.kind}:${slot.taskId ?? slot.project ?? slot.operationId}`;
+}
+function fakeDraftHost(stored) {
+  return {
+    describeDrafts: async () => {
+      const description = {
+        available: true,
+        store: "c".repeat(32),
+        tasks: [],
+        projects: [],
+        handoffs: [],
+      };
+      for (const [key, value] of stored) {
+        const [kind, id] = key.split(":");
+        if (kind === "task") description.tasks.push(id);
+        else if (kind === "new") description.projects.push(id);
+        else if (kind === "handoff")
+          description.handoffs.push({ operationId: id, ...value });
+      }
+      return description;
+    },
+    readDraft: async (slot) => {
+      const value = stored.get(draftKey(slot));
+      return value === undefined
+        ? { state: "missing", value: null }
+        : { state: "ready", value: structuredClone(value) };
+    },
+    writeDraft: async (slot, value) => {
+      if (value === null) {
+        stored.delete(draftKey(slot));
+        return "removed";
+      }
+      stored.set(draftKey(slot), structuredClone(value));
+      return "saved";
+    },
+    importLegacyDrafts: async () => new Map(),
+  };
+}
+
 async function renderSubmissionApp(
   ctx,
   {
@@ -132,9 +173,9 @@ async function renderSubmissionApp(
     active = false,
     inputReady = true,
     workspace,
+    drafts = new Map(),
   } = {},
 ) {
-  window.sessionStorage.clear();
   window.matchMedia = (query) => ({
     matches: false,
     media: query,
@@ -197,6 +238,7 @@ async function renderSubmissionApp(
     cancellations = [];
   let creations = 0;
   for (const [name, fn] of Object.entries({
+    ...fakeDraftHost(drafts),
     available: () => true,
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
@@ -290,6 +332,7 @@ async function renderSubmissionApp(
   const textarea = document.querySelector(".composer-bar textarea");
   return {
     textarea,
+    drafts,
     snapshot,
     task,
     inputs,
@@ -347,6 +390,21 @@ async function renderSubmissionApp(
       act(async () => resolveRun(result)),
   };
 }
+
+test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const slot = `task:${fixture.task.id}`;
+  fireEvent.change(fixture.textarea, { target: { value: "keep until sent" } });
+  await waitFor(() =>
+    assert.equal(fixture.drafts.get(slot)?.draft.text, "keep until sent"),
+  );
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.equal(fixture.textarea.value, "");
+  assert.equal(fixture.drafts.get(slot)?.draft.text, "keep until sent");
+  await fixture.settle({ accepted: true });
+  await waitFor(() => assert.equal(fixture.drafts.has(slot), false));
+});
 
 test("App sends a selected Skill and its message from the first unscoped draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
@@ -2305,10 +2363,14 @@ test("App leaving Task creation keeps the submitted target and preserves the oth
     document.querySelector(".composer-bar textarea").value,
     "other task draft",
   );
-  const { readNewTaskDraft, unscopedNewTaskDraftId } = await vite.ssrLoadModule(
-    "/src/features/composer/drafts.ts",
+  // The input is not accepted yet: the Host keeps the submitted text, while
+  // the New task Composer shows it as taken.
+  await waitFor(() =>
+    assert.equal(
+      fixture.drafts.get("new:unscoped")?.draft.text,
+      "first instruction",
+    ),
   );
-  assert.equal(readNewTaskDraft(unscopedNewTaskDraftId).text, "");
 });
 
 test("App sends to the current Run without preparation and shows Stop when its busy draft is cleared", async (ctx) => {
@@ -3580,7 +3642,18 @@ test("a created Task deleted while away cannot keep its project draft locked", a
 });
 
 test("opening a project preserves the unscoped draft when the project draft already has an explicit directory choice", async (ctx) => {
-  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  // The Host already keeps Project Q's draft with an explicit directory.
+  const drafts = new Map([
+    [
+      "new:2",
+      {
+        directory: { kind: "explicit", workspaceId: null },
+        draft: { kind: "text", text: "", attachmentsReloadRequired: false },
+        originalMessage: null,
+      },
+    ],
+  ]);
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
   const user = userEvent.setup({ document });
   fixture.snapshot.workspaces.push({
     ...structuredClone(fixture.snapshot.workspaces[0]),
@@ -3589,13 +3662,6 @@ test("opening a project preserves the unscoped draft when the project draft alre
     canonicalRoot: "/project-q",
   });
   await fixture.publish();
-  const { writeNewTaskDraftRecord } = await vite.ssrLoadModule(
-    "/src/features/composer/drafts.ts",
-  );
-  writeNewTaskDraftRecord("2", {
-    directory: { kind: "explicit", workspaceId: null },
-    content: { kind: "text", text: "" },
-  });
   await user.type(fixture.textarea, "Keep the unscoped draft");
   await user.click(
     screen.getByRole("button", { name: "New conversation in “Project Q”" }),
@@ -3615,8 +3681,6 @@ for (const path of ["fresh", "lost", "not-created"]) {
     "Inbox handoff takes the verified task into the workbench: " + path,
     async (ctx) => {
       const fixture = await renderSubmissionApp(ctx, { newTask: true });
-      window.localStorage.clear();
-      ctx.after(() => window.localStorage.clear());
       const { BridgeClient } = await vite.ssrLoadModule(
         "/src/bridge/client.ts",
       );

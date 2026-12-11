@@ -740,3 +740,74 @@ test("transition T6 keeps the old preference keys and their import in one module
     [],
   );
 });
+
+const legacyHandoffModule = "app/legacy-handoff-drafts-import.ts";
+const legacyHandoffImporters = ["app/host-drafts.ts"];
+const legacyHandoffPrefixes = [
+  "metawork.handoff.v1.",
+  "metawork.new-task-project-draft.v1.",
+  "metawork.task-draft.",
+];
+
+function legacyHandoffViolations(path, source) {
+  const violations = [];
+  if (path !== legacyHandoffModule)
+    for (const prefix of legacyHandoffPrefixes)
+      if (source.includes(prefix)) violations.push(`${path} names ${prefix}`);
+  if (
+    !legacyHandoffImporters.includes(path) &&
+    [...relativeImports(source)].some((target) =>
+      target.endsWith("legacy-handoff-drafts-import.ts"),
+    )
+  )
+    violations.push(`${path} imports ${legacyHandoffModule}`);
+  return violations;
+}
+
+test("the handoff drafts import keeps the old draft keys and its call in one module", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyHandoffViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  assert.ok(
+    files.some(
+      (file) =>
+        relative(sourceRoot, file).split(sep).join("/") === legacyHandoffModule,
+    ),
+    `${legacyHandoffModule} is registered but missing`,
+  );
+  for (const [path, source] of [
+    [
+      "features/inbox/handoff-drafts.ts",
+      'const prefix = "metawork.handoff.v1.";',
+    ],
+    [
+      "features/composer/drafts.ts",
+      'const newTaskPrefix = "metawork.new-task-project-draft.v1.";',
+    ],
+    [
+      "features/composer/drafts.ts",
+      'const legacyTaskPrefix = "metawork.task-draft.";',
+    ],
+    [
+      "app/App.tsx",
+      'import { importLegacyHandoffDrafts } from "./legacy-handoff-drafts-import.ts";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyHandoffViolations(path, source),
+      [],
+      `the handoff import rule must reject ${source} in ${path}`,
+    );
+  assert.deepEqual(
+    legacyHandoffViolations(
+      legacyHandoffModule,
+      'const recordPrefix = "metawork.handoff.v1.";',
+    ),
+    [],
+  );
+});

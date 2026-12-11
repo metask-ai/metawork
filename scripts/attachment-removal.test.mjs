@@ -98,6 +98,15 @@ const { AttachmentRemovalCoordinator } = await vite.ssrLoadModule(
 const { useTaskDrafts, useNewTaskDrafts } = await vite.ssrLoadModule(
   "/src/features/composer/useTaskDrafts.ts",
 );
+const { HostDraftStore } = await vite.ssrLoadModule(
+  "/src/features/composer/host-drafts.ts",
+);
+/** Drafts kept in memory only, as without a Host that keeps them. */
+function memoryDrafts() {
+  const store = new HostDraftStore({});
+  store.state = "memory";
+  return store;
+}
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => {
@@ -119,8 +128,9 @@ for (const [name, hook] of [
 ]) {
   test(`${name} removal preserves latest owned text, other attachments and switched drafts`, async () => {
     let drafts;
+    const store = memoryDrafts();
     function Harness({ id }) {
-      drafts = hook(id);
+      drafts = hook(store, id);
       return null;
     }
     const view = render(createElement(Harness, { id: "one" }));
@@ -181,8 +191,9 @@ for (const [name, hook] of [
 
 test("removal rejects stale targets and serializes repeated release until acknowledgement", async () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness({ id }) {
-    drafts = useTaskDrafts(id);
+    drafts = useTaskDrafts(store, id);
     return null;
   }
   const view = render(createElement(Harness, { id: "one" }));
@@ -236,8 +247,9 @@ test("removal rejects stale targets and serializes repeated release until acknow
 
 test("old generation failure/finally neither recovers nor unlocks a new removal", async () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness() {
-    drafts = useTaskDrafts("one");
+    drafts = useTaskDrafts(store, "one");
     return null;
   }
   render(createElement(Harness));
@@ -292,8 +304,9 @@ test("old generation failure/finally neither recovers nor unlocks a new removal"
 
 test("disposed removal ignores a late rejection without publishing or recovering", async () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness() {
-    drafts = useTaskDrafts("one");
+    drafts = useTaskDrafts(store, "one");
     return null;
   }
   render(createElement(Harness));
@@ -330,8 +343,9 @@ test("disposed removal ignores a late rejection without publishing or recovering
 for (const recoveryFails of [false, true]) {
   test(`unknown release preserves text and invalidates grants; recovery rejects=${recoveryFails}`, async () => {
     let drafts;
+    const store = memoryDrafts();
     function Harness() {
-      drafts = useTaskDrafts("one");
+      drafts = useTaskDrafts(store, "one");
       return null;
     }
     render(createElement(Harness));

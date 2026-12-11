@@ -198,6 +198,12 @@ pub fn build(b: *std.Build) void {
     const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
+    const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
+    drafts_step.dependOn(&drafts_tests.step);
+    drafts_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-drafts", .root_module = test_modules.app, .filters = &.{ "drafts", "legacy handoff import" } })).step);
+    drafts_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-drafts-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    artifacts.tests.step.dependOn(&drafts_tests.step);
     const inbox_tests = b.addTest(.{ .name = "metawork-inbox", .root_module = test_modules.product_inbox });
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
@@ -1234,6 +1240,7 @@ fn addLifecycleTests(
 const WiredModules = struct {
     product_update: *std.Build.Module,
     product_feedback: *std.Build.Module,
+    product_drafts: *std.Build.Module,
     product_inbox: *std.Build.Module,
     metawork_storage_sqlite: *std.Build.Module,
     metawork_storage_sql: *std.Build.Module,
@@ -3393,6 +3400,17 @@ fn wireAgentCore(
     app_fs_engine.addOptions("metawork_fs_options", app_fs_options);
     app.addImport("metawork_fs_contract", app_fs_contract);
     app.addImport("metawork_fs_engine", app_fs_engine);
+    // Product Control's drafts store (docs/product-architecture.md). It
+    // reaches the disk only through the Files port Application injects.
+    const product_drafts = b.createModule(.{
+        .root_source_file = b.path("src/product/drafts.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    product_drafts.addImport("metawork_fs_contract", app_fs_contract);
+    product_drafts.addImport("metawork_log_contract", metawork_log_contract);
+    app.addImport("metawork_product_drafts", product_drafts);
+    bridge.addImport("metawork_product_drafts", product_drafts);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);
@@ -3472,6 +3490,7 @@ fn wireAgentCore(
         .product_update = product_update,
         .product_inbox = product_inbox,
         .product_feedback = product_feedback,
+        .product_drafts = product_drafts,
         .metawork_storage_sqlite = metawork_storage_sqlite,
         .metawork_storage_sql = metawork_storage_sql,
         .product_control_history_schema = product_control_history_schema,

@@ -821,6 +821,37 @@ graceful close/shutdown 必须先停止 admission，对已进入 AgentCore 的 o
 
 Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须停止该 Session 的新 admission，并在 terminal event、checkpoint postprocess、Session access 与全部 worker lease 收口后自动进入同一 close/release 路径。只有 Session 已成功 close、Agent Runtime slot 已 release 且 Product 仍持有完整 owner 事实时，Task 才能 detach，并按本节的 checkpoint restore 或 fresh attach 规则继续；close 失败必须保留真实的 attached/closing attachment、execution authority 与资源 owner，不得伪装 detached、开放 recovery 或自动形成无界重试循环。已获接纳 attachment 的可复用 close failure 可以恢复原 admission；poisoned/closing failure 继续不可用，直到已有显式生命周期动作安全重试。
 
+### 4.7 Composer 草稿
+
+Composer 草稿是用户写下还没发送的内容，由 Product Control 保存（`src/product/drafts.zig`），与 Task 历史分开：不进入历史库，不加历史迁移，坏掉的草稿只影响它自己。草稿按历史库身份分目录，存在 `<data>/drafts/<store>/`，`<store>` 是历史库的身份（32 位小写十六进制）。Task 与 Workspace id 只在它们所属的历史中有意义，所以换了历史库就换目录；其他历史的目录不读、不删。
+
+每个槽位一个文件，`schema` 为 1，严格解码：未知或缺少的键、重复的键、类型不符或超过上限都算解不开。
+
+| 槽位           | 文件                                          | 内容                                                           |
+| -------------- | --------------------------------------------- | -------------------------------------------------------------- |
+| Task 草稿      | `task-<taskId>.json`                          | `{ schema, draft }`                                            |
+| New task 槽位  | `new-unscoped.json`、`new-<workspaceId>.json` | `{ schema, directory, draft, original_message: null }`         |
+| 交接的内容槽位 | `new-handoff-<operationId>.json`              | 同上，`original_message` 可为 `{ quote, included }`            |
+| 交接记录       | `handoff-<operationId>.json`                  | `{ schema, source, title, aliases, model, pending_workspace }` |
+
+`draft` 是 `{ kind: "text", text, attachments_reload_required }` 或带 Skill 身份、双 revision、参数名与参数值的 Skill 草稿；`skill_policy_key` 为 null 表示这个选择需要重选。附件从不保存：带附件的草稿只保存文字或 Skill 草稿，并记下附件需要重新选择。
+
+上限：文字 512 KiB（UTF-8 字节），Skill 草稿的身份与参数合计 128 KiB，交接引用的原文 256 KiB；单个文件 1 MiB，交接记录 4 KiB，最多 128 条交接，一个目录最多 4096 个文件、合计 64 MiB。Renderer 读写的值还要放得进一条 Bridge 消息。到了上限一律拒绝新写入，已有内容不动，不按条数淘汰旧草稿。
+
+读写由 Application 的草稿 I/O 线程经 Foundation fs 端口执行（`src/app/drafts_coordinator.zig`，客户端编号 `drafts`），主线程只做解码、校验和编码。同一槽位排队中的写入被新写入取代。写入是 `replace`，删除是 `remove`。解不开的文件改名为 `.<原名>.<16 位十六进制>.quarantine`，该槽位按空处理并记日志，隔离文件不自动删；物理读失败时只回答 `unavailable`，不改文件。退出时排队的写入最多等 1 s。
+
+草稿存储在 Product Control 读完历史后、Bridge 打开之前开始：历史不可读时，本次启动草稿不可用，Renderer 只在内存里保留草稿。同一次启动内，历史库被恢复为新的存储时，Task 原样写入新库，草稿仍用启动时的目录；下次启动按新身份打开新目录，旧目录里的草稿留在原处。
+
+| 事件                        | 处理                                                                                                                        |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 删除 Task                   | 提交 Task 已不存在之后删除它的草稿，与 checkpoint、附件同属删除清理；提交失败或结果不确定时不删                             |
+| 启动                        | 历史为 `ready` 时，删除 Task 不在历史中的 `task-*`、Workspace 已退出 registry 的 `new-<id>`，以及没有交接记录的交接内容槽位 |
+| 归档 Task、退出登录、换账号 | 草稿保留；交接按账号范围显示                                                                                                |
+| 发送                        | Renderer 立即清空输入框；Host 中的草稿在输入被接受后才删除，未被接受或结果未知时保留                                        |
+| 交接完成                    | 先写目标 Task 草稿，再删除交接的内容槽位和记录                                                                              |
+
+Renderer 一侧的写入节流、发送时序和 Bridge 命令见 [UI 设计规范](ui-design.md)与 [Renderer Bridge 合同](renderer-bridge-contract.md#composer-草稿)。0.3.0 起的交接草稿曾存在 WebView localStorage，一次性导入见[过渡兼容](transition-compatibility.md)。
+
 ## 5. `.skill` 交换 artifact
 
 `.skill` 是 MetaWork 对外可交换的 ZIP envelope。规范 archive root 必须直接包含精确大小写的 `SKILL.md` 及同一 Skill 的相对资源；本地目录和 ZIP-compatible 安装包导入只允许所选根本身或唯一的一层 wrapper directory 成为候选 Skill root。排除平台 metadata 后，整个候选只允许一个精确 `SKILL.md`；多个定义（包括嵌套示例）、多个候选根、更深 wrapper 或缺少 root 均失败。预览与提交共用根解析规则，提交仍重新检查源摘要，不把预览当作可绕过源变化检查的安装快照。
