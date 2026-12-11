@@ -1,6 +1,6 @@
 //! Bounded Images Generation codec and injected effects. No service discovery.
 const std = @import("std");
-const image_container = @import("image_container");
+const image_container = @import("metawork_image_container");
 const http = @import("agent_http_transport");
 
 pub const max_active_calls = 4;

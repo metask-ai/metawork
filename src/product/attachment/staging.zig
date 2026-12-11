@@ -663,7 +663,7 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
                 std.debug.assert(work.buffer.len == 0 and work.thumbnail.bytes.len != 0);
                 std.debug.assert(work.model.len > 0 and work.model.len <= attachment.max_image_preview_bytes);
                 if (!work.passthrough) {
-                    const facts = @import("image_container").inspect(work.model) catch unreachable;
+                    const facts = @import("metawork_image_container").inspect(work.model) catch unreachable;
                     std.debug.assert(facts.format == .png and facts.pixels() < work.decoded.pixels());
                 }
                 self.rendered += 1;

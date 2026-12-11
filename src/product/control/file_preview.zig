@@ -1,7 +1,7 @@
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
-const image_container = @import("image_container");
+const image_container = @import("metawork_image_container");
 const file_target = @import("product_control_file_target");
 
 pub const max_in_flight: usize = 8;
