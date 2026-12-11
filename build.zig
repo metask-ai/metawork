@@ -588,6 +588,20 @@ pub fn build(b: *std.Build) void {
     const jpeg_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_jpeg }));
     attachments_step.dependOn(&jpeg_tests.step);
     artifacts.tests.step.dependOn(&jpeg_tests.step);
+    if (app_target.os.tag == b.graph.host.result.os.tag and (app_target.os.tag == .windows or app_target.os.tag == .macos)) {
+        const readback_module = b.createModule(.{
+            .root_source_file = b.path("tests/integration/image_jpeg_readback_test.zig"),
+            .target = modules.app.resolved_target,
+            .optimize = test_modules.app.optimize,
+        });
+        // The platform decoders link only through the SDK's desktop configuration.
+        readback_module.addImport("desktop", artifacts.exe.root_module);
+        readback_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+        readback_module.addImport("metawork_image_jpeg", modules.metawork_image_jpeg);
+        const readback = b.addRunArtifact(b.addTest(.{ .name = "metawork-image-jpeg-readback", .root_module = readback_module }));
+        attachments_step.dependOn(&readback.step);
+        artifacts.tests.step.dependOn(&readback.step);
+    }
     for ([_]*std.Build.Module{ test_modules.product_attachment, test_modules.product_attachment_staging }) |module|
         attachments_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_control_runtime }) |module|
