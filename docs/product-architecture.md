@@ -711,7 +711,7 @@ Task 授权保存的是用户在审批卡片上选择「记住」的结果（判
   - 种类，以及各自的键和适用范围：
     - `exact_call`：键是 AgentCore 的 canonical arguments digest；
     - `file_target`：键是 AgentCore 候选目标的规范化路径；
-    - `sensitive_read`：键是敏感位置里那个路径的最终路径规范化后的结果，另记它所在的位置 `place`；对所有读取类工具通用，只管这一个路径，不含其下的其他路径；
+    - `sensitive_read`：键是敏感位置里那个路径的最终路径规范化后的结果，另记它所在的位置 `place` 和访问方式 `access`：`read`（读这个文件：Read、ViewImage、ReadOffice）、`list`（列出文件名的搜索：Glob）、`search`（读内容的搜索：Grep）。三种访问方式精确匹配、互不覆盖；只管这一个路径，不含其下的其他路径；
     - `domain`：键是 WebFetch 的规范化主机；只管 WebFetch，精确匹配，不支持通配；
   - 工具身份：namespace、name、binding。`sensitive_read` 和 `domain` 匹配时不看工具身份；
   - 产生它的 Run 和请求。
@@ -754,12 +754,12 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 - 新建 Task 授权表；
 - 作为 ui_history payload 两处变化的 migration identity：`answered_by` 增加 `policy`，记录增加 `grant_id`。
 
-迁移 0025（`permission_reads_and_fetches`）只是标记迁移，不改 DDL，作为下面这些 typed JSON 变化的 migration identity：
-- 授权 payload 增加 kind `sensitive_read`（带 `place`）和 `domain`；
+迁移 0025（`permission_reads_and_fetches`）不改 DDL，作为下面这些 typed JSON 变化的 migration identity：
+- 授权 payload 增加 kind `sensitive_read`（带 `place` 和 `access`）和 `domain`；
 - ui_history 记录增加 `policy_basis`；
 - 审核审计的 cause 增加 `sensitive_location` 和 `unverifiable_target`。
 
-此后旧版本会在解码前拒绝这个库。
+0024 写下的 `answered_by=policy` 记录只有两种：带 `grant_id` 的授权答复和不带 `grant_id` 的硬限制拒绝。0025 按这一点给它们补上 `policy_basis`（`grant` 或 `hard_limit`），严格解码才能继续接受这些 Task；不补的话，整个历史库会读失败，所有 Task 都打不开。此后旧版本会在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

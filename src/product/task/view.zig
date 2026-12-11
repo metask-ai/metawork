@@ -936,7 +936,7 @@ pub fn writePendingUi(
     writer.writeAll(",\"remember\":") catch return error.SnapshotTooLarge;
     if (if (own_scope) choices.scope else null) |scope| switch (scope) {
         .sensitive_read => |read| {
-            writer.print("{{\"kind\":\"sensitive_read\",\"place\":\"{s}\",\"target\":", .{@tagName(read.place)}) catch return error.SnapshotTooLarge;
+            writer.print("{{\"kind\":\"sensitive_read\",\"place\":\"{s}\",\"access\":\"{s}\",\"target\":", .{ @tagName(read.place), @tagName(read.access) }) catch return error.SnapshotTooLarge;
             const target = choices.scope_target orelse "";
             if (target.len == 0 or text.containsSensitive(target))
                 writer.writeAll("null") catch return error.SnapshotTooLarge
@@ -2532,7 +2532,7 @@ test "a sensitive read MetaWork leaves to a person matches the independent Rende
     var storage: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{
-        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config" } },
+        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
         .scope_target = "C:/Users/me/.ssh/config",
         .reason = .{ .sensitive_location = .ssh },
     });

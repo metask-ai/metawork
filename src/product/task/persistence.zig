@@ -1376,6 +1376,8 @@ pub const PermissionGrantWire = struct {
     key: []const u8,
     /// The sensitive place of a `sensitive_read`; null for other kinds.
     place: ?[]const u8 = null,
+    /// The access a `sensitive_read` covers; null for other kinds.
+    access: ?[]const u8 = null,
     run_id: u64,
     request_id: u64,
 };
@@ -1611,6 +1613,7 @@ pub fn projectTask(
         .tool_binding = grant.toolBinding(),
         .key = grant.key,
         .place = if (grant.place) |place| @tagName(place) else null,
+        .access = if (grant.access) |access| @tagName(access) else null,
         .run_id = grant.run_id,
         .request_id = grant.request_id,
     };
@@ -3028,6 +3031,7 @@ fn restorePermissionGrant(allocator: std.mem.Allocator, wire: PermissionGrantWir
         .tool_namespace = parseEnum(agent.PermissionToolNamespace, wire.tool_namespace).?,
         .key = undefined,
         .place = if (wire.place) |place| parseEnum(task_state.PermissionGrant.Place, place).? else null,
+        .access = if (wire.access) |access| parseEnum(task_state.PermissionGrant.Access, access).? else null,
         .run_id = wire.run_id,
         .request_id = wire.request_id,
     };
@@ -3051,7 +3055,8 @@ fn validatePermissionGrant(wire: PermissionGrantWire) error{Invalid}!void {
         !storable(wire.key, task_state.permission_grant_key_capacity, false))
         return error.Invalid;
     const place = if (wire.place) |value| parseEnum(task_state.PermissionGrant.Place, value) orelse return error.Invalid else null;
-    if ((kind == .sensitive_read) != (place != null)) return error.Invalid;
+    const access = if (wire.access) |value| parseEnum(task_state.PermissionGrant.Access, value) orelse return error.Invalid else null;
+    if ((kind == .sensitive_read) != (place != null) or (kind == .sensitive_read) != (access != null)) return error.Invalid;
     switch (kind) {
         // Core's canonical arguments digest: SHA-256 in lowercase hex. A
         // credential scan may have masked part of it (`*` or `?`); such a
@@ -6432,7 +6437,7 @@ test "remembered grants and policy answers restore exactly and reject what histo
     const grants = [_]PermissionGrantWire{
         .{ .schema = permission_grant_schema, .id = 3, .effect = "deny", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Bash", .tool_binding = "", .key = "3" ** 64, .run_id = 1, .request_id = 1 },
         .{ .schema = permission_grant_schema, .id = 4, .effect = "allow", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = 1, .request_id = 2 },
-        .{ .schema = permission_grant_schema, .id = 5, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "", .key = "c:/users/me/.ssh/config", .place = "ssh", .run_id = 1, .request_id = 3 },
+        .{ .schema = permission_grant_schema, .id = 5, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "", .key = "c:/users/me/.ssh/config", .place = "ssh", .access = "read", .run_id = 1, .request_id = 3 },
         .{ .schema = permission_grant_schema, .id = 6, .effect = "deny", .kind = "domain", .tool_namespace = "builtin", .tool_name = "WebFetch", .tool_binding = "", .key = "example.com", .run_id = 1, .request_id = 4 },
     };
     for (grants) |grant| {
@@ -6448,6 +6453,7 @@ test "remembered grants and policy answers restore exactly and reject what histo
         try std.testing.expectEqualStrings(grant.effect, @tagName(restored.effect));
         try std.testing.expectEqualStrings(grant.kind, @tagName(restored.kind));
         if (grant.place) |place| try std.testing.expectEqualStrings(place, @tagName(restored.place.?)) else try std.testing.expect(restored.place == null);
+        if (grant.access) |access| try std.testing.expectEqualStrings(access, @tagName(restored.access.?)) else try std.testing.expect(restored.access == null);
     }
     // A sensitive read names its place, and only it does; a host is a host.
     var placeless = grants[2];
@@ -6456,6 +6462,16 @@ test "remembered grants and policy answers restore exactly and reject what histo
     var unknown_place = grants[2];
     unknown_place.place = "anywhere";
     try std.testing.expectError(error.Invalid, validatePermissionGrant(unknown_place));
+    // ... and the access it covers; no other kind names one.
+    var accessless = grants[2];
+    accessless.access = null;
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(accessless));
+    var unknown_access = grants[2];
+    unknown_access.access = "write";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(unknown_access));
+    var accessed_host = grants[3];
+    accessed_host.access = "read";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(accessed_host));
     var placed_call = grants[0];
     placed_call.place = "ssh";
     try std.testing.expectError(error.Invalid, validatePermissionGrant(placed_call));

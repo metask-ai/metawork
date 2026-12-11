@@ -1958,8 +1958,12 @@ export const enUS = {
   "approval.deny_session_place": "Deny future reads of this location",
   "approval.allow_session_host": "Allow future visits to {host}",
   "approval.deny_session_host": "Deny future visits to {host}",
-  "approval.scope_place_session":
-    "Only reading this location is covered, not other files in the same sensitive location.",
+  "approval.scope_place_read":
+    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_list":
+    "Only listing file names in this location is covered, not reading their contents.",
+  "approval.scope_place_search":
+    "Only searching file contents in this location is covered. Results show the matching content.",
   "approval.scope_host_session":
     "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
   "approval.place.ssh": "SSH keys (~/.ssh)",

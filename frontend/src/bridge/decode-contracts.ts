@@ -4417,10 +4417,11 @@ const sensitivePlaces = [
   "os_credentials",
   "metawork_data",
 ] as const;
-const readTools: Record<string, readonly string[]> = {
-  builtin: ["Read", "Grep", "Glob"],
-  host: ["ViewImage", "ReadOffice"],
-};
+const readAccessTools = {
+  read: { builtin: ["Read"], host: ["ViewImage", "ReadOffice"] },
+  list: { builtin: ["Glob"], host: [] },
+  search: { builtin: ["Grep"], host: [] },
+} as const;
 function decodePermissionRemember(
   value: unknown,
   path: string,
@@ -4441,16 +4442,22 @@ function decodePermissionRemember(
       fail(`${path}.host`, "expected a normalized host");
     return { kind, host };
   }
-  const item = object(value, path, ["kind", "place", "target"]);
-  if (
-    typeof toolNamespace !== "string" ||
-    typeof tool !== "string" ||
-    !readTools[toolNamespace]?.includes(tool)
-  )
-    fail(path, "a location is remembered for reads only");
+  const item = object(value, path, ["kind", "place", "access", "target"]);
+  const access = enumValue(item.access, `${path}.access`, [
+    "read",
+    "list",
+    "search",
+  ] as const);
+  const tools: readonly string[] =
+    toolNamespace === "builtin" || toolNamespace === "host"
+      ? readAccessTools[access][toolNamespace]
+      : [];
+  if (typeof tool !== "string" || !tools.includes(tool))
+    fail(path, "a location is remembered for the read that asked only");
   return {
     kind,
     place: enumValue(item.place, `${path}.place`, sensitivePlaces),
+    access,
     target:
       item.target === null
         ? null

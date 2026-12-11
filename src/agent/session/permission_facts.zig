@@ -214,8 +214,41 @@ fn resolvePath(allocator: std.mem.Allocator, raw: []const u8, core_rules: bool, 
     if (windows_paths and remoteDrive(opened) and !underWorkspace(opened, context.workspace_root))
         return .{ .opened = opened, .state = .network };
     var final = try finalPath(allocator, opened);
-    errdefer final.deinit(allocator);
+    if (onShare(final.path)) {
+        // A link out to a network share: resolving it once already waited on
+        // the network, and a share can reach this computer's own disks
+        // (`\\localhost\C$`). Only a Workspace that itself lives on that
+        // share reads it routinely.
+        const inside = withinNetworkWorkspace(allocator, final.path, context.workspace_root) catch |err| {
+            final.deinit(allocator);
+            return err;
+        };
+        if (!inside) {
+            final.deinit(allocator);
+            return .{ .opened = opened, .state = .network };
+        }
+    }
     return .{ .opened = opened, .final = final.path, .state = final.state };
+}
+
+/// A final path on a network share (`//server/share/...`).
+fn onShare(path: []const u8) bool {
+    return path.len > 2 and path[0] == '/' and path[1] == '/';
+}
+
+fn withinNetworkWorkspace(allocator: std.mem.Allocator, final: []const u8, workspace_root: []const u8) std.mem.Allocator.Error!bool {
+    if (workspace_root.len == 0) return false;
+    const workspace = try finalName(allocator, workspace_root) orelse return false;
+    defer allocator.free(workspace);
+    return networkInside(final, workspace);
+}
+
+/// Whether `final` lies in `workspace` and both are on a network share.
+fn networkInside(final: []const u8, workspace: []const u8) bool {
+    if (!onShare(final) or !onShare(workspace)) return false;
+    const root = std.mem.trimEnd(u8, workspace, "/");
+    if (final.len < root.len or !std.ascii.eqlIgnoreCase(final[0..root.len], root)) return false;
+    return final.len == root.len or final[root.len] == '/';
 }
 
 /// `\\?\`, `\\.\`, `\??\` and their forward-slash forms.
@@ -493,7 +526,8 @@ pub fn urlHost(buffer: *[max_host_bytes]u8, url: []const u8) ?[]const u8 {
         return null;
     const authority_end = std.mem.indexOfAny(u8, after_scheme, "/?#") orelse after_scheme.len;
     const authority = after_scheme[0..authority_end];
-    if (authority.len == 0) return null;
+    // A host, a colon and a five-digit port at most.
+    if (authority.len == 0 or authority.len > max_host_bytes + 6) return null;
     for (authority) |byte| if (byte <= 0x20 or byte == 0x7f or byte == '@' or byte == '\\' or byte == '%') return null;
     var host: []const u8 = authority;
     if (authority[0] == '[') {
@@ -568,8 +602,12 @@ fn canonicalIpv4(name: []const u8) bool {
 /// curl on Windows converts names with WinIDN: `IdnToAscii` with no flags.
 fn idnToAscii(buffer: *[max_host_bytes]u8, host: []const u8) ?[]const u8 {
     if (builtin.os.tag != .windows) return null;
-    if (!std.unicode.utf8ValidateSlice(host)) return null;
+    // The host comes from the model: bound it before converting, since the
+    // conversion writes without checking its output's room.
+    if (host.len > max_host_bytes or !std.unicode.utf8ValidateSlice(host)) return null;
     var wide: [max_host_bytes]u16 = undefined;
+    const needed = std.unicode.calcUtf16LeLen(host) catch return null;
+    if (needed > wide.len) return null;
     const wide_len = std.unicode.utf8ToUtf16Le(&wide, host) catch return null;
     var out: [max_host_bytes]u16 = undefined;
     const length = idn.IdnToAscii(0, &wide, @intCast(wide_len), &out, @intCast(out.len));
@@ -628,6 +666,31 @@ test "a non-ASCII host is converted the way curl converts it, or has no host" {
     if (builtin.os.tag == .windows) {
         try testing.expectEqualStrings("xn--bcher-kva.test", actual.?);
     } else try testing.expect(actual == null);
+}
+
+test "a host too long for the conversion buffer has no host instead of overrunning it" {
+    var buffer: [max_host_bytes]u8 = undefined;
+    // 300 two-byte characters: more UTF-16 units than the buffer holds.
+    const long_unicode = "http://" ++ ("\xc3\xa9" ** 300) ++ ".test/";
+    try testing.expect(urlHost(&buffer, long_unicode) == null);
+    // A long ASCII name followed by one non-ASCII character.
+    const long_mixed = "http://" ++ ("a" ** 250) ++ "\xc3\xa9.test/";
+    try testing.expect(urlHost(&buffer, long_mixed) == null);
+    try testing.expect(urlHost(&buffer, "http://" ++ ("a" ** 600) ++ "/") == null);
+    var direct: [max_host_bytes]u8 = undefined;
+    try testing.expect(idnToAscii(&direct, "\xc3\xa9" ** 300) == null);
+    try testing.expect(idnToAscii(&direct, ("a" ** 255) ++ "\xc3\xa9") == null);
+}
+
+test "a final path on a network share is network unless the Workspace lives on that share" {
+    try testing.expect(onShare("//localhost/C$/Users/me/.ssh/id_rsa"));
+    try testing.expect(!onShare("C:/Users/me"));
+    try testing.expect(!onShare("/Users/me"));
+    try testing.expect(!networkInside("//localhost/C$/Users/me/.ssh/id_rsa", "C:/work"));
+    try testing.expect(networkInside("//srv/share/work/a.txt", "//SRV/share/work"));
+    try testing.expect(networkInside("//srv/share/work", "//srv/share/work/"));
+    try testing.expect(!networkInside("//srv/share/workspace-2/a.txt", "//srv/share/work"));
+    try testing.expect(!networkInside("//other/share/work/a.txt", "//srv/share/work"));
 }
 
 test "the opened path follows AgentCore: trim, home, Workspace, lexical fold" {

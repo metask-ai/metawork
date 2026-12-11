@@ -1346,7 +1346,13 @@ export type SensitivePlace =
   | "os_credentials"
   | "metawork_data";
 export type PermissionRemember =
-  | { kind: "sensitive_read"; place: SensitivePlace; target: string | null }
+  | {
+      kind: "sensitive_read";
+      place: SensitivePlace;
+      /** read: one file's contents; list: names under a root (Glob); search: contents under a root (Grep). */
+      access: "read" | "list" | "search";
+      target: string | null;
+    }
   | { kind: "domain"; host: string };
 export type PermissionReason =
   | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }

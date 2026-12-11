@@ -1,10 +1,12 @@
 //! Resolves Product's sensitive places (`permission/sensitive.zig`) against
 //! this user's own directories, once at startup, for Product Control.
 //!
-//! Every place is named twice when it exists: as spelled under its base and
-//! by the OS's final name for it, so a place that is itself a junction or a
-//! symbolic link is still recognised by where it leads. A place created after
-//! startup is known by its spelling only until the next start.
+//! Every place is named up to three ways: as spelled under its base, under
+//! the OS's final name for its base (so a home that is itself a junction
+//! still names a place created after startup), and by the OS's final name
+//! for the place when it exists (so a place that is a junction or a symbolic
+//! link is recognised by where it leads). A place that becomes a link only
+//! after startup is known by the other names until the next start.
 //!
 //! On Windows the roaming and local application data directories are taken
 //! from the environment, as the data directory itself is, and also from their
@@ -59,15 +61,31 @@ const Builder = struct {
         self.places.appendAssumeCapacity(.{ .id = id, .path = path });
     }
 
-    /// The place as spelled, and the OS's final name for it when it exists
-    /// under another name.
+    /// The place as spelled, under its base's final name, and by its own
+    /// final name, each once.
     fn place(self: *Builder, id: table.Id, base: []const u8, relative: []const u8) std.mem.Allocator.Error!void {
         const spelled = try std.mem.concat(self.allocator, u8, &.{ std.mem.trimEnd(u8, base, "/\\"), "/", relative });
-        const final = try agent.permission_facts.finalName(self.allocator, spelled);
+        const final = agent.permission_facts.finalName(self.allocator, spelled) catch |err| {
+            self.allocator.free(spelled);
+            return err;
+        };
         try self.add(id, spelled);
-        if (final) |name| {
-            if (std.ascii.eqlIgnoreCase(name, spelled)) self.allocator.free(name) else try self.add(id, name);
+        if (final) |name| try self.addDistinct(id, name);
+        if (try agent.permission_facts.finalName(self.allocator, base)) |base_final| {
+            defer self.allocator.free(base_final);
+            try self.addDistinct(id, try std.mem.concat(self.allocator, u8, &.{ std.mem.trimEnd(u8, base_final, "/\\"), "/", relative }));
         }
+    }
+
+    /// Takes `path`, unless the place already has that name.
+    fn addDistinct(self: *Builder, id: table.Id, path: []u8) std.mem.Allocator.Error!void {
+        for (self.places.items) |known| {
+            if (known.id == id and samePath(known.path, path)) {
+                self.allocator.free(path);
+                return;
+            }
+        }
+        try self.add(id, path);
     }
 };
 
@@ -166,6 +184,39 @@ test "places resolve under each base on this platform, and MetaWork's state dire
         }
         try std.testing.expect(roaming and default_roaming);
     }
+}
+
+test "a place created after startup is named under its base's final name" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "real-home", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    // The home is a junction to another directory; its `.ssh` does not exist yet.
+    const result = try std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", "home-link", "real-home" },
+        .cwd = .{ .path = root },
+        .create_no_window = true,
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+    // Removed before the directory itself: cleanup never walks through the link.
+    defer tmp.dir.deleteDir(std.testing.io, "home-link") catch {};
+    const home = try std.fs.path.join(allocator, &.{ root, "home-link" });
+    defer allocator.free(home);
+    var resolved = try resolve(allocator, .{ .home = home, .data = null });
+    defer resolved.deinit(allocator);
+    var spelled = false;
+    var through_final = false;
+    for (resolved.places) |place| {
+        if (place.id != .ssh) continue;
+        if (std.mem.endsWith(u8, place.path, "home-link/.ssh")) spelled = true;
+        if (std.mem.endsWith(u8, place.path, "real-home/.ssh")) through_final = true;
+    }
+    try std.testing.expect(spelled and through_final);
 }
 
 test "a place that exists is also named by where it leads" {

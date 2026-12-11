@@ -1531,10 +1531,12 @@ pub const PermissionGrant = struct {
     pub const Effect = enum { allow, deny };
     /// `exact_call`: the same tool with the same canonical arguments digest.
     /// `file_target`: the same tool changing the same file.
-    /// `sensitive_read`: any read of the same path in a sensitive place.
+    /// `sensitive_read`: the same access (`access`) to the same path in a
+    /// sensitive place, by any tool.
     /// `domain`: any fetch of the same host.
     pub const Kind = enum { exact_call, file_target, sensitive_read, domain };
     pub const Place = permission_decision.sensitive.Id;
+    pub const Access = permission_decision.ReadAccess;
 
     id: u64,
     effect: Effect,
@@ -1549,6 +1551,9 @@ pub const PermissionGrant = struct {
     key: []u8,
     /// The sensitive place a `sensitive_read` is in; null for other kinds.
     place: ?Place = null,
+    /// What a `sensitive_read` covers: reading the file, listing names under
+    /// the root, or searching contents under it. Null for other kinds.
+    access: ?Access = null,
     /// The answer that created it.
     run_id: u64,
     request_id: u64,

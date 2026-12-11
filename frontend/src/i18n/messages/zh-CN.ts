@@ -1722,8 +1722,12 @@ export const zhCN: Record<MessageId, string> = {
   "approval.deny_session_place": "后续读取此位置，直接拒绝",
   "approval.allow_session_host": "后续访问 {host}，直接允许",
   "approval.deny_session_host": "后续访问 {host}，直接拒绝",
-  "approval.scope_place_session":
-    "只限读取这个位置，不包括同一敏感位置里的其他文件。",
+  "approval.scope_place_read":
+    "只限读取这个文件，不包括同一敏感位置里的其他文件。",
+  "approval.scope_place_list":
+    "只限列出这个范围里的文件名，不包括读取文件内容。",
+  "approval.scope_place_search":
+    "只限在这个范围里搜索文件内容，搜索结果会显示匹配到的内容。",
   "approval.scope_host_session":
     "只限访问 {host}。允许一个网站，也就允许了它跳转去的网站。",
   "approval.place.ssh": "SSH 密钥（~/.ssh）",

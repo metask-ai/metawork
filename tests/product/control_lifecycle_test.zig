@@ -1799,6 +1799,20 @@ test "automatic review hands a sensitive read straight to a person without askin
     try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
 }
 
+test "a sensitive read adopted before the Task became reviewable is never sent to the reviewer" {
+    const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
+    // Adopted under manual approval: nothing settles it for the reviewer then.
+    const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try std.testing.expect(task.runtime.permission_review.phase == .idle);
+    // The Task becomes reviewable while the request waits.
+    _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+    try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
+    try std.testing.expect(task.runtime.permission_review.phase == .needs_user);
+    try std.testing.expect(task.runtime.permission_review.cause == .sensitive_location);
+}
+
 test "Task permission review redelegation never reuses an earlier result" {
     const scenario = try ReviewScenario.init();
     defer scenario.deinit();

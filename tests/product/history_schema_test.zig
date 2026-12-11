@@ -629,7 +629,7 @@ test "history schema keeps Task grants and policy answers with their Task and de
     const grants = try allocator.alloc(history.wire.PermissionGrantWire, 4);
     grants[0] = .{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id };
     grants[1] = .{ .schema = 1, .id = 6, .effect = "deny", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = record.run_id, .request_id = record.request_id };
-    grants[2] = .{ .schema = 1, .id = 7, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "c:/users/me/.ssh/config", .place = "ssh", .run_id = record.run_id, .request_id = record.request_id };
+    grants[2] = .{ .schema = 1, .id = 7, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "c:/users/me/.ssh/config", .place = "ssh", .access = "list", .run_id = record.run_id, .request_id = record.request_id };
     grants[3] = .{ .schema = 1, .id = 8, .effect = "deny", .kind = "domain", .tool_namespace = "builtin", .tool_name = "WebFetch", .tool_binding = "fetch-route", .key = "example.com", .run_id = record.run_id, .request_id = record.request_id };
     task.permission_grants = grants;
     record.state = "allowed_once";
@@ -657,6 +657,48 @@ test "history schema keeps Task grants and policy answers with their Task and de
     try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&deletion));
     try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT COUNT(*) FROM task_permission_grants", &.{}, count.receiver()));
     try std.testing.expectEqual(@as(?i64, 0), count.value);
+}
+
+test "policy answers written by version 24 gain their basis and still load" {
+    for ([_]bool{ true, false }) |granted| {
+        var temp = std.testing.tmpDir(.{});
+        defer temp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temp.dir);
+        var state = try history.fixture(a);
+        const task = &state.tasks[0];
+        const record = &task.ui_history[0];
+        record.answered_by = "policy";
+        record.review = null;
+        record.review_reason = null;
+        record.review_authority = null;
+        if (granted) {
+            const grants = try a.alloc(history.wire.PermissionGrantWire, 1);
+            grants[0] = .{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id };
+            task.permission_grants = grants;
+            record.state = "allowed_once";
+            record.grant_id = 5;
+            record.policy_basis = "grant";
+        } else {
+            record.state = "denied";
+            record.grant_id = null;
+            record.policy_basis = "hard_limit";
+        }
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..24]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, 24);
+            // What version 24 wrote: no basis at all.
+            const strip = [_]sql.Mutation{.{ .statement = .{ .sql = "UPDATE task_ui_history SET payload = json_remove(payload, '$.policy_basis')", .params = &.{} } }};
+            try std.testing.expectEqual(sql.MutationOutcome.committed, old.capability().mutate(&strip));
+        }
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        // Strict decoding loads every Task, with the basis its record implies.
+        try expectSame(a, db.capability(), state);
+    }
 }
 
 test "history schema rejects structural counterexamples and rolls back the preceding write" {

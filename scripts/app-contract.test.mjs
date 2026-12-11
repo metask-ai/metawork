@@ -4329,7 +4329,10 @@ test("a sensitive read fixture matches the Host pending serializer and its remem
   const variants = [
     [(value) => delete value.remember, /remember/],
     [(value) => delete value.reason, /reason/],
-    [(value) => (value.tool = "Write"), /reads only/],
+    [(value) => (value.tool = "Write"), /read that asked only/],
+    [(value) => (value.tool = "Grep"), /read that asked only/],
+    [(value) => (value.remember.access = "write"), /access/],
+    [(value) => delete value.remember.access, /access/],
     [(value) => (value.remember.place = "anywhere"), /place/],
     [
       (value) => (value.availableChoices = ["deny_once", "allow_once"]),

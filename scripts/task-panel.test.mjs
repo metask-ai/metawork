@@ -11037,6 +11037,7 @@ test("a sensitive read names the place and remembers only that location for the 
       remember: {
         kind: "sensitive_read",
         place: "ssh",
+        access: "read",
         target: "C:/Users/me/.ssh/config",
       },
       reason: { kind: "sensitive_location", place: "ssh" },
@@ -11049,9 +11050,7 @@ test("a sensitive read names the place and remembers only that location for the 
         translate(locale, "approval.note.sensitive_location", { place }),
       ),
     );
-    assert.ok(
-      screen.getByText(translate(locale, "approval.scope_place_session")),
-    );
+    assert.ok(screen.getByText(translate(locale, "approval.scope_place_read")));
     assert.ok(screen.getByText("C:/Users/me/.ssh/config"));
     assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.equal(
@@ -11073,6 +11072,49 @@ test("a sensitive read names the place and remembers only that location for the 
       { kind: "permission", permission: "deny_session" },
     ]);
     cleanup();
+  }
+});
+
+test("a remembered location says whether it covers listing names or searching contents, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const [tool, access] of [
+      ["Glob", "list"],
+      ["Grep", "search"],
+    ]) {
+      renderPermissionCard(
+        locale,
+        sensitivePermissionSource({
+          tool,
+          args: '{"pattern":"*","path":"C:/Users/me/.ssh"}',
+          availableChoices: [
+            "deny_once",
+            "allow_once",
+            "allow_session",
+            "deny_session",
+          ],
+          remember: {
+            kind: "sensitive_read",
+            place: "ssh",
+            access,
+            target: "C:/Users/me/.ssh",
+          },
+          reason: { kind: "sensitive_location", place: "ssh" },
+        }),
+      );
+      assert.ok(
+        screen.getByText(translate(locale, `approval.scope_place_${access}`)),
+      );
+      for (const other of ["read", "list", "search"].filter(
+        (value) => value !== access,
+      ))
+        assert.equal(
+          screen.queryByText(
+            translate(locale, `approval.scope_place_${other}`),
+          ),
+          null,
+        );
+      cleanup();
+    }
   }
 });
 

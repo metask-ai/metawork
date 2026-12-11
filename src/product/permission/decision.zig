@@ -37,6 +37,17 @@ pub const Mode = enum { approval_required, full_access };
 pub const Effect = enum { allow, deny };
 pub const GrantKind = enum { exact_call, file_target, sensitive_read, domain };
 
+/// How a read reaches what it names. A remembered place answers the same
+/// access only: listing names is not reading contents.
+pub const ReadAccess = enum {
+    /// Read, ViewImage, ReadOffice: one file's contents.
+    read,
+    /// Glob: the names under a root.
+    list,
+    /// Grep: the contents under a root, matching lines shown.
+    search,
+};
+
 /// A remembered answer, borrowed for one decision.
 pub const Grant = struct {
     id: u64,
@@ -48,12 +59,13 @@ pub const Grant = struct {
     /// Arguments digest for `exact_call`; normalized path key for
     /// `file_target` and `sensitive_read`; host for `domain`.
     key: []const u8,
+    /// The access a `sensitive_read` covers.
+    access: ?ReadAccess = null,
 };
 
 /// What a read reaches, from the facts the Agent established.
 pub const Read = struct {
-    /// Grep and Glob: a search also reaches the places inside its root.
-    search: bool = false,
+    access: ReadAccess = .read,
     /// False when MetaWork cannot verify where the path leads: a network,
     /// device or stream spelling, a path the OS would not resolve, or no path.
     resolved: bool,
@@ -134,7 +146,7 @@ pub const Reason = union(enum) {
 /// A remembered answer MetaWork offers for the Task, beyond Core's own
 /// candidate (which `exact_call` and `file_target` take).
 pub const Remember = union(enum) {
-    sensitive_read: struct { place: sensitive.Id, key: []const u8 },
+    sensitive_read: struct { place: sensitive.Id, key: []const u8, access: ReadAccess },
     domain: []const u8,
 };
 
@@ -178,13 +190,13 @@ fn decideRead(read: Read, facts: Facts) Outcome {
     const place = readPlace(read, facts.places) orelse return .{ .allow = .routine };
     const key = read.key().?;
     for (facts.grants) |grant| {
-        if (grant.effect == .allow and grant.kind == .sensitive_read and std.mem.eql(u8, grant.key, key))
+        if (grant.effect == .allow and grant.kind == .sensitive_read and grant.access == read.access and std.mem.eql(u8, grant.key, key))
             return .{ .allow = .{ .grant = grant.id } };
     }
     return .{ .ask = .{
         .reason = .{ .sensitive_location = place },
         .reviewable = false,
-        .remember = .{ .sensitive_read = .{ .place = place, .key = key } },
+        .remember = .{ .sensitive_read = .{ .place = place, .key = key, .access = read.access } },
     } };
 }
 
@@ -193,7 +205,7 @@ fn decideRead(read: Read, facts: Facts) Outcome {
 fn readPlace(read: Read, roots: sensitive.Roots) ?sensitive.Id {
     for ([_]?[]const u8{ read.final_key, read.opened_key }) |candidate| {
         const key = candidate orelse continue;
-        const found = if (read.search) sensitive.reachedBySearch(roots, key) else sensitive.place(roots, key);
+        const found = if (read.access != .read) sensitive.reachedBySearch(roots, key) else sensitive.place(roots, key);
         if (found) |place| return place;
     }
     return null;
@@ -220,7 +232,7 @@ fn matches(grant: Grant, request: Request) bool {
     // A place is remembered for every read, a host for every fetch.
     switch (grant.kind) {
         .sensitive_read => return if (request.read) |read|
-            (if (read.key()) |key| std.mem.eql(u8, grant.key, key) else false)
+            grant.access == read.access and (if (read.key()) |key| std.mem.eql(u8, grant.key, key) else false)
         else
             false,
         .domain => return if (request.fetch) |fetch|
@@ -546,7 +558,7 @@ test "a read outside every place is allowed in every mode, a place goes to a per
 
 test "a search reaches the places inside its root, and this Task's attachments are read by design" {
     var facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places, .exception = "c:/data/workbench/attachments/7" } };
-    try testing.expectEqual(sensitive.Id.ssh, decide(readRequest(.{ .search = true, .resolved = true, .final_key = "c:/users/me" }), facts).ask.reason.?.sensitive_location);
+    try testing.expectEqual(sensitive.Id.ssh, decide(readRequest(.{ .access = .search, .resolved = true, .final_key = "c:/users/me" }), facts).ask.reason.?.sensitive_location);
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me" }), facts));
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/data/workbench/attachments/7/a.png" }), facts));
     try testing.expectEqual(sensitive.Id.metawork_data, decide(readRequest(.{ .resolved = true, .final_key = "c:/data/workbench/attachments/8/a.png" }), facts).ask.reason.?.sensitive_location);
@@ -554,15 +566,33 @@ test "a search reaches the places inside its root, and this Task's attachments a
     try testing.expectEqual(sensitive.Id.metawork_data, decide(readRequest(.{ .resolved = true, .final_key = "c:/data/workbench/attachments/7/a.png" }), facts).ask.reason.?.sensitive_location);
 }
 
-test "a remembered place answers every read of that exact path, and a denial wins" {
-    var grants = [_]Grant{testGrant(4, .allow, .sensitive_read, "Read", "c:/users/me/.ssh/config")};
+test "a remembered place answers the same access to that exact path, and a denial wins" {
+    var grants = [_]Grant{testGrant(4, .allow, .sensitive_read, "ViewImage", "c:/users/me/.ssh/config")};
+    grants[0].access = .read;
     const facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places }, .grants = &grants };
-    var grep = readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/config" });
-    grep.tool_name = "Grep";
-    try testing.expectEqual(Outcome{ .allow = .{ .grant = 4 } }, decide(grep, facts));
+    // Any tool reading the file's contents.
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 4 } }, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/config" }), facts));
     try testing.expect(decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/id_rsa" }), facts) == .ask);
     grants[0].effect = .deny;
-    try testing.expectEqual(Outcome{ .deny = .{ .grant = 4 } }, decide(grep, facts));
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 4 } }, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/config" }), facts));
+}
+
+test "a place remembered for listing names does not answer a search of its contents" {
+    var grants = [_]Grant{testGrant(5, .allow, .sensitive_read, "Glob", "c:/users/me/.ssh")};
+    grants[0].access = .list;
+    const facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places }, .grants = &grants };
+    var glob = readRequest(.{ .access = .list, .resolved = true, .final_key = "c:/users/me/.ssh" });
+    glob.tool_name = "Glob";
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 5 } }, decide(glob, facts));
+    var grep = readRequest(.{ .access = .search, .resolved = true, .final_key = "c:/users/me/.ssh" });
+    grep.tool_name = "Grep";
+    const asked_grep = decide(grep, facts);
+    try testing.expectEqual(ReadAccess.search, asked_grep.ask.remember.?.sensitive_read.access);
+    try testing.expect(decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh" }), facts) == .ask);
+    // A remembered denial holds for its own access only, too.
+    grants[0].effect = .deny;
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 5 } }, decide(glob, facts));
+    try testing.expect(decide(grep, facts) == .ask);
 }
 
 fn fetchRequest(host: ?[]const u8) Request {

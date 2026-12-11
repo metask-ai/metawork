@@ -330,7 +330,7 @@ function ApprovalPanelContent({
               {remember?.kind === "domain"
                 ? t("approval.scope_host_session", { host: remember.host })
                 : remember?.kind === "sensitive_read"
-                  ? t("approval.scope_place_session")
+                  ? t(`approval.scope_place_${remember.access}`)
                   : fileCandidate
                     ? t("approval.scope_file_session", { tool: pending.tool })
                     : t("approval.scope_session_available")}

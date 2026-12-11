@@ -4507,12 +4507,11 @@ pub const Runtime = struct {
         const Answer = struct { choice: agent.PermissionChoice, state: task_state.UiRecordState, source: permission_decision.Source };
         const answer: Answer = switch (outcome) {
             .ask => |ask| {
+                // Settled at once so the card shows its reason; review
+                // preparation decides again whatever happens here.
                 if (!ask.reviewable and reviewTaskEligible(task)) {
                     const previous_approval_order = task.pendingApprovalOrder(run.id);
-                    task.runtime.permission_review.settle(observation.request_id, .{ .cause = switch (ask.reason orelse .unverifiable_path) {
-                        .sensitive_location, .sensitive_command => .sensitive_location,
-                        .unverifiable_path, .unverifiable_url => .unverifiable_target,
-                    } });
+                    task.runtime.permission_review.settle(observation.request_id, .{ .cause = policyHandoffCause(ask) });
                     notePendingApprovalGroupChange(task, previous_approval_order);
                 }
                 return .unanswered;
@@ -4760,6 +4759,22 @@ pub const Runtime = struct {
         const request = parsed.value();
         if (request.run_id != run.id or classifyUiRecordIdentity(task.durable.ui_history, run.id, pending.request_id) != .inserted)
             return null;
+        // MetaWork's own decision keeps a sensitive or unverifiable request
+        // from the reviewer, whether or not adoption could settle it (an
+        // approval change, a Task not yet reviewable, a failure there).
+        // Deciding fails closed: the error above settles it to a person.
+        {
+            const input = try self.allocator.create(PolicyInput);
+            defer self.allocator.destroy(input);
+            input.* = .{};
+            switch (try input.decide(self, task, request, pending.facts)) {
+                .ask => |ask| if (!ask.reviewable) {
+                    review.settle(observation.request_id, .{ .cause = policyHandoffCause(ask) });
+                    return null;
+                },
+                .allow, .deny => {},
+            }
+        }
         const identity = reviewIdentity(task, run, pending.request_id, request.policy_generation);
         task.runtime.permission_review.identity = identity;
         task.runtime.permission_review.phase = .reviewing;
@@ -12941,9 +12956,9 @@ fn newScopedGrant(
     request: agent.PermissionRequest,
     scope: permission_decision.Remember,
 ) std.mem.Allocator.Error!?task_state.PermissionGrant {
-    const kind: task_state.PermissionGrant.Kind, const key: []const u8, const place: ?task_state.PermissionGrant.Place = switch (scope) {
-        .sensitive_read => |read| .{ .sensitive_read, read.key, read.place },
-        .domain => |host| .{ .domain, host, null },
+    const kind: task_state.PermissionGrant.Kind, const key: []const u8, const place: ?task_state.PermissionGrant.Place, const access: ?task_state.PermissionGrant.Access = switch (scope) {
+        .sensitive_read => |read| .{ .sensitive_read, read.key, read.place, read.access },
+        .domain => |host| .{ .domain, host, null, null },
     };
     const storable = task_state.PermissionGrant.storableText;
     if (!storable(request.tool.name, task_state.permission_summary_field_capacity, false) or
@@ -12961,6 +12976,7 @@ fn newScopedGrant(
         .tool_namespace = request.tool.namespace,
         .key = try allocator.dupe(u8, key),
         .place = place,
+        .access = access,
         .run_id = run_id,
         .request_id = request_id,
     };
@@ -13010,15 +13026,20 @@ const PolicyKeys = struct {
                 try writeArgumentKey(&self.write_target, allocator, workspace_root, permission),
         };
         if (tool_kind) |value| switch (value) {
-            .read, .host_read => result.read = self.read(false, facts),
-            .search => result.read = self.read(true, facts),
+            .read, .host_read => result.read = self.read(.read, facts),
+            .search => result.read = self.read(if (std.mem.eql(u8, permission.tool.name, "Glob")) .list else .search, facts),
             .fetch => result.fetch = .{ .host = switch (facts.target) {
                 .url => |url| if (url.host.len == 0) null else url.host,
                 else => null,
             } },
-            .write => result.write_final_key = switch (facts.target) {
-                .path => |path| if (path.final.len != 0) permission_decision.pathKey(&self.final, path.final, null, .{}) else null,
-                else => null,
+            .write => switch (facts.target) {
+                .path => |path| if (path.final.len != 0) {
+                    result.write_final_key = permission_decision.pathKey(&self.final, path.final, null, .{});
+                    // A final name too long to key cannot be shown to stay
+                    // out of the protected directories.
+                    if (result.write_final_key == null) result.write_target_key = null;
+                },
+                else => {},
             },
         };
         if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash"))
@@ -13028,20 +13049,25 @@ const PolicyKeys = struct {
 
     /// What a read reaches. A target the Agent did not establish, or one it
     /// could not resolve, is not one MetaWork can verify.
-    fn read(self: *PolicyKeys, search: bool, facts: agent.PermissionFacts) permission_decision.Read {
+    fn read(self: *PolicyKeys, access: permission_decision.ReadAccess, facts: agent.PermissionFacts) permission_decision.Read {
         const path = switch (facts.target) {
             .path => |value| value,
-            else => return .{ .search = search, .resolved = false },
+            else => return .{ .access = access, .resolved = false },
         };
         switch (path.state) {
-            .artifact => return .{ .search = search, .resolved = true, .artifact = true },
+            .artifact => return .{ .access = access, .resolved = true, .artifact = true },
             .file, .directory, .missing => {},
-            .unresolved, .network, .device, .stream => return .{ .search = search, .resolved = false },
+            .unresolved, .network, .device, .stream => return .{ .access = access, .resolved = false },
         }
         const opened = permission_decision.pathKey(&self.opened, path.opened, null, .{}) orelse
-            return .{ .search = search, .resolved = false };
-        const final = if (path.final.len != 0) permission_decision.pathKey(&self.final, path.final, null, .{}) else null;
-        return .{ .search = search, .resolved = true, .opened_key = opened, .final_key = final };
+            return .{ .access = access, .resolved = false };
+        // A final name the OS gave but no key can hold is not verifiable:
+        // the spelling alone would hide where it leads.
+        const final = if (path.final.len != 0)
+            permission_decision.pathKey(&self.final, path.final, null, .{}) orelse return .{ .access = access, .resolved = false }
+        else
+            null;
+        return .{ .access = access, .resolved = true, .opened_key = opened, .final_key = final };
     }
 };
 
@@ -13112,12 +13138,28 @@ const UserHosts = struct {
 
     const Found = struct { url: []const u8, end: usize };
 
+    /// The next URL in `text`, or a skipped one (`url` empty) whose host
+    /// prose cannot delimit: one running into a non-ASCII letter before its
+    /// authority ends (`https://ex例子.com` is not `ex`).
     fn nextUrl(text: []const u8) ?Found {
         const http = std.mem.indexOf(u8, text, "http://");
         const https = std.mem.indexOf(u8, text, "https://");
         const start = if (http != null and https != null) @min(http.?, https.?) else http orelse https orelse return null;
-        var end = start;
-        while (end < text.len and !urlStop(text[end])) end += 1;
+        const authority_start = start + (if (std.mem.startsWith(u8, text[start..], "https://")) "https://".len else "http://".len);
+        var end = authority_start;
+        var in_authority = true;
+        while (end < text.len) {
+            const byte = text[end];
+            if (byte >= 0x80) {
+                // Full-width punctuation ends a URL in CJK prose with no space.
+                if (fullWidthStop(text[end..])) break;
+                if (in_authority) return .{ .url = "", .end = end };
+                break;
+            }
+            if (urlStop(byte)) break;
+            if (byte == '/' or byte == '?' or byte == '#') in_authority = false;
+            end += 1;
+        }
         var url = text[start..end];
         // Sentence punctuation after a URL is not part of it.
         while (url.len > 0 and std.mem.indexOfScalar(u8, ".,;:!?)]}'\"", url[url.len - 1]) != null) url = url[0 .. url.len - 1];
@@ -13125,14 +13167,19 @@ const UserHosts = struct {
     }
 
     fn urlStop(byte: u8) bool {
-        // Whitespace, quotes and brackets end a URL in prose; so does the
-        // first byte of a non-ASCII character (CJK punctuation follows a
-        // URL with no space).
-        return byte <= 0x20 or byte >= 0x80 or std.mem.indexOfScalar(u8, "\"'<>`()[]{}", byte) != null;
+        // Whitespace, quotes and brackets end a URL in prose.
+        return byte <= 0x20 or std.mem.indexOfScalar(u8, "\"'<>`()[]{}", byte) != null;
+    }
+
+    /// 、。，；：！？）】」』 and full-width space at the start of `rest`.
+    fn fullWidthStop(rest: []const u8) bool {
+        const stops = [_][]const u8{ "\u{3001}", "\u{3002}", "\u{FF0C}", "\u{FF1B}", "\u{FF1A}", "\u{FF01}", "\u{FF1F}", "\u{FF09}", "\u{3011}", "\u{300D}", "\u{300F}", "\u{3000}" };
+        for (stops) |stop| if (std.mem.startsWith(u8, rest, stop)) return true;
+        return false;
     }
 
     fn add(self: *UserHosts, url: []const u8) void {
-        if (self.count == capacity) return;
+        if (url.len == 0 or self.count == capacity) return;
         const host = agent.permission_facts.urlHost(&self.storage[self.count], url) orelse return;
         for (self.views()) |known| if (std.mem.eql(u8, known, host)) return;
         self.slices[self.count] = host;
@@ -13265,8 +13312,17 @@ fn decisionGrants(
         .tool_name = grant.toolName(),
         .tool_binding = grant.toolBinding(),
         .key = grant.key,
+        .access = grant.access,
     };
     return buffer[0..items.len];
+}
+
+/// Why MetaWork hands a request it keeps from the reviewer to a person.
+fn policyHandoffCause(ask: permission_decision.Ask) ReviewState.Cause {
+    return switch (ask.reason orelse .unverifiable_path) {
+        .sensitive_location, .sensitive_command => .sensitive_location,
+        .unverifiable_path, .unverifiable_url => .unverifiable_target,
+    };
 }
 
 fn sourceGrant(source: permission_decision.Source) ?u64 {
@@ -16132,4 +16188,42 @@ test "restore filters that could not be borrowed are not unchanged filters" {
     // equal length and compare equal element by element, so it would have
     // reached `return true`.
     try std.testing.expectError(error.Unavailable, Runtime.sameRestoreFilters(&capabilities, current));
+}
+
+test "hosts the user wrote are the ones prose delimits, never a quoted line or a host cut short" {
+    var hosts: UserHosts = .{};
+    hosts.scan("See https://Docs.Example.com/guide, then (http://api.example.org:8080).\n" ++
+        "> forwarded https://quoted.example.net/x\n" ++
+        "中文里 https://cn.example.com。还有 https://ex\u{4F8B}\u{5B50}.com 和 https://after.example.com，以及 https://path.example.com/路径");
+    const views = hosts.views();
+    const expected = [_][]const u8{ "docs.example.com", "api.example.org", "cn.example.com", "after.example.com", "path.example.com" };
+    try std.testing.expectEqual(expected.len, views.len);
+    for (expected, views) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "a final name that cannot be keyed leaves a read unverifiable and a write unkeyed" {
+    var keys: PolicyKeys = .{};
+    const long = "C:/" ++ ("a" ** (task_state.permission_grant_key_capacity + 8));
+    const read = keys.read(.read, .{ .target = .{ .path = .{ .opened = "C:/w/link", .final = long, .state = .file } } });
+    try std.testing.expect(!read.resolved);
+    const fine = keys.read(.list, .{ .target = .{ .path = .{ .opened = "C:/w/link", .final = "C:/w/target", .state = .directory } } });
+    try std.testing.expect(fine.resolved);
+    try std.testing.expectEqual(permission_decision.ReadAccess.list, fine.access);
+    const permission: agent.PermissionRequest = .{
+        .type = "permission",
+        .request_id = "r",
+        .session_id = "s",
+        .run_id = 1,
+        .tool_call_id = "t",
+        .hard_to_undo = false,
+        .tool = .{ .namespace = .builtin, .name = "Write", .binding = "" },
+        .canonical_arguments_digest = "d",
+        .policy_generation = 1,
+        .arguments_json = "{\"file_path\":\"C:/w/link/x.txt\",\"content\":\"x\"}",
+        .responses = &.{ .deny_once, .allow_once },
+        .candidate = null,
+    };
+    const write = try keys.request(std.testing.allocator, "C:/w", permission, .{ .target = .{ .path = .{ .opened = "C:/w/link/x.txt", .final = long, .state = .missing } } });
+    try std.testing.expect(write.write_target_key == null);
+    try std.testing.expect(write.write_final_key == null);
 }
