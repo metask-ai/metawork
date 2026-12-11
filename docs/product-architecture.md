@@ -439,7 +439,7 @@ Core 在准入时拒收后，Task 仍持有该提交在进程内的原始输入�
 
 staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。文件和图片均可单独发送，选了 Skill 时文字也可为空。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，Office 文件可使用固定的 ReadOffice 工具，不增加 AgentCore ABI 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并结束草稿借用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
 
-已接纳原件完整保留在 Task namespace，文件名由 Host 随机 identity 与有界 ASCII 安全后缀构成；非图片保留原名称的安全后缀，缺失或不安全后缀使用中性后缀，图片使用已识别格式；既有持久化原件路径保持不变，上传文件的模型引用指向 Task 内的原件副本；引用工作区文件时不复制原文件：模型取得经过原目标授权核对的工作区绝对路径，并被告知那是工作区里的当前文件；只有图片在选择时暂存字节，作为视觉输入和缩略图，随消息存入 Task，说明里写明它是选择时的快照。重新选择已上传文件须通过原消息和附件序号解析其私有原件标识。引用暂存、消息接收时都要复核来源权限，草稿不可移交给其他 Task；附件输入历史只投影原名称、类型、原图片格式、原大小和顺序。Task 删除必须在 Session、executor 和 worker lease 静止后释放整个 Task 原件目录。Product 不解析 opaque checkpoint，不从模型文本反推附件 identity，也不自动将路径或原件正文写入附件输入 Snapshot、Task history metadata 或日志；Agent 按需读取产生的 Tool 记录继续遵守既有有界投影与脱敏合同。恢复继续使用原 checkpoint 中的引用与保留的原件；原件无法读取时明确失败，不能改读用户源路径或伪造空内容。
+已接纳原件完整保留在 Task namespace，文件名由 Host 随机 identity 与有界 ASCII 安全后缀构成；非图片保留原名称的安全后缀，缺失或不安全后缀使用中性后缀，图片使用已识别格式；既有持久化原件路径保持不变，上传文件的模型引用指向 Task 内的原件副本；引用工作区文件时不复制原文件：模型取得经过原目标授权核对的工作区绝对路径，并被告知那是工作区里的当前文件；只有图片在选择时暂存字节，作为视觉输入和缩略图，随消息存入 Task，说明里写明它是选择时的快照。重新选择已上传文件须通过原消息和附件序号解析其私有原件标识。引用暂存、消息接收时都要复核来源权限，草稿不可移交给其他 Task；附件输入历史只投影原名称、类型、原图片格式、原大小和顺序。Task 删除必须在 Session、executor 和 worker lease 静止后释放整个 Task 原件目录，owned Task floor 以下的目录除外（见 §4.3）。删除提交后、目录释放前进程退出留下的原件目录，由可信启动在 history 为 ready 时清理：只删 floor 以上、history 不再提到该编号（含保留帧与失败记录）的 Task 原件目录。Product 不解析 opaque checkpoint，不从模型文本反推附件 identity，也不自动将路径或原件正文写入附件输入 Snapshot、Task history metadata 或日志；Agent 按需读取产生的 Tool 记录继续遵守既有有界投影与脱敏合同。恢复继续使用原 checkpoint 中的引用与保留的原件；原件无法读取时明确失败，不能改读用户源路径或伪造空内容。
 
 本地开发归档资源由 Application 通过 `METAWORK_LOCAL_ARCHIVE_HELPER` 取得、canonicalize 并验证为普通文件；可选的 `METAWORK_LOCAL_ARCHIVE_PYTHON` 显式指定解释器，存在时同样严格校验，配置损坏明确失败，不切换其他来源。release 不消费该开发入口。未指定解释器不撤销 helper 入口，也不证明系统缺少 Python；Agent 经既有 Bash/权限机制根据任务需要检查可用的 Python、调用 helper，并依据实际工具结果说明缺失依赖或处理失败，Product 不新增环境状态或专门提示。Application 仅注入有界资源描述，不替 Product 执行解包；Product Attachment 初始化时验证并复制描述及依赖要求，在非图片原件引用中把产品提供的调用方法与不可信文件资料分开，不新增 Snapshot、Bridge command、Product 持久化格式或 Skill policy。归档资源是 Product Control 提供的执行方法，ZIP 不加入 Skill catalog；Office 自包含资源从同一 canonical helper 生成。
 
@@ -695,6 +695,8 @@ framed 恢复分类必须包含实际 Task 恢复约束：仅解码或局部校�
 
 非健康 history store 的显式 recovery 必须校验全局 revision，并由 Product 编码当前内存 Workspace/Task snapshot；Application 只能把当前 canonical 文件改名为唯一 quarantine artifact，再通过既有 durable atomic replace 安装该 candidate。读取/codec 失败时当前内存为空，因此形成 canonical empty history；write failure 或 outcome unknown 时保存当前进程仍持有的有效历史。失败不得清空内存或删除原文件，outcome unknown 继续发布 typed health；只有 committed 才恢复 ready。Renderer 不接触文件名、路径或 bytes，quarantine artifact 不进入 snapshot、日志或自动清理。
 
+Task 编号也是 checkpoint、File Changes 与附件 store 里 Task 目录的十进制名字，这些目录可以比写下它们的 history 活得久：history 被 recovery 移开、或文件丢失后，目录仍在。因此 Task 编号不复用磁盘上仍被占着的编号：启动时在任何分配之前，Product 把下一编号提高到 history 记录的下一编号、三个 blob store 中规范十进制名字的最大编号加一（任何类型的条目都算）与 Schedule 可读 occurrence 记录中最大 Task 编号加一三者之上；Schedule 记录读不出时只少这一个来源，occurrence 不占目录。每个 history 记录一个 owned Task floor：floor 以下的 blob 目录属于同一数据目录里更早的 history，孤儿清理与 Task 删除都不碰。数据目录首次发布的 history，以及本进程没能恢复磁盘 history 时由显式 recovery 发布的 history，floor 高于开始时磁盘上全部 blob 目录的编号；计算时任一 blob store 读不了就证明不了任何编号空闲，新 history 不拥有任何 Task 目录。从旧 framed store 导入的 history 与 floor 出现之前写下的 history 拥有全部编号；recovery 发布的是本进程已恢复的 history 时沿用它的 floor。被 recovery 移开的 history 所引用的 blob 因此留在原处，把 quarantine 改回去仍能从 checkpoint 继续，代价是这些 blob 一直占着磁盘，直到用户删除隔离物。
+
 交互式 Product Task mutation 以内存 Runtime 为当前进程真源，持久化是 best-effort projection；保存失败不得回滚已经接纳的新建、Run、模型选择、权限响应、重命名、置顶、归档、取消或 Workspace 导航 mutation。Schedule occurrence 是独立的无人值守边界：Product Control 必须为其 Task create、命名与 Run intent 注入 required durable effect，任一步未可靠提交都拒绝本次 occurrence，Schedule 按既有 transaction 进入可诊断状态，但不得冻结其他 Product Task。若 required commit 明确失败，Control 回滚候选并删除仍可证明未发布的 Automatic Workspace 空目录；若结果不确定，Control 同样回滚内存 Task/Run/Workspace 候选但必须保留物理目录，因为 canonical store 可能已经引用它。两种拒绝都保持 occurrence `task_id = 0`，不得伪造 interrupted Run 或 terminal cause。Task 物理删除仍遵守 §4.2 的 commit-before-release 边界。
 
 completion receipt 是上述 best-effort Task projection 的低频视图事实。acknowledgement 只修改当前内存 Task 并发布 revision，不得为每个前台完成额外强制重写完整 history store；它随下一次既有 Task durable commit 或 clean shutdown 的最终 commit 合并写入。异常强杀可以丢失尚未进入 durable boundary 的最后一条 receipt，但不得损坏或回滚 Task/Run 历史。旧 Task record 缺少 receipt 字段时，必须在恢复出 canonical Task 并完成无 live owner 的 interrupted normalization 后，把当时最新 terminal `completed` Run 初始化为已读；当前 writer 始终写出明确数字，避免升级后把全部历史完成误报为新提醒。
@@ -733,7 +735,7 @@ schema 迁移仅建立空业务表，不建立默认 Runtime 状态。迁移完�
 
 Task 删除必须等该 Task 的 FileChange read/write job 及 completion 被 owner 收口，才能释放 artifact 目录；其他 Task 的 job 不阻止它。
 
-可信启动只在 Task history health 为 ready 时根据完整 reference 集合删除临时文件和明确 orphan；history 不可用、degraded 或不可信时禁止 orphan cleanup。读取必须重新校验 identity、size、digest 和 UTF-8，missing/corrupt 作为 typed unavailable 结果返回。Task record 只有在 durable history 删除提交成功后才删除对应 artifact 目录；删除期间迟到的异步成功写入因无 Product owner 而立即回收。
+可信启动只在 Task history health 为 ready 时根据完整 reference 集合删除临时文件和明确 orphan，且只处理编号不低于 owned Task floor 的 Task 目录（见 §4.3）；history 不可用、degraded 或不可信时禁止 orphan cleanup。读取必须重新校验 identity、size、digest 和 UTF-8，missing/corrupt 作为 typed unavailable 结果返回。Task record 只有在 durable history 删除提交成功后才删除对应 artifact 目录，floor 以下的目录不删；删除期间迟到的异步成功写入因无 Product owner 而立即回收。
 
 ### 4.5 Checkpoint transaction
 
@@ -749,7 +751,7 @@ checkpoint record 只保存：
 
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。
 
-新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先校验 record 引用 blob 的 identity，再清除明确失效的 record，最后反向删除无 record 的 orphan。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
+新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先校验 record 引用 blob 的 identity，再清除明确失效的 record，最后反向删除无 record 的 orphan；orphan 只在编号不低于 owned Task floor 的 Task 目录中认定（见 §4.3），Task 删除同样不删 floor 以下的目录。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
 
 ### 4.6 Conversation attachment recovery
 

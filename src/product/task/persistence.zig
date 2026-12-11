@@ -644,10 +644,67 @@ pub const StateWire = struct {
     next_workspace_recent_order: u64,
     next_task_id: u64,
     next_task_recent_order: u64,
+    /// The lowest Task number whose blob directories this history owns.
+    /// Lower numbers name directories an earlier history of the same data
+    /// directory wrote; nothing here deletes them. A history from before the
+    /// floor existed owns every number, as it always did.
+    owned_task_floor: u64 = 1,
     workspaces: []WorkspaceWire,
     tasks: []TaskWire,
     failures: []TaskFailureWire = &.{},
 };
+
+/// The floor of a history that cannot prove any number free.
+pub const no_owned_tasks: u64 = std.math.maxInt(u64);
+
+/// The lowest Task number that nothing in the data directory still claims.
+/// Blob directories and schedule records outlive the history that numbered
+/// them, so a number they hold is never handed out again.
+pub const TaskNumberReservation = struct {
+    /// The lowest number every source read so far leaves free. Saturates:
+    /// a claim at the top of the range leaves no number to allocate.
+    next: u64 = 1,
+    /// Every source that can hold a blob directory was read.
+    complete: bool = true,
+
+    /// `highest` is the highest number the source claims, 0 for none, or
+    /// null when the source could not be read.
+    pub fn claim(self: *TaskNumberReservation, highest: ?u64) void {
+        const value = highest orelse {
+            self.complete = false;
+            return;
+        };
+        self.next = @max(self.next, value +| 1);
+    }
+
+    /// The floor of a history that starts now: every claimed number stays
+    /// with whoever claimed it. With a source unread no number is provably
+    /// free, so the new history owns none.
+    pub fn newHistoryFloor(self: TaskNumberReservation) u64 {
+        return if (self.complete) self.next else no_owned_tasks;
+    }
+};
+
+test "a Task number reservation keeps every claimed number and owns nothing it could not read" {
+    var reservation: TaskNumberReservation = .{};
+    try std.testing.expectEqual(@as(u64, 1), reservation.newHistoryFloor());
+    reservation.claim(0);
+    reservation.claim(41);
+    reservation.claim(7);
+    try std.testing.expectEqual(@as(u64, 42), reservation.next);
+    try std.testing.expectEqual(@as(u64, 42), reservation.newHistoryFloor());
+    reservation.claim(null);
+    try std.testing.expectEqual(@as(u64, 42), reservation.next);
+    try std.testing.expectEqual(no_owned_tasks, reservation.newHistoryFloor());
+
+    // A claim at the top of the range is kept, not wrapped: nothing is left
+    // to allocate rather than reusing a number.
+    var top: TaskNumberReservation = .{};
+    top.claim(std.math.maxInt(u64) - 1);
+    try std.testing.expectEqual(std.math.maxInt(u64), top.next);
+    top.claim(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), top.next);
+}
 
 /// Original frames carried beside the understood history. They are never part
 /// of `StateWire`: this build cannot model them, it only writes them back.
@@ -3955,7 +4012,7 @@ fn validate(state: *const StateWire, limits: Limits) !void {
     }
     if (!validPermissionProfile(state.default_permission_profile) or
         state.next_workspace_id == 0 or state.next_workspace_recent_order == 0 or state.next_task_id == 0 or
-        state.next_task_recent_order == 0 or state.workspaces.len > limits.max_workspaces or
+        state.next_task_recent_order == 0 or state.owned_task_floor == 0 or state.workspaces.len > limits.max_workspaces or
         state.tasks.len > limits.max_tasks)
         return error.Invalid;
     var max_workspace_id: u64 = 0;

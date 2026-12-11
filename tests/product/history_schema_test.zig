@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "owned_task_floor", .version = 23 },
     .{ .column = "environment_fault_json", .version = 22 },
     .{ .column = "pinned", .version = 21 },
     .{ .column = "project_pinned", .version = 21 },
@@ -275,6 +276,40 @@ test "a store written before the attachment media identity keeps its plain chips
     // still have none, which is what keeps their history chips plain.
     try expectSame(a, database.capability(), state);
     try std.testing.expectEqual(@as(u32, schema.migrations.len), database.schemaVersion());
+}
+
+test "a store written before the owned Task floor owns every Task number and keeps a later floor" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    {
+        // Written at the version before the floor existed.
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..22]);
+        defer database.destroy() catch unreachable;
+        try insertAtVersion(a, database.capability(), state, 22);
+    }
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer database.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, schema.migrations.len), database.schemaVersion());
+    try expectSame(a, database.capability(), state);
+    try std.testing.expectEqual(@as(u64, 1), (try history.load(a, database.capability())).owned_task_floor);
+
+    // A floor written later reads back as written. Zero, a short value or an
+    // integer is no floor; the column refuses each.
+    const later = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer later.destroy() catch unreachable;
+    state.owned_task_floor = state.next_task_id;
+    _ = try save(a, later.capability(), state);
+    try std.testing.expectEqual(state.next_task_id, (try history.load(a, later.capability())).owned_task_floor);
+    for ([_][]const u8{
+        "UPDATE history_state SET owned_task_floor=X'0000000000000000'",
+        "UPDATE history_state SET owned_task_floor=X'01'",
+        "UPDATE history_state SET owned_task_floor=1",
+    }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, later.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }
 
 test "a store written before the selected Skill keeps its multimodal messages plain" {

@@ -986,6 +986,21 @@ pub const Runtime = struct {
         return false;
     }
 
+    /// The highest Task number an occurrence record names, 0 for none, or
+    /// null while the stored records could not be read.
+    pub fn highestOccurrenceTaskId(self: *const Runtime) ?u64 {
+        switch (self.persistence_health) {
+            .ready, .unavailable => {},
+            else => return null,
+        }
+        var highest: u64 = 0;
+        for (self.store.items) |entry| {
+            const item = entry orelse continue;
+            for (item.occurrences()) |occurrence| highest = @max(highest, occurrence.task_id);
+        }
+        return highest;
+    }
+
     pub const ContinuationConfirmation = enum { confirmed, pending, failed };
 
     /// Observe after reconciliation, for a continuation already gated by an occurrence.
@@ -2193,6 +2208,34 @@ test "startup logs a storage block only for a failed schedule store" {
     defer failed.deinit();
     try records.expect(0, .@"schedule.persistence_blocked", .@"error", .{ .health = "read_failed", .origin = "environment" });
     try std.testing.expectEqual(1, records.count);
+}
+
+test "the highest Task number an occurrence names is known only from readable records" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+    });
+    defer runtime.deinit();
+    try std.testing.expectEqual(@as(?u64, 0), runtime.highestOccurrenceTaskId());
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("Daily brief", "Summarize current work");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 60 } };
+    _ = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(?u64, 42), runtime.highestOccurrenceTaskId());
+
+    const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 8192 };
+    var unread = try Runtime.init(std.testing.allocator, limits, .{ .persistence = .{ .restore_error = error.AccessDenied } });
+    defer unread.deinit();
+    try std.testing.expectEqual(@as(?u64, null), unread.highestOccurrenceTaskId());
+    var damaged: TestEffects = .{ .restored_bytes = "not-json" };
+    var corrupt = try Runtime.init(std.testing.allocator, limits, .{ .persistence = damaged.persistence() });
+    defer corrupt.deinit();
+    try std.testing.expectEqual(@as(?u64, null), corrupt.highestOccurrenceTaskId());
 }
 
 test "failed attention commit reports only the storage block with its cause origin" {

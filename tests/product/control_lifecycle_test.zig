@@ -411,9 +411,14 @@ test "deleting a Task created while history was unreadable leaves the directorie
     input.workspace_root = home;
     input.trust = .explicitly_trusted;
     const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    // Number 1 still names the replaced history's directories.
+    try std.testing.expectEqual(@as(u64, 2), task_id);
+    const own = try changes.put(task_id, 1, 1, "@@ -1 +1 @@\n-a\n+b\n", 1024);
     try std.testing.expectEqual(product_control.PersistenceRecoveryOutcome.recovered, control.recoverTaskHistory(control.currentRevision()));
     try control.deleteTask(task_id);
     try waitTaskDeleted(&control, task_id);
+    // The new Task's own directories still go with it.
+    try std.testing.expectError(error.BlobMissing, changes.verify(own, 1024));
 
     const kept_checkpoint = if (checkpoints.verify(checkpoint)) |_| true else |_| false;
     const kept_change = if (changes.verify(change, 1024)) |_| true else |_| false;
