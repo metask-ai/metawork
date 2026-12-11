@@ -15,8 +15,10 @@ const platform = switch (builtin.os.tag) {
     else => @compileError("metawork_fs_engine supports Windows and macOS only"),
 };
 
-/// Step-boundary fault points exist in test builds only.
-const fault_points = builtin.is_test;
+/// Step-boundary fault points exist in test builds and where the build sets
+/// metawork_fs_options.fault_points, which only the fs fixture's engine
+/// does; an application build never has them.
+const fault_points = builtin.is_test or @import("metawork_fs_options").fault_points;
 
 pub const max_clients = 32;
 pub const max_locks = 64;
@@ -500,7 +502,7 @@ const vtable: fs.Files.VTable = .{
 };
 
 /// A per-thread plan that fails or observes one step boundary, present only
-/// where `fault_points` is.
+/// where `fault_points` is: test builds and the fs fixture.
 pub const testing = if (fault_points) struct {
     pub const Action = union(enum) {
         fail: fs.Error,

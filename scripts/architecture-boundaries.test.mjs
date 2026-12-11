@@ -527,6 +527,52 @@ const fsPlatformBindings = new Map([
   ],
 ]);
 
+/**
+ * Build options a Foundation file may import by name, beyond std, builtin
+ * and members. They carry values, never code.
+ */
+const foundationBuildOptions = new Map([
+  ["src/foundation/fs/engine.zig", ["metawork_fs_options"]],
+]);
+
+/**
+ * The fs engine's step-boundary fault points come from the build option
+ * metawork_fs_options.fault_points. Every module rooted at the engine sets
+ * it, and a module that sets it true reaches no module rooted under src/:
+ * only tests and the fs fixture link an engine that can be cut mid-step.
+ */
+function fsFaultPointViolations(buildSource) {
+  const values = new Map(
+    [
+      ...buildSource.matchAll(
+        /\b(\w+)\.addOption\(bool, "fault_points", (true|false)\)/g,
+      ),
+    ].map(([, options, value]) => [options, value === "true"]),
+  );
+  const attached = new Map(
+    [
+      ...buildSource.matchAll(
+        /\b(\w+)\.addOptions\("metawork_fs_options", (\w+)\)/g,
+      ),
+    ].map(([, module, options]) => [module, values.get(options)]),
+  );
+  const sources = moduleRootSources(buildSource);
+  const violations = [];
+  for (const [module, path] of sources)
+    if (
+      path === "src/foundation/fs/engine.zig" &&
+      attached.get(module) === undefined
+    )
+      violations.push(`${module} sets no fault_points`);
+  for (const edge of moduleImportEdges(buildSource))
+    if (
+      attached.get(edge.target) === true &&
+      (sources.get(edge.owner) ?? "").startsWith("src/")
+    )
+      violations.push(`${edge.owner} -> ${edge.target} with fault points`);
+  return violations;
+}
+
 const fsPlatformCode =
   /std\.os\.windows|\bntdll\b|std\.c\b|std\.posix\.system|\bextern\s+"/;
 
@@ -553,7 +599,8 @@ function fsPlatformBindingViolations(file, source) {
 /**
  * Only Application composes an engine: every build edge to an engine starts
  * at a module rooted in src/app.zig or src/app/, or at another Foundation
- * engine. A contract therefore never depends on an engine.
+ * engine. A contract therefore never depends on an engine. Test modules and
+ * fixtures rooted under tests/ compose engines too; they are not owners.
  */
 function foundationEngineImportViolations(buildSource, engines) {
   const sources = moduleRootSources(buildSource);
@@ -564,6 +611,7 @@ function foundationEngineImportViolations(buildSource, engines) {
       return !(
         owner === "src/app.zig" ||
         owner.startsWith("src/app/") ||
+        owner.startsWith("tests/") ||
         engines.includes(edge.owner)
       );
     })
@@ -607,6 +655,56 @@ test("the fs family keeps the operating system in its platform files", () => {
     read("src/foundation/fs/engine.zig"),
     /else => @compileError\("metawork_fs_engine supports Windows and macOS only"\)/,
   );
+});
+
+test("no application module can link an fs engine with fault points", () => {
+  assert.deepEqual(fsFaultPointViolations(read("build.zig")), []);
+  // The rule has something to hold: tests link the fault-point engine.
+  assert.match(
+    read("build.zig"),
+    /fs_options\.addOption\(bool, "fault_points", true\);\s*metawork_fs_engine\.addOptions\("metawork_fs_options", fs_options\);/,
+  );
+  const engine =
+    'const metawork_fs_engine = b.createModule(.{ .root_source_file = b.path("src/foundation/fs/engine.zig") });';
+  const app =
+    'const app_files = b.createModule(.{ .root_source_file = b.path("src/app/files.zig") });';
+  const fixture =
+    'const fixture = b.createModule(.{ .root_source_file = b.path("tests/support/fs_fixture.zig") });';
+  const withFaults =
+    'options.addOption(bool, "fault_points", true);\nmetawork_fs_engine.addOptions("metawork_fs_options", options);';
+  const withoutFaults =
+    'options.addOption(bool, "fault_points", false);\nmetawork_fs_engine.addOptions("metawork_fs_options", options);';
+  for (const [source, expected] of [
+    [
+      [
+        engine,
+        app,
+        withFaults,
+        'app_files.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ],
+      ["app_files -> metawork_fs_engine with fault points"],
+    ],
+    [
+      [
+        engine,
+        app,
+        withoutFaults,
+        'app_files.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ],
+      [],
+    ],
+    [
+      [
+        engine,
+        fixture,
+        withFaults,
+        'fixture.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ],
+      [],
+    ],
+    [[engine], ["metawork_fs_engine sets no fault_points"]],
+  ])
+    assert.deepEqual(fsFaultPointViolations(source.join("\n")), expected);
 });
 
 test("the system call and fs platform rules reject synthetic violations", () => {
@@ -1561,7 +1659,10 @@ test("Foundation members depend only on std, Foundation members and registered t
   // Native SDK and no platform framework.
   for (const file of files)
     assert.deepEqual(
-      foundationNamedImportViolations(read(file), members),
+      foundationNamedImportViolations(read(file), [
+        ...members,
+        ...(foundationBuildOptions.get(file) ?? []),
+      ]),
       [],
       `${file} imports an unexpected module`,
     );
