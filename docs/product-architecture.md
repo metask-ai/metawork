@@ -125,7 +125,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 按模型记住的推理强度单独存在 Models 目录下的 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取、persistence health 和重置互不影响，其他版本不读它。文件缺失、读不了、解不开或 schema 不认识时一律当作空表，下一次写入直接覆盖。写入是原子替换（写临时文件后改名），每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
 
-Models 退役格式硬切前只提取可验证的 Custom Provider id 和已有待删除 id，合并去重后持久写入当前空 registry 的 credential deletion 队列；canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。该过程不恢复旧 Provider、模型、偏好或执行 authority；无法完整保全清理义务时保留原文件并报告恢复失败。用户显式重置当前或未知 schema 解不开的文件时：先原样另存（读得了的复制，超出字节上限的不读、直接改名），删除队列为内存里的 Provider id 与 tombstone 加上原文件里能读出且是合法凭据槽的 id；读不全照常重置，并以 `credentials_retained` 说明可能仍有凭据未清理；空文件按缺失处理。
+Models 退役格式硬切把原文件原样另存后装上空的当前格式，不恢复旧 Provider、模型、偏好或执行 authority。用户显式重置当前或未知 schema 解不开的文件时，同样先原样另存（读得了的复制，超出字节上限的不读、直接改名）再装空。被另存的文件所指的 Key 一律保留在系统凭据库，内存里随它一起丢弃的 Provider 的 Key 也保留：修好另存的副本时 Key 仍可用。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。显式重置另存了文件时以 `credentials_retained` 说明原文件所指的 Key 仍在系统凭据库；空文件按缺失处理，此时内存里 Provider 的 Key 照旧排进删除队列。
 
 
 看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。

@@ -1479,11 +1479,11 @@ pub const Runtime = struct {
     const EmptySource = union(enum) {
         /// No file, or an empty one: nothing to keep.
         missing,
-        /// A retired schema, cut over without anyone asking: every key it
-        /// names must be read, or the file stays where it is.
+        /// A retired schema, cut over without anyone asking: set aside, its
+        /// keys kept.
         retired: []const u8,
         /// A file this version cannot decode, discarded at the person's
-        /// word: the keys that can be read are cleaned, the rest reported.
+        /// word: set aside, its keys kept and reported.
         unreadable: []const u8,
         /// A file too large to read here: set aside unread, reported.
         too_large,
@@ -1498,21 +1498,18 @@ pub const Runtime = struct {
     }
 
     fn replaceWithEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) !void {
-        var candidate = try self.registry.resetCandidate();
+        // A file set aside keeps every key it names, and so do the providers
+        // memory read from it: whoever repairs the copy finds them still in
+        // the credential store. Only deletions already owed go ahead.
+        var candidate = switch (source) {
+            .missing => try self.registry.resetCandidate(),
+            .retired, .unreadable, .too_large => try self.registry.pendingDeletionsCandidate(),
+        };
         defer candidate.deinit();
-        var retained = false;
-        switch (source) {
-            .missing => {},
-            .retired => |bytes| {
-                registry_impl.collectRetiredCredentialDeletions(&candidate, bytes) catch |err|
-                    return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidRetiredStore;
-                for (candidate.credentialDeletions()) |slot|
-                    if (!ports.validCredentialSlot(slot)) return error.InvalidRetiredStore;
-            },
-            .unreadable => |bytes| retained = !(mergeReadableDeletions(&candidate, bytes) catch
-                return error.OutOfMemory),
-            .too_large => retained = true,
-        }
+        const retained = switch (source) {
+            .missing, .retired => false,
+            .unreadable, .too_large => true,
+        };
         // The empty store records the Metask source memory holds: the
         // catalog in hand stays, and so does its account's identity.
         // Whatever can fail without writing is done before the original
@@ -1538,29 +1535,6 @@ pub const Runtime = struct {
         self.setStoreHealthy(true, .unknown);
         self.reset_notice = if (retained) .credentials_retained else .none;
         self.drainCredentialCleanup();
-    }
-
-    /// Queues every key a discarded file names that reads as a credential
-    /// slot, one by one. False when not all of them could be: an id that is
-    /// not a slot, one past capacity, or a part that cannot be read.
-    fn mergeReadableDeletions(candidate: *registry_impl.Registry, bytes: []const u8) std.mem.Allocator.Error!bool {
-        const Sink = struct {
-            candidate: *registry_impl.Registry,
-
-            pub fn offer(self: @This(), slot: []const u8) std.mem.Allocator.Error!bool {
-                if (!ports.validCredentialSlot(slot)) return false;
-                if (containsSlot(self.candidate.credentialDeletions(), slot)) return true;
-                self.candidate.reserveCredentialDeletion(slot) catch |err|
-                    return if (err == error.OutOfMemory) error.OutOfMemory else false;
-                return true;
-            }
-        };
-        return registry_impl.offerCredentialIds(candidate.allocator, bytes, Sink{ .candidate = candidate });
-    }
-
-    fn containsSlot(slots: []const []const u8, slot: []const u8) bool {
-        for (slots) |existing| if (std.mem.eql(u8, existing, slot)) return true;
-        return false;
     }
 
     pub fn createWithCredential(
@@ -3054,14 +3028,14 @@ test "retired Models canonical is quarantined exactly before continuing with an 
     try std.testing.expectEqual(@as(usize, 1), count);
 }
 
-test "retired Models credentials remain durably queued until deletion succeeds" {
+test "a retired Models file is set aside with every key it names kept" {
     const retired = "{\"schema\":2,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"custom_providers\":[{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";
     for ([_]bool{ false, true }) |explicit_reset| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(root);
-        var vault: CleanupTestVault = .{ .fail_id = "custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+        var vault: CleanupTestVault = .{};
         {
             if (!explicit_reset) try writeTestFile(&tmp.dir, registry_impl.store_file_name, retired);
             var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
@@ -3077,30 +3051,28 @@ test "retired Models credentials remain durably queued until deletion succeeds" 
                 try std.testing.expect(runtime.resetStore().accepted);
             }
             try std.testing.expect(runtime.store_healthy);
-            try std.testing.expectEqual(@as(usize, 2), vault.call_count);
             try std.testing.expectEqual(@as(usize, 0), runtime.views().len);
             try std.testing.expect(runtime.view().default_selection == null);
             const saved = (try runtime.store.?.loadAlloc(std.testing.allocator)).?;
             defer std.testing.allocator.free(saved);
             var decoded = try registry_impl.decode(std.testing.allocator, saved);
             defer decoded.deinit();
-            try std.testing.expectEqual(@as(usize, 1), decoded.credentialDeletions().len);
-            try std.testing.expectEqualStrings("custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", decoded.credentialDeletions()[0]);
+            try std.testing.expectEqual(@as(usize, 0), decoded.credentialDeletions().len);
+            const aside = (try quarantinedFile(&tmp.dir)).?;
+            defer std.testing.allocator.free(aside);
+            try std.testing.expectEqualStrings(retired, aside);
         }
-        vault.fail_id = "";
         var restarted = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
         try restarted.start(root, vault.port());
         defer {
             restarted.stop();
             restarted.deinit();
         }
-        try std.testing.expectEqual(@as(usize, 3), vault.call_count);
-        try std.testing.expectEqual(@as(usize, 0), restarted.registry.credentialDeletions().len);
-        try std.testing.expectEqual(@as(usize, 0), restarted.views().len);
+        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
     }
 }
 
-test "retired Models with unverified cleanup identities preserves the original canonical" {
+test "a retired Models file whose key ids cannot be read is set aside all the same" {
     for ([_][]const u8{
         "{\"schema\":2,\"pending_credential_deletions\":[],\"custom_providers\":[{\"id\":\"invalid-slot\"}]}",
         "{\"schema\":2,\"custom_providers\":[]}",
@@ -3110,19 +3082,18 @@ test "retired Models with unverified cleanup identities preserves the original c
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(root);
         try writeTestFile(&tmp.dir, registry_impl.store_file_name, retired);
-        var vault: CleanupTestVault = .{ .fail_id = "" };
+        var vault: CleanupTestVault = .{};
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
         try runtime.start(root, vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
         }
-        try std.testing.expect(!runtime.store_healthy);
-        try std.testing.expect(!runtime.resetStore().accepted);
+        try std.testing.expect(runtime.store_healthy);
         try std.testing.expectEqual(@as(usize, 0), vault.call_count);
-        const saved = (try runtime.store.?.loadAlloc(std.testing.allocator)).?;
-        defer std.testing.allocator.free(saved);
-        try std.testing.expectEqualStrings(retired, saved);
+        const aside = (try quarantinedFile(&tmp.dir)).?;
+        defer std.testing.allocator.free(aside);
+        try std.testing.expectEqualStrings(retired, aside);
     }
 }
 
@@ -4682,18 +4653,16 @@ test "denied canonical readback reports one environmental health transition for 
 
 const newer_store = "{\"schema\":4,\"pending_credential_deletions\":[\"custom-provider-cccccccccccccccccccccccccccccccc\"],\"custom_providers\":[{\"id\":\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"newer\":true},{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";
 
-test "an explicit reset sets the original aside and clears every key it can identify" {
+test "an explicit reset sets the original aside and keeps every key it names" {
     var oversized: [70 * 1024]u8 = undefined;
     @memset(&oversized, ' ');
-    const Row = struct { bytes: []const u8, deleted: usize, aside: bool, retained: bool };
+    const Row = struct { bytes: []const u8, aside: bool };
     for ([_]Row{
-        .{ .bytes = newer_store, .deleted = 3, .aside = true, .retained = false },
-        .{ .bytes = "{\"schema\":4,\"pending_credential_deletions\":[\"not a slot\"],\"custom_providers\":[]}", .deleted = 0, .aside = true, .retained = true },
-        // Every key that reads as one goes, whatever else the file holds.
-        .{ .bytes = "{\"schema\":4,\"pending_credential_deletions\":[\"not a slot\",\"custom-provider-dddddddddddddddddddddddddddddddd\"],\"custom_providers\":[{\"name\":\"no id\"},{\"id\":\"custom-provider-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}]}", .deleted = 2, .aside = true, .retained = true },
-        .{ .bytes = "not-json", .deleted = 0, .aside = true, .retained = true },
-        .{ .bytes = &oversized, .deleted = 0, .aside = true, .retained = true },
-        .{ .bytes = "", .deleted = 0, .aside = false, .retained = false },
+        .{ .bytes = newer_store, .aside = true },
+        .{ .bytes = "not-json", .aside = true },
+        .{ .bytes = &oversized, .aside = true },
+        // An empty file is a missing one: nothing is set aside or kept.
+        .{ .bytes = "", .aside = false },
     }, 0..) |row, index| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4715,8 +4684,8 @@ test "an explicit reset sets the original aside and clears every key it can iden
         }
         try std.testing.expect(runtime.resetStore().accepted);
         try std.testing.expect(runtime.store_healthy);
-        try std.testing.expectEqual(row.deleted, vault.call_count);
-        try std.testing.expectEqual(row.retained, runtime.view().error_code == .credentials_retained);
+        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
+        try std.testing.expectEqual(row.aside, runtime.view().error_code == .credentials_retained);
         const aside = try quarantinedFile(&tmp.dir);
         defer if (aside) |bytes| std.testing.allocator.free(bytes);
         try std.testing.expectEqual(row.aside, aside != null);
@@ -4732,7 +4701,6 @@ test "a reset that cannot commit leaves models.json where it can be read again" 
     var oversized: [70 * 1024]u8 = undefined;
     @memset(&oversized, ' ');
     for ([_][]const u8{ newer_store, &oversized }) |original| {
-        const too_large = original.len == oversized.len;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -4753,12 +4721,11 @@ test "a reset that cannot commit leaves models.json where it can be read again" 
         const still = try tmp.dir.readFileAlloc(std.testing.io, registry_impl.store_file_name, std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(still);
         try std.testing.expectEqualStrings(original, still);
-        // The next attempt reads the same keys from it again, or sets it
-        // aside again and says some may stay.
+        // The next attempt sets it aside and says its keys stay.
         runtime.store.?.commit_fault = .none;
         try std.testing.expect(runtime.resetStore().accepted);
-        try std.testing.expectEqual(@as(usize, if (too_large) 0 else 3), vault.call_count);
-        try std.testing.expectEqual(too_large, runtime.view().error_code == .credentials_retained);
+        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
+        try std.testing.expectEqual(contract.ModelsError.credentials_retained, runtime.view().error_code);
     }
 }
 
