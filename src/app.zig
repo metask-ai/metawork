@@ -11,7 +11,7 @@ const models_contract = @import("metawork_product_models_contract");
 const models_ports = @import("product_models_ports");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const account_api = @import("metawork_account");
-const product_identity = @import("metawork_product_identity");
+const app_identity = @import("metawork_app_identity");
 const mcp_platform = @import("metawork_mcp_platform");
 const mcp_oauth = @import("metawork_mcp_oauth");
 const account_coordinator = @import("account_coordinator");
@@ -117,8 +117,8 @@ fn finishRunBreadcrumb(_: ?*anyopaque, claim: u32, task_id: u64, run_id: u64) vo
 }
 
 const fault_identity: fault.Identity = .{
-    .version = product_identity.version,
-    .artifact_kind = switch (product_identity.artifact_kind) {
+    .version = app_identity.version,
+    .artifact_kind = switch (app_identity.artifact_kind) {
         .development => .development,
         .release => .release,
         .automation => .automation,
@@ -312,14 +312,14 @@ const App = struct {
         runtime.focusWindow(app_window.main_window_id) catch return .rejected;
         const zh = systemChinese();
         var buffer: [512]u8 = undefined;
-        const current = product_identity.commit;
-        const kind: []const u8 = switch (product_identity.build_kind) {
+        const current = app_identity.commit;
+        const kind: []const u8 = switch (app_identity.build_kind) {
             .development => if (zh) "开发版" else "development",
             .distribution => if (zh) "安装版" else "installed",
             .automation => if (zh) "自动化版" else "automation",
         };
         const sha = if (current.len == 0) "?" else current[0..@min(8, current.len)];
-        const args = .{ target.version(), target.commit[0..8], product_identity.version, kind, sha };
+        const args = .{ target.version(), target.commit[0..8], app_identity.version, kind, sha };
         const message = (if (zh) std.fmt.bufPrint(&buffer, "你刚打开的是安装版 {s} ({s})，当前运行的是 {s} {s} ({s})。要重启切换吗？", args) else std.fmt.bufPrint(&buffer, "You opened installed MetaWork {s} ({s}). MetaWork {s} {s} ({s}) is running. Restart to switch?", args)) catch return .rejected;
         self.switch_target = target;
         self.askSwitch(runtime, message, "switch", zh) catch {
@@ -409,7 +409,7 @@ const App = struct {
         try runtime.showWindow(app_window.main_window_id);
         try runtime.focusWindow(app_window.main_window_id);
         self.promptRecovery(runtime);
-        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(product_identity.version), .peer_commit = log.BuildCommit.init(product_identity.commit), .peer_build_type = product_identity.build_kind });
+        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(app_identity.version), .peer_commit = log.BuildCommit.init(app_identity.commit), .peer_build_type = app_identity.build_kind });
     }
 
     fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {
@@ -628,7 +628,7 @@ const App = struct {
             .import_legacy_fn = importLegacySettings,
         });
 
-        if (product_identity.artifact_kind != .automation) {
+        if (app_identity.artifact_kind != .automation) {
             const host = self.platform.dispatcherPlatform();
             self.update_transport = .{ .http = self.completion_transport.http };
             self.updates = .{
@@ -654,8 +654,8 @@ const App = struct {
                 .io = self.io,
                 .transport = self.feedback_transport.?.transport(),
                 .environment = .{
-                    .version = product_identity.version,
-                    .build = @tagName(product_identity.artifact_kind),
+                    .version = app_identity.version,
+                    .build = @tagName(app_identity.artifact_kind),
                     .os = @tagName(@import("builtin").os.tag),
                     .os_version = logging.osVersionText(&self.os_version) orelse "",
                     .arch = @tagName(@import("builtin").cpu.arch),
@@ -675,7 +675,7 @@ const App = struct {
                     .flush_fn = flushLogs,
                 };
             }
-            self.feedback.?.automatic_reports = product_identity.build_kind == .distribution;
+            self.feedback.?.automatic_reports = app_identity.build_kind == .distribution;
             self.feedback.?.setCrash(self.crash_summary, self.crash_fault);
             self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .describe_fn = describeFeedback });
         } else if (self.automation.storage_fixture and self.automation.active()) {
@@ -686,8 +686,8 @@ const App = struct {
     }
 
     fn startUpdateChecks(coordinator: *update_coordinator.Coordinator) void {
-        coordinator.sdk_updates = product_identity.sdk_updates;
-        coordinator.start(product_identity.automatic_update_checks);
+        coordinator.sdk_updates = app_identity.sdk_updates;
+        coordinator.start(app_identity.automatic_update_checks);
     }
 
     fn startInbox(self: *App, control_storage: *product_control.Runtime, active: bool) void {
@@ -1459,7 +1459,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
 /// record carries, for the same reason: the composition root owns them, and a
 /// peer that disagrees on any of them is not this build.
 const link_identity: agent_link.Identity = .{
-    .version = product_identity.version,
+    .version = app_identity.version,
     .core_manifest_sha256 = fault.digestFromHex(agent.core_manifest_sha256),
     .core_abi_revision = agent.core_abi_revision,
 };
@@ -1498,9 +1498,9 @@ fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const app_single_i
         .result = report.result,
         .stage = report.stage,
         .attempts = report.attempts,
-        .product_version = log.Version.init(product_identity.version),
-        .build_commit = log.BuildCommit.init(product_identity.commit),
-        .build_type = product_identity.build_kind,
+        .product_version = log.Version.init(app_identity.version),
+        .build_commit = log.BuildCommit.init(app_identity.commit),
+        .build_type = app_identity.build_kind,
         .peer_protocol = if (peer) |p| @as(?u16, p.revision) else null,
         .peer_reply = if (peer) |p| @as(?@TypeOf(p.status), p.status) else null,
         .peer_version = if (build) |b| log.Version.init(b.version) else null,
@@ -1549,7 +1549,7 @@ pub fn run(init: std.process.Init) !void {
         .notify_fn = app_platform.Adapter.notifyAgentEvents,
     });
     defer app.automation.deinit();
-    const archive_tool: ?product_control.AttachmentArchiveTool = if (product_identity.artifact_kind != .release) configured: {
+    const archive_tool: ?product_control.AttachmentArchiveTool = if (app_identity.artifact_kind != .release) configured: {
         const python = init.environ_map.get("METAWORK_LOCAL_ARCHIVE_PYTHON");
         const helper = init.environ_map.get("METAWORK_LOCAL_ARCHIVE_HELPER");
         if (python == null and helper == null) break :configured null;
@@ -1572,7 +1572,7 @@ pub fn run(init: std.process.Init) !void {
     );
     defer paths_state.deinit();
     app.account_path = paths_state.accountDir();
-    const interactive = product_identity.artifact_kind != .automation and
+    const interactive = app_identity.artifact_kind != .automation and
         !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
     app.interactive_launch = interactive;
     const switching = app_single_instance.awaitPrevious(init.io, init.gpa, init.minimal.args, paths_state.dataDir()) catch |err| {
@@ -1589,9 +1589,9 @@ pub fn run(init: std.process.Init) !void {
         std.heap.c_allocator,
         init.minimal.args,
         paths_state.dataDir(),
-        product_identity.runnerBundleId(),
+        app_identity.runnerBundleId(),
         interactive,
-        switching or (product_identity.artifact_kind == .development and
+        switching or (app_identity.artifact_kind == .development and
             std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1")),
         &launch_report,
     ) catch |err| {
@@ -1724,6 +1724,7 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
+        .product_version = app_identity.version,
         .log_sink = log_sink,
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
@@ -1901,12 +1902,12 @@ pub fn run(init: std.process.Init) !void {
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Read the previous install receipt under the primary lease before the
     // runner configures the SDK engine (which also consumes that receipt).
-    if (builtin.os.tag == .macos and product_identity.build_kind == .distribution) if (logging.sink()) |sink|
-        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version), paths_state.dataDir(), product_identity.version, sink);
+    if (builtin.os.tag == .macos and app_identity.build_kind == .distribution) if (logging.sink()) |sink|
+        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(app_identity.bundle_id, app_identity.version), paths_state.dataDir(), app_identity.version, sink);
     try runner.runWithOptions(app.app(), .{
         .app_name = "MetaWork",
         .window_title = "MetaWork",
-        .bundle_id = product_identity.runnerBundleId(),
+        .bundle_id = app_identity.runnerBundleId(),
         .icon_path = app_window.resolveWindowIconPath(init.io, &icon_path_buffer),
         .bridge = app.bridge(mode),
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),

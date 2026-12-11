@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const native_sdk = @import("native_sdk");
-const product_identity = @import("metawork_product_identity");
+const app_identity = @import("metawork_app_identity");
 
 const path_capacity = 4096;
 
@@ -153,7 +153,7 @@ pub const Paths = struct {
 };
 
 pub fn dataDirectoryName(os_tag: @TypeOf(builtin.os.tag)) []const u8 {
-    return product_identity.dataDirectoryName(os_tag);
+    return app_identity.dataDirectoryName(os_tag);
 }
 
 fn resolveCanonicalUserHome(
@@ -199,24 +199,24 @@ fn directoryPermissions() std.Io.File.Permissions {
 test "product and automation data roots are compile-time isolated" {
     try std.testing.expectEqualStrings(
         "com.metask.metawork.dev",
-        product_identity.bundle_id,
+        app_identity.bundle_id,
     );
-    if (product_identity.artifact_kind == .automation) {
+    if (app_identity.artifact_kind == .automation) {
         try std.testing.expectEqualStrings(
-            product_identity.automation_data_directory_name,
+            app_identity.automation_data_directory_name,
             dataDirectoryName(.macos),
         );
         try std.testing.expectEqualStrings(
-            product_identity.automation_data_directory_name,
+            app_identity.automation_data_directory_name,
             dataDirectoryName(.windows),
         );
     } else {
         try std.testing.expectEqualStrings(
-            product_identity.macos_data_directory_name,
+            app_identity.macos_data_directory_name,
             dataDirectoryName(.macos),
         );
         try std.testing.expectEqualStrings(
-            product_identity.windows_data_directory_name,
+            app_identity.windows_data_directory_name,
             dataDirectoryName(.windows),
         );
     }

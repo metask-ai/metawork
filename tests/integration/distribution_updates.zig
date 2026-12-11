@@ -1,5 +1,5 @@
 const std = @import("std");
-const identity = @import("product_identity");
+const identity = @import("app_identity");
 
 test "distribution runner omits the SDK update feed" {
     try std.testing.expectEqual(.distribution, identity.build_kind);

@@ -8,7 +8,6 @@ const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
-const product_identity = @import("metawork_product_identity");
 const lifecycle = @import("metawork_agent_contract");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -491,6 +490,10 @@ pub const SkillImportSourceKind = skill_runtime.SourceKind;
 pub const skillImportReason = skill_runtime.importReason;
 
 pub const Configuration = struct {
+    /// The running product's version, which update checks compare against.
+    /// Application composes it from its artifact identity; the default only
+    /// serves tests that never compare versions.
+    product_version: []const u8 = "0.0.0",
     log_sink: ?product_log.Sink = null,
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
@@ -1817,7 +1820,7 @@ pub const Runtime = struct {
             .run_notifier = configuration.run_notifier,
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
-            .updates = update.Runtime.init(product_identity.version, .{
+            .updates = update.Runtime.init(configuration.product_version, .{
                 .os = if (builtin.os.tag == .windows) .windows else .macos,
                 .arch = if (builtin.cpu.arch == .aarch64) .arm64 else .x64,
             }) catch unreachable,

@@ -1,3 +1,7 @@
+//! Application's build-time artifact identity, projected from `app.zon` and
+//! the build's artifact options: kind, version, commit, runner id, data
+//! directory names and credential service names. Only Application imports
+//! it; Product receives what it needs from Application's composition.
 const std = @import("std");
 const app_manifest = @import("app_manifest_zon");
 const artifact_options = @import("metawork_artifact_options");

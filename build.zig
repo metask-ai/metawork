@@ -340,7 +340,7 @@ pub fn build(b: *std.Build) void {
     });
     distribution_updates.addImport("runner_manifest", existingImport(existingImport(artifacts.exe.root_module, "runner"), "app_manifest_zon"));
     distribution_updates.addImport("metawork_app", modules.app);
-    distribution_updates.addImport("product_identity", existingImport(modules.app, "metawork_product_identity"));
+    distribution_updates.addImport("app_identity", existingImport(modules.app, "metawork_app_identity"));
     b.step("test-distribution-updates", "Verify the distribution runner and browser download handoff")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-distribution-updates", .root_module = distribution_updates })).step);
     if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
@@ -1821,8 +1821,8 @@ fn wireAgentCore(
     artifact_options.addOption([]const u8, "commit", commit);
     artifact_options.addOption(bool, "distribution", distribution);
     artifact_options.addOption(bool, "automatic_update_checks", automatic_update_checks);
-    const product_identity = b.createModule(.{
-        .root_source_file = b.path("src/product_identity.zig"),
+    const app_identity = b.createModule(.{
+        .root_source_file = b.path("src/app/identity.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
@@ -1884,11 +1884,11 @@ fn wireAgentCore(
         },
     });
     metawork_storage_sqlite.link_libc = true;
-    product_identity.addImport(
+    app_identity.addImport(
         "app_manifest_zon",
         existingImport(runner, "app_manifest_zon"),
     );
-    product_identity.addOptions("metawork_artifact_options", artifact_options);
+    app_identity.addOptions("metawork_artifact_options", artifact_options);
     // The bundle's own package attaches the static archive to its
     // `metask_agentcore` module, which would put the archive on the link line
     // of every compilation that merely needs the declarations or the JSON
@@ -2316,7 +2316,7 @@ fn wireAgentCore(
     }
     app_logging.addImport("metawork_log_engine", metawork_log_engine);
     app_logging.addImport("metawork_log_contract", metawork_log_contract);
-    app_logging.addImport("metawork_product_identity", product_identity);
+    app_logging.addImport("metawork_app_identity", app_identity);
     app_logging.addImport("agentcore_identity", existingImport(session, "agentcore_identity"));
     app_execution_client.addImport("app_logging", app_logging);
     app_execution_server.addImport("app_logging", app_logging);
@@ -2466,7 +2466,6 @@ fn wireAgentCore(
     });
     account_credential_store.addImport("metawork_account_contract", account_contract);
     account_credential_store.addImport("account_oauth", account_oauth);
-    account_credential_store.addImport("metawork_product_identity", product_identity);
     const account_ports = b.createModule(.{
         .root_source_file = b.path("src/product/account/ports.zig"),
         .target = target,
@@ -3151,7 +3150,6 @@ fn wireAgentCore(
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
     product_control_runtime.addImport("metawork_product_update", product_update);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
-    product_control_runtime.addImport("metawork_product_identity", product_identity);
     product_control_runtime.addImport("metawork_account_contract", account_contract);
     product_control_runtime.addImport("metawork_product_models_contract", models_contract);
     product_control_runtime.addImport("metawork_product_models", models);
@@ -3307,7 +3305,7 @@ fn wireAgentCore(
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
     mcp_platform.addImport("metawork_product_mcp", product_mcp);
-    mcp_platform.addImport("metawork_product_identity", product_identity);
+    mcp_platform.addImport("metawork_app_identity", app_identity);
     const mcp_oauth = b.createModule(.{
         .root_source_file = b.path("src/app/mcp_oauth.zig"),
         .target = target,
@@ -3444,7 +3442,7 @@ fn wireAgentCore(
     app.addImport("account_ports", account_ports);
     app.addImport("account_credential_store", account_credential_store);
     app.addImport("metask_client", metask_client);
-    app.addImport("metawork_product_identity", product_identity);
+    app.addImport("metawork_app_identity", app_identity);
     app.addImport("metawork_office_resource_publish_compat", office_resource_publish_compat);
     app.addImport("metawork_output_browser_handoff", output_browser_handoff);
     app.addImport(
