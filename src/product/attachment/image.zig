@@ -1,6 +1,6 @@
 const std = @import("std");
-const container = @import("image_container");
-const png = @import("image_png");
+const container = @import("metawork_image_container");
+const png = @import("metawork_image_png");
 const attachment = @import("../attachment.zig");
 const Allocator = std.mem.Allocator;
 

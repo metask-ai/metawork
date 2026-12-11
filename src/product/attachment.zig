@@ -1067,7 +1067,7 @@ test "a staged image owns a chip thumbnail and a readable original until it is b
     );
     const id = staged[0].id;
     const thumbnail = runtime.thumbnailFor(id).?;
-    try std.testing.expectEqual(.png, (try @import("image_container").inspect(thumbnail.bytes)).format);
+    try std.testing.expectEqual(.png, (try @import("metawork_image_container").inspect(thumbnail.bytes)).format);
     try std.testing.expectEqual(@as(u32, 8), thumbnail.width);
     try std.testing.expectEqual(@as(u32, 4), thumbnail.height);
     // The derivative is its own allocation, never an alias of the model input.
@@ -1209,7 +1209,7 @@ test "static originals are borrowed byte for byte with their model format; anima
             try std.testing.expectEqual(ready[0].format.?, model.format);
             try std.testing.expectEqualSlices(u8, bytes, model.bytes);
         } else {
-            const info = try @import("image_container").inspect(model.bytes);
+            const info = try @import("metawork_image_container").inspect(model.bytes);
             try std.testing.expectEqual(Format.png, model.format);
             try std.testing.expectEqual(.png, info.format);
             try std.testing.expect(!info.animated and info.pixels() <= max_image_preview_pixels);
@@ -1242,7 +1242,7 @@ test "trailing data and a decodable JPEG without EOI produce only bounded PNG pi
         defer borrowed.consume();
         const model = parts[0].image;
         try std.testing.expectEqual(Format.png, model.format);
-        const info = try @import("image_container").inspect(model.bytes);
+        const info = try @import("metawork_image_container").inspect(model.bytes);
         try std.testing.expectEqual(.png, info.format);
         try std.testing.expectEqual(model.bytes.len, info.container_end);
         try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
@@ -1271,7 +1271,7 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     chunk[9] = 0;
     std.mem.writeInt(u32, chunk[8 + payload_len ..][0..4], std.hash.Crc32.hash(chunk[4..][0 .. 4 + payload_len]), .big);
     @memcpy(large[ihdr_end + chunk.len ..], testing.png[ihdr_end..]);
-    try std.testing.expectEqual(large.len, (try @import("image_container").inspect(large)).container_end);
+    try std.testing.expectEqual(large.len, (try @import("metawork_image_container").inspect(large)).container_end);
     var ds: [2]Descriptor = undefined;
     const staged = try rt.stageBatch(&.{.{ .display_name = "padded", .bytes = large }}, &ds);
     var parts: [1]BorrowedPart = undefined;
