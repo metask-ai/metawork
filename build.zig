@@ -2897,6 +2897,7 @@ fn wireAgentCore(
     task_state.addImport("product_task_recovery", task_recovery);
     task_state.addImport("product_task_worker_lease", task_worker_lease);
     task_state.addImport("product_task_execution_binding", owned_task_execution);
+    task_state.addImport("product_permission_decision", product_permission_decision);
     task_persistence.addImport("metawork_agent_contract", agent_contract);
     task_persistence.addImport("product_task_checkpoint_record", checkpoint_record);
     task_persistence.addImport("product_task_checkpoint_store", checkpoint_store);
@@ -2988,6 +2989,7 @@ fn wireAgentCore(
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/bridge/__fixtures__/compact-interrupted.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/bridge/__fixtures__/multimodal-skill-input.fixture"));
+    task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/bridge/__fixtures__/permission-sensitive-read.fixture"));
     task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/bridge/__fixtures__/archived-task-summary.fixture"));
     const task_view_fixture_module = task_view_fixture.createModule();
     task_view.addImport("task_view_fixture", task_view_fixture_module);
@@ -2996,6 +2998,7 @@ fn wireAgentCore(
     task_view.addImport("metawork_product_instructions", product_instructions);
     task_view.addImport("metawork_product_skill", product_skill);
     task_view.addImport("product_task_state", task_state);
+    task_view.addImport("product_permission_decision", product_permission_decision);
     task_view.addImport("product_task_policy", task_policy);
     task_view.addImport("product_task_recovery", task_recovery);
     task_runtime.addImport("product_task_view", task_view);

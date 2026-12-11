@@ -223,6 +223,7 @@ pub const CheckpointFailureReason = session_impl.CheckpointFailureReason;
 pub const CheckpointDescription = session_impl.CheckpointDescription;
 pub const SessionSnapshot = session_impl.SessionSnapshot;
 pub const PendingUiRequest = session_impl.PendingUiRequest;
+pub const permission_facts = session_impl.permission_facts;
 pub const Error = session_impl.Error;
 pub const Runtime = session_impl.Runtime;
 pub const ImageGenerationTestOptions = session_impl.ImageGenerationTestOptions;

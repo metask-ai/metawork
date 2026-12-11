@@ -64,9 +64,13 @@ function ApprovalPanelContent({
   const responseInFlight =
     responsePhase === "sending" || responsePhase === "awaiting_snapshot";
   const actionDisabled = busy || responseInFlight;
+  // Older test objects may lack these; the Host always sends them.
+  const remember = pending.remember ?? null;
+  const reason = pending.reason ?? null;
   const candidateAvailable =
     !pending.previousPolicy &&
-    (pending.candidate?.scope === "exact_arguments" ||
+    (remember !== null ||
+      pending.candidate?.scope === "exact_arguments" ||
       pending.candidate?.scope === "file_target");
   const choices = new Set(
     pending.availableChoices.filter(
@@ -79,12 +83,44 @@ function ApprovalPanelContent({
     choices.has("allow_session") || choices.has("deny_session");
   const fileCandidate =
     pending.candidate?.scope === "file_target" ? pending.candidate : null;
-  const allowSessionLabel = t(
-    fileCandidate ? "approval.allow_session_file" : "approval.allow_session",
-  );
-  const denySessionLabel = t(
-    fileCandidate ? "approval.deny_session_file" : "approval.deny_session",
-  );
+  const allowSessionLabel =
+    remember?.kind === "domain"
+      ? t("approval.allow_session_host", { host: remember.host })
+      : t(
+          remember?.kind === "sensitive_read"
+            ? "approval.allow_session_place"
+            : fileCandidate
+              ? "approval.allow_session_file"
+              : "approval.allow_session",
+        );
+  const denySessionLabel =
+    remember?.kind === "domain"
+      ? t("approval.deny_session_host", { host: remember.host })
+      : t(
+          remember?.kind === "sensitive_read"
+            ? "approval.deny_session_place"
+            : fileCandidate
+              ? "approval.deny_session_file"
+              : "approval.deny_session",
+        );
+  const searchTool =
+    pending.toolNamespace === "builtin" &&
+    (pending.tool === "Grep" || pending.tool === "Glob");
+  const note =
+    reason === null
+      ? null
+      : reason.kind === "sensitive_location"
+        ? t(
+            searchTool
+              ? "approval.note.sensitive_search"
+              : "approval.note.sensitive_location",
+            { place: t(`approval.place.${reason.place}`) },
+          )
+        : reason.kind === "sensitive_command"
+          ? t("approval.note.sensitive_command", {
+              place: t(`approval.place.${reason.place}`),
+            })
+          : t(`approval.note.${reason.kind}`);
   const diagnostic = diagnoseRepeatedPermission(task, pending);
   const presentation = pending.presentation;
   const isCommand =
@@ -123,6 +159,7 @@ function ApprovalPanelContent({
 
   const hasExplanation = Boolean(
     pending.previousPolicy ||
+    note ||
     shownTarget ||
     description?.trim() ||
     concern ||
@@ -246,6 +283,11 @@ function ApprovalPanelContent({
         {shownTarget !== null && (
           <p className="approval-target">{shownTarget}</p>
         )}
+        {note !== null && (
+          <p className="approval-unavailable" role="note">
+            {note}
+          </p>
+        )}
         {isCommand && description?.trim() && (
           <p className="approval-purpose">
             <span>{t("approval.agent_purpose")}</span> {description}
@@ -285,13 +327,22 @@ function ApprovalPanelContent({
         {sessionChoiceAvailable && (
           <div className="approval-session-scope">
             <p>
-              {fileCandidate
-                ? t("approval.scope_file_session", { tool: pending.tool })
-                : t("approval.scope_session_available")}
+              {remember?.kind === "domain"
+                ? t("approval.scope_host_session", { host: remember.host })
+                : remember?.kind === "sensitive_read"
+                  ? t("approval.scope_place_session")
+                  : fileCandidate
+                    ? t("approval.scope_file_session", { tool: pending.tool })
+                    : t("approval.scope_session_available")}
             </p>
-            {fileCandidate && fileCandidate.target !== shownTarget && (
-              <p>{fileCandidate.target}</p>
-            )}
+            {remember?.kind === "sensitive_read" &&
+              remember.target !== null &&
+              remember.target !== shownTarget && <p>{remember.target}</p>}
+            {remember === null &&
+              fileCandidate &&
+              fileCandidate.target !== shownTarget && (
+                <p>{fileCandidate.target}</p>
+              )}
             <p>{t("approval.session_expiry")}</p>
           </div>
         )}

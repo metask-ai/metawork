@@ -40,6 +40,8 @@ const checkpoint_store = product_task.checkpoint_store;
 const file_change_store = product_task.file_change_store;
 const catalog_snapshot = @import("metawork_product_skill").catalog;
 const task_runtime = product_task;
+pub const SensitivePlace = product_task.SensitivePlace;
+pub const sensitive_places = product_task.sensitive_places;
 const task_testing = product_task.testing;
 const task_test_execution_binding = if (builtin.is_test) task_testing.execution_binding_module else struct {};
 const task_test_agent_session = if (builtin.is_test) task_testing.agent_session_module else struct {};
@@ -471,6 +473,11 @@ pub const AppDirectories = struct {
     /// into it, except under the automatic Workspace system root.
     product_data_root: ?[]const u8 = null,
     automatic_workspace_system_root: ?[]const u8 = null,
+    /// The places whose reading is a person's call, resolved against this
+    /// user's directories (see `permission/sensitive.zig`). Borrowed during init.
+    sensitive_places: []const task_runtime.Runtime.SensitivePlace = &.{},
+    /// The attachments directory; each Task reads its own by design.
+    attachments_root: ?[]const u8 = null,
     automatic_workspace_configuration_store: ?*product_workspace.AutomaticRootConfigurationFileStore = null,
     testing_automatic_workspace_root: ?*product_workspace.AutomaticRoot = null,
 };
@@ -1686,6 +1693,7 @@ pub const Runtime = struct {
         product_tasks.process_number_for_session = configuration.process_number_for_session;
         if (configuration.directories.product_data_root) |data_root|
             try product_tasks.setProtectedWriteRoot(data_root, configuration.directories.automatic_workspace_system_root);
+        try product_tasks.setSensitivePlaces(configuration.directories.sensitive_places, configuration.directories.attachments_root);
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
         if (configuration.task_persistence.restore_failed)

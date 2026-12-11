@@ -626,12 +626,15 @@ test "history schema keeps Task grants and policy answers with their Task and de
     var state = try history.fixture(allocator);
     const task = &state.tasks[0];
     const record = &task.ui_history[0];
-    const grants = try allocator.alloc(history.wire.PermissionGrantWire, 2);
+    const grants = try allocator.alloc(history.wire.PermissionGrantWire, 4);
     grants[0] = .{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id };
     grants[1] = .{ .schema = 1, .id = 6, .effect = "deny", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = record.run_id, .request_id = record.request_id };
+    grants[2] = .{ .schema = 1, .id = 7, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "c:/users/me/.ssh/config", .place = "ssh", .run_id = record.run_id, .request_id = record.request_id };
+    grants[3] = .{ .schema = 1, .id = 8, .effect = "deny", .kind = "domain", .tool_namespace = "builtin", .tool_name = "WebFetch", .tool_binding = "fetch-route", .key = "example.com", .run_id = record.run_id, .request_id = record.request_id };
     task.permission_grants = grants;
     record.state = "allowed_once";
     record.answered_by = "policy";
+    record.policy_basis = "grant";
     record.grant_id = 5;
     record.review = null;
     record.review_reason = null;
@@ -646,7 +649,7 @@ test "history schema keeps Task grants and policy answers with their Task and de
     try expectSame(allocator, database.capability(), state);
     var count: Count = .{};
     try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT COUNT(*) FROM task_permission_grants", &.{}, count.receiver()));
-    try std.testing.expectEqual(@as(?i64, 2), count.value);
+    try std.testing.expectEqual(@as(?i64, 4), count.value);
     // Deleting the Task deletes its grants in the same transaction.
     state.tasks = state.tasks[1..];
     var deletion = try repository.prepare(state, .{}, @splat(2));

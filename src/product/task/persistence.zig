@@ -1361,6 +1361,7 @@ pub const UiRecordWire = struct {
     review: ?ReviewWire = null,
     review_authority: ?task_state.UiRecord.ReviewAuthority = null,
     grant_id: ?u64 = null,
+    policy_basis: ?[]const u8 = null,
 };
 
 /// One remembered answer. `schema` is the rule schema of the record.
@@ -1373,6 +1374,8 @@ pub const PermissionGrantWire = struct {
     tool_name: []const u8,
     tool_binding: []const u8,
     key: []const u8,
+    /// The sensitive place of a `sensitive_read`; null for other kinds.
+    place: ?[]const u8 = null,
     run_id: u64,
     request_id: u64,
 };
@@ -1553,6 +1556,7 @@ pub fn projectTask(
             .after_output_count = record.after_output_count,
             .answered_by = if (record.answered_by) |source| @tagName(source) else null,
             .grant_id = record.grant_id,
+            .policy_basis = if (record.policy_basis) |basis| @tagName(basis) else null,
             .review_reason = record.reviewReason(),
             .review_authority = record.review_authority,
             .review = if (record.review) |*review| .{
@@ -1606,6 +1610,7 @@ pub fn projectTask(
         .tool_name = grant.toolName(),
         .tool_binding = grant.toolBinding(),
         .key = grant.key,
+        .place = if (grant.place) |place| @tagName(place) else null,
         .run_id = grant.run_id,
         .request_id = grant.request_id,
     };
@@ -3022,6 +3027,7 @@ fn restorePermissionGrant(allocator: std.mem.Allocator, wire: PermissionGrantWir
         .kind = parseEnum(task_state.PermissionGrant.Kind, wire.kind).?,
         .tool_namespace = parseEnum(agent.PermissionToolNamespace, wire.tool_namespace).?,
         .key = undefined,
+        .place = if (wire.place) |place| parseEnum(task_state.PermissionGrant.Place, place).? else null,
         .run_id = wire.run_id,
         .request_id = wire.request_id,
     };
@@ -3044,6 +3050,8 @@ fn validatePermissionGrant(wire: PermissionGrantWire) error{Invalid}!void {
         !storable(wire.tool_binding, task_state.permission_summary_field_capacity, true) or
         !storable(wire.key, task_state.permission_grant_key_capacity, false))
         return error.Invalid;
+    const place = if (wire.place) |value| parseEnum(task_state.PermissionGrant.Place, value) orelse return error.Invalid else null;
+    if ((kind == .sensitive_read) != (place != null)) return error.Invalid;
     switch (kind) {
         // Core's canonical arguments digest: SHA-256 in lowercase hex. A
         // credential scan may have masked part of it (`*` or `?`); such a
@@ -3052,7 +3060,15 @@ fn validatePermissionGrant(wire: PermissionGrantWire) error{Invalid}!void {
             if (wire.key.len != 64) return error.Invalid;
             for (wire.key) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f') and byte != '*' and byte != '?') return error.Invalid;
         },
-        .file_target => {},
+        .file_target, .sensitive_read => {},
+        // A host as MetaWork reads it from a URL: lower case, no port, no
+        // trailing dot. A credential scan's mask keeps it valid history that
+        // never matches again.
+        .domain => {
+            if (wire.key.len > agent.permission_facts.max_host_bytes) return error.Invalid;
+            for (wire.key) |byte| if (!(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '.' or byte == '-' or byte == '_' or
+                byte == '[' or byte == ']' or byte == ':' or byte == '*' or byte == '?')) return error.Invalid;
+        },
     }
 }
 
@@ -3070,6 +3086,7 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
     };
     result.review_authority = wire.review_authority;
     result.grant_id = wire.grant_id;
+    result.policy_basis = if (wire.policy_basis) |basis| parseEnum(task_state.UiRecord.PolicyBasis, basis).? else null;
     if (wire.answered_by) |source| {
         result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else if (std.mem.eql(u8, source, "policy")) .policy else .user;
     } else if (result.state != .cancelled) {
@@ -4614,6 +4631,8 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
         }
     }
     if (record.grant_id) |id| if (id == 0) return error.Invalid;
+    const basis = if (record.policy_basis) |value| parseEnum(task_state.UiRecord.PolicyBasis, value) orelse return error.Invalid else null;
+    if ((basis != null) != std.mem.eql(u8, record.answered_by orelse "", "policy")) return error.Invalid;
     const source = record.answered_by orelse {
         if (record.review_reason != null or record.grant_id != null) return error.Invalid;
         return;
@@ -4630,7 +4649,11 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
         // limit (no grant). Never remembered, never reviewed.
         if (!oneOf(record.state, &.{ "allowed_once", "denied" }) or record.review_reason != null or
             record.review != null or record.review_authority != null) return error.Invalid;
-        if (std.mem.eql(u8, record.state, "allowed_once") and record.grant_id == null) return error.Invalid;
+        switch (basis.?) {
+            .grant => if (record.grant_id == null) return error.Invalid,
+            .hard_limit => if (record.grant_id != null or !std.mem.eql(u8, record.state, "denied")) return error.Invalid,
+            .user_named_host => if (record.grant_id != null or !std.mem.eql(u8, record.state, "allowed_once")) return error.Invalid,
+        }
         return;
     }
     if (record.grant_id != null) return error.Invalid;
@@ -6409,6 +6432,8 @@ test "remembered grants and policy answers restore exactly and reject what histo
     const grants = [_]PermissionGrantWire{
         .{ .schema = permission_grant_schema, .id = 3, .effect = "deny", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Bash", .tool_binding = "", .key = "3" ** 64, .run_id = 1, .request_id = 1 },
         .{ .schema = permission_grant_schema, .id = 4, .effect = "allow", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = 1, .request_id = 2 },
+        .{ .schema = permission_grant_schema, .id = 5, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "", .key = "c:/users/me/.ssh/config", .place = "ssh", .run_id = 1, .request_id = 3 },
+        .{ .schema = permission_grant_schema, .id = 6, .effect = "deny", .kind = "domain", .tool_namespace = "builtin", .tool_name = "WebFetch", .tool_binding = "", .key = "example.com", .run_id = 1, .request_id = 4 },
     };
     for (grants) |grant| {
         const json = try std.json.Stringify.valueAlloc(a, grant, .{});
@@ -6422,6 +6447,22 @@ test "remembered grants and policy answers restore exactly and reject what histo
         try std.testing.expectEqualStrings(grant.tool_name, restored.toolName());
         try std.testing.expectEqualStrings(grant.effect, @tagName(restored.effect));
         try std.testing.expectEqualStrings(grant.kind, @tagName(restored.kind));
+        if (grant.place) |place| try std.testing.expectEqualStrings(place, @tagName(restored.place.?)) else try std.testing.expect(restored.place == null);
+    }
+    // A sensitive read names its place, and only it does; a host is a host.
+    var placeless = grants[2];
+    placeless.place = null;
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(placeless));
+    var unknown_place = grants[2];
+    unknown_place.place = "anywhere";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(unknown_place));
+    var placed_call = grants[0];
+    placed_call.place = "ssh";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(placed_call));
+    for ([_][]const u8{ "Example.com", "example.com/x", "user@example.com", "exa mple.com" }) |host| {
+        var bad_host = grants[3];
+        bad_host.key = host;
+        try std.testing.expectError(error.Invalid, validatePermissionGrant(bad_host));
     }
     // A credential scan may mask part of a digest: still history, never a match.
     var masked = grants[0];
@@ -6463,6 +6504,7 @@ test "remembered grants and policy answers restore exactly and reject what histo
         .redacted = false,
         .answered_by = "policy",
         .grant_id = 4,
+        .policy_basis = "grant",
         .after_output_count = 1,
     };
     try validateReviewAudit(wire, task);
@@ -6473,11 +6515,29 @@ test "remembered grants and policy answers restore exactly and reject what histo
     const record = restoreUiRecord(parsed.value);
     try std.testing.expectEqual(.policy, record.answered_by.?);
     try std.testing.expectEqual(@as(?u64, 4), record.grant_id);
-    // A hard limit denies without a grant; an allow always names one.
+    try std.testing.expectEqual(.grant, record.policy_basis.?);
+    // A policy answer names its basis, and only a policy answer does.
+    wire.policy_basis = null;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.policy_basis = "whim";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    // A hard limit denies without a grant; a grant answer always names one.
+    wire.policy_basis = "hard_limit";
     wire.state = "denied";
     wire.grant_id = null;
     try validateReviewAudit(wire, task);
     wire.state = "allowed_once";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    // A host the user wrote allows without a grant.
+    wire.policy_basis = "user_named_host";
+    try validateReviewAudit(wire, task);
+    wire.state = "denied";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.state = "allowed_once";
+    wire.grant_id = 4;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.policy_basis = "grant";
+    wire.grant_id = null;
     try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
     wire.grant_id = 4;
     for ([_][]const u8{ "allowed_always", "denied_session", "cancelled" }) |state| {
@@ -6494,6 +6554,8 @@ test "remembered grants and policy answers restore exactly and reject what histo
     wire.answered_by = "user";
     wire.grant_id = 4;
     wire.state = "allowed_always";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.policy_basis = null;
     try validateReviewAudit(wire, task);
     wire.state = "allowed_once";
     try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));

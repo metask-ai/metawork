@@ -10,23 +10,32 @@
 //! Order (the first that applies wins):
 //!   1. Hard limits, in every mode: a built-in Write or Edit into a protected
 //!      directory (MetaWork's own data, less the automatic Workspaces kept
-//!      there) is denied.
+//!      there) is denied, by the path as spelled or as the OS resolves it.
 //!   2. Remembered denials of this Task, in every mode.
-//!   3. Full access: Core only calls back here for its own safety ceiling
-//!      (protected paths, credential stores) until MetaWork routes calls with
-//!      ask rules of its own, and that ceiling stays a person's call.
-//!   4. Hard to undo, or a write whose file cannot be keyed: never answered
+//!   3. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
+//!      target MetaWork cannot verify goes to a person; a target in a
+//!      sensitive place (or a search reaching one) is allowed by a remembered
+//!      allow for that path or goes to a person; any other read is allowed.
+//!   4. Fetches: allowed in full access; a URL MetaWork and curl might read
+//!      differently goes to a person; a host the user wrote in this Task, or
+//!      one this Task remembered, is allowed; others go to the reviewer or a
+//!      person, who may remember the host for the Task.
+//!   5. Full access: what still asks is Core's own safety ceiling or a
+//!      command naming a sensitive place, and both stay a person's call.
+//!   6. Hard to undo, or a write whose file cannot be keyed: never answered
 //!      from a remembered allow.
-//!   5. Remembered allows of this Task.
-//!   6. Otherwise a person (or the reviewer) decides.
+//!   7. Remembered allows of this Task.
+//!   8. Otherwise a person (or the reviewer) decides; a command naming a
+//!      sensitive place always goes to a person.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
+pub const sensitive = @import("sensitive.zig");
 
 pub const Mode = enum { approval_required, full_access };
 pub const Effect = enum { allow, deny };
-pub const GrantKind = enum { exact_call, file_target };
+pub const GrantKind = enum { exact_call, file_target, sensitive_read, domain };
 
 /// A remembered answer, borrowed for one decision.
 pub const Grant = struct {
@@ -36,8 +45,33 @@ pub const Grant = struct {
     tool_namespace: agent.PermissionToolNamespace,
     tool_name: []const u8,
     tool_binding: []const u8,
-    /// Arguments digest for `exact_call`; normalized path key for `file_target`.
+    /// Arguments digest for `exact_call`; normalized path key for
+    /// `file_target` and `sensitive_read`; host for `domain`.
     key: []const u8,
+};
+
+/// What a read reaches, from the facts the Agent established.
+pub const Read = struct {
+    /// Grep and Glob: a search also reaches the places inside its root.
+    search: bool = false,
+    /// False when MetaWork cannot verify where the path leads: a network,
+    /// device or stream spelling, a path the OS would not resolve, or no path.
+    resolved: bool,
+    /// AgentCore's own results for this Session: nothing on disk is named.
+    artifact: bool = false,
+    /// Key of the path as the tool opens it.
+    opened_key: ?[]const u8 = null,
+    /// Key of the OS's final name for it.
+    final_key: ?[]const u8 = null,
+
+    fn key(self: Read) ?[]const u8 {
+        return self.final_key orelse self.opened_key;
+    }
+};
+
+pub const Fetch = struct {
+    /// Null when the URL is not one MetaWork and curl read alike.
+    host: ?[]const u8,
 };
 
 pub const Request = struct {
@@ -53,6 +87,14 @@ pub const Request = struct {
     /// Normalized key of the file a built-in Write or Edit would change; null
     /// when it cannot be keyed, and then no remembered allow answers it.
     write_target_key: ?[]const u8 = null,
+    /// Key of the OS's final name for that file, when the Agent resolved it.
+    write_final_key: ?[]const u8 = null,
+    /// A read: Read, Grep, Glob, ViewImage or ReadOffice.
+    read: ?Read = null,
+    /// A WebFetch.
+    fetch: ?Fetch = null,
+    /// The sensitive place a Bash command names in its text.
+    command_place: ?sensitive.Id = null,
 };
 
 pub const Facts = struct {
@@ -63,32 +105,109 @@ pub const Facts = struct {
     /// writable (MetaWork's automatic Workspaces live in its data).
     writable_roots: []const []const u8 = &.{},
     grants: []const Grant = &.{},
+    /// The sensitive places, resolved.
+    places: sensitive.Roots = .{},
+    /// Hosts the user wrote in this Task's own messages.
+    user_hosts: []const []const u8 = &.{},
 };
 
 pub const Source = union(enum) {
     hard_limit,
     grant: u64,
+    /// A read that reaches no sensitive place, or a fetch in full access:
+    /// what AgentCore itself would have allowed without MetaWork.
+    routine,
+    /// A fetch of a host the user wrote in this Task.
+    user_named_host,
+};
+
+/// Why a request needs a person, when MetaWork knows a reason to show.
+pub const Reason = union(enum) {
+    sensitive_location: sensitive.Id,
+    /// A path MetaWork cannot verify (`Read.resolved` false).
+    unverifiable_path,
+    sensitive_command: sensitive.Id,
+    /// A URL MetaWork and curl might read differently.
+    unverifiable_url,
+};
+
+/// A remembered answer MetaWork offers for the Task, beyond Core's own
+/// candidate (which `exact_call` and `file_target` take).
+pub const Remember = union(enum) {
+    sensitive_read: struct { place: sensitive.Id, key: []const u8 },
+    domain: []const u8,
+};
+
+pub const Ask = struct {
+    reason: ?Reason = null,
+    /// False: a person decides; the reviewer is not asked.
+    reviewable: bool = true,
+    remember: ?Remember = null,
 };
 
 pub const Outcome = union(enum) {
     allow: Source,
     deny: Source,
     /// The reviewer or a person decides.
-    ask,
+    ask: Ask,
 };
 
 pub fn decide(request: Request, facts: Facts) Outcome {
-    if (request.write_target_key) |key| {
-        if (protected(key, facts)) return .{ .deny = .hard_limit };
+    for ([_]?[]const u8{ request.write_target_key, request.write_final_key }) |candidate| {
+        if (candidate) |key| if (protected(key, facts)) return .{ .deny = .hard_limit };
     }
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
-    if (facts.mode == .full_access) return .ask;
-    if (request.hard_to_undo) return .ask;
+    if (request.read) |read| return decideRead(read, facts);
+    if (request.fetch) |fetch| return decideFetch(fetch, facts);
+    const command: Ask = if (request.command_place) |place|
+        .{ .reason = .{ .sensitive_command = place }, .reviewable = false }
+    else
+        .{};
+    if (facts.mode == .full_access) return .{ .ask = command };
+    if (request.hard_to_undo) return .{ .ask = command };
     // A write whose file cannot be keyed cannot be shown to stay out of the
     // protected directories.
-    if (request.writes_file and request.write_target_key == null) return .ask;
+    if (request.writes_file and request.write_target_key == null) return .{ .ask = command };
     for (facts.grants) |grant| if (grant.effect == .allow and matches(grant, request)) return .{ .allow = .{ .grant = grant.id } };
-    return .ask;
+    return .{ .ask = command };
+}
+
+fn decideRead(read: Read, facts: Facts) Outcome {
+    if (read.artifact) return .{ .allow = .routine };
+    if (!read.resolved) return .{ .ask = .{ .reason = .unverifiable_path, .reviewable = false } };
+    const place = readPlace(read, facts.places) orelse return .{ .allow = .routine };
+    const key = read.key().?;
+    for (facts.grants) |grant| {
+        if (grant.effect == .allow and grant.kind == .sensitive_read and std.mem.eql(u8, grant.key, key))
+            return .{ .allow = .{ .grant = grant.id } };
+    }
+    return .{ .ask = .{
+        .reason = .{ .sensitive_location = place },
+        .reviewable = false,
+        .remember = .{ .sensitive_read = .{ .place = place, .key = key } },
+    } };
+}
+
+/// The place a read reaches by its final path or by the path as opened: a
+/// junction out of a place, or into one, is caught either way.
+fn readPlace(read: Read, roots: sensitive.Roots) ?sensitive.Id {
+    for ([_]?[]const u8{ read.final_key, read.opened_key }) |candidate| {
+        const key = candidate orelse continue;
+        const found = if (read.search) sensitive.reachedBySearch(roots, key) else sensitive.place(roots, key);
+        if (found) |place| return place;
+    }
+    return null;
+}
+
+fn decideFetch(fetch: Fetch, facts: Facts) Outcome {
+    if (facts.mode == .full_access) return .{ .allow = .routine };
+    const host = fetch.host orelse return .{ .ask = .{ .reason = .unverifiable_url, .reviewable = false } };
+    for (facts.user_hosts) |user_host| if (std.mem.eql(u8, user_host, host)) return .{ .allow = .user_named_host };
+    for (facts.grants) |grant| {
+        if (grant.effect == .allow and grant.kind == .domain and std.mem.eql(u8, grant.key, host))
+            return .{ .allow = .{ .grant = grant.id } };
+    }
+    return .{ .ask = .{ .remember = .{ .domain = host } } };
 }
 
 fn protected(key: []const u8, facts: Facts) bool {
@@ -98,6 +217,18 @@ fn protected(key: []const u8, facts: Facts) bool {
 }
 
 fn matches(grant: Grant, request: Request) bool {
+    // A place is remembered for every read, a host for every fetch.
+    switch (grant.kind) {
+        .sensitive_read => return if (request.read) |read|
+            (if (read.key()) |key| std.mem.eql(u8, grant.key, key) else false)
+        else
+            false,
+        .domain => return if (request.fetch) |fetch|
+            (if (fetch.host) |host| std.mem.eql(u8, grant.key, host) else false)
+        else
+            false,
+        .exact_call, .file_target => {},
+    }
     if (grant.tool_namespace != request.tool_namespace or
         !std.mem.eql(u8, grant.tool_name, request.tool_name) or
         !std.mem.eql(u8, grant.tool_binding, request.tool_binding))
@@ -105,6 +236,7 @@ fn matches(grant: Grant, request: Request) bool {
     return switch (grant.kind) {
         .exact_call => request.arguments_digest.len != 0 and std.mem.eql(u8, grant.key, request.arguments_digest),
         .file_target => if (request.file_target_key) |key| std.mem.eql(u8, grant.key, key) else false,
+        .sensitive_read, .domain => unreachable,
     };
 }
 
@@ -251,6 +383,8 @@ const KeyWriter = struct {
 
 const testing = std.testing;
 
+const asked: Outcome = .{ .ask = .{} };
+
 fn testRequest(name: []const u8, digest: []const u8) Request {
     return .{ .tool_namespace = .builtin, .tool_name = name, .tool_binding = "", .arguments_digest = digest, .hard_to_undo = false };
 }
@@ -263,15 +397,15 @@ test "a remembered allow answers only the same tool with the same arguments" {
     const grants = [_]Grant{testGrant(7, .allow, .exact_call, "Bash", "aa")};
     const facts: Facts = .{ .mode = .approval_required, .grants = &grants };
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 7 } }, decide(testRequest("Bash", "aa"), facts));
-    try testing.expectEqual(Outcome.ask, decide(testRequest("Bash", "bb"), facts));
-    try testing.expectEqual(Outcome.ask, decide(testRequest("Write", "aa"), facts));
+    try testing.expectEqual(asked, decide(testRequest("Bash", "bb"), facts));
+    try testing.expectEqual(asked, decide(testRequest("Write", "aa"), facts));
     var other_binding = testRequest("Bash", "aa");
     other_binding.tool_binding = "mcp-1";
-    try testing.expectEqual(Outcome.ask, decide(other_binding, facts));
+    try testing.expectEqual(asked, decide(other_binding, facts));
     var empty = testRequest("Bash", "");
     empty.arguments_digest = "";
     const empty_grant = [_]Grant{testGrant(8, .allow, .exact_call, "Bash", "")};
-    try testing.expectEqual(Outcome.ask, decide(empty, .{ .mode = .approval_required, .grants = &empty_grant }));
+    try testing.expectEqual(asked, decide(empty, .{ .mode = .approval_required, .grants = &empty_grant }));
 }
 
 test "a file grant answers the same tool on the same file, whatever the arguments" {
@@ -280,12 +414,12 @@ test "a file grant answers the same tool on the same file, whatever the argument
     request.file_target_key = "c:/w/a.txt";
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 3 } }, decide(request, .{ .mode = .approval_required, .grants = &grants }));
     request.file_target_key = "c:/w/b.txt";
-    try testing.expectEqual(Outcome.ask, decide(request, .{ .mode = .approval_required, .grants = &grants }));
+    try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required, .grants = &grants }));
     var write = testRequest("Write", "digest-1");
     write.file_target_key = "c:/w/a.txt";
-    try testing.expectEqual(Outcome.ask, decide(write, .{ .mode = .approval_required, .grants = &grants }));
+    try testing.expectEqual(asked, decide(write, .{ .mode = .approval_required, .grants = &grants }));
     request.file_target_key = null;
-    try testing.expectEqual(Outcome.ask, decide(request, .{ .mode = .approval_required, .grants = &grants }));
+    try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required, .grants = &grants }));
 }
 
 test "deny wins over allow, and a remembered denial holds in full access" {
@@ -301,7 +435,7 @@ test "hard to undo is never answered from a remembered allow, but a denial still
     const allow = [_]Grant{testGrant(1, .allow, .exact_call, "Bash", "aa")};
     var request = testRequest("Bash", "aa");
     request.hard_to_undo = true;
-    try testing.expectEqual(Outcome.ask, decide(request, .{ .mode = .approval_required, .grants = &allow }));
+    try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required, .grants = &allow }));
     const deny = [_]Grant{testGrant(2, .deny, .exact_call, "Bash", "aa")};
     try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(request, .{ .mode = .approval_required, .grants = &deny }));
 }
@@ -311,7 +445,7 @@ test "full access leaves Core's safety ceiling to a person and keeps hard limits
     var request = testRequest("Write", "aa");
     request.writes_file = true;
     request.write_target_key = "c:/w/a.txt";
-    try testing.expectEqual(Outcome.ask, decide(request, .{ .mode = .full_access, .grants = &grants }));
+    try testing.expectEqual(asked, decide(request, .{ .mode = .full_access, .grants = &grants }));
     request.write_target_key = "c:/data/workbench/x";
     const roots = [_][]const u8{"c:/data"};
     try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .full_access, .protected_roots = &roots }));
@@ -326,7 +460,7 @@ test "full access leaves Core's safety ceiling to a person and keeps hard limits
     try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .writable_roots = &writable, .grants = &grants }));
     // A write whose file cannot be keyed is left to a person.
     request.write_target_key = null;
-    try testing.expectEqual(Outcome.ask, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .grants = &grants }));
+    try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .grants = &grants }));
 }
 
 test "under a root means the root itself or past one of its separators" {
@@ -376,4 +510,101 @@ test "POSIX path keys keep case unless the file system folds it" {
 test "a key longer than its buffer is refused, not truncated" {
     var buffer: [8]u8 = undefined;
     try testing.expect(pathKey(&buffer, "C:\\abcdefghij", null, .{ .windows = true, .fold_case = true }) == null);
+}
+
+const test_places = [_]sensitive.Root{
+    .{ .id = .ssh, .key = "c:/users/me/.ssh" },
+    .{ .id = .metawork_data, .key = "c:/data/workbench" },
+};
+
+fn readRequest(read: Read) Request {
+    var request = testRequest("Read", "dd");
+    request.read = read;
+    return request;
+}
+
+test "a read outside every place is allowed in every mode, a place goes to a person" {
+    const facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places } };
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .opened_key = "c:/w/a.txt", .final_key = "c:/w/a.txt" }), facts));
+    const ssh = decide(readRequest(.{ .resolved = true, .opened_key = "c:/w/link/id_rsa", .final_key = "c:/users/me/.ssh/id_rsa" }), facts);
+    try testing.expectEqual(sensitive.Id.ssh, ssh.ask.reason.?.sensitive_location);
+    try testing.expect(!ssh.ask.reviewable);
+    try testing.expectEqualStrings("c:/users/me/.ssh/id_rsa", ssh.ask.remember.?.sensitive_read.key);
+    // A path as opened into a place counts even when the OS names it elsewhere.
+    const opened = decide(readRequest(.{ .resolved = true, .opened_key = "c:/users/me/.ssh/config", .final_key = "d:/keys/config" }), facts);
+    try testing.expectEqual(sensitive.Id.ssh, opened.ask.reason.?.sensitive_location);
+    // Full access leaves sensitive places and unverifiable paths to a person too.
+    var full = facts;
+    full.mode = .full_access;
+    try testing.expectEqual(sensitive.Id.ssh, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/x" }), full).ask.reason.?.sensitive_location);
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/w/a.txt" }), full));
+    const odd = decide(readRequest(.{ .resolved = false }), full);
+    try testing.expect(odd.ask.reason.? == .unverifiable_path);
+    try testing.expect(odd.ask.remember == null);
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = false, .artifact = true }), facts));
+}
+
+test "a search reaches the places inside its root, and this Task's attachments are read by design" {
+    var facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places, .exception = "c:/data/workbench/attachments/7" } };
+    try testing.expectEqual(sensitive.Id.ssh, decide(readRequest(.{ .search = true, .resolved = true, .final_key = "c:/users/me" }), facts).ask.reason.?.sensitive_location);
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me" }), facts));
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/data/workbench/attachments/7/a.png" }), facts));
+    try testing.expectEqual(sensitive.Id.metawork_data, decide(readRequest(.{ .resolved = true, .final_key = "c:/data/workbench/attachments/8/a.png" }), facts).ask.reason.?.sensitive_location);
+    facts.places.exception = null;
+    try testing.expectEqual(sensitive.Id.metawork_data, decide(readRequest(.{ .resolved = true, .final_key = "c:/data/workbench/attachments/7/a.png" }), facts).ask.reason.?.sensitive_location);
+}
+
+test "a remembered place answers every read of that exact path, and a denial wins" {
+    var grants = [_]Grant{testGrant(4, .allow, .sensitive_read, "Read", "c:/users/me/.ssh/config")};
+    const facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places }, .grants = &grants };
+    var grep = readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/config" });
+    grep.tool_name = "Grep";
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 4 } }, decide(grep, facts));
+    try testing.expect(decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/id_rsa" }), facts) == .ask);
+    grants[0].effect = .deny;
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 4 } }, decide(grep, facts));
+}
+
+fn fetchRequest(host: ?[]const u8) Request {
+    var request = testRequest("WebFetch", "ff");
+    request.fetch = .{ .host = host };
+    return request;
+}
+
+test "a fetch is allowed for hosts the user wrote or the Task remembered, and in full access" {
+    const user_hosts = [_][]const u8{"docs.example.com"};
+    const grants = [_]Grant{testGrant(9, .allow, .domain, "WebFetch", "api.example.com")};
+    const facts: Facts = .{ .mode = .approval_required, .user_hosts = &user_hosts, .grants = &grants };
+    try testing.expectEqual(Outcome{ .allow = .user_named_host }, decide(fetchRequest("docs.example.com"), facts));
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 9 } }, decide(fetchRequest("api.example.com"), facts));
+    const other = decide(fetchRequest("example.com"), facts);
+    try testing.expect(other.ask.reviewable);
+    try testing.expectEqualStrings("example.com", other.ask.remember.?.domain);
+    const odd = decide(fetchRequest(null), facts);
+    try testing.expect(odd.ask.reason.? == .unverifiable_url);
+    try testing.expect(!odd.ask.reviewable);
+    var full = facts;
+    full.mode = .full_access;
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(fetchRequest(null), full));
+}
+
+test "a command naming a place goes to a person, in every mode" {
+    var request = testRequest("Bash", "aa");
+    request.command_place = .aws;
+    const grants = [_]Grant{testGrant(1, .allow, .exact_call, "Bash", "aa")};
+    const reasoned = decide(request, .{ .mode = .full_access, .grants = &grants });
+    try testing.expectEqual(sensitive.Id.aws, reasoned.ask.reason.?.sensitive_command);
+    try testing.expect(!reasoned.ask.reviewable);
+    // The same command remembered for the Task still answers outside full access.
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .approval_required, .grants = &grants }));
+    try testing.expect(!decide(request, .{ .mode = .approval_required }).ask.reviewable);
+}
+
+test "a write is held to the hard limit by its final path too" {
+    var request = testRequest("Write", "aa");
+    request.writes_file = true;
+    request.write_target_key = "c:/w/link/x";
+    request.write_final_key = "c:/data/workbench/x";
+    const roots = [_][]const u8{"c:/data"};
+    try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots }));
 }

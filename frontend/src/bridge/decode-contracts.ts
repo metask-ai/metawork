@@ -4078,6 +4078,8 @@ function decodePermissionReview(
     "capacity",
     "input_changed",
     "state_changed",
+    "sensitive_location",
+    "unverifiable_target",
   ] as const);
   const reason =
     item.reason === null ? null : nonEmptyString(item.reason, `${path}.reason`);
@@ -4273,6 +4275,8 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "policyGeneration",
       "canonicalArgumentsDigest",
       "candidate",
+      "remember",
+      "reason",
     ]);
     const availableChoices = arrayValue(
       item.availableChoices,
@@ -4337,16 +4341,26 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
             }
             return { ruleId, scope };
           })();
-    if (
-      candidate === null &&
-      availableChoices.some(
-        (choice) => choice === "allow_session" || choice === "deny_session",
-      )
-    )
+    const remember = decodePermissionRemember(
+      item.remember,
+      `${path}.remember`,
+      item.toolNamespace,
+      item.tool,
+    );
+    const sessionChoices = availableChoices.filter(
+      (choice) => choice === "allow_session" || choice === "deny_session",
+    );
+    if (candidate === null && remember === null && sessionChoices.length > 0)
       fail(
         `${path}.availableChoices`,
         "Session choices require a permission candidate",
       );
+    if (remember !== null && sessionChoices.length !== 2)
+      fail(
+        `${path}.availableChoices`,
+        "a remembered scope offers both Session choices",
+      );
+    const reason = decodePermissionReason(item.reason, `${path}.reason`);
     return {
       presentation: decodePermissionPresentation(
         item.presentation,
@@ -4380,9 +4394,89 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
         `${path}.canonicalArgumentsDigest`,
       ),
       candidate,
+      remember,
+      reason,
     };
   }
   return fail(`${path}.kind`, "unexpected request kind");
+}
+const sensitivePlaces = [
+  "ssh",
+  "gnupg",
+  "aws",
+  "azure",
+  "gcloud",
+  "kube",
+  "docker",
+  "gh",
+  "git_credentials",
+  "netrc",
+  "package_tokens",
+  "ai_tools",
+  "browser_profiles",
+  "os_credentials",
+  "metawork_data",
+] as const;
+const readTools: Record<string, readonly string[]> = {
+  builtin: ["Read", "Grep", "Glob"],
+  host: ["ViewImage", "ReadOffice"],
+};
+function decodePermissionRemember(
+  value: unknown,
+  path: string,
+  toolNamespace: unknown,
+  tool: unknown,
+): PendingUi["remember"] {
+  if (value === null) return null;
+  const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
+    "sensitive_read",
+    "domain",
+  ] as const);
+  if (kind === "domain") {
+    const item = object(value, path, ["kind", "host"]);
+    if (toolNamespace !== "builtin" || tool !== "WebFetch")
+      fail(path, "a host is remembered for WebFetch only");
+    const host = nonEmptyString(item.host, `${path}.host`);
+    if (!/^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|\[[0-9a-f:.]+\])$/u.test(host))
+      fail(`${path}.host`, "expected a normalized host");
+    return { kind, host };
+  }
+  const item = object(value, path, ["kind", "place", "target"]);
+  if (
+    typeof toolNamespace !== "string" ||
+    typeof tool !== "string" ||
+    !readTools[toolNamespace]?.includes(tool)
+  )
+    fail(path, "a location is remembered for reads only");
+  return {
+    kind,
+    place: enumValue(item.place, `${path}.place`, sensitivePlaces),
+    target:
+      item.target === null
+        ? null
+        : nonEmptyString(item.target, `${path}.target`),
+  };
+}
+function decodePermissionReason(
+  value: unknown,
+  path: string,
+): PendingUi["reason"] {
+  if (value === null) return null;
+  const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
+    "sensitive_location",
+    "sensitive_command",
+    "unverifiable_path",
+    "unverifiable_url",
+  ] as const);
+  if (kind === "sensitive_location" || kind === "sensitive_command") {
+    const item = object(value, path, ["kind", "place"]);
+    return {
+      kind,
+      place: enumValue(item.place, `${path}.place`, sensitivePlaces),
+    };
+  }
+  object(value, path, ["kind"]);
+  return { kind };
 }
 function decodeTaskMcpAuthority(
   value: unknown,
@@ -4682,6 +4776,8 @@ function decodeTask(
       "capacity",
       "input_changed",
       "state_changed",
+      "sensitive_location",
+      "unverifiable_target",
     ] as const);
     const reason =
       explanation.reason === null

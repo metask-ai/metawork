@@ -1323,7 +1323,34 @@ export type PendingUi = {
         target: string;
       }
     | null;
+  /** What a remembered answer covers when MetaWork offers its own scope. */
+  remember: PermissionRemember | null;
+  /** Why MetaWork leaves the request to a person, when it knows. */
+  reason: PermissionReason | null;
 };
+/** A place whose reading MetaWork leaves to a person. */
+export type SensitivePlace =
+  | "ssh"
+  | "gnupg"
+  | "aws"
+  | "azure"
+  | "gcloud"
+  | "kube"
+  | "docker"
+  | "gh"
+  | "git_credentials"
+  | "netrc"
+  | "package_tokens"
+  | "ai_tools"
+  | "browser_profiles"
+  | "os_credentials"
+  | "metawork_data";
+export type PermissionRemember =
+  | { kind: "sensitive_read"; place: SensitivePlace; target: string | null }
+  | { kind: "domain"; host: string };
+export type PermissionReason =
+  | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }
+  | { kind: "unverifiable_path" | "unverifiable_url" };
 export type PermissionChoice =
   "deny_once" | "deny_session" | "allow_once" | "allow_session";
 export type PermissionReviewCause =
@@ -1336,7 +1363,9 @@ export type PermissionReviewCause =
   | "invalid_response"
   | "capacity"
   | "input_changed"
-  | "state_changed";
+  | "state_changed"
+  | "sensitive_location"
+  | "unverifiable_target";
 export type PermissionReview = {
   outcome: "allow_once" | "deny" | "needs_user" | "failed" | "not_started";
   cause: PermissionReviewCause | null;

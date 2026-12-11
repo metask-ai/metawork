@@ -1,0 +1,185 @@
+//! Resolves Product's sensitive places (`permission/sensitive.zig`) against
+//! this user's own directories, once at startup, for Product Control.
+//!
+//! Every place is named twice when it exists: as spelled under its base and
+//! by the OS's final name for it, so a place that is itself a junction or a
+//! symbolic link is still recognised by where it leads. A place created after
+//! startup is known by its spelling only until the next start.
+//!
+//! On Windows the roaming and local application data directories are taken
+//! from the environment, as the data directory itself is, and also from their
+//! default places under the home; both are listed when they differ.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const product_control = @import("metawork_product_control");
+const agent = @import("metawork_agent");
+const app_paths = @import("paths.zig");
+
+const table = product_control.sensitive_places;
+pub const Place = product_control.SensitivePlace;
+
+pub const Bases = struct {
+    home: ?[]const u8,
+    /// MetaWork's own data directory.
+    data: ?[]const u8,
+    /// Windows `%APPDATA%` and `%LOCALAPPDATA%` as the environment names them.
+    roaming_app_data: ?[]const u8 = null,
+    local_app_data: ?[]const u8 = null,
+};
+
+pub const Resolved = struct {
+    places: []Place = &.{},
+    paths: [][]u8 = &.{},
+
+    pub fn deinit(self: *Resolved, allocator: std.mem.Allocator) void {
+        for (self.paths) |path| allocator.free(path);
+        allocator.free(self.paths);
+        allocator.free(self.places);
+        self.* = .{};
+    }
+};
+
+const Builder = struct {
+    allocator: std.mem.Allocator,
+    places: std.ArrayList(Place) = .empty,
+    paths: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *Builder) void {
+        for (self.paths.items) |path| self.allocator.free(path);
+        self.paths.deinit(self.allocator);
+        self.places.deinit(self.allocator);
+    }
+
+    fn add(self: *Builder, id: table.Id, path: []u8) std.mem.Allocator.Error!void {
+        errdefer self.allocator.free(path);
+        try self.paths.ensureUnusedCapacity(self.allocator, 1);
+        try self.places.ensureUnusedCapacity(self.allocator, 1);
+        self.paths.appendAssumeCapacity(path);
+        self.places.appendAssumeCapacity(.{ .id = id, .path = path });
+    }
+
+    /// The place as spelled, and the OS's final name for it when it exists
+    /// under another name.
+    fn place(self: *Builder, id: table.Id, base: []const u8, relative: []const u8) std.mem.Allocator.Error!void {
+        const spelled = try std.mem.concat(self.allocator, u8, &.{ std.mem.trimEnd(u8, base, "/\\"), "/", relative });
+        const final = try agent.permission_facts.finalName(self.allocator, spelled);
+        try self.add(id, spelled);
+        if (final) |name| {
+            if (std.ascii.eqlIgnoreCase(name, spelled)) self.allocator.free(name) else try self.add(id, name);
+        }
+    }
+};
+
+pub fn resolve(allocator: std.mem.Allocator, bases: Bases) std.mem.Allocator.Error!Resolved {
+    var builder: Builder = .{ .allocator = allocator };
+    defer builder.deinit();
+    if (table.currentPlatform()) |platform| {
+        var roaming_storage: [2][]const u8 = undefined;
+        var local_storage: [2][]const u8 = undefined;
+        var library_storage: [1][]const u8 = undefined;
+        var defaults: [3]?[]u8 = .{ null, null, null };
+        defer for (defaults) |value| if (value) |path| allocator.free(path);
+        var roaming: []const []const u8 = &.{};
+        var local: []const []const u8 = &.{};
+        var library: []const []const u8 = &.{};
+        if (bases.home) |home| {
+            defaults[0] = try std.mem.concat(allocator, u8, &.{ home, "/AppData/Roaming" });
+            defaults[1] = try std.mem.concat(allocator, u8, &.{ home, "/AppData/Local" });
+            defaults[2] = try std.mem.concat(allocator, u8, &.{ home, "/Library" });
+        }
+        if (platform == .windows) {
+            roaming = distinct(&roaming_storage, bases.roaming_app_data, defaults[0]);
+            local = distinct(&local_storage, bases.local_app_data, defaults[1]);
+        } else if (defaults[2]) |value| {
+            library_storage[0] = value;
+            library = &library_storage;
+        }
+        for (table.locations) |location| {
+            if (!location.on(platform)) continue;
+            const directories: []const []const u8 = switch (location.base) {
+                .home => if (bases.home) |home| &.{home} else &.{},
+                .roaming_app_data => roaming,
+                .local_app_data => local,
+                .library => library,
+            };
+            for (directories) |directory| try builder.place(location.id, directory, location.relative);
+        }
+    }
+    if (bases.data) |data| {
+        for (app_paths.sensitive_data_directories) |directory| try builder.place(.metawork_data, data, directory);
+    }
+    const places = try builder.places.toOwnedSlice(allocator);
+    errdefer allocator.free(places);
+    const paths = try builder.paths.toOwnedSlice(allocator);
+    return .{ .places = places, .paths = paths };
+}
+
+/// The environment's directory and the default one, once each.
+fn distinct(storage: *[2][]const u8, configured: ?[]const u8, default: ?[]const u8) []const []const u8 {
+    var count: usize = 0;
+    if (configured) |value| if (std.mem.trimEnd(u8, value, "/\\").len != 0) {
+        storage[0] = value;
+        count = 1;
+    };
+    if (default) |value| if (count == 0 or !samePath(storage[0], value)) {
+        storage[count] = value;
+        count += 1;
+    };
+    return storage[0..count];
+}
+
+fn samePath(a: []const u8, b: []const u8) bool {
+    const left = std.mem.trimEnd(u8, a, "/\\");
+    const right = std.mem.trimEnd(u8, b, "/\\");
+    if (left.len != right.len) return false;
+    for (left, right) |x, y| {
+        const sx = if (x == '\\') '/' else std.ascii.toLower(x);
+        const sy = if (y == '\\') '/' else std.ascii.toLower(y);
+        if (sx != sy) return false;
+    }
+    return true;
+}
+
+test "places resolve under each base on this platform, and MetaWork's state directories are places" {
+    const allocator = std.testing.allocator;
+    var resolved = try resolve(allocator, .{ .home = "/nonexistent-home", .data = "/nonexistent-data", .roaming_app_data = "/nonexistent-roaming" });
+    defer resolved.deinit(allocator);
+    var ssh = false;
+    var data = false;
+    var builtin_office = false;
+    for (resolved.places) |place| {
+        if (place.id == .ssh and std.mem.eql(u8, place.path, "/nonexistent-home/.ssh")) ssh = true;
+        if (place.id == .metawork_data and std.mem.eql(u8, place.path, "/nonexistent-data/workbench")) data = true;
+        if (std.mem.endsWith(u8, place.path, "builtin-office")) builtin_office = true;
+    }
+    if (table.currentPlatform() != null) try std.testing.expect(ssh);
+    try std.testing.expect(data);
+    // The built-in Office Skill is read by design.
+    try std.testing.expect(!builtin_office);
+    if (builtin.os.tag == .windows) {
+        var roaming = false;
+        var default_roaming = false;
+        for (resolved.places) |place| {
+            if (std.mem.eql(u8, place.path, "/nonexistent-roaming/Microsoft/Credentials")) roaming = true;
+            if (std.mem.eql(u8, place.path, "/nonexistent-home/AppData/Roaming/Microsoft/Credentials")) default_roaming = true;
+        }
+        try std.testing.expect(roaming and default_roaming);
+    }
+}
+
+test "a place that exists is also named by where it leads" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".ssh");
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
+    var resolved = try resolve(allocator, .{ .home = home, .data = null });
+    defer resolved.deinit(allocator);
+    var found = false;
+    for (resolved.places) |place| {
+        if (place.id == .ssh and std.mem.endsWith(u8, place.path, ".ssh")) found = true;
+    }
+    try std.testing.expect(found);
+}

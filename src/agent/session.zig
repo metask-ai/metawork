@@ -8,6 +8,8 @@ const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const surface = contract.surface;
+const session_permission_facts = surface.permission_facts;
+pub const permission_facts = session_permission_facts;
 const wire = sdk.types;
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -484,6 +486,12 @@ pub const Limits = struct {
     /// carries them as deny rules, in every permission mode. Borrowed during
     /// Runtime creation.
     protected_write_patterns: []const []const u8 = &.{},
+    /// Words that name a sensitive location in a command's text. An
+    /// interactive Session asks for every Bash command containing one, so
+    /// MetaWork decides it; the match is literal (case and spelling as
+    /// written), so it routes commands and is not a boundary. Borrowed during
+    /// Runtime creation.
+    sensitive_command_words: []const []const u8 = &.{},
     log_sink: ?@import("metawork_log_contract").Sink = null,
     max_sessions: usize,
     /// Consumed exactly once during successful Agent Runtime construction.
@@ -627,6 +635,9 @@ pub const Session = struct {
     ui_input_adopted_count: u32 = 0,
     ui_answered: bool = false,
     ui_request_json: ?[]u8 = null,
+    /// What the Agent established about the waiting request's target.
+    ui_request_facts: surface.PermissionFacts = .{},
+    ui_raised_boot_ms: u64 = 0,
     ui_request_value: ?*const sdk.UiRequest = null,
     ui_response_json: ?[]u8 = null,
     close_finished: bool = false,
@@ -2011,6 +2022,7 @@ pub const Session = struct {
             .request_id = self.ui_request_id,
             .preceding_event_sequence = self.ui_preceding_event_sequence,
             .input_adopted_count = self.ui_input_adopted_count,
+            .raised_boot_ms = self.ui_raised_boot_ms,
         };
     }
 
@@ -2022,12 +2034,15 @@ pub const Session = struct {
         defer self.unlock();
         const json = self.ui_request_json orelse return error.NoPendingUiRequest;
         if (!self.ui_active) return error.StaleUiResponse;
+        const json_copy = try allocator.dupe(u8, json);
+        errdefer allocator.free(json_copy);
         return .{
             .session_id = self.id,
             .run_id = self.active_run_id,
             .request_id = self.ui_request_id,
             .input_adopted_count = self.ui_input_adopted_count,
-            .json = try allocator.dupe(u8, json),
+            .json = json_copy,
+            .facts = try self.ui_request_facts.clone(allocator),
             .allocator = allocator,
         };
     }
@@ -2869,6 +2884,7 @@ pub const Session = struct {
         if (self.compact_terminal_diagnostic) |buffer|
             self.agent_runtime.allocator.free(buffer);
         if (self.ui_request_json) |json| self.agent_runtime.allocator.free(json);
+        self.ui_request_facts.deinit(self.agent_runtime.allocator);
         if (self.ui_response_json) |json| self.agent_runtime.allocator.free(json);
         self.agent_runtime.allocator.free(self.provider_id);
         self.agent_runtime.allocator.free(self.workspace_root);
@@ -3862,6 +3878,22 @@ pub const Session = struct {
         return wire.EVENT_CONTINUE;
     }
 
+    fn permissionFacts(self: *Session, request: sdk.UiRequest) surface.PermissionFacts {
+        const permission = switch (request) {
+            .permission => |value| value,
+            .ask_question => return .{},
+        };
+        const namespace: surface.permission_facts.Namespace = switch (permission.tool.namespace) {
+            .builtin => .builtin,
+            .host => .host,
+            .mcp => .mcp,
+        };
+        return surface.permission_facts.establish(self.agent_runtime.allocator, namespace, permission.tool.name, permission.arguments_json, .{
+            .workspace_root = self.workspace_root,
+            .home = self.workspace_home,
+        }) catch .{};
+    }
+
     fn handleUiRequest(self: *Session, callback_run_id: u64, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) u32 {
         const output = out_response orelse {
             self.recordCallbackRejection(.{ .boundary = .ui_response, .reason = .invalid_response });
@@ -3897,6 +3929,13 @@ pub const Session = struct {
             }
         else
             null;
+        // Established before the lock: resolving a path may touch the disk.
+        // A request whose facts cannot be established carries none, and
+        // Product then leaves a read or a fetch to a person.
+        var facts: surface.PermissionFacts = if (owned_request != null) self.permissionFacts(parsed.value) else .{};
+        var facts_owned = true;
+        defer if (facts_owned) facts.deinit(self.agent_runtime.allocator);
+        const raised_boot_ms = bootMilliseconds(self.agent_runtime.io);
 
         self.lock();
         if (!self.coreIdentityHealthyLocked() or
@@ -3947,6 +3986,9 @@ pub const Session = struct {
         std.debug.assert(self.ui_request_value == null);
         std.debug.assert(self.ui_response_json == null);
         self.ui_request_json = owned_request.?;
+        self.ui_request_facts = facts;
+        facts_owned = false;
+        self.ui_raised_boot_ms = raised_boot_ms;
         self.ui_request_value = &parsed.value;
         self.state = .waiting_ui;
         self.broadcast();
@@ -3980,11 +4022,15 @@ pub const Session = struct {
         self.ui_response_json = null;
         const request_copy = self.ui_request_json.?;
         self.ui_request_json = null;
+        var facts_copy = self.ui_request_facts;
+        self.ui_request_facts = .{};
+        self.ui_raised_boot_ms = 0;
         self.ui_request_value = null;
         self.broadcast();
         self.unlock();
 
         self.agent_runtime.allocator.free(request_copy);
+        facts_copy.deinit(self.agent_runtime.allocator);
         _ = self.agent_runtime.notifyEventConsumer();
 
         if (answered) {
@@ -4554,6 +4600,12 @@ fn wakeUiLocked(self: *Session) void {
     }
 }
 
+/// Milliseconds on the boot clock, which Product's log clock also reads.
+fn bootMilliseconds(io: std.Io) u64 {
+    const nanoseconds = std.Io.Timestamp.now(io, .boot).nanoseconds;
+    return std.math.cast(u64, @divFloor(nanoseconds, std.time.ns_per_ms)) orelse 0;
+}
+
 fn secureZero(bytes: []u8) void {
     std.crypto.secureZero(u8, bytes);
 }
@@ -4591,6 +4643,7 @@ test {
     _ = multimodal;
     _ = session_wire;
     _ = session_control;
+    _ = session_permission_facts;
     _ = session_model_error;
     _ = session_environment_fault;
     _ = session_binding;

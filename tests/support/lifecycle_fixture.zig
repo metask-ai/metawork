@@ -1235,9 +1235,21 @@ fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
         std.mem.allEqual(u64, &budget.reserved, 0) and budget.soft_bytes < budget.hard_bytes;
 }
 
+/// A noninteractive Session allows the read-only Host tools; an interactive
+/// one routes every read, fetch and Host read to the callback instead.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
-    return rules.allow_count == 2 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
+    if (rules.deny_count != 0) return false;
+    if (rules.allow_count == 2) {
+        return rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and
+            std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0;
+    }
+    const routed = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice" };
+    if (rules.allow_count != 0 or rules.ask_count < routed.len or rules.ask == null) return false;
+    for (routed, rules.ask.?[0..routed.len]) |name, view| {
+        if (!std.mem.eql(u8, sdk.borrowedBytes(view) catch "", name)) return false;
+    }
+    return true;
 }
 
 pub fn runtimeDestroy(

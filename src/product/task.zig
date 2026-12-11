@@ -12,6 +12,8 @@ const view = @import("product_task_view");
 const execution_binding = @import("product_task_execution_binding");
 
 pub const Runtime = runtime.Runtime;
+pub const SensitivePlace = runtime.Runtime.SensitivePlace;
+pub const sensitive_places = runtime.sensitive_places;
 pub const HistoryInput = runtime.HistoryInput;
 pub const SearchCursor = runtime.SearchCursor;
 pub const search_query_bytes = runtime.search_query_bytes;

@@ -10989,6 +10989,203 @@ test("same-operation Session approval says on the card that it stays with this t
   }
 });
 
+function renderPermissionCard(locale, source, respond = () => {}) {
+  return render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale,
+          setLocale() {},
+          t: (id, values) => translate(locale, id, values),
+        },
+      },
+      createElement(ApprovalPanel, {
+        pending: source.pendingUi,
+        task: source,
+        busy: false,
+        responsePhase: "idle",
+        respond,
+      }),
+    ),
+  );
+}
+
+function sensitivePermissionSource(pendingUi) {
+  const source = {
+    runs: [run()],
+    currentRunId: "7",
+    permissionReviewState: "needs_user",
+  };
+  setRepeatedPermissionSource(source);
+  source.uiHistory = [];
+  Object.assign(source.pendingUi, pendingUi);
+  return source;
+}
+
+test("a sensitive read names the place and remembers only that location for the task, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const source = sensitivePermissionSource({
+      tool: "Read",
+      presentation: { kind: "read", target: "~/.ssh/config" },
+      availableChoices: [
+        "deny_once",
+        "allow_once",
+        "allow_session",
+        "deny_session",
+      ],
+      remember: {
+        kind: "sensitive_read",
+        place: "ssh",
+        target: "C:/Users/me/.ssh/config",
+      },
+      reason: { kind: "sensitive_location", place: "ssh" },
+    });
+    const decisions = [];
+    renderPermissionCard(locale, source, (payload) => decisions.push(payload));
+    const place = translate(locale, "approval.place.ssh");
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.note.sensitive_location", { place }),
+      ),
+    );
+    assert.ok(
+      screen.getByText(translate(locale, "approval.scope_place_session")),
+    );
+    assert.ok(screen.getByText("C:/Users/me/.ssh/config"));
+    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
+    assert.equal(
+      screen.queryByText(translate(locale, "approval.scope_session_available")),
+      null,
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.allow_session_place"),
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.deny_session_place"),
+      }),
+    );
+    assert.deepEqual(decisions, [
+      { kind: "permission", permission: "allow_session" },
+      { kind: "permission", permission: "deny_session" },
+    ]);
+    cleanup();
+  }
+});
+
+test("a search reaching a sensitive place and a command naming one say so, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const place = translate(locale, "approval.place.browser_profiles");
+    renderPermissionCard(
+      locale,
+      sensitivePermissionSource({
+        tool: "Grep",
+        args: '{"pattern":"x","path":"C:/Users/me"}',
+        reason: { kind: "sensitive_location", place: "browser_profiles" },
+        remember: null,
+        availableChoices: ["deny_once", "allow_once"],
+        candidate: null,
+      }),
+    );
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.note.sensitive_search", { place }),
+      ),
+    );
+    cleanup();
+    renderPermissionCard(
+      locale,
+      sensitivePermissionSource({
+        reason: { kind: "sensitive_command", place: "aws" },
+        remember: null,
+      }),
+    );
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.note.sensitive_command", {
+          place: translate(locale, "approval.place.aws"),
+        }),
+      ),
+    );
+    cleanup();
+    for (const kind of ["unverifiable_path", "unverifiable_url"]) {
+      renderPermissionCard(
+        locale,
+        sensitivePermissionSource({
+          reason: { kind },
+          remember: null,
+          availableChoices: ["deny_once", "allow_once"],
+          candidate: null,
+        }),
+      );
+      assert.ok(screen.getByText(translate(locale, `approval.note.${kind}`)));
+      assert.equal(
+        screen.queryByText(translate(locale, "approval.session_expiry")),
+        null,
+      );
+      cleanup();
+    }
+  }
+});
+
+test("a fetch remembers its host for the task and says the host's redirects come with it, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const source = sensitivePermissionSource({
+      tool: "WebFetch",
+      presentation: { kind: "web_fetch", target: "https://docs.example.com/a" },
+      availableChoices: [
+        "deny_once",
+        "allow_once",
+        "allow_session",
+        "deny_session",
+      ],
+      remember: { kind: "domain", host: "docs.example.com" },
+      reason: null,
+    });
+    const decisions = [];
+    renderPermissionCard(locale, source, (payload) => decisions.push(payload));
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.scope_host_session", {
+          host: "docs.example.com",
+        }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.allow_session_host", {
+          host: "docs.example.com",
+        }),
+      }),
+    );
+    assert.deepEqual(decisions, [
+      { kind: "permission", permission: "allow_session" },
+    ]);
+    cleanup();
+  }
+});
+
+test("automatic review hands a sensitive location or an unverifiable target to the user with its own reason", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const cause of ["sensitive_location", "unverifiable_target"]) {
+      const source = sensitivePermissionSource({
+        reason: { kind: "sensitive_location", place: "ssh" },
+        remember: null,
+      });
+      source.approvalMode = "auto_review";
+      source.permissionReviewExplanation = { cause, reason: null };
+      renderPermissionCard(locale, source);
+      assert.ok(
+        screen.getByText(translate(locale, `approval.handoff.${cause}`)),
+      );
+      cleanup();
+    }
+  }
+});
+
 test("App exposes one compact sync recovery, retains draft and never marks a pending recovery ready", async (ctx) => {
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,

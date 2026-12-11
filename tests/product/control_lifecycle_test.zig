@@ -474,8 +474,11 @@ const ReviewScenario = struct {
     /// The permission request the fixture Core raises.
     const Permission = struct {
         tool_name: []const u8 = "Bash",
+        tool_namespace: []const u8 = "builtin",
         arguments_json: []const u8 = "{}",
         hard_to_undo: bool = false,
+        /// What the user writes for the Run that raises it.
+        input: []const u8 = "Perform the bounded operation without disclosing fixture-secret",
     };
 
     /// `ready` overrides the snapshot the fixture waits for before returning.
@@ -502,6 +505,7 @@ const ReviewScenario = struct {
         fake_core.reset();
         fake_core.input_enabled = input_enabled;
         fake_core.permission_tool_name = permission.tool_name;
+        fake_core.permission_tool_namespace = permission.tool_namespace;
         fake_core.permission_arguments_json = permission.arguments_json;
         fake_core.permission_hard_to_undo = permission.hard_to_undo;
         fake_core.setNextPlan(plan);
@@ -527,7 +531,7 @@ const ReviewScenario = struct {
         // before this fixture starts the Run whose approval it exercises.
         try waitInitialTaskCatalog(&self.control, self.task_id);
         try settleWorkspaceSkillQueries(&self.control, try self.control.taskWorkspaceId(self.task_id));
-        _ = try runPreparedTask(&self.control, self.task_id, .{ .text = "Perform the bounded operation without disclosing fixture-secret" });
+        _ = try runPreparedTask(&self.control, self.task_id, .{ .text = permission.input });
         try waitControlSnapshot(&self.control, ready orelse if (plan == .ui_wait)
             "\"currentRunPhase\":\"waiting_ui\""
         else
@@ -1624,7 +1628,7 @@ test "a remembered answer stays with the Task: Core answers once and the next id
         try std.testing.expectEqual(if (choice == .allow_session) task_state.UiRecordState.allowed_once else .denied, answered.state);
         // No card was raised for the second request.
         try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
-        try records.expect(1, .@"permission.answered", .info, .{ .answered_by = "policy", .choice = if (choice == .allow_session) @as([]const u8, "allow_once") else "deny_once", .tool_namespace = "builtin", .grant_id = grant.id });
+        try records.expect(1, .@"permission.answered", .info, .{ .answered_by = "policy", .choice = if (choice == .allow_session) @as([]const u8, "allow_once") else "deny_once", .tool_namespace = "builtin", .policy_basis = "grant", .grant_id = grant.id });
     }
 }
 
@@ -1674,6 +1678,125 @@ test "a built-in write into MetaWork data is denied without a card; its automati
             try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         }
     }
+}
+
+const test_home = if (@import("builtin").os.tag == .windows) "C:\\metawork-test-home" else "/metawork-test-home";
+const test_ssh = test_home ++ (if (@import("builtin").os.tag == .windows) "\\.ssh" else "/.ssh");
+const test_places = [_]product_control.SensitivePlace{.{ .id = .ssh, .path = test_ssh }};
+
+fn configurationWithPlaces() product_control.Configuration {
+    var configuration = productControlConfiguration();
+    configuration.directories.sensitive_places = &test_places;
+    return configuration;
+}
+
+fn lastPermissionAnswer() ?fixture.sdk.protocol.PermissionChoice {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return fake_core.last_permission_choice;
+}
+
+test "a routine read is answered at adoption with no card and no record" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+    var configuration = configurationWithPlaces();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, "\"currentRunPhase\"", .{ .tool_name = "Read", .arguments_json = "{\"file_path\":\"notes/plan.md\"}" });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try waitPermissionAnswers(&scenario.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+}
+
+test "a sensitive read goes to a person with its place, and a remembered location answers the next read" {
+    const arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
+    const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = arguments });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    try std.testing.expect(request_id != 0);
+    var output: [512 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&output);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"remember\":{\"kind\":\"sensitive_read\",\"place\":\"ssh\"") != null);
+    // MetaWork offers its own scope; Core is answered once.
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\",\"deny_session\"]") != null);
+    try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session });
+    try waitPermissionAnswers(&scenario.control, 2);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.permission_grants.items.items.len);
+    const grant = task.durable.permission_grants.items.items[0];
+    try std.testing.expectEqual(task_state.PermissionGrant.Kind.sensitive_read, grant.kind);
+    try std.testing.expectEqual(task_state.PermissionGrant.Place.ssh, grant.place.?);
+    const answered = task.durable.ui_history[1].?;
+    try std.testing.expectEqual(.policy, answered.answered_by.?);
+    try std.testing.expectEqual(.grant, answered.policy_basis.?);
+    try std.testing.expectEqual(grant.id, answered.grant_id.?);
+}
+
+test "a fetch of a host the user wrote is allowed and recorded; another host asks and can be remembered for the Task" {
+    for ([_]bool{ true, false }) |written| {
+        const arguments = if (written)
+            "{\"url\":\"https://Docs.Example.com/guide?x=1\",\"prompt\":\"p\"}"
+        else
+            "{\"url\":\"https://other.example.org/x\",\"prompt\":\"p\"}";
+        const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, if (written) .ui_wait else .ui_wait_repeated, false, .manual, "\"currentRunPhase\"", .{
+            .tool_name = "WebFetch",
+            .arguments_json = arguments,
+            .input = "Summarize https://docs.example.com/guide, then compare.\n> quoted https://other.example.org/x",
+        });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (written) {
+            try waitPermissionAnswers(&scenario.control, 1);
+            try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+            const record = task.durable.ui_history[0].?;
+            try std.testing.expectEqual(.policy, record.answered_by.?);
+            try std.testing.expectEqual(.user_named_host, record.policy_basis.?);
+            try std.testing.expectEqual(@as(?u64, null), record.grant_id);
+            continue;
+        }
+        // A host only quoted from another message does not count.
+        try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"waiting_ui\"");
+        var output: [512 * 1024]u8 = undefined;
+        const snapshot = try scenario.control.writeAggregateFixture(&output);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"remember\":{\"kind\":\"domain\",\"host\":\"other.example.org\"}") != null);
+        try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .allow_session });
+        try waitPermissionAnswers(&scenario.control, 2);
+        const grant = task.durable.permission_grants.items.items[0];
+        try std.testing.expectEqual(task_state.PermissionGrant.Kind.domain, grant.kind);
+        try std.testing.expectEqualStrings("other.example.org", grant.key);
+        try std.testing.expectEqual(.grant, task.durable.ui_history[1].?.policy_basis.?);
+    }
+}
+
+test "full access still asks for a sensitive read" {
+    const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
+    const sensitive = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .full_access, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    defer sensitive.deinit();
+    try std.testing.expect(sensitive.control.testTask(sensitive.task_id).?.runtime.pending_ui_request_id != 0);
+}
+
+test "full access allows a fetch of any host without a record" {
+    const fetch = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .full_access, "\"currentRunPhase\"", .{ .tool_name = "WebFetch", .arguments_json = "{\"url\":\"https://unknown.example.net/\",\"prompt\":\"p\"}" });
+    defer fetch.deinit();
+    try waitPermissionAnswers(&fetch.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 0), fetch.control.testTask(fetch.task_id).?.durable.ui_history_count);
+}
+
+test "automatic review hands a sensitive read straight to a person without asking the reviewer" {
+    const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
+    const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .auto_review, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const review = &task.runtime.permission_review;
+    try std.testing.expect(review.phase == .needs_user);
+    try std.testing.expect(review.cause == .sensitive_location);
+    try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
 }
 
 test "Task permission review redelegation never reuses an earlier result" {
