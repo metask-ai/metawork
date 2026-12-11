@@ -1,6 +1,6 @@
 //! Bounded Images Generation codec and injected effects. No service discovery.
 const std = @import("std");
-const image_container = @import("metawork_image_container");
+const image_metadata = @import("metawork_image_metadata");
 const http = @import("agent_http_transport");
 
 pub const max_active_calls = 4;
@@ -364,13 +364,13 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8, limits: Limits) !D
 }
 
 pub fn validateImage(bytes: []const u8) !Format {
-    const info = image_container.inspect(bytes) catch |err| return switch (err) {
+    const info = image_metadata.read(bytes) catch |err| return switch (err) {
         error.UnsupportedFormat => error.UnsupportedOutput,
         error.InvalidImage => error.InvalidResponse,
     };
     // Generated provider output keeps its existing strict envelope and limits.
     if (info.animated and info.format == .webp) return error.UnsupportedOutput;
-    if (info.container_end != bytes.len or info.pixels() > 16_000_000) return error.InvalidResponse;
+    if (info.encoded_len != bytes.len or info.size.pixels() > 16_000_000) return error.InvalidResponse;
     return switch (info.format) {
         .png => .png,
         .jpeg => .jpeg,
@@ -650,9 +650,9 @@ test "image formats preserve encoded bytes without trusting provider MIME" {
         try std.testing.expectEqual(entry[0], try validateImage(entry[1]));
         const with_tail = try std.mem.concat(allocator, u8, &.{ entry[1], "appended-file-data" });
         defer allocator.free(with_tail);
-        const facts = try image_container.inspect(with_tail);
-        try std.testing.expectEqual(entry[1].len, facts.container_end);
-        try std.testing.expectEqual(@as(usize, 18), facts.trailingBytes(with_tail.len));
+        const facts = try image_metadata.read(with_tail);
+        try std.testing.expectEqual(entry[1].len, facts.encoded_len);
+        try std.testing.expectEqual(@as(usize, 18), with_tail.len - facts.encoded_len);
         // Preview can admit this complete container, but generated output keeps
         // the existing exact-envelope policy.
         try std.testing.expectError(error.InvalidResponse, validateImage(with_tail));
@@ -692,8 +692,8 @@ test "PNG animation is a fact without changing generated PNG acceptance" {
     std.mem.writeInt(u32, apng[45..49], 0, .big);
     std.mem.writeInt(u32, apng[49..53], std.hash.Crc32.hash(apng[37..49]), .big);
     @memcpy(apng[53..], png[33..]);
-    try std.testing.expect((try image_container.inspect(&apng)).animated);
+    try std.testing.expect((try image_metadata.read(&apng)).animated);
     try std.testing.expectEqual(Format.png, try validateImage(&apng));
     apng[41] ^= 1;
-    try std.testing.expectError(error.InvalidImage, image_container.inspect(&apng));
+    try std.testing.expectError(error.InvalidImage, image_metadata.read(&apng));
 }

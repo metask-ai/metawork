@@ -340,7 +340,6 @@ pub const AttachmentFileStore = product_attachment.FileStore;
 pub const AttachmentDescriptor = product_attachment.Descriptor;
 pub const AttachmentArchiveTool = product_attachment.ArchiveTool;
 pub const AttachmentImagePreparation = product_attachment.ImagePreparation;
-pub const AttachmentImageSize = product_attachment.ImageSize;
 pub const max_attachment_preview_pixels = product_attachment.max_image_preview_pixels;
 pub const max_attachment_preview_bytes = product_attachment.max_image_preview_bytes;
 pub const max_attachment_thumbnail_bytes = product_attachment.max_image_thumbnail_bytes;
@@ -2790,9 +2789,9 @@ pub const Runtime = struct {
                 .security_epoch = image.security_epoch,
             };
             if (raw.image_info) |info| {
-                media.media_type = info.mediaType();
-                media.width = info.width;
-                media.height = info.height;
+                media.media_type = info.format.mediaType();
+                media.width = info.size.width;
+                media.height = info.size.height;
             }
             sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
         }
@@ -23230,7 +23229,7 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
             _ = reads.fetchAdd(1, .monotonic);
             return std.testing.io.vtable.fileReadPositional(context, file, buffers, offset);
         }
-        fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!product_attachment.ImageSize {
+        fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             const count: *usize = @ptrCast(@alignCast(context.?));
             count.* += 1;
             return product_attachment.testing.decode(null, bytes, buffer, budget);

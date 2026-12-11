@@ -663,13 +663,13 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
                 std.debug.assert(work.buffer.len == 0 and work.thumbnail.bytes.len != 0);
                 std.debug.assert(work.model.len > 0 and work.model.len <= attachment.max_image_preview_bytes);
                 if (!work.passthrough) {
-                    const facts = @import("metawork_image_container").inspect(work.model) catch unreachable;
-                    std.debug.assert(facts.format == .png and facts.pixels() < work.decoded.pixels());
+                    const facts = @import("metawork_image_metadata").read(work.model) catch unreachable;
+                    std.debug.assert(facts.format == .png and facts.size.pixels() < work.decoded.pixels());
                 }
                 self.rendered += 1;
             }
         }
-        fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!attachment.ImageSize {
+        fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             try std.testing.expectEqual(self.main, std.Thread.getCurrentId());
             try self.decode_turns.append(std.testing.allocator, self.turn);
@@ -678,7 +678,7 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
                 return attachment.testing.decode(null, bytes, buffer, budget);
             }
             try std.testing.expectEqual(attachment.max_image_preview_pixels, budget);
-            const size: attachment.ImageSize = .{ .width = 1000, .height = 500 };
+            const size: @import("metawork_image_pixels").Size = .{ .width = 1000, .height = 500 };
             var random = std.Random.DefaultPrng.init(42);
             random.random().bytes(buffer[0 .. size.width * size.height * 4]);
             return size;

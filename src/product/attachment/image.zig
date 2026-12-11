@@ -1,36 +1,29 @@
 const std = @import("std");
-const container = @import("metawork_image_container");
-const png = @import("metawork_image_png");
-const scale = @import("metawork_image_scale");
+const metadata = @import("metawork_image_metadata");
+const encode = @import("metawork_image_encode");
+const pixels = @import("metawork_image_pixels");
 const attachment = @import("../attachment.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Size = struct {
-    width: u32,
-    height: u32,
+const Size = pixels.Size;
 
-    pub fn pixels(self: Size) usize {
-        return @as(usize, self.width) * self.height;
-    }
+fn limitSide(self: Size, limit: u32) Size {
+    const longest = @max(self.width, self.height);
+    if (longest <= limit) return self;
+    return .{
+        .width = @intCast(@max(1, @as(u64, self.width) * limit / longest)),
+        .height = @intCast(@max(1, @as(u64, self.height) * limit / longest)),
+    };
+}
 
-    fn limitSide(self: Size, limit: u32) Size {
-        const longest = @max(self.width, self.height);
-        if (longest <= limit) return self;
-        return .{
-            .width = @intCast(@max(1, @as(u64, self.width) * limit / longest)),
-            .height = @intCast(@max(1, @as(u64, self.height) * limit / longest)),
-        };
-    }
-
-    fn fit(self: Size, budget: usize) Size {
-        if (self.pixels() <= budget) return self;
-        const factor = @sqrt(@as(f64, @floatFromInt(budget)) / @as(f64, @floatFromInt(self.pixels())));
-        const width: u32 = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(self.width)) * factor)));
-        const scaled_height: u32 = @intFromFloat(@as(f64, @floatFromInt(self.height)) * factor);
-        const height: u32 = @intCast(std.math.clamp(@as(usize, scaled_height), 1, budget));
-        return .{ .width = @intCast(@min(width, budget / height)), .height = height };
-    }
-};
+fn fit(self: Size, budget: usize) Size {
+    if (self.pixels() <= budget) return self;
+    const factor = @sqrt(@as(f64, @floatFromInt(budget)) / @as(f64, @floatFromInt(self.pixels())));
+    const width: u32 = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(self.width)) * factor)));
+    const scaled_height: u32 = @intFromFloat(@as(f64, @floatFromInt(self.height)) * factor);
+    const height: u32 = @intCast(std.math.clamp(@as(usize, scaled_height), 1, budget));
+    return .{ .width = @intCast(@min(width, budget / height)), .height = height };
+}
 
 pub const Decoder = struct {
     context: ?*anyopaque = null,
@@ -42,7 +35,7 @@ pub const Decoder = struct {
 pub fn visionFormat(original: []const u8) !attachment.Format {
     const format = attachment.detectFormat(original) orelse return error.UnsupportedType;
     if (format == .webp) {
-        const facts = container.inspect(original) catch return error.UnsupportedType;
+        const facts = metadata.read(original) catch return error.UnsupportedType;
         if (facts.animated) return error.UnsupportedType;
     }
     return format;
@@ -59,11 +52,11 @@ const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height
 
 /// Only containers whose full extent is verified may contribute original bytes.
 fn passthroughPixelBudget(original: []const u8) ?usize {
-    const facts = container.inspect(original) catch return null;
-    if (facts.container_end != original.len or facts.animated or
-        @max(facts.width, facts.height) > attachment.max_image_preview_side or
-        facts.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
-    return attachment.thumbnailPixelBudget(facts.width, facts.height);
+    const facts = metadata.read(original) catch return null;
+    if (facts.encoded_len != original.len or facts.animated or
+        @max(facts.size.width, facts.size.height) > attachment.max_image_preview_side or
+        facts.size.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
+    return attachment.thumbnailPixelBudget(facts.size.width, facts.size.height);
 }
 
 /// One original and one decode buffer per active batch. The lane passes this
@@ -115,8 +108,8 @@ pub const Work = struct {
             self.model = self.original;
             self.original = &.{};
         } else {
-            const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
-            self.model = (try encodeBounded(allocator, pixels, self.decoded, self.decoded.limitSide(attachment.max_image_preview_side), attachment.max_image_preview_bytes)).bytes;
+            const rgba = self.buffer[0..@intCast(self.decoded.pixels() * 4)];
+            self.model = (try encodeBounded(allocator, rgba, self.decoded, limitSide(self.decoded, attachment.max_image_preview_side), attachment.max_image_preview_bytes)).bytes;
         }
     }
 
@@ -125,10 +118,10 @@ pub const Work = struct {
             wipe(allocator, self.buffer);
             self.buffer = &.{};
         }
-        const pixels = self.buffer[0 .. self.decoded.pixels() * 4];
+        const rgba = self.buffer[0..@intCast(self.decoded.pixels() * 4)];
         try self.renderModel(allocator);
-        const chip = self.decoded.limitSide(attachment.max_image_thumbnail_side);
-        self.thumbnail = encodeBounded(allocator, pixels, self.decoded, chip, attachment.max_image_thumbnail_bytes) catch .{};
+        const chip = limitSide(self.decoded, attachment.max_image_thumbnail_side);
+        self.thumbnail = encodeBounded(allocator, rgba, self.decoded, chip, attachment.max_image_thumbnail_bytes) catch .{};
     }
 
     pub fn deinit(self: *Work, allocator: Allocator) void {
@@ -136,40 +129,37 @@ pub const Work = struct {
     }
 };
 
-fn pixelSize(size: Size) scale.Size {
-    return .{ .width = size.width, .height = size.height };
-}
-
-fn encodeBounded(allocator: Allocator, pixels: []const u8, source: Size, initial: Size, limit: usize) !Encoded {
+fn encodeBounded(allocator: Allocator, rgba: []const u8, source: Size, initial: Size, limit: usize) !Encoded {
+    const image = try pixels.Image.init(rgba, source);
     var size = initial;
     while (true) {
-        const scaled = if (size.pixels() == source.pixels()) null else try scale.downsample(allocator, pixels, pixelSize(source), pixelSize(size));
-        defer if (scaled) |bytes| wipe(allocator, bytes);
-        const bytes = try png.encode(allocator, scaled orelse pixels, size.width, size.height);
+        const scaled = if (size.pixels() == source.pixels()) null else try pixels.downsample(allocator, image, size);
+        defer if (scaled) |owned| owned.deinit(allocator);
+        const bytes = try encode.encode(allocator, if (scaled) |owned| owned.image() else image, .{ .png = .{} });
         if (bytes.len <= limit) return .{ .bytes = bytes, .size = size };
-        const budget = @max(1, size.pixels() * limit / bytes.len * 9 / 10);
+        const budget: usize = @intCast(@max(1, size.pixels() * limit / bytes.len * 9 / 10));
         wipe(allocator, bytes);
         if (size.pixels() == 1) return error.ImageTooLarge;
-        size = size.fit(budget);
+        size = fit(size, budget);
     }
 }
 
 test "attachment model PNG preserves pixels within limits and bounds thin images on either axis" {
     const a = std.testing.allocator;
     for ([_]Size{ .{ .width = 2000, .height = 1 }, .{ .width = 2001, .height = 1 }, .{ .width = 1, .height = 2001 } }) |size| {
-        const pixels = try a.alloc(u8, 4 * size.pixels());
-        defer a.free(pixels);
-        @memset(pixels, 128);
-        const original = try png.encode(a, pixels, size.width, size.height);
+        const rgba = try a.alloc(u8, @intCast(4 * size.pixels()));
+        defer a.free(rgba);
+        @memset(rgba, 128);
+        const original = try encode.encode(a, try pixels.Image.init(rgba, size), .{ .png = .{} });
         defer a.free(original);
         var work = try Work.fromOriginal(a, try a.dupe(u8, original), .png);
         defer work.deinit(a);
         try std.testing.expectEqual(@max(size.width, size.height) <= 2000, work.passthrough);
         if (!work.passthrough) try work.decode(a, .{ .decode_fn = attachment.testing.decode });
         try work.renderModel(a);
-        const result = try container.inspect(work.model);
-        try std.testing.expectEqual(@min(2000, size.width), result.width);
-        try std.testing.expectEqual(@min(2000, size.height), result.height);
+        const result = try metadata.read(work.model);
+        try std.testing.expectEqual(@min(2000, size.width), result.size.width);
+        try std.testing.expectEqual(@min(2000, size.height), result.size.height);
         try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
         if (work.passthrough) try std.testing.expectEqualSlices(u8, original, work.model);
     }

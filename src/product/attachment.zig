@@ -21,7 +21,6 @@ pub const Candidate = struct {
 pub const testing = if (@import("builtin").is_test) @import("attachment/testing.zig") else void;
 pub const image = @import("attachment/image.zig");
 pub const ImagePreparation = image.Decoder;
-pub const ImageSize = image.Size;
 pub const RenderPort = struct {
     context: *anyopaque,
     render_fn: *const fn (*anyopaque, *image.Work) Error!void,
@@ -1079,7 +1078,7 @@ test "a staged image owns a chip thumbnail and a readable original until it is b
     );
     const id = staged[0].id;
     const thumbnail = runtime.thumbnailFor(id).?;
-    try std.testing.expectEqual(.png, (try @import("metawork_image_container").inspect(thumbnail.bytes)).format);
+    try std.testing.expectEqual(.png, (try @import("metawork_image_metadata").read(thumbnail.bytes)).format);
     try std.testing.expectEqual(@as(u32, 8), thumbnail.width);
     try std.testing.expectEqual(@as(u32, 4), thumbnail.height);
     // The derivative is its own allocation, never an alias of the model input.
@@ -1221,10 +1220,10 @@ test "static originals are borrowed byte for byte with their model format; anima
             try std.testing.expectEqual(ready[0].format.?, model.format);
             try std.testing.expectEqualSlices(u8, bytes, model.bytes);
         } else {
-            const info = try @import("metawork_image_container").inspect(model.bytes);
+            const info = try @import("metawork_image_metadata").read(model.bytes);
             try std.testing.expectEqual(Format.png, model.format);
             try std.testing.expectEqual(.png, info.format);
-            try std.testing.expect(!info.animated and info.pixels() <= max_image_preview_pixels);
+            try std.testing.expect(!info.animated and info.size.pixels() <= max_image_preview_pixels);
             try std.testing.expect(model.bytes.len <= max_image_preview_bytes);
         }
     }
@@ -1233,7 +1232,7 @@ test "static originals are borrowed byte for byte with their model format; anima
 test "trailing data and a decodable JPEG without EOI produce only bounded PNG pixels" {
     const missing_eoi = testing.jpeg[0 .. testing.jpeg.len - 2];
     const Decoder = struct {
-        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!ImageSize {
+        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             try std.testing.expectEqual(max_image_preview_pixels, budget);
             // Model a Native decoder that accepts the JPEG scan without its end marker.
             const input = if (std.mem.eql(u8, bytes, missing_eoi)) testing.jpeg else bytes;
@@ -1254,9 +1253,9 @@ test "trailing data and a decodable JPEG without EOI produce only bounded PNG pi
         defer borrowed.consume();
         const model = parts[0].image;
         try std.testing.expectEqual(Format.png, model.format);
-        const info = try @import("metawork_image_container").inspect(model.bytes);
+        const info = try @import("metawork_image_metadata").read(model.bytes);
         try std.testing.expectEqual(.png, info.format);
-        try std.testing.expectEqual(model.bytes.len, info.container_end);
+        try std.testing.expectEqual(model.bytes.len, info.encoded_len);
         try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
     }
 }
@@ -1283,7 +1282,7 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     chunk[9] = 0;
     std.mem.writeInt(u32, chunk[8 + payload_len ..][0..4], std.hash.Crc32.hash(chunk[4..][0 .. 4 + payload_len]), .big);
     @memcpy(large[ihdr_end + chunk.len ..], testing.png[ihdr_end..]);
-    try std.testing.expectEqual(large.len, (try @import("metawork_image_container").inspect(large)).container_end);
+    try std.testing.expectEqual(large.len, (try @import("metawork_image_metadata").read(large)).encoded_len);
     var ds: [2]Descriptor = undefined;
     const staged = try rt.stageBatch(&.{.{ .display_name = "padded", .bytes = large }}, &ds);
     var parts: [1]BorrowedPart = undefined;
@@ -1295,7 +1294,7 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     borrowed.consume();
 
     const Refusal = struct {
-        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!ImageSize {
+        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!@import("metawork_image_pixels").Size {
             return error.ImageDecodeFailed;
         }
     };

@@ -1,5 +1,6 @@
 //! Lossless 8-bit RGBA PNG with an Up filter and a single zlib stream.
 const std = @import("std");
+const pixels = @import("metawork_image_pixels");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
@@ -29,9 +30,19 @@ const Scratch = struct {
     }
 };
 
-pub fn encode(allocator: Allocator, rgba: []const u8, width: u32, height: u32) ![]u8 {
-    const stride = try std.math.mul(usize, width, 4);
-    if (stride == 0 or height == 0 or rgba.len != try std.math.mul(usize, stride, height)) return error.InvalidImage;
+/// PNG has nothing to choose yet.
+pub const Options = struct {};
+
+/// InvalidImage also covers compressed data past one IDAT chunk's 4 GiB.
+pub const Error = error{ InvalidImage, OutOfMemory, WriteFailed };
+
+pub fn encode(allocator: Allocator, image: pixels.Image, options: Options) Error![]u8 {
+    _ = options;
+    try image.validate();
+    const width = image.size.width;
+    const height = image.size.height;
+    const rgba = image.bytes;
+    const stride = @as(usize, width) * 4;
     var scratch: Scratch = .{ .backing = allocator };
     var png = try std.Io.Writer.Allocating.initCapacity(scratch.allocator(), 4096);
     defer png.deinit();
@@ -91,16 +102,16 @@ test "discarded PNG output is wiped on writer growth and on encoding failure" {
     var limited: [4096]u8 = @splat(0xab);
     var failing = std.heap.FixedBufferAllocator.init(&limited);
     // The PNG header fits but allocating the compression window fails.
-    try std.testing.expectError(error.OutOfMemory, encode(failing.allocator(), &.{ 0, 0, 0, 255 }, 1, 1));
+    try std.testing.expectError(error.OutOfMemory, encode(failing.allocator(), try .init(&.{ 0, 0, 0, 255 }, .{ .width = 1, .height = 1 }), .{}));
     try std.testing.expect(std.mem.allEqual(u8, &limited, 0));
 }
 
 test "encoded PNG has valid chunks and Up-filtered zlib rows" {
     const allocator = std.testing.allocator;
-    const bytes = try encode(allocator, &.{ 10, 30, 50, 255, 5, 60, 50, 255 }, 1, 2);
+    const bytes = try encode(allocator, try .init(&.{ 10, 30, 50, 255, 5, 60, 50, 255 }, .{ .width = 1, .height = 2 }), .{});
     defer allocator.free(bytes);
-    const info = try @import("metawork_image_container").inspect(bytes);
-    try std.testing.expectEqual(@as(u32, 2), info.height);
+    const info = try @import("metawork_image_metadata").read(bytes);
+    try std.testing.expectEqual(@as(u32, 2), info.size.height);
     const length = std.mem.readInt(u32, bytes[33..37], .big);
     var input = std.Io.Reader.fixed(bytes[41..][0..length]);
     var window: [flate.max_window_len]u8 = undefined;
@@ -108,4 +119,30 @@ test "encoded PNG has valid chunks and Up-filtered zlib rows" {
     var rows: [11]u8 = undefined;
     const count = try decompressor.reader.readSliceShort(&rows);
     try std.testing.expectEqualSlices(u8, &.{ 2, 10, 30, 50, 255, 2, 251, 30, 0, 0 }, rows[0..count]);
+}
+
+test "PNG output is pinned byte for byte" {
+    // A single pixel, odd sizes, thin strips and a size past one deflate
+    // window of rows; flat, gradient and noisy pixels with varying alpha.
+    const a = std.testing.allocator;
+    const sizes = [_][2]u32{ .{ 1, 1 }, .{ 7, 9 }, .{ 16, 16 }, .{ 17, 33 }, .{ 255, 3 }, .{ 3, 255 }, .{ 300, 200 } };
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    for (sizes) |size| {
+        for (0..3) |pattern| {
+            const rgba = try a.alloc(u8, @as(usize, size[0]) * size[1] * 4);
+            defer a.free(rgba);
+            for (0..size[1]) |y| for (0..size[0]) |x| {
+                const hash = (@as(u64, y) * 65599 + x) *% 0x9e3779b97f4a7c15;
+                rgba[(y * size[0] + x) * 4 ..][0..4].* = switch (pattern) {
+                    0 => .{ 40, 80, 120, 255 },
+                    1 => .{ @truncate(x * 255 / @max(1, size[0] - 1)), @truncate(y * 255 / @max(1, size[1] - 1)), @truncate(x + y), @truncate(255 - y % 256) },
+                    else => .{ @truncate(hash >> 56), @truncate(hash >> 48), @truncate(hash >> 40), @truncate(hash >> 32) },
+                };
+            };
+            const bytes = try encode(a, try .init(rgba, .{ .width = size[0], .height = size[1] }), .{});
+            defer a.free(bytes);
+            digest.update(bytes);
+        }
+    }
+    try std.testing.expectEqualStrings("3c31e9f571b2b50afcc3844a6c59b8df30141f249867d266015fc13763776568", &std.fmt.bytesToHex(digest.finalResult(), .lower));
 }

@@ -314,10 +314,9 @@ const foundationContracts = [
   "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
-  "metawork_image_container",
-  "metawork_image_orient",
-  "metawork_image_png",
-  "metawork_image_scale",
+  "metawork_image_encode",
+  "metawork_image_metadata",
+  "metawork_image_pixels",
   "metawork_oauth_loopback",
   "metawork_oauth_mechanics",
   "metawork_storage_sql",
@@ -1693,12 +1692,12 @@ test("Foundation families keep relative imports home and publish no root or forw
 });
 
 /**
- * The image container parser reads the slice it is given and nothing else:
+ * The image metadata reader reads the slice it is given and nothing else:
  * no allocator, no heap and no file-level mutable state. Zig allocates only
- * through an allocator, so this and inspect's one-parameter signature mean a
- * container fact never allocates. Comments are ignored.
+ * through an allocator, so this and read's one-parameter signature mean
+ * reading metadata never allocates. Comments are ignored.
  */
-function imageContainerAllocationViolations(source) {
+function imageMetadataAllocationViolations(source) {
   const code = source.replace(/\/\/.*$/gm, "");
   return [
     /\bAllocator\b/,
@@ -1711,10 +1710,10 @@ function imageContainerAllocationViolations(source) {
     .map(String);
 }
 
-test("the image container parser never allocates or keeps state", () => {
+test("the image metadata reader never allocates or keeps state", () => {
   assert.deepEqual(
-    imageContainerAllocationViolations(
-      read("src/foundation/image/container.zig"),
+    imageMetadataAllocationViolations(
+      read("src/foundation/image/metadata.zig"),
     ),
     [],
   );
@@ -1725,30 +1724,96 @@ test("the image container parser never allocates or keeps state", () => {
     "var cache: [64]u8 = undefined;",
   ])
     assert.equal(
-      imageContainerAllocationViolations(source).length > 0,
+      imageMetadataAllocationViolations(source).length > 0,
       true,
       `the rule must reject ${source}`,
     );
   assert.deepEqual(
-    imageContainerAllocationViolations(
+    imageMetadataAllocationViolations(
       '// no allocator here\nconst std = @import("std");\nfn f() void {\n    var x: u8 = 0;\n    _ = &x;\n}',
     ),
     [],
   );
 });
 
-test("the image family keeps its retired src/image root and module names out", () => {
+/** Module names the image family no longer has. */
+const retiredImageModules = [
+  "image_container",
+  "image_png",
+  "metawork_image_container",
+  "metawork_image_scale",
+  "metawork_image_orient",
+  "metawork_image_png",
+  "metawork_image_jpeg",
+];
+
+test("the image family keeps its retired roots and module names out", () => {
   assert.equal(existsSync(new URL("src/image/", root)), false);
-  assert.doesNotMatch(
-    read("build.zig"),
-    /src\/image\/|"image_(?:container|png)"/,
-  );
-  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
-    assert.doesNotMatch(
-      read(file),
-      /@import\("image_(?:container|png)"\)/,
+  for (const file of [
+    "container.zig",
+    "scale.zig",
+    "orient.zig",
+    "png.zig",
+    "jpeg.zig",
+  ])
+    assert.equal(
+      existsSync(new URL(`src/foundation/image/${file}`, root)),
+      false,
       file,
     );
+  const build = read("build.zig");
+  assert.doesNotMatch(build, /src\/image\//);
+  for (const name of retiredImageModules)
+    assert.equal(build.includes(`"${name}"`), false, name);
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    for (const name of retiredImageModules)
+      assert.equal(
+        read(file).includes(`@import("${name}")`),
+        false,
+        `${file} imports ${name}`,
+      );
+});
+
+/**
+ * The image family is reached only through its build modules. In particular
+ * the PNG and JPEG encoders are private files of the encode module: no file
+ * outside the family imports a family file by relative path.
+ */
+function imageRelativeImportViolations(file, source) {
+  if (file.startsWith("src/foundation/image/")) return [];
+  return [...source.matchAll(/@import\("([^"]+\.zig)"\)/g)]
+    .map(([, name]) => name)
+    .filter((name) =>
+      resolveImportPath(file, name).startsWith("src/foundation/image/"),
+    );
+}
+
+test("the image family is reached only through its build modules", () => {
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    assert.deepEqual(imageRelativeImportViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    ["src/app.zig", 'const png = @import("foundation/image/encode/png.zig");'],
+    [
+      "src/product/attachment/image.zig",
+      'const jpeg = @import("../../foundation/image/encode/jpeg.zig");',
+    ],
+    [
+      "tests/integration/x.zig",
+      'const p = @import("../../src/foundation/image/pixels.zig");',
+    ],
+  ])
+    assert.equal(
+      imageRelativeImportViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    imageRelativeImportViolations(
+      "src/foundation/image/encode.zig",
+      'const png = @import("encode/png.zig");',
+    ),
+    [],
+  );
 });
 
 test("the Foundation family rules reject synthetic violations", () => {

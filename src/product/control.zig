@@ -99,7 +99,6 @@ pub const max_attachment_batch_files = product_attachment.max_files_per_message;
 pub const attachment_record_capacity = product_attachment.record_capacity;
 pub const AttachmentFileStore = runtime_impl.AttachmentFileStore;
 pub const AttachmentImagePreparation = runtime_impl.AttachmentImagePreparation;
-pub const AttachmentImageSize = runtime_impl.AttachmentImageSize;
 pub const max_attachment_preview_pixels = runtime_impl.max_attachment_preview_pixels;
 pub const max_attachment_preview_bytes = runtime_impl.max_attachment_preview_bytes;
 pub const max_attachment_thumbnail_bytes = runtime_impl.max_attachment_thumbnail_bytes;

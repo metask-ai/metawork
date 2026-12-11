@@ -1,71 +1,49 @@
-//! Pure encoded-image container facts. Callers own admission and EOF policy.
-//! No pixel decoder, platform effects, credentials, or Product/Agent authority.
+//! Metadata of an encoded image file, read without decoding its pixels:
+//! format, stored size, animation, Exif orientation and where the encoded
+//! image ends. Named as image libraries name this set of facts, for example
+//! sharp's metadata(). Pure: it reads only the slice it is given, allocates
+//! nothing and has no platform effects. What to admit and what to do with
+//! bytes past the end stay with the caller.
 const std = @import("std");
+const pixels = @import("metawork_image_pixels");
+const Orientation = pixels.Orientation;
 
 test "container termination is a fact and trailing bytes do not repair truncation" {
     // Structurally bounded JPEG; this fixture does not assert pixel decodability.
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++
         "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
-    const info = try inspect(jpeg ++ "appended-motion-data");
+    const info = try read(jpeg ++ "appended-motion-data");
     try std.testing.expectEqual(Format.jpeg, info.format);
-    try std.testing.expectEqual(@as(u32, 3), info.width);
-    try std.testing.expectEqual(@as(u32, 2), info.height);
-    try std.testing.expectEqual(jpeg.len, info.container_end);
-    try std.testing.expectEqual(@as(usize, 20), info.trailingBytes(jpeg.len + 20));
+    try std.testing.expectEqual(@as(u32, 3), info.size.width);
+    try std.testing.expectEqual(@as(u32, 2), info.size.height);
+    try std.testing.expectEqual(jpeg.len, info.encoded_len);
+    try std.testing.expectEqual(@as(usize, 20), jpeg.len + 20 - info.encoded_len);
     for (0..jpeg.len) |len| {
-        if (inspect(jpeg[0..len])) |_| return error.TruncatedContainerAccepted else |_| {}
+        if (read(jpeg[0..len])) |_| return error.TruncatedContainerAccepted else |_| {}
     }
 }
 
 test "WebP RIFF bounds remain strict inside a file with trailing data" {
     const webp = "RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x02\x40\x00\x00\x00";
-    const info = try inspect(webp ++ "tail");
+    const info = try read(webp ++ "tail");
     try std.testing.expectEqual(Format.webp, info.format);
-    try std.testing.expectEqual(webp.len, info.container_end);
-    try std.testing.expectEqual(@as(u64, 6), info.pixels());
+    try std.testing.expectEqual(webp.len, info.encoded_len);
+    try std.testing.expectEqual(@as(u64, 6), info.size.pixels());
     var damaged = webp.*;
     damaged[16] = 0xff;
-    try std.testing.expectError(error.InvalidImage, inspect(&damaged));
+    try std.testing.expectError(error.InvalidImage, read(&damaged));
     damaged = webp.*;
     damaged[4] = 0xff;
-    try std.testing.expectError(error.InvalidImage, inspect(&damaged));
+    try std.testing.expectError(error.InvalidImage, read(&damaged));
 }
 
-pub const Format = enum { png, jpeg, webp };
+pub const Format = enum {
+    png,
+    jpeg,
+    webp,
 
-/// Exif Orientation (TIFF tag 0x0112). Each value names what to do to the
-/// stored pixels to display them; `width` and `height` stay the stored size.
-pub const Orientation = enum(u16) {
-    normal = 1,
-    flip_horizontal = 2,
-    rotate_180 = 3,
-    flip_vertical = 4,
-    transpose = 5,
-    /// Clockwise.
-    rotate_90 = 6,
-    transverse = 7,
-    /// Clockwise.
-    rotate_270 = 8,
-};
-
-pub const Info = struct {
-    format: Format,
-    width: u32,
-    height: u32,
-    animated: bool = false,
-    /// From the container's Exif. Absent or damaged Exif reads as `.normal`:
-    /// metadata never invalidates the image.
-    orientation: Orientation = .normal,
-    container_end: usize,
-
-    pub fn pixels(self: Info) u64 {
-        return @as(u64, self.width) * self.height;
-    }
-    pub fn trailingBytes(self: Info, length: usize) usize {
-        return length - self.container_end;
-    }
-    pub fn mediaType(self: Info) []const u8 {
-        return switch (self.format) {
+    pub fn mediaType(self: Format) []const u8 {
+        return switch (self) {
             .png => "image/png",
             .jpeg => "image/jpeg",
             .webp => "image/webp",
@@ -73,14 +51,26 @@ pub const Info = struct {
     }
 };
 
-pub fn inspect(bytes: []const u8) error{ InvalidImage, UnsupportedFormat }!Info {
-    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return inspectPng(bytes);
-    if (std.mem.startsWith(u8, bytes, "\xff\xd8")) return inspectJpeg(bytes);
-    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return inspectWebp(bytes);
+pub const Metadata = struct {
+    format: Format,
+    /// The stored size; orientations 5 to 8 swap it for display.
+    size: pixels.Size,
+    animated: bool = false,
+    /// From the file's Exif. Absent or damaged Exif reads as `.normal`:
+    /// metadata never invalidates the image.
+    orientation: Orientation = .normal,
+    /// Bytes from the start of the file to the end of the encoded image.
+    encoded_len: usize,
+};
+
+pub fn read(bytes: []const u8) error{ InvalidImage, UnsupportedFormat }!Metadata {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return readPng(bytes);
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8")) return readJpeg(bytes);
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return readWebp(bytes);
     return error.UnsupportedFormat;
 }
 
-fn inspectJpeg(bytes: []const u8) !Info {
+fn readJpeg(bytes: []const u8) !Metadata {
     var width: u32 = 0;
     var height: u32 = 0;
     var offset: usize = 2;
@@ -101,7 +91,7 @@ fn inspectJpeg(bytes: []const u8) !Info {
         entropy = false;
         if (marker == 0xd9) {
             if (!frame or !scan or width == 0 or height == 0) return error.InvalidImage;
-            return .{ .format = .jpeg, .width = width, .height = height, .orientation = orientation orelse .normal, .container_end = offset };
+            return .{ .format = .jpeg, .size = .{ .width = width, .height = height }, .orientation = orientation orelse .normal, .encoded_len = offset };
         }
         if (marker == 0 or marker == 0xd8 or (marker >= 0xd0 and marker <= 0xd7)) return error.InvalidImage;
         if (marker == 0x01) continue;
@@ -133,7 +123,7 @@ fn inspectJpeg(bytes: []const u8) !Info {
     return error.InvalidImage;
 }
 
-fn inspectWebp(input: []const u8) !Info {
+fn readWebp(input: []const u8) !Metadata {
     const declared: usize = std.mem.readInt(u32, input[4..8], .little);
     if (declared < 4 or declared > input.len - 8) return error.InvalidImage;
     const bytes = input[0 .. declared + 8];
@@ -190,10 +180,10 @@ fn inspectWebp(input: []const u8) !Info {
         height = canvas_height;
     }
     if (width == 0 or height == 0) return error.InvalidImage;
-    return .{ .format = .webp, .width = width, .height = height, .animated = animated, .orientation = orientation orelse .normal, .container_end = bytes.len };
+    return .{ .format = .webp, .size = .{ .width = width, .height = height }, .animated = animated, .orientation = orientation orelse .normal, .encoded_len = bytes.len };
 }
 
-fn inspectPng(bytes: []const u8) !Info {
+fn readPng(bytes: []const u8) !Metadata {
     var width: u32 = 0;
     var height: u32 = 0;
     var animated = false;
@@ -225,7 +215,7 @@ fn inspectPng(bytes: []const u8) !Info {
         offset += len + 12;
         if (std.mem.eql(u8, kind, "IEND")) {
             if (len != 0 or !saw_data) return error.InvalidImage;
-            return .{ .format = .png, .width = width, .height = height, .animated = animated, .orientation = orientation, .container_end = offset };
+            return .{ .format = .png, .size = .{ .width = width, .height = height }, .animated = animated, .orientation = orientation, .encoded_len = offset };
         }
     }
     return error.InvalidImage;
@@ -300,7 +290,7 @@ const sample = struct {
     const Chunk = struct { kind: *const [4]u8, data: []const u8 };
 
     /// A 3x2 RGBA PNG with `before` chunks ahead of IDAT and `after` chunks
-    /// behind it. IDAT is not a real zlib stream: inspect never inflates.
+    /// behind it. IDAT is not a real zlib stream: read never inflates.
     fn png(buffer: []u8, before: []const Chunk, after: []const Chunk) ![]const u8 {
         var out: std.Io.Writer = .fixed(buffer);
         try out.writeAll("\x89PNG\r\n\x1a\n");
@@ -344,10 +334,10 @@ const sample = struct {
     /// Asserts the container still parses as a 3x2 image ending at its last
     /// byte, then returns the orientation it reports.
     fn orientationOf(bytes: []const u8) !Orientation {
-        const info = try inspect(bytes);
-        try std.testing.expectEqual(@as(u32, 3), info.width);
-        try std.testing.expectEqual(@as(u32, 2), info.height);
-        try std.testing.expectEqual(bytes.len, info.container_end);
+        const info = try read(bytes);
+        try std.testing.expectEqual(@as(u32, 3), info.size.width);
+        try std.testing.expectEqual(@as(u32, 2), info.size.height);
+        try std.testing.expectEqual(bytes.len, info.encoded_len);
         return info.orientation;
     }
 };
@@ -372,7 +362,7 @@ test "Exif orientation is read from JPEG, PNG and WebP in both byte orders" {
             // Every truncation is still rejected with Exif present.
             for ([_][]const u8{ jpeg, png, webp, prefixed }) |bytes| {
                 for (0..bytes.len) |len| {
-                    if (inspect(bytes[0..len])) |_| return error.TruncatedContainerAccepted else |_| {}
+                    if (read(bytes[0..len])) |_| return error.TruncatedContainerAccepted else |_| {}
                 }
             }
         }
@@ -469,11 +459,11 @@ test "WebP reads the first EXIF chunk of the extended format wherever it sits" {
     }
 }
 
-test "inspect takes only the bytes, so it cannot allocate" {
+test "read takes only the bytes, so it cannot allocate" {
     // Zig has no implicit allocation: without an allocator parameter, and with
     // no allocator or heap reference in this file (the architecture guard
-    // checks the source), inspect can only read the slice it is given.
-    const params = @typeInfo(@TypeOf(inspect)).@"fn".params;
+    // checks the source), read can only read the slice it is given.
+    const params = @typeInfo(@TypeOf(read)).@"fn".params;
     try std.testing.expectEqual(1, params.len);
     try std.testing.expectEqual([]const u8, params[0].type.?);
 }
