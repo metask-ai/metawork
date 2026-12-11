@@ -435,7 +435,7 @@ Attachment staging 是 Product Control 内部候选资源 owner，原件存储�
 
 Core 在准入时拒收后，Task 仍持有该提交在进程内的原始输入和原附件引用。用户显式重发才分配新提交，关联原操作并再次校验 Task、工作区和 Skill。重发、放弃或释放 Task 时清零原文。重启后保留历史原因，原文重发资格仅在持有执行副本期间发布。
 
-每张图片的模型输入最多 560,000 B，长边最多 2000 px，总像素最多 210 万。经验证完整、静态且符合三项边界的容器可原样发送；需要转换时优先在目标尺寸编码 PNG，超出字节上限再等比缩小。缩略图最多 160 KiB（163,840 B）。每条消息最多 8 个附件；128 个共享槽位全为图片时，模型图与缩略图的合计上限为 92,651,520 B。该上限只计条目持有的两份字节。暂存容量不足时优先整组驱逐最老的可重发输入。
+每张图片的模型输入最多 560,000 B，长边最多 2000 px，总像素最多 210 万。经验证完整、静态、Exif 方向为正常且符合三项边界的容器可原样发送，方向不正常的原图按转正后的像素重新编码；需要转换时优先在目标尺寸编码 PNG，超出字节上限再等比缩小。缩略图最多 160 KiB（163,840 B）。每条消息最多 8 个附件；128 个共享槽位全为图片时，模型图与缩略图的合计上限为 92,651,520 B。该上限只计条目持有的两份字节。暂存容量不足时优先整组驱逐最老的可重发输入。
 
 staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。文件和图片均可单独发送，选了 Skill 时文字也可为空。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，Office 文件可使用固定的 ReadOffice 工具，不增加 AgentCore ABI 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并结束草稿借用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
 

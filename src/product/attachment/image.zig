@@ -50,10 +50,12 @@ pub fn wipe(allocator: Allocator, bytes: []u8) void {
 
 const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height = 0 } };
 
-/// Only containers whose full extent is verified may contribute original bytes.
+/// Only containers whose full extent is verified may contribute original
+/// bytes, and only when they display as stored: a non-normal Exif
+/// orientation is decoded upright and re-encoded instead.
 fn passthroughPixelBudget(original: []const u8) ?usize {
     const facts = metadata.read(original) catch return null;
-    if (facts.encoded_len != original.len or facts.animated or
+    if (facts.encoded_len != original.len or facts.animated or facts.orientation != .normal or
         @max(facts.size.width, facts.size.height) > attachment.max_image_preview_side or
         facts.size.pixels() > attachment.max_image_preview_pixels or original.len > attachment.max_image_preview_bytes) return null;
     return attachment.thumbnailPixelBudget(facts.size.width, facts.size.height);
@@ -162,5 +164,27 @@ test "attachment model PNG preserves pixels within limits and bounds thin images
         try std.testing.expectEqual(@min(2000, size.height), result.size.height);
         try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
         if (work.passthrough) try std.testing.expectEqualSlices(u8, original, work.model);
+    }
+}
+
+test "an original with a non-normal Exif orientation is re-encoded, not sent as stored" {
+    const a = std.testing.allocator;
+    var rgba: [64 * 32 * 4]u8 = undefined;
+    for (0..rgba.len / 4) |index| rgba[index * 4 ..][0..4].* = .{ @truncate(index), 90, 160, 255 };
+    const jpeg = try encode.encode(a, try pixels.Image.init(&rgba, .{ .width = 64, .height = 32 }), .{ .jpeg = .{ .quality = 85 } });
+    defer a.free(jpeg);
+    for ([_]struct { orientation: u8, passthrough: bool }{ .{ .orientation = 0, .passthrough = true }, .{ .orientation = 1, .passthrough = true }, .{ .orientation = 6, .passthrough = false }, .{ .orientation = 3, .passthrough = false } }) |case| {
+        // Orientation 0 here means no Exif at all; otherwise an APP1 after APP0.
+        var app1: [36]u8 = undefined;
+        @memcpy(app1[0..10], "\xff\xe1\x00\x22Exif\x00\x00");
+        @memcpy(app1[10..36], "MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00");
+        app1[29] = case.orientation;
+        const original = if (case.orientation == 0) try a.dupe(u8, jpeg) else try std.mem.concat(a, u8, &.{ jpeg[0..20], &app1, jpeg[20..] });
+        var work = Work.fromOriginal(a, original, .jpeg) catch |err| {
+            a.free(original);
+            return err;
+        };
+        defer work.deinit(a);
+        try std.testing.expectEqual(case.passthrough, work.passthrough);
     }
 }
