@@ -310,6 +310,7 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  "metawork_fs_contract",
   "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
@@ -321,6 +322,7 @@ const foundationContracts = [
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "metawork_fs_engine",
   "metawork_log_engine",
   "metawork_http_memory",
   "metawork_http_transport",
