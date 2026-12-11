@@ -50,11 +50,15 @@ pub const ArchiveTool = struct {
 pub const max_image_preview_bytes: usize = 560_000;
 pub const max_image_preview_side: u32 = 2000;
 pub const max_image_preview_pixels: usize = 2_100_000;
+// Model images that do not fit as PNG and have no transparency are sent as
+// JPEG at this quality, which keeps a photograph's pixels within the byte
+// budget where PNG would have to shrink it.
+pub const model_image_jpeg_quality: u8 = 85;
 // One chip-sized derivative per staged image, so a thumbnail never reads an
 // original or holds a preview slot. 256 px on the longest side is what a
 // 56-64 px chip and a 120 px inline thumbnail need at 2x device pixels; the
-// byte ceiling is the backstop for high-entropy photographs, since the only
-// available encoder is lossless PNG. Eight of them stay under 1.3 MiB next to
+// byte ceiling is the backstop for high-entropy photographs, since thumbnails
+// stay lossless PNG. Eight of them stay under 1.3 MiB next to
 // the model-input previews this staging already holds.
 pub const max_image_thumbnail_bytes: usize = 160 * 1024;
 pub const max_image_thumbnail_side: u32 = 256;
@@ -705,7 +709,7 @@ pub const Runtime = struct {
     fn installImage(self: *Runtime, entry: *Entry, work: *image.Work) Error!void {
         try self.file_store.?.setExtension(&entry.file, originalExtension(work.format));
         entry.format = work.format;
-        entry.model_format = if (work.passthrough) work.format else .png;
+        entry.model_format = work.model_format;
         entry.preview = work.model;
         entry.thumbnail = work.thumbnail.bytes;
         entry.thumbnail_width = work.thumbnail.size.width;

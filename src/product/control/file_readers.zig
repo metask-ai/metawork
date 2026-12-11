@@ -144,11 +144,11 @@ const Files = struct {
         if (cancel.isRequested()) return .{ .failed = .cancelled };
         work.renderModel(a) catch |err| return .{ .failed = .{ .size_limit = if (err == error.OutOfMemory) .resource else .input } };
         return .{ .image = .{
-            .format = if (work.passthrough) switch (format) {
+            .format = switch (work.model_format) {
                 .png => .png,
                 .jpeg => .jpeg,
                 .webp => .webp,
-            } else .png,
+            },
             .bytes = allocator.dupe(u8, work.model) catch return .{ .failed = .{ .size_limit = .resource } },
         } };
     }

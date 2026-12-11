@@ -48,7 +48,7 @@ pub fn wipe(allocator: Allocator, bytes: []u8) void {
     allocator.rawFree(bytes, .of(u8), @returnAddress());
 }
 
-const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height = 0 } };
+const Encoded = struct { bytes: []u8 = &.{}, size: Size = .{ .width = 0, .height = 0 }, format: attachment.Format = .png };
 
 /// Only containers whose full extent is verified may contribute original
 /// bytes, and only when they display as stored: a non-normal Exif
@@ -70,6 +70,8 @@ pub const Work = struct {
     passthrough: bool,
     decoded: Size = undefined,
     model: []u8 = &.{},
+    /// The format of `model`: the original's when it passes through.
+    model_format: attachment.Format = .png,
     thumbnail: Encoded = .{},
 
     pub fn load(allocator: Allocator, store: *attachment.FileStore, file: attachment.store.File) !?Work {
@@ -109,9 +111,12 @@ pub const Work = struct {
         if (self.passthrough) {
             self.model = self.original;
             self.original = &.{};
+            self.model_format = self.format;
         } else {
             const rgba = self.buffer[0..@intCast(self.decoded.pixels() * 4)];
-            self.model = (try encodeBounded(allocator, rgba, self.decoded, limitSide(self.decoded, attachment.max_image_preview_side), attachment.max_image_preview_bytes)).bytes;
+            const encoded = try encodeModel(allocator, rgba, self.decoded, limitSide(self.decoded, attachment.max_image_preview_side), attachment.max_image_preview_bytes);
+            self.model = encoded.bytes;
+            self.model_format = encoded.format;
         }
     }
 
@@ -123,7 +128,7 @@ pub const Work = struct {
         const rgba = self.buffer[0..@intCast(self.decoded.pixels() * 4)];
         try self.renderModel(allocator);
         const chip = limitSide(self.decoded, attachment.max_image_thumbnail_side);
-        self.thumbnail = encodeBounded(allocator, rgba, self.decoded, chip, attachment.max_image_thumbnail_bytes) catch .{};
+        self.thumbnail = encodeBounded(allocator, rgba, self.decoded, chip, attachment.max_image_thumbnail_bytes, .{ .png = .{} }) catch .{};
     }
 
     pub fn deinit(self: *Work, allocator: Allocator) void {
@@ -131,14 +136,44 @@ pub const Work = struct {
     }
 };
 
-fn encodeBounded(allocator: Allocator, rgba: []const u8, source: Size, initial: Size, limit: usize) !Encoded {
+/// Model images keep PNG while it fits the byte budget at the target size,
+/// so screenshots and diagrams stay lossless. An opaque image that does not
+/// fit is sent as JPEG at `model_image_jpeg_quality` instead; one with
+/// transparency, which JPEG cannot carry, keeps shrinking as PNG.
+fn encodeModel(allocator: Allocator, rgba: []const u8, source: Size, initial: Size, limit: usize) !Encoded {
+    if (isOpaque(rgba)) {
+        const png = try encodeAt(allocator, try pixels.Image.init(rgba, source), initial, .{ .png = .{} });
+        if (png.len <= limit) return .{ .bytes = png, .size = initial, .format = .png };
+        wipe(allocator, png);
+        return encodeBounded(allocator, rgba, source, initial, limit, .{ .jpeg = .{ .quality = attachment.model_image_jpeg_quality } });
+    }
+    return encodeBounded(allocator, rgba, source, initial, limit, .{ .png = .{} });
+}
+
+fn isOpaque(rgba: []const u8) bool {
+    var alpha: usize = 3;
+    while (alpha < rgba.len) : (alpha += 4) if (rgba[alpha] != 255) return false;
+    return true;
+}
+
+/// Encodes at `size`, scaling first when it differs from the source; the
+/// scaled copy is wiped.
+fn encodeAt(allocator: Allocator, image: pixels.Image, size: Size, options: encode.Options) ![]u8 {
+    const scaled = if (size.pixels() == image.size.pixels()) null else try pixels.downsample(allocator, image, size);
+    defer if (scaled) |owned| owned.deinit(allocator);
+    return encode.encode(allocator, if (scaled) |owned| owned.image() else image, options);
+}
+
+fn encodeBounded(allocator: Allocator, rgba: []const u8, source: Size, initial: Size, limit: usize, options: encode.Options) !Encoded {
     const image = try pixels.Image.init(rgba, source);
+    const format: attachment.Format = switch (options) {
+        .png => .png,
+        .jpeg => .jpeg,
+    };
     var size = initial;
     while (true) {
-        const scaled = if (size.pixels() == source.pixels()) null else try pixels.downsample(allocator, image, size);
-        defer if (scaled) |owned| owned.deinit(allocator);
-        const bytes = try encode.encode(allocator, if (scaled) |owned| owned.image() else image, .{ .png = .{} });
-        if (bytes.len <= limit) return .{ .bytes = bytes, .size = size };
+        const bytes = try encodeAt(allocator, image, size, options);
+        if (bytes.len <= limit) return .{ .bytes = bytes, .size = size, .format = format };
         const budget: usize = @intCast(@max(1, size.pixels() * limit / bytes.len * 9 / 10));
         wipe(allocator, bytes);
         if (size.pixels() == 1) return error.ImageTooLarge;
@@ -164,6 +199,7 @@ test "attachment model PNG preserves pixels within limits and bounds thin images
         try std.testing.expectEqual(@min(2000, size.height), result.size.height);
         try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
         if (work.passthrough) try std.testing.expectEqualSlices(u8, original, work.model);
+        try std.testing.expectEqual(attachment.Format.png, work.model_format);
     }
 }
 
@@ -187,4 +223,61 @@ test "an original with a non-normal Exif orientation is re-encoded, not sent as 
         defer work.deinit(a);
         try std.testing.expectEqual(case.passthrough, work.passthrough);
     }
+}
+
+const texture = struct {
+    /// Photo-like value noise with grain, one 16-pixel lattice per channel;
+    /// flat alpha unless `alpha` says otherwise.
+    fn decode(context: ?*anyopaque, _: []const u8, buffer: []u8, _: usize) anyerror!Size {
+        const alpha: *const u8 = @ptrCast(context.?);
+        const size: Size = .{ .width = 1200, .height = 900 };
+        for (0..size.height) |y| for (0..size.width) |x| {
+            buffer[(y * size.width + x) * 4 ..][0..4].* = .{ value(x, y, 1), value(x, y, 2), value(x, y, 3), alpha.* };
+        };
+        return size;
+    }
+
+    fn hash(x: usize, y: usize, seed: u64) u8 {
+        return @truncate(((@as(u64, x) *% 73856093) ^ (@as(u64, y) *% 19349663) ^ (seed *% 83492791)) *% 0x9e3779b97f4a7c15 >> 56);
+    }
+
+    fn value(x: usize, y: usize, seed: u64) u8 {
+        const cell = 16;
+        const fx: i32 = @intCast(x % cell);
+        const fy: i32 = @intCast(y % cell);
+        const top = @as(i32, hash(x / cell, y / cell, seed)) * (cell - fx) + @as(i32, hash(x / cell + 1, y / cell, seed)) * fx;
+        const bottom = @as(i32, hash(x / cell, y / cell + 1, seed)) * (cell - fx) + @as(i32, hash(x / cell + 1, y / cell + 1, seed)) * fx;
+        const grain = @as(i32, hash(x, y, seed + 7) & 15) - 8;
+        return @intCast(std.math.clamp(@divTrunc(top * (cell - fy) + bottom * fy, cell * cell) + grain, 0, 255));
+    }
+};
+
+test "an opaque photo that does not fit as PNG is sent as JPEG at its full size" {
+    const a = std.testing.allocator;
+    var alpha: u8 = 255;
+    var work = try Work.fromOriginal(a, try a.dupe(u8, "decoded by the test"), .png);
+    defer work.deinit(a);
+    try work.decode(a, .{ .context = &alpha, .decode_fn = texture.decode });
+    try work.render(a);
+    try std.testing.expectEqual(attachment.Format.jpeg, work.model_format);
+    const model = try metadata.read(work.model);
+    try std.testing.expectEqual(metadata.Format.jpeg, model.format);
+    try std.testing.expectEqual(work.decoded, model.size);
+    try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
+    // Chip thumbnails stay PNG.
+    try std.testing.expectEqual(metadata.Format.png, (try metadata.read(work.thumbnail.bytes)).format);
+}
+
+test "a photo with transparency keeps shrinking as PNG" {
+    const a = std.testing.allocator;
+    var alpha: u8 = 254;
+    var work = try Work.fromOriginal(a, try a.dupe(u8, "decoded by the test"), .png);
+    defer work.deinit(a);
+    try work.decode(a, .{ .context = &alpha, .decode_fn = texture.decode });
+    try work.renderModel(a);
+    try std.testing.expectEqual(attachment.Format.png, work.model_format);
+    const model = try metadata.read(work.model);
+    try std.testing.expectEqual(metadata.Format.png, model.format);
+    try std.testing.expect(model.size.pixels() < work.decoded.pixels());
+    try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
 }
