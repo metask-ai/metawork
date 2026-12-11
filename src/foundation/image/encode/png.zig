@@ -1,5 +1,6 @@
 //! Lossless 8-bit RGBA PNG with an Up filter and a single zlib stream.
 const std = @import("std");
+const pixels = @import("metawork_image_pixels");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
@@ -29,9 +30,19 @@ const Scratch = struct {
     }
 };
 
-pub fn encode(allocator: Allocator, rgba: []const u8, width: u32, height: u32) ![]u8 {
-    const stride = try std.math.mul(usize, width, 4);
-    if (stride == 0 or height == 0 or rgba.len != try std.math.mul(usize, stride, height)) return error.InvalidImage;
+/// PNG has nothing to choose yet.
+pub const Options = struct {};
+
+/// InvalidImage also covers compressed data past one IDAT chunk's 4 GiB.
+pub const Error = error{ InvalidImage, OutOfMemory, WriteFailed };
+
+pub fn encode(allocator: Allocator, image: pixels.Image, options: Options) Error![]u8 {
+    _ = options;
+    try image.validate();
+    const width = image.size.width;
+    const height = image.size.height;
+    const rgba = image.bytes;
+    const stride = @as(usize, width) * 4;
     var scratch: Scratch = .{ .backing = allocator };
     var png = try std.Io.Writer.Allocating.initCapacity(scratch.allocator(), 4096);
     defer png.deinit();
@@ -91,13 +102,13 @@ test "discarded PNG output is wiped on writer growth and on encoding failure" {
     var limited: [4096]u8 = @splat(0xab);
     var failing = std.heap.FixedBufferAllocator.init(&limited);
     // The PNG header fits but allocating the compression window fails.
-    try std.testing.expectError(error.OutOfMemory, encode(failing.allocator(), &.{ 0, 0, 0, 255 }, 1, 1));
+    try std.testing.expectError(error.OutOfMemory, encode(failing.allocator(), try .init(&.{ 0, 0, 0, 255 }, .{ .width = 1, .height = 1 }), .{}));
     try std.testing.expect(std.mem.allEqual(u8, &limited, 0));
 }
 
 test "encoded PNG has valid chunks and Up-filtered zlib rows" {
     const allocator = std.testing.allocator;
-    const bytes = try encode(allocator, &.{ 10, 30, 50, 255, 5, 60, 50, 255 }, 1, 2);
+    const bytes = try encode(allocator, try .init(&.{ 10, 30, 50, 255, 5, 60, 50, 255 }, .{ .width = 1, .height = 2 }), .{});
     defer allocator.free(bytes);
     const info = try @import("metawork_image_metadata").read(bytes);
     try std.testing.expectEqual(@as(u32, 2), info.size.height);
@@ -128,7 +139,7 @@ test "PNG output is pinned byte for byte" {
                     else => .{ @truncate(hash >> 56), @truncate(hash >> 48), @truncate(hash >> 40), @truncate(hash >> 32) },
                 };
             };
-            const bytes = try encode(a, rgba, size[0], size[1]);
+            const bytes = try encode(a, try .init(rgba, .{ .width = size[0], .height = size[1] }), .{});
             defer a.free(bytes);
             digest.update(bytes);
         }

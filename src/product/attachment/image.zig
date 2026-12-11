@@ -1,6 +1,6 @@
 const std = @import("std");
 const metadata = @import("metawork_image_metadata");
-const png = @import("metawork_image_png");
+const encode = @import("metawork_image_encode");
 const pixels = @import("metawork_image_pixels");
 const attachment = @import("../attachment.zig");
 const Allocator = std.mem.Allocator;
@@ -135,7 +135,7 @@ fn encodeBounded(allocator: Allocator, rgba: []const u8, source: Size, initial: 
     while (true) {
         const scaled = if (size.pixels() == source.pixels()) null else try pixels.downsample(allocator, image, size);
         defer if (scaled) |owned| owned.deinit(allocator);
-        const bytes = try png.encode(allocator, if (scaled) |owned| owned.bytes else rgba, size.width, size.height);
+        const bytes = try encode.encode(allocator, if (scaled) |owned| owned.image() else image, .{ .png = .{} });
         if (bytes.len <= limit) return .{ .bytes = bytes, .size = size };
         const budget: usize = @intCast(@max(1, size.pixels() * limit / bytes.len * 9 / 10));
         wipe(allocator, bytes);
@@ -150,7 +150,7 @@ test "attachment model PNG preserves pixels within limits and bounds thin images
         const rgba = try a.alloc(u8, @intCast(4 * size.pixels()));
         defer a.free(rgba);
         @memset(rgba, 128);
-        const original = try png.encode(a, rgba, size.width, size.height);
+        const original = try encode.encode(a, try pixels.Image.init(rgba, size), .{ .png = .{} });
         defer a.free(original);
         var work = try Work.fromOriginal(a, try a.dupe(u8, original), .png);
         defer work.deinit(a);

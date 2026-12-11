@@ -314,10 +314,9 @@ const foundationContracts = [
   "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
-  "metawork_image_jpeg",
+  "metawork_image_encode",
   "metawork_image_metadata",
   "metawork_image_pixels",
-  "metawork_image_png",
   "metawork_oauth_loopback",
   "metawork_oauth_mechanics",
   "metawork_storage_sql",
@@ -1638,11 +1637,19 @@ const retiredImageModules = [
   "metawork_image_container",
   "metawork_image_scale",
   "metawork_image_orient",
+  "metawork_image_png",
+  "metawork_image_jpeg",
 ];
 
 test("the image family keeps its retired roots and module names out", () => {
   assert.equal(existsSync(new URL("src/image/", root)), false);
-  for (const file of ["container.zig", "scale.zig", "orient.zig"])
+  for (const file of [
+    "container.zig",
+    "scale.zig",
+    "orient.zig",
+    "png.zig",
+    "jpeg.zig",
+  ])
     assert.equal(
       existsSync(new URL(`src/foundation/image/${file}`, root)),
       false,
@@ -1659,6 +1666,48 @@ test("the image family keeps its retired roots and module names out", () => {
         false,
         `${file} imports ${name}`,
       );
+});
+
+/**
+ * The image family is reached only through its build modules. In particular
+ * the PNG and JPEG encoders are private files of the encode module: no file
+ * outside the family imports a family file by relative path.
+ */
+function imageRelativeImportViolations(file, source) {
+  if (file.startsWith("src/foundation/image/")) return [];
+  return [...source.matchAll(/@import\("([^"]+\.zig)"\)/g)]
+    .map(([, name]) => name)
+    .filter((name) =>
+      resolveImportPath(file, name).startsWith("src/foundation/image/"),
+    );
+}
+
+test("the image family is reached only through its build modules", () => {
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    assert.deepEqual(imageRelativeImportViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    ["src/app.zig", 'const png = @import("foundation/image/encode/png.zig");'],
+    [
+      "src/product/attachment/image.zig",
+      'const jpeg = @import("../../foundation/image/encode/jpeg.zig");',
+    ],
+    [
+      "tests/integration/x.zig",
+      'const p = @import("../../src/foundation/image/pixels.zig");',
+    ],
+  ])
+    assert.equal(
+      imageRelativeImportViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    imageRelativeImportViolations(
+      "src/foundation/image/encode.zig",
+      'const png = @import("encode/png.zig");',
+    ),
+    [],
+  );
 });
 
 test("the Foundation family rules reject synthetic violations", () => {

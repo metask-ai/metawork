@@ -4,7 +4,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sdk = @import("native_sdk");
-const jpeg = @import("metawork_image_jpeg");
+const encode = @import("metawork_image_encode");
+const pixels = @import("metawork_image_pixels");
 pub const std_options = @import("desktop").std_options;
 
 const Content = enum { gradient, texture, edges };
@@ -80,7 +81,8 @@ test "the system decoder reads Foundation JPEG back at the expected size and fid
         const rgba = try a.alloc(u8, case.width * case.height * 4);
         defer a.free(rgba);
         fill(rgba, case.width, case.height, case.content);
-        const bytes = try jpeg.encode(a, rgba, @intCast(case.width), @intCast(case.height), case.quality);
+        const image = try pixels.Image.init(rgba, .{ .width = @intCast(case.width), .height = @intCast(case.height) });
+        const bytes = try encode.encode(a, image, .{ .jpeg = .{ .quality = case.quality } });
         defer a.free(bytes);
         const buffer = try a.alloc(u8, rgba.len);
         defer a.free(buffer);

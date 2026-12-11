@@ -573,16 +573,11 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&skill_import_measurement_tests.step);
     b.step("test-skill-import-performance", "Measure Skill file lifecycle apart from presentation and Run execution").dependOn(&b.addRunArtifact(skill_import_measurement_tests).step);
     const attachments_step = b.step("test-attachments", "Run attachment resources, staging and Bridge admission tests");
-    for ([_][]const u8{ "metawork_image_png", "metawork_image_pixels" }) |name| {
+    for ([_][]const u8{ "metawork_image_encode", "metawork_image_pixels" }) |name| {
         const family_tests = b.addRunArtifact(b.addTest(.{ .root_module = existingImport(test_modules.product_attachment, name) }));
         attachments_step.dependOn(&family_tests.step);
         artifacts.tests.step.dependOn(&family_tests.step);
     }
-    // No consumer imports the JPEG encoder yet, so its tests do not reach it
-    // through product_attachment.
-    const jpeg_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_jpeg }));
-    attachments_step.dependOn(&jpeg_tests.step);
-    artifacts.tests.step.dependOn(&jpeg_tests.step);
     if (app_target.os.tag == b.graph.host.result.os.tag and (app_target.os.tag == .windows or app_target.os.tag == .macos)) {
         const readback_module = b.createModule(.{
             .root_source_file = b.path("tests/integration/image_jpeg_readback_test.zig"),
@@ -592,7 +587,8 @@ pub fn build(b: *std.Build) void {
         // The platform decoders link only through the SDK's desktop configuration.
         readback_module.addImport("desktop", artifacts.exe.root_module);
         readback_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
-        readback_module.addImport("metawork_image_jpeg", modules.metawork_image_jpeg);
+        readback_module.addImport("metawork_image_encode", modules.metawork_image_encode);
+        readback_module.addImport("metawork_image_pixels", existingImport(modules.metawork_image_encode, "metawork_image_pixels"));
         const readback = b.addRunArtifact(b.addTest(.{ .name = "metawork-image-jpeg-readback", .root_module = readback_module }));
         attachments_step.dependOn(&readback.step);
         artifacts.tests.step.dependOn(&readback.step);
@@ -1228,7 +1224,7 @@ const WiredModules = struct {
     agent_completion: *std.Build.Module,
     agent_http_transport: *std.Build.Module,
     metawork_image_metadata: *std.Build.Module,
-    metawork_image_jpeg: *std.Build.Module,
+    metawork_image_encode: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     agent_session: *std.Build.Module,
     agent_contract: *std.Build.Module,
@@ -2480,12 +2476,11 @@ fn wireAgentCore(
     });
     product_attachment.addImport("metawork_log_contract", metawork_log_contract);
     product_attachment.addImport("no_follow_file", no_follow_file);
-    const metawork_image_png = b.createModule(.{ .root_source_file = b.path("src/foundation/image/png.zig"), .target = target, .optimize = root_module.optimize });
-    metawork_image_png.addImport("metawork_image_metadata", metawork_image_metadata);
-    product_attachment.addImport("metawork_image_png", metawork_image_png);
+    const metawork_image_encode = b.createModule(.{ .root_source_file = b.path("src/foundation/image/encode.zig"), .target = target, .optimize = root_module.optimize });
+    metawork_image_encode.addImport("metawork_image_pixels", metawork_image_pixels);
+    metawork_image_encode.addImport("metawork_image_metadata", metawork_image_metadata);
+    product_attachment.addImport("metawork_image_encode", metawork_image_encode);
     product_attachment.addImport("metawork_image_pixels", metawork_image_pixels);
-    const metawork_image_jpeg = b.createModule(.{ .root_source_file = b.path("src/foundation/image/jpeg.zig"), .target = target, .optimize = root_module.optimize });
-    metawork_image_jpeg.addImport("metawork_image_metadata", metawork_image_metadata);
     product_attachment.addImport("metawork_image_metadata", metawork_image_metadata);
     const attachment_staging = b.createModule(.{
         .root_source_file = b.path("src/product/attachment/staging.zig"),
@@ -3438,7 +3433,7 @@ fn wireAgentCore(
         .agent_completion = agent_completion,
         .agent_http_transport = agent_http_transport,
         .metawork_image_metadata = metawork_image_metadata,
-        .metawork_image_jpeg = metawork_image_jpeg,
+        .metawork_image_encode = metawork_image_encode,
         .product_permission_review = product_permission_review,
         .agent_session = session,
         .agent_contract = agent_contract,

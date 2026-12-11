@@ -5,7 +5,13 @@
 //! platform. Edge handling, chroma averaging and the integer DCT follow IJG
 //! libjpeg's default (islow) path.
 const std = @import("std");
+const pixels = @import("metawork_image_pixels");
 const Allocator = std.mem.Allocator;
+
+pub const Options = struct {
+    /// 1 to 100 as in IJG libjpeg. No default: the caller chooses.
+    quality: u8,
+};
 
 pub const Error = error{ InvalidImage, InvalidQuality, NotOpaque, OutOfMemory, WriteFailed };
 
@@ -13,13 +19,16 @@ pub const Error = error{ InvalidImage, InvalidQuality, NotOpaque, OutOfMemory, W
 /// decoder behind most readers, reject anything over 65500 (JPEG_MAX_DIMENSION).
 pub const max_side = 65500;
 
-/// Encodes `width` by `height` straight RGBA8 pixels, row by row. Every
-/// alpha must be 255: transparent pixels hide RGB the encoder would expose.
-/// `quality` is 1 to 100 as in IJG libjpeg. Input is checked before
-/// anything is allocated; the caller owns the returned bytes.
-pub fn encode(allocator: Allocator, rgba: []const u8, width: u32, height: u32, quality: u8) Error![]u8 {
-    if (width == 0 or height == 0 or width > max_side or height > max_side) return error.InvalidImage;
-    if (rgba.len != @as(usize, width) * height * 4) return error.InvalidImage;
+/// Every alpha must be 255: transparent pixels hide RGB the encoder would
+/// expose. Input is checked before anything is allocated; the caller owns
+/// the returned bytes.
+pub fn encode(allocator: Allocator, image: pixels.Image, options: Options) Error![]u8 {
+    try image.validate();
+    const width = image.size.width;
+    const height = image.size.height;
+    const rgba = image.bytes;
+    const quality = options.quality;
+    if (width > max_side or height > max_side) return error.InvalidImage;
     if (quality < 1 or quality > 100) return error.InvalidQuality;
     var alpha: usize = 3;
     while (alpha < rgba.len) : (alpha += 4) if (rgba[alpha] != 255) return error.NotOpaque;
@@ -207,14 +216,14 @@ fn writeHeaders(out: *std.Io.Writer, tables: *const Tables, width: u16, height: 
     try out.writeAll(&.{ 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00 });
 }
 
-const Image = struct {
+const Source = struct {
     rgba: []const u8,
     width: u32,
     height: u32,
 
     /// Full-range JFIF YCbCr of the pixel at (x, y), with both coordinates
     /// clamped to the image, in IJG's 16-bit fixed point.
-    fn ycc(self: Image, x: usize, y: usize) [3]i32 {
+    fn ycc(self: Source, x: usize, y: usize) [3]i32 {
         const row: usize = @min(y, self.height - 1);
         const column: usize = @min(x, self.width - 1);
         const at = (row * self.width + column) * 4;
@@ -232,7 +241,7 @@ const Image = struct {
 };
 
 const Scan = struct {
-    image: Image,
+    image: Source,
     tables: *const Tables,
     out: *std.Io.Writer,
     work: Work = .{},
@@ -442,7 +451,7 @@ const sample = struct {
         const rgba = try std.testing.allocator.alloc(u8, @as(usize, width) * height * 4);
         defer std.testing.allocator.free(rgba);
         fill(rgba, width, height, pattern);
-        return encode(std.testing.allocator, rgba, width, height, quality);
+        return encode(std.testing.allocator, try .init(rgba, .{ .width = width, .height = height }), .{ .quality = quality });
     }
 
     /// The entropy-coded segment: from the end of the SOS header to EOI.
@@ -557,15 +566,18 @@ test "invalid input is rejected before anything is allocated" {
     var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const a = counting.allocator();
     var rgba: [4 * 6]u8 = @splat(255);
-    try std.testing.expectError(error.InvalidImage, encode(a, &rgba, 0, 6, 85));
-    try std.testing.expectError(error.InvalidImage, encode(a, &rgba, 6, 0, 85));
-    try std.testing.expectError(error.InvalidImage, encode(a, &rgba, max_side + 1, 1, 85));
-    try std.testing.expectError(error.InvalidImage, encode(a, &rgba, 1, max_side + 1, 85));
-    try std.testing.expectError(error.InvalidImage, encode(a, rgba[0..20], 3, 2, 85));
-    try std.testing.expectError(error.InvalidQuality, encode(a, &rgba, 3, 2, 0));
-    try std.testing.expectError(error.InvalidQuality, encode(a, &rgba, 3, 2, 101));
+    // Literals skip Image.init, so the encoder must check them itself.
+    const q85: Options = .{ .quality = 85 };
+    try std.testing.expectError(error.InvalidImage, encode(a, .{ .size = .{ .width = 0, .height = 6 }, .bytes = &rgba }, q85));
+    try std.testing.expectError(error.InvalidImage, encode(a, .{ .size = .{ .width = 6, .height = 0 }, .bytes = &rgba }, q85));
+    var wide: [4 * (max_side + 1)]u8 = @splat(255);
+    try std.testing.expectError(error.InvalidImage, encode(a, try .init(&wide, .{ .width = max_side + 1, .height = 1 }), q85));
+    try std.testing.expectError(error.InvalidImage, encode(a, try .init(&wide, .{ .width = 1, .height = max_side + 1 }), q85));
+    try std.testing.expectError(error.InvalidImage, encode(a, .{ .size = .{ .width = 3, .height = 2 }, .bytes = rgba[0..20] }, q85));
+    try std.testing.expectError(error.InvalidQuality, encode(a, try .init(&rgba, .{ .width = 3, .height = 2 }), .{ .quality = 0 }));
+    try std.testing.expectError(error.InvalidQuality, encode(a, try .init(&rgba, .{ .width = 3, .height = 2 }), .{ .quality = 101 }));
     rgba[23] = 254;
-    try std.testing.expectError(error.NotOpaque, encode(a, &rgba, 3, 2, 85));
+    try std.testing.expectError(error.NotOpaque, encode(a, try .init(&rgba, .{ .width = 3, .height = 2 }), q85));
     try std.testing.expectEqual(@as(usize, 0), counting.allocations);
 }
 
@@ -578,14 +590,14 @@ test "discarded output is wiped on growth and on failure" {
     // The first buffer holds the headers but not the scan, so growth fails.
     var limited: [1024 + rgba.len / 8]u8 = @splat(0xab);
     var failing = std.heap.FixedBufferAllocator.init(&limited);
-    try std.testing.expectError(error.WriteFailed, encode(failing.allocator(), &rgba, width, height, 100));
+    try std.testing.expectError(error.WriteFailed, encode(failing.allocator(), try .init(&rgba, .{ .width = width, .height = height }), .{ .quality = 100 }));
     try std.testing.expect(std.mem.allEqual(u8, &limited, 0));
 
     // With room to grow, every copy left behind is zero; only the returned
     // bytes remain.
     var roomy: [256 * 1024]u8 = @splat(0xab);
     var growing = std.heap.FixedBufferAllocator.init(&roomy);
-    const bytes = try encode(growing.allocator(), &rgba, width, height, 100);
+    const bytes = try encode(growing.allocator(), try .init(&rgba, .{ .width = width, .height = height }), .{ .quality = 100 });
     try std.testing.expect(bytes.len > 1024 + rgba.len / 8);
     const start = @intFromPtr(bytes.ptr) - @intFromPtr(&roomy);
     for (roomy, 0..) |byte, index| {
