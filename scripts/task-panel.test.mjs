@@ -923,7 +923,7 @@ test("Task only renders a permission card when the current request needs a user"
     assert.equal(document.body.textContent.includes(pendingUi.args), false);
     if (visible) {
       fireEvent.click(
-        screen.getByRole("button", { name: "View operation details" }),
+        screen.getByRole("button", { name: "Request information" }),
       );
       assert.ok(document.body.textContent.includes(pendingUi.args));
     }
@@ -6541,7 +6541,7 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
     }
     assert.equal(screen.queryByText(/could not finish/), null);
     const user = userEvent.setup({ document: dom.window.document });
-    screen.getByRole("button", { name: "View operation details" }).focus();
+    screen.getByRole("button", { name: "Request information" }).focus();
     await user.keyboard("{Enter}");
     if (state === "needs_user") assert.ok(screen.getByText(/could not finish/));
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
@@ -6564,7 +6564,13 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
   }
 });
 
-test("permission actions keep all and only available session choices in one menu", async () => {
+test("permission actions expose all and only Host choices without granting on render", async () => {
+  const labels = {
+    deny_once: "Deny",
+    allow_once: "Allow once",
+    allow_session: "Allow future identical operations",
+    deny_session: "Deny future identical operations",
+  };
   for (const sessionChoices of [
     [],
     ["allow_session"],
@@ -6572,6 +6578,7 @@ test("permission actions keep all and only available session choices in one menu
     ["allow_session", "deny_session"],
   ]) {
     const responses = [];
+    const availableChoices = ["deny_once", "allow_once", ...sessionChoices];
     const view = render(
       localizedView(
         createElement(ApprovalPanel, {
@@ -6580,7 +6587,10 @@ test("permission actions keep all and only available session choices in one menu
             tool: "GenerateImage",
             presentation: null,
             args: '{"prompt":"Starry sky"}',
-            availableChoices: ["deny_once", "allow_once", ...sessionChoices],
+            candidate: sessionChoices.length
+              ? { ruleId: "image-rule", scope: "exact_arguments" }
+              : null,
+            availableChoices,
           },
           task: {
             uiHistory: [],
@@ -6593,52 +6603,203 @@ test("permission actions keep all and only available session choices in one menu
         }),
       ),
     );
-    for (const label of ["Deny", "Allow once"]) {
-      const button = screen.getByRole("button", { name: label });
+    assert.deepEqual(
+      responses,
+      [],
+      "rendering the primary action must not grant permission",
+    );
+    assert.equal(screen.queryByRole("menuitem"), null);
+    for (const [choice, label] of Object.entries(labels)) {
+      const button = screen.queryByRole("button", { name: label, exact: true });
+      assert.equal(Boolean(button), availableChoices.includes(choice));
+      if (!button) continue;
       assert.equal(
-        button.classList.contains("approval-split-main"),
-        label === "Allow once" && sessionChoices.length > 0,
+        button.title,
+        label,
+        "single-line labels retain their full accessible text",
       );
       assert.equal(
-        button
-          .closest(".approval-action-cluster")
-          ?.querySelector(".approval-split-trigger") != null,
-        label === "Allow once" && sessionChoices.length > 0,
+        button.classList.contains("approval-primary"),
+        choice ===
+          (sessionChoices.includes("allow_session")
+            ? "allow_session"
+            : "allow_once"),
+      );
+      fireEvent.click(button);
+      assert.deepEqual(responses.at(-1), {
+        kind: "permission",
+        permission: choice,
+      });
+    }
+    assert.equal(
+      view.container.querySelector(".approval-session-scope") !== null,
+      sessionChoices.length > 0,
+    );
+    if (sessionChoices.length) {
+      assert.ok(
+        screen.getByText(
+          translate("en-US", "approval.scope_session_available"),
+        ),
+      );
+      assert.ok(
+        screen.getByText(translate("en-US", "approval.session_expiry")),
       );
     }
     assert.equal(
-      view.container.querySelectorAll(".approval-split-trigger").length,
-      sessionChoices.length > 0 ? 1 : 0,
+      view.container.querySelectorAll(".approval-primary").length,
+      1,
     );
-    const user = userEvent.setup({ document: dom.window.document });
-    if (sessionChoices.length) {
-      fireEvent.click(
-        screen.getByRole("button", { name: "More approval options" }),
-      );
-      assert.equal(
-        (await screen.findAllByRole("menuitem")).length,
-        sessionChoices.length,
-      );
-      assert.equal(
-        screen.queryByRole("menuitem", {
-          name: "Allow future identical operations",
-        }) !== null,
-        sessionChoices.includes("allow_session"),
-      );
-      assert.equal(
-        screen.queryByRole("menuitem", {
-          name: "Deny future identical operations",
-        }) !== null,
-        sessionChoices.includes("deny_session"),
-      );
-      await user.keyboard("{Escape}");
-    }
-    screen.getByRole("button", { name: "Allow once" }).focus();
-    await user.keyboard("{Enter}");
-    assert.deepEqual(responses, [
-      { kind: "permission", permission: "allow_once" },
-    ]);
     cleanup();
+  }
+});
+
+test("permission actions withhold Session choices without a valid candidate", () => {
+  for (const candidate of [null, undefined]) {
+    const responses = [];
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "missing-candidate",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate,
+            availableChoices: [
+              "deny_once",
+              "allow_once",
+              "deny_session",
+              "allow_session",
+            ],
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond: (payload) => responses.push(payload),
+        }),
+      ),
+    );
+    assert.equal(
+      view.container.querySelectorAll("button.approval-choice").length,
+      2,
+    );
+    assert.equal(
+      screen.queryByRole("button", { name: /future identical operations/ }),
+      null,
+    );
+    assert.equal(view.container.querySelector(".approval-session-scope"), null);
+    assert.equal(
+      screen
+        .getByRole("button", { name: "Allow once" })
+        .classList.contains("approval-primary"),
+      true,
+    );
+    assert.deepEqual(responses, []);
+    cleanup();
+  }
+});
+
+test("permission actions remeasure card width and option text without changing the decision", async (ctx) => {
+  let availableWidth = 650;
+  let optionWidth = 90;
+  let resize;
+  const previousObserver = globalThis.ResizeObserver;
+  const previousWidth = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientWidth",
+  );
+  const originalRectangle = HTMLElement.prototype.getBoundingClientRect;
+  globalThis.ResizeObserver = class {
+    constructor(callback) {
+      resize = callback;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      return this.classList.contains("approval-actions") ? availableWidth : 0;
+    },
+  });
+  ctx.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    return this.parentElement?.classList.contains("approval-measure")
+      ? new dom.window.DOMRect(0, 0, optionWidth, 36)
+      : originalRectangle.call(this);
+  });
+  const decisions = [];
+  const pending = {
+    requestId: "adaptive-permission",
+    tool: "GenerateImage",
+    presentation: null,
+    args: "",
+    candidate: null,
+    availableChoices: ["deny_once", "allow_once"],
+  };
+  const element = (args = "") =>
+    localizedView(
+      createElement(ApprovalPanel, {
+        pending: { ...pending, args },
+        task: {
+          uiHistory: [],
+          restorePermission: null,
+          permissionReviewState: "idle",
+        },
+        busy: false,
+        responsePhase: "idle",
+        respond: (payload) => decisions.push(payload),
+      }),
+    );
+  try {
+    const view = render(element());
+    const frame = view.container.querySelector(".approval-frame");
+    assert.equal(frame.dataset.layout, "compact");
+    assert.notEqual(
+      document.activeElement,
+      view.container.querySelector(".approval-primary"),
+    );
+    availableWidth = 360;
+    await act(async () => resize());
+    assert.equal(frame.dataset.layout, "vertical");
+    availableWidth = 650;
+    await act(async () => resize());
+    assert.equal(frame.dataset.layout, "compact");
+    view.rerender(element('{"prompt":"Starry sky"}'));
+    assert.equal(frame.dataset.layout, "horizontal");
+    optionWidth = 360;
+    await act(async () => resize());
+    assert.equal(
+      frame.dataset.layout,
+      "vertical",
+      "long options must stack before labels can wrap",
+    );
+    optionWidth = 90;
+    await act(async () => resize());
+    assert.equal(frame.dataset.layout, "horizontal");
+    assert.deepEqual(
+      decisions,
+      [],
+      "layout changes must never submit permission",
+    );
+    assert.equal(
+      within(frame).getAllByRole("button", { name: "Allow once" }).length,
+      1,
+      "hidden measurements must not expose duplicate accessible controls",
+    );
+  } finally {
+    cleanup();
+    globalThis.ResizeObserver = previousObserver;
+    if (previousWidth)
+      Object.defineProperty(
+        HTMLElement.prototype,
+        "clientWidth",
+        previousWidth,
+      );
+    else delete HTMLElement.prototype.clientWidth;
   }
 });
 
@@ -6709,12 +6870,11 @@ test("permission intervention never exposes internal Run identity", () => {
     markup,
     /Your confirmation|detail-field-label|Only this operation|npm test/,
   );
-  assert.match(markup, /data-variant="primary"/);
-  assert.equal((markup.match(/data-variant="primary"/g) ?? []).length, 1);
+  assert.equal((markup.match(/approval-primary/g) ?? []).length, 1);
   assert.doesNotMatch(markup, /8472|work item/i);
 });
 
-test("permission intervention keeps session choices in split menus and explains repeats", async () => {
+test("permission intervention exposes Session scope before deciding and explains repeats", async () => {
   const responses = [];
   const user = userEvent.setup({ document: dom.window.document });
   const pending = {
@@ -6790,14 +6950,18 @@ test("permission intervention keeps session choices in split menus and explains 
 
   assert.ok(screen.getByRole("button", { name: "Deny" }));
   assert.ok(screen.getByRole("button", { name: "Allow once" }));
-  assert.equal(
-    screen.queryByRole("button", { name: /future identical operations/ }),
-    null,
+  assert.ok(
+    screen.getByRole("button", { name: "Allow future identical operations" }),
   );
+  assert.ok(
+    screen.getByRole("button", { name: "Deny future identical operations" }),
+  );
+  assert.ok(
+    screen.getByText(translate("en-US", "approval.scope_session_available")),
+  );
+  assert.ok(screen.getByText(translate("en-US", "approval.session_expiry")));
   assert.equal(screen.queryByRole("note"), null);
-  await user.click(
-    screen.getByRole("button", { name: "View operation details" }),
-  );
+  await user.click(screen.getByRole("button", { name: "Request information" }));
   assert.match(
     screen.getByRole("note").textContent,
     /matches the previous session rule/,
@@ -6807,10 +6971,7 @@ test("permission intervention keeps session choices in split menus and explains 
     /match this request exactly/,
   );
 
-  await user.click(
-    screen.getByRole("button", { name: "More approval options" }),
-  );
-  const sessionAllow = await screen.findByRole("menuitem", {
+  const sessionAllow = screen.getByRole("button", {
     name: "Allow future identical operations",
   });
   await user.click(sessionAllow);
@@ -6821,19 +6982,52 @@ test("permission intervention keeps session choices in split menus and explains 
   cleanup();
 });
 
-test("permission controls preserve 44px targets and stack at narrow width", async () => {
-  const stylesheet = await readFile(
-    join(process.cwd(), "frontend", "src", "index.css"),
-    "utf8",
-  );
-  assert.match(
-    stylesheet,
-    /\.approval-split-trigger\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s,
-  );
-  assert.match(
-    stylesheet,
-    /@media \(max-width: 480px\)[\s\S]*?\.ai-intervention-actions\s*\{[^}]*grid-template-columns:\s*1fr;/,
-  );
+test("permission actions disable every decision while sending or awaiting Host confirmation", () => {
+  for (const [busy, responsePhase, disabled] of [
+    [true, "idle", true],
+    [false, "sending", true],
+    [false, "awaiting_snapshot", true],
+    [false, "failed", false],
+  ]) {
+    const responses = [];
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "response-in-flight",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate: { ruleId: "image-rule", scope: "exact_arguments" },
+            availableChoices: [
+              "deny_once",
+              "allow_once",
+              "allow_session",
+              "deny_session",
+            ],
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy,
+          responsePhase,
+          respond: (payload) => responses.push(payload),
+        }),
+      ),
+    );
+    const buttons = [
+      ...view.container.querySelectorAll("button.approval-choice"),
+    ];
+    assert.equal(buttons.length, 4);
+    for (const button of buttons) {
+      assert.equal(button.disabled, disabled);
+      fireEvent.click(button);
+    }
+    assert.equal(responses.length, disabled ? 0 : 4);
+    cleanup();
+  }
 });
 
 test("Escape dismissal and focus return preserve the real Task Panel opener", () => {
@@ -10557,7 +10751,7 @@ test("automatic handoffs explain the actual cause before the user decides", () =
     );
     assert.ok(screen.getByText("npm test"));
     fireEvent.click(
-      screen.getByRole("button", { name: "View operation details" }),
+      screen.getByRole("button", { name: "Request information" }),
     );
     assert.ok(screen.getByText(reason));
     assert.equal(screen.getAllByText(reason).length, 1);
@@ -10718,19 +10912,8 @@ test("file Session approval names the tool and target in both locales and submit
     );
     assert.ok(screen.getByText(source.pendingUi.candidate.target));
     assert.equal(
-      screen.queryByText(
-        translate(locale, "approval.scope_file_session", { tool: "Write" }),
-      ),
-      null,
-    );
-    assert.equal(
       screen.queryByText(translate(locale, "approval.scope_session_available")),
       null,
-    );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.more_allow_options"),
-      }),
     );
     assert.ok(
       screen.getByText(
@@ -10739,7 +10922,7 @@ test("file Session approval names the tool and target in both locales and submit
     );
     assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     fireEvent.click(
-      await screen.findByRole("menuitem", {
+      screen.getByRole("button", {
         name: translate(locale, "approval.allow_session_file"),
       }),
     );
@@ -10748,11 +10931,6 @@ test("file Session approval names the tool and target in both locales and submit
     ]);
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.more_allow_options"),
-      }),
-    );
-    fireEvent.click(
-      await screen.findByRole("menuitem", {
         name: translate(locale, "approval.deny_session_file"),
       }),
     );
