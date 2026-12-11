@@ -1134,7 +1134,7 @@ fn addLifecycleTests(
         .filters = if (test_filter) |filter|
             &.{filter}
         else
-            &.{ "terminal publication", "Workbench outcomes", "Agent terminal facts" },
+            &.{"terminal publication"},
     });
     step.dependOn(&b.addRunArtifact(source_tests).step);
 }

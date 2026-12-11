@@ -4382,6 +4382,32 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
     false,
   );
   // Product Control is named Product Control; App is the whole interface.
+  // Only the retired names are rejected: the 工作台 page and the workbench/
+  // storage directory keep their names.
+  const retiredWorkbench = new RegExp(
+    [
+      String.raw`\b(?:var|const)\s+workbench\b`,
+      String.raw`\|workbench\|`,
+      String.raw`\bworkbench:\s*(?:\*|\?|product_control\b)`,
+      String.raw`\bworkbench\.[a-z_]`,
+      String.raw`[(&,]\s*workbench\s*[,)]`,
+      String.raw`\.workbench\s*=`,
+      String.raw`\b(?:restarted_|initial_|first_)?workbench_(?:owner|value|live|initialized|input)\b`,
+      String.raw`\b(?:restarted|initial)_workbench\b`,
+      String.raw`Workbench-(?:owned|held)|Workbench seam|Workbench (?:connection|generation)\b`,
+      String.raw`Workbench assembly|grant no Workbench|never Workbench|Workbench remains the (?:only )?owner|Workbench, Product MCP Runtime`,
+    ].join("|"),
+  );
+  for (const kept of [
+    "//! what the workbench shows for existing sessions.",
+    "/// The 工作台 page opens the Task in Workbench's list.",
+    '&.{ self.dataDir(), "workbench" }',
+    "const root = paths.workbenchDir();",
+    "// Attachments live under <data>/workbench/attachments.",
+    "log.storageOpened(sink, .workbench_config, 1, 0);",
+    ".code = .invalid_workbench_state,",
+  ])
+    assert.doesNotMatch(kept, retiredWorkbench, kept);
   for (const path of [
     "src/bridge/dispatcher.zig",
     "src/bridge/handlers.zig",
@@ -4400,5 +4426,5 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
     "tests/agent/mcp_interop_test.zig",
     "tests/support/lifecycle_fixture.zig",
   ])
-    assert.doesNotMatch(read(path), /workbench/i, path);
+    assert.doesNotMatch(read(path), retiredWorkbench, path);
 });
