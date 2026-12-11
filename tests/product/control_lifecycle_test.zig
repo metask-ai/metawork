@@ -350,6 +350,83 @@ test "history capacity grows past the initial Task slots with one live Session" 
     }
 }
 
+test "deleting a Task created while history was unreadable leaves the directories of the history it replaced" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const directory = struct {
+        fn join(root: []const u8, name: []const u8) ![]u8 {
+            return std.fs.path.join(std.testing.allocator, &.{ root, name });
+        }
+    };
+    const checkpoint_root = try directory.join(home, "checkpoints");
+    defer std.testing.allocator.free(checkpoint_root);
+    const change_root = try directory.join(home, "file-change-blobs");
+    defer std.testing.allocator.free(change_root);
+    const attachment_root = try directory.join(home, "attachments");
+    defer std.testing.allocator.free(attachment_root);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, checkpoint_root);
+    defer checkpoints.deinit();
+    var changes = try product_task.file_change_store.FileStore.init(std.testing.io, change_root);
+    defer changes.deinit();
+    var attachments = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, attachment_root);
+    defer attachments.deinit();
+
+    // Task 1 of the history that could not be read wrote one blob of each kind.
+    const checkpoint_bytes = "replaced history checkpoint";
+    const checkpoint = checkpoint: {
+        var writer = try checkpoints.begin(1, 64);
+        defer writer.deinit();
+        try writer.write(checkpoint_bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(checkpoint_bytes, &digest, .{});
+        break :checkpoint try writer.commit(1, digest, checkpoint_bytes.len);
+    };
+    const change = try changes.put(1, 1, 1, "@@ -1 +1 @@\n-old\n+new\n", 1024);
+    var attachment = try attachments.put("replaced history attachment");
+    try attachments.move(&attachment, 1);
+
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var history: TaskPersistenceProbe = .{ .storage = storage };
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.task_persistence.restore_failed = true;
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.file_change_store = .{ .file_store = &changes };
+    configuration.attachment_store = &attachments;
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    defer control.deinit();
+    try std.testing.expectEqualStrings("read_failed", @tagName(control.task_persistence_health));
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(product_control.PersistenceRecoveryOutcome.recovered, control.recoverTaskHistory(control.currentRevision()));
+    try control.deleteTask(task_id);
+    try waitTaskDeleted(&control, task_id);
+
+    const kept_checkpoint = if (checkpoints.verify(checkpoint)) |_| true else |_| false;
+    const kept_change = if (changes.verify(change, 1024)) |_| true else |_| false;
+    const kept_attachment = if (attachments.readAlloc(std.testing.allocator, attachment)) |bytes| kept: {
+        defer std.testing.allocator.free(bytes);
+        break :kept std.mem.eql(u8, bytes, "replaced history attachment");
+    } else |_| false;
+    try std.testing.expectEqual(
+        [3]bool{ true, true, true },
+        [3]bool{ kept_checkpoint, kept_change, kept_attachment },
+    );
+}
+
 fn scheduledBinding(
     workbench: *product_control.Runtime,
 ) product_control.ScheduledTaskBindingInput {

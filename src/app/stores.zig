@@ -349,3 +349,128 @@ test "SQLite history records applied migrations and attributes a failed commit t
         try std.testing.expectEqual(2, changes.count);
     }
 }
+
+/// A data directory whose history this build cannot open, beside the blobs
+/// that history's Task 1 wrote, launched the way App launches it.
+const RecoveryFixture = struct {
+    const AttachmentFile = @typeInfo(@typeInfo(@TypeOf(product_control.AttachmentFileStore.put)).@"fn".return_type.?).error_union.payload;
+    const SignedOut = struct {
+        fn visit(_: *anyopaque, _: *anyopaque, _: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {}
+    };
+
+    paths: app_paths.Paths = undefined,
+    root: []u8,
+    checkpoint: product_task.checkpoint_store.Identity = undefined,
+    file_change: product_task.file_change_store.Identity = undefined,
+    attachment: AttachmentFile = undefined,
+
+    fn init(fixture: *RecoveryFixture, temporary: *std.testing.TmpDir) !void {
+        const sqlite = @import("metawork_storage_sqlite");
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        fixture.* = .{ .root = try temporary.dir.realPathFileAlloc(io, ".", a) };
+        errdefer a.free(fixture.root);
+        try initTestPaths(&fixture.paths, fixture.root);
+        errdefer fixture.paths.deinit();
+        try std.Io.Dir.cwd().createDirPath(io, fixture.paths.workbenchDir());
+        const path = try std.fs.path.join(a, &.{ fixture.paths.workbenchDir(), history_store.file_name });
+        defer a.free(path);
+        // A migration of this build applied under another name.
+        var changed = product_control.history_migrations[0];
+        changed.name = "different_first_migration";
+        const db = try sqlite.Database.create(io, a, .{ .file = path }, &.{changed});
+        try db.destroy();
+
+        var checkpoints = try product_task.checkpoint_store.FileStore.init(io, fixture.paths.checkpointsDir());
+        defer checkpoints.deinit();
+        var writer = try checkpoints.begin(1, 64);
+        defer writer.deinit();
+        const bytes = "set-aside checkpoint";
+        try writer.write(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        fixture.checkpoint = try writer.commit(1, digest, bytes.len);
+
+        var changes = try product_task.file_change_store.FileStore.init(io, fixture.paths.fileChangeBlobsDir());
+        defer changes.deinit();
+        fixture.file_change = try changes.put(1, 1, 1, "@@ -1 +1 @@\n-old\n+new\n", 1024);
+
+        var attachments = try product_control.AttachmentFileStore.init(io, a, fixture.paths.attachmentsDir());
+        defer attachments.deinit();
+        fixture.attachment = try attachments.put("set-aside attachment");
+        try attachments.move(&fixture.attachment, 1);
+    }
+
+    fn deinit(fixture: *RecoveryFixture) void {
+        fixture.paths.deinit();
+        std.testing.allocator.free(fixture.root);
+    }
+
+    fn launch(fixture: *RecoveryFixture, stores: *Stores, control: *product_control.Runtime) !void {
+        stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null);
+        errdefer stores.deinit();
+        try product_control.TestSupport.initHistoryFixture(std.testing.allocator, control, .{}, .{
+            .task_persistence = .{
+                .enabled = stores.task != null,
+                .context = stores,
+                .restore_fn = takeTaskRestore,
+                .restore_failed = stores.task_restore_failed,
+                .restore_incompatible = if (stores.task) |store| store.incompatible else false,
+                .credentials_fn = taskStoreCredentials,
+                .generation_commit_fn = commitTaskStoreGeneration,
+                .resolve_commit_fn = resolveTaskStoreCommit,
+                .instance_fn = taskStoreInstance,
+                .recover_fn = recoverTaskStore,
+            },
+            .checkpoint_store = .{
+                .file_store = if (stores.checkpoint) |*store| store else null,
+                .open_failed = stores.checkpoint_open_failed,
+            },
+            .attachment_store = if (stores.attachments) |*store| store else null,
+            .file_change_store = .{ .file_store = if (stores.file_change) |*store| store else null },
+        });
+        control.setAccountProjectionCredentials(.{ .context = stores, .visit_fn = SignedOut.visit });
+    }
+
+    /// The set-aside history's blobs, each still whole where it wrote them.
+    fn expectSetAsideBlobs(fixture: *RecoveryFixture, stores: *Stores) !void {
+        const checkpoint = if (stores.checkpoint.?.verify(fixture.checkpoint)) |_| true else |_| false;
+        const file_change = if (stores.file_change.?.verify(fixture.file_change, 1024)) |_| true else |_| false;
+        const attachment = if (stores.attachments.?.readAlloc(std.testing.allocator, fixture.attachment)) |bytes| kept: {
+            defer std.testing.allocator.free(bytes);
+            break :kept std.mem.eql(u8, bytes, "set-aside attachment");
+        } else |_| false;
+        try std.testing.expectEqual(
+            [3]bool{ true, true, true },
+            [3]bool{ checkpoint, file_change, attachment },
+        );
+    }
+};
+
+test "SQLite history recovery leaves the set-aside history's blobs through the next launch" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    {
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expect(stores.task_restore_failed);
+        try std.testing.expectEqual(.recovered, control.recoverTaskHistory(control.currentRevision()));
+    }
+    var stores: Stores = undefined;
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try fixture.launch(&stores, control);
+    defer stores.deinit();
+    defer control.deinit();
+    try std.testing.expect(!stores.task_restore_failed);
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try fixture.expectSetAsideBlobs(&stores);
+}
