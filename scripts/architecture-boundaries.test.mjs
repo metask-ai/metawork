@@ -874,7 +874,7 @@ test("official update checks require distribution opt-in and stay outside Agent 
   assert.match(build, /artifact == \.automation and automatic_update_checks/);
   assert.match(
     read("src/app.zig"),
-    /\.start\(product_identity\.automatic_update_checks\)/,
+    /\.start\(app_identity\.automatic_update_checks\)/,
   );
   assert.match(read("scripts/package-macos.mjs"), /"--automatic-update-check"/);
   assert.match(
@@ -951,10 +951,10 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
 });
 
 test("artifact identities preserve development and isolate automation namespaces", () => {
-  const identity = read("src/product_identity.zig");
+  const identity = read("src/app/identity.zig");
   const app = read("src/app.zig");
   const paths = read("src/app/paths.zig");
-  const accountCredentials = read("src/product/account/credential_store.zig");
+  const accountCredentials = read("src/app/account_platform_binding.zig");
   const mcpPlatform = read("src/app/mcp_platform.zig");
   const build = read("build.zig");
 
@@ -1002,18 +1002,18 @@ test("artifact identities preserve development and isolate automation namespaces
     identity,
     /\.release => @compileError\("MetaWork release identity is not configured"\)/,
   );
-  assert.match(app, /\.bundle_id = product_identity\.runnerBundleId\(\)/);
+  assert.match(app, /\.bundle_id = app_identity\.runnerBundleId\(\)/);
   assert.doesNotMatch(
     app,
-    /\.bundle_id = product_identity\.automation_runner_bundle_id/,
+    /\.bundle_id = app_identity\.automation_runner_bundle_id/,
   );
-  assert.match(paths, /product_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(paths, /app_identity\.dataDirectoryName\(os_tag\)/);
   assert.doesNotMatch(paths, /@import\("build_options"\)/);
   assert.match(
     accountCredentials,
-    /product_identity\.accountCredentialService\(\)/,
+    /credential_service = app_identity\.accountCredentialService\(\)/,
   );
-  assert.match(mcpPlatform, /product_identity\.mcpCredentialService\(\)/);
+  assert.match(mcpPlatform, /app_identity\.mcpCredentialService\(\)/);
   assert.match(
     build,
     /const ArtifactOption = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
@@ -1175,7 +1175,7 @@ test("Product Models owns custom providers independently of Account", () => {
     "\n" +
     modelSettings;
   const windowsBringup = read("scripts/run-windows-bringup.mjs");
-  const identity = read("src/product_identity.zig");
+  const identity = read("src/app/identity.zig");
 
   assertNoImports(
     [
@@ -1976,7 +1976,7 @@ test("the Foundation import rule rejects owner modules and escaping relative imp
     "metawork_product_control",
     "metawork_app",
     "metawork_automation",
-    "metawork_product_identity",
+    "metawork_app_identity",
     "image_container",
     "native_sdk",
     "metask_agentcore",
@@ -4846,4 +4846,75 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
     "tests/support/lifecycle_fixture.zig",
   ])
     assert.doesNotMatch(read(path), retiredWorkbench, path);
+});
+
+/**
+ * The artifact identity is Application's (src/app/identity.zig). Product
+ * never imports it: Product Control takes the version from its
+ * Configuration, and the credential service names stay in Application.
+ */
+function productIdentityImportViolations(buildSource, files) {
+  const sources = moduleRootSources(buildSource);
+  const violations = moduleImportEdges(buildSource)
+    .filter(
+      (edge) =>
+        sources.get(edge.target) === "src/app/identity.zig" &&
+        (sources.get(edge.owner) ?? "").startsWith("src/product"),
+    )
+    .map((edge) => `${edge.owner} -> ${edge.target}`);
+  for (const [file, source] of files)
+    if (
+      file.startsWith("src/product") &&
+      /@import\("(?:metawork_app_identity|[^"]*app\/identity\.zig)"\)/.test(
+        source,
+      )
+    )
+      violations.push(file);
+  return violations;
+}
+
+test("Product receives the artifact identity from Application's composition", () => {
+  const build = read("build.zig");
+  const files = zigFiles("src/product/").map((file) => [file, read(file)]);
+  assert.deepEqual(productIdentityImportViolations(build, files), []);
+  assert.equal(existsSync(new URL("src/product_identity.zig", root)), false);
+  assert.match(
+    read("src/app.zig"),
+    /\.product_version = app_identity\.version,/,
+  );
+  assert.match(
+    read("src/product/control/runtime.zig"),
+    /update\.Runtime\.init\(configuration\.product_version,/,
+  );
+  assert.deepEqual(
+    productIdentityImportViolations(
+      [
+        'const app_identity = b.createModule(.{ .root_source_file = b.path("src/app/identity.zig") });',
+        'const product_control_runtime = b.createModule(.{ .root_source_file = b.path("src/product/control/runtime.zig") });',
+        'product_control_runtime.addImport("metawork_app_identity", app_identity);',
+      ].join("\n"),
+      [],
+    ),
+    ["product_control_runtime -> app_identity"],
+  );
+  for (const source of [
+    'const identity = @import("metawork_app_identity");',
+    'const identity = @import("../../app/identity.zig");',
+  ])
+    assert.deepEqual(
+      productIdentityImportViolations("", [
+        ["src/product/account/credential_store.zig", source],
+      ]),
+      ["src/product/account/credential_store.zig"],
+      `the rule must reject ${source} in Product`,
+    );
+  assert.deepEqual(
+    productIdentityImportViolations("", [
+      [
+        "src/app/paths.zig",
+        'const app_identity = @import("metawork_app_identity");',
+      ],
+    ]),
+    [],
+  );
 });

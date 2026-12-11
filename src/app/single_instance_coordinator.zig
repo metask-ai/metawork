@@ -6,7 +6,7 @@ const protocol = @import("single_instance.zig");
 const compat = @import("metawork_app_single_instance_compat");
 
 const builtin = @import("builtin");
-const product = @import("metawork_product_identity");
+const product = @import("metawork_app_identity");
 
 pub const Request = protocol.DecodedRequest;
 pub const Status = protocol.Status;

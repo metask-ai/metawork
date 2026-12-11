@@ -274,6 +274,8 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
 
 MetaWork 桌面产品、根 npm workspace、Renderer workspace 与 Zig package 随同一仓库原子发布并共用 release version。`app.zon` 是产品 version、identity 与 Bundle ID 的机器真源；其他 manifest 只做必须精确一致的消费镜像，派生 lock 只保存工具生成结果。
 
+构建期的 artifact identity（构建种类、产品 version、构建提交、runner id、数据目录名与凭据服务名）由 Application 的 `src/app/identity.zig` 从 `app.zon` 和构建选项投影，只有 Application 导入。Product 需要的值由 Application 在组合时注入，例如 Product Control 的产品 version 经 `Configuration.product_version` 传入；凭据服务名留在 Application 的平台绑定里。architecture guard 拒绝 Product 模块导入该模块。
+
 macOS 和 Windows 分发层只拥有各自 artifact staging、签名、安装、公证和卸载职责，不成为 Application Runtime 或 Product owner，也不重写 Native SDK 生成的 runtime artifact。跨平台交付见[发布流程](release.md)，平台产物的接受条件见[macOS 分发](macos-distribution.md)和[Windows 分发](windows-distribution.md)。
 
 Renderer Bridge revision、Account persistence layout、AgentCore artifact version、AgentCore ABI version/revision、bundle manifest schema 与 MetaWork release version分别保护不同合同，不能互相推导或随 release 自动升降。任何合同类版本标识的变更都必须先得到用户明确同意，并同步收口对应真源、实现和验证。

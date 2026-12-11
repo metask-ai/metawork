@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("metawork_log_contract");
 const Engine = @import("metawork_log_engine").Engine;
-const identity = @import("metawork_product_identity");
+const identity = @import("metawork_app_identity");
 const core = @import("agentcore_identity");
 
 // Process lifetime, including a writer still in a kernel call at shutdown.

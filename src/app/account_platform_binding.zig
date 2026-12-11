@@ -2,6 +2,11 @@ const std = @import("std");
 const native_sdk = @import("native_sdk");
 const ports_api = @import("account_ports");
 const store = @import("account_credential_store");
+const app_identity = @import("metawork_app_identity");
+
+/// The credential service Account's refresh token lives under. The name is
+/// Application's: it follows the artifact identity.
+const credential_service = app_identity.accountCredentialService();
 
 pub const InitError = error{
     WrongThread,
@@ -130,7 +135,7 @@ pub const Adapter = struct {
             secret_value.len > native_sdk.platform.max_credential_secret_bytes)
             return error.WriteFailed;
         self.runtime.setCredential(.{
-            .service = store.service,
+            .service = credential_service,
             .account = store.refresh_token_account,
             .secret = secret_value,
         }) catch return error.WriteFailed;
@@ -143,7 +148,7 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context));
         self.assertMainThread() catch return error.ReadFailed;
         return self.runtime.getCredential(.{
-            .service = store.service,
+            .service = credential_service,
             .account = store.refresh_token_account,
         }, output) catch return error.ReadFailed;
     }
@@ -152,7 +157,7 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context));
         self.assertMainThread() catch return error.DeleteFailed;
         _ = self.runtime.deleteCredential(.{
-            .service = store.service,
+            .service = credential_service,
             .account = store.refresh_token_account,
         }) catch return error.DeleteFailed;
     }
@@ -161,7 +166,7 @@ pub const Adapter = struct {
         self.assertMainThread() catch return error.WriteFailed;
         if (value.len != store.marker_bytes) return error.WriteFailed;
         self.runtime.setCredential(.{
-            .service = store.service,
+            .service = credential_service,
             .account = store.refresh_in_flight_account,
             .secret = value,
         }) catch return error.WriteFailed;
@@ -171,7 +176,7 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context));
         self.assertMainThread() catch return error.ReadFailed;
         return self.runtime.getCredential(.{
-            .service = store.service,
+            .service = credential_service,
             .account = store.refresh_in_flight_account,
         }, output) catch return error.ReadFailed;
     }
@@ -180,7 +185,7 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context));
         self.assertMainThread() catch return error.DeleteFailed;
         _ = self.runtime.deleteCredential(.{
-            .service = store.service,
+            .service = credential_service,
             .account = store.refresh_in_flight_account,
         }) catch return error.DeleteFailed;
     }
@@ -281,7 +286,7 @@ test "SDK consumption Account credential Runtime mapping preserves refresh recov
     try std.testing.expect((try backend.getRefreshToken(&output)) == null);
     try store.commitSignedOut(backend); // Both Runtime delete(false) results are idempotent success.
     try backend.setRefreshToken("old-test-token");
-    try std.testing.expectEqualStrings(store.service, harness.null_platform.credential_service[0..harness.null_platform.credential_service_len]);
+    try std.testing.expectEqualStrings(credential_service, harness.null_platform.credential_service[0..harness.null_platform.credential_service_len]);
     try std.testing.expectEqualStrings(store.refresh_token_account, harness.null_platform.credential_account[0..harness.null_platform.credential_account_len]);
     var marker = store.refreshMarker("old-test-token");
     defer std.crypto.secureZero(u8, &marker);
