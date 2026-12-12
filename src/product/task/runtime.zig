@@ -16202,11 +16202,13 @@ test "hosts the user wrote are the ones prose delimits, never a quoted line or a
 }
 
 test "a final name that cannot be keyed leaves a read unverifiable and a write unkeyed" {
+    // Absolute on this platform, so only the final name's length leaves a key out.
+    const root = if (@import("builtin").os.tag == .windows) "C:/w" else "/w";
     var keys: PolicyKeys = .{};
-    const long = "C:/" ++ ("a" ** (task_state.permission_grant_key_capacity + 8));
-    const read = keys.read(.read, .{ .target = .{ .path = .{ .opened = "C:/w/link", .final = long, .state = .file } } });
+    const long = root ++ "/" ++ ("a" ** (task_state.permission_grant_key_capacity + 8));
+    const read = keys.read(.read, .{ .target = .{ .path = .{ .opened = root ++ "/link", .final = long, .state = .file } } });
     try std.testing.expect(!read.resolved);
-    const fine = keys.read(.list, .{ .target = .{ .path = .{ .opened = "C:/w/link", .final = "C:/w/target", .state = .directory } } });
+    const fine = keys.read(.list, .{ .target = .{ .path = .{ .opened = root ++ "/link", .final = root ++ "/target", .state = .directory } } });
     try std.testing.expect(fine.resolved);
     try std.testing.expectEqual(permission_decision.ReadAccess.list, fine.access);
     const permission: agent.PermissionRequest = .{
@@ -16219,11 +16221,14 @@ test "a final name that cannot be keyed leaves a read unverifiable and a write u
         .tool = .{ .namespace = .builtin, .name = "Write", .binding = "" },
         .canonical_arguments_digest = "d",
         .policy_generation = 1,
-        .arguments_json = "{\"file_path\":\"C:/w/link/x.txt\",\"content\":\"x\"}",
+        .arguments_json = "{\"file_path\":\"" ++ root ++ "/link/x.txt\",\"content\":\"x\"}",
         .responses = &.{ .deny_once, .allow_once },
         .candidate = null,
     };
-    const write = try keys.request(std.testing.allocator, "C:/w", permission, .{ .target = .{ .path = .{ .opened = "C:/w/link/x.txt", .final = long, .state = .missing } } });
+    const keyed = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = root ++ "/target/x.txt", .state = .missing } } });
+    try std.testing.expect(keyed.write_target_key != null);
+    try std.testing.expect(keyed.write_final_key != null);
+    const write = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = long, .state = .missing } } });
     try std.testing.expect(write.write_target_key == null);
     try std.testing.expect(write.write_final_key == null);
 }
