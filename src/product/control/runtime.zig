@@ -1499,6 +1499,16 @@ pub const DraftsLive = struct {
     }
 };
 
+/// When the next `task.history_commit_slow` may be recorded, and how many
+/// slow commits went unrecorded since the last one.
+const SlowHistoryCommits = struct {
+    /// Longer than one 60 Hz frame on the main thread.
+    const threshold_ms: u64 = 16;
+    const interval_ms: u64 = std.time.ms_per_hour;
+    next_record_ms: ?u64 = null,
+    suppressed: u64 = 0,
+};
+
 pub const Runtime = struct {
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
@@ -1535,6 +1545,7 @@ pub const Runtime = struct {
     /// whole-history commit has covered yet. The pass commits once before it
     /// returns, however many boundaries it crossed.
     event_history_pending: bool = false,
+    slow_history_commits: SlowHistoryCommits = .{},
     pending_handoff: ?HandoffTransaction = null,
     /// Bounded diagnostic count of canonical Agent events that arrived after
     /// their Run's terminal drain was finalized. Runtime-only evidence for
@@ -10026,6 +10037,28 @@ pub const Runtime = struct {
         return self.commitTaskHistory(checkpoint_override, purpose, null);
     }
 
+    /// A whole-history commit holds the main thread. One that takes longer
+    /// than a frame is recorded, at most once an hour; the others in between
+    /// are counted, so the log shows when real histories reach that size.
+    fn noteHistoryCommitDuration(self: *Runtime, started_ms: ?u64, rows: usize) void {
+        const sink = self.log_sink orelse return;
+        const now_ms = self.run_clock.now() orelse return;
+        const duration_ms = now_ms -| (started_ms orelse return);
+        if (duration_ms <= SlowHistoryCommits.threshold_ms) return;
+        const slow = &self.slow_history_commits;
+        if (slow.next_record_ms) |next| if (now_ms < next) {
+            slow.suppressed +|= 1;
+            return;
+        };
+        sink.record(.info, .@"task.history_commit_slow", .{
+            .duration_ms = duration_ms,
+            .history_rows = rows,
+            .history_bytes = self.projection_bytes,
+            .suppressed = slow.suppressed,
+        });
+        slow.* = .{ .next_record_ms = now_ms +| SlowHistoryCommits.interval_ms };
+    }
+
     fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
         if (self.log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
             .scope = failure.scope,
@@ -10035,6 +10068,7 @@ pub const Runtime = struct {
     }
 
     fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
+        const started_ms = self.run_clock.now();
         if (purpose == .required and self.requiredHistoryBlocked()) return error.TaskBusy;
         const resolved_pending = self.ordinary_history_unknown != null;
         if (!self.resolveOrdinaryHistoryCommit()) return error.TaskPersistenceOutcomeUnknown;
@@ -10079,6 +10113,7 @@ pub const Runtime = struct {
                     self.setTaskPersistenceHealth(.ready, .unknown);
                     self.bumpRevision();
                 }
+                self.noteHistoryCommitDuration(started_ms, candidate.rows);
             },
             .failed => {
                 if (candidate.failure) |failure| self.recordHistoryInvariantRejected(failure);
@@ -13795,15 +13830,20 @@ const TestDrainHistory = struct {
     completed: usize = 0,
     phase: [16]u8 = @splat(0),
     revision: u64 = 0,
+    rows: usize = 0,
     control: ?*const Runtime = null,
+    clock: ?*TestMillisecondClock = null,
+    commit_ms: u64 = 0,
 
     fn commit(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
         const self: *TestDrainHistory = @ptrCast(@alignCast(context.?));
         self.commits += 1;
+        if (self.clock) |clock| clock.now_ms += self.commit_ms;
         if (self.outcome != .committed) {
             candidate.token = @splat(7);
             return self.outcome;
         }
+        candidate.rows = self.rows;
         if (self.control) |control| self.revision = control.revision;
         for (candidate.value.tasks) |task| if (task.id == 3) for (task.runs) |run| if (run.id == 7) {
             self.completed = 0;
@@ -13828,6 +13868,13 @@ const TestDrainHistory = struct {
 
     fn committedPhase(self: *const TestDrainHistory) []const u8 {
         return std.mem.sliceTo(&self.phase, 0);
+    }
+};
+
+const TestMillisecondClock = struct {
+    now_ms: u64 = 1_000,
+    fn now(context: ?*anyopaque) ?u64 {
+        return @as(*TestMillisecondClock, @ptrCast(@alignCast(context.?))).now_ms;
     }
 };
 
@@ -13961,6 +14008,39 @@ test "the revision an Agent event drain publishes is already committed" {
     try std.testing.expect(std.mem.indexOf(u8, view, try std.fmt.bufPrint(&expected, "\"revision\":\"{d}\"", .{control.revision})) != null);
     try std.testing.expect(control.revision >= history.revision);
     try std.testing.expectEqual(3, history.completed);
+}
+
+test "task.history_commit_slow records a slow commit at most once an hour" {
+    var records: TestRunLog = .{ .only = .@"task.history_commit_slow" };
+    var clock: TestMillisecondClock = .{};
+    var history: TestDrainHistory = .{ .clock = &clock, .rows = 123 };
+    var control = try testRuntimeWith(.{
+        .task_persistence = history.capability(),
+        .log_sink = records.sink(),
+        .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now },
+    });
+    defer control.deinit();
+    // A commit of exactly one frame is not slow.
+    history.commit_ms = 16;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(0, records.count);
+    history.commit_ms = 40;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.history_commit_slow", .info, .{ .duration_ms = 40, .history_rows = 123, .history_bytes = control.projection_bytes, .suppressed = 0 });
+    control.commitTaskStateNoFail();
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(1, records.count);
+    clock.now_ms += std.time.ms_per_hour;
+    history.commit_ms = 25;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"task.history_commit_slow", .info, .{ .duration_ms = 25, .suppressed = 2 });
+    // A failed commit is the health owner's to report.
+    history.outcome = .failed;
+    clock.now_ms += std.time.ms_per_hour;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(2, records.count);
 }
 
 test "terminal Run waits for its Session queue before publishing completion" {
