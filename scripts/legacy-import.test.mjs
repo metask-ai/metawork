@@ -108,7 +108,7 @@ test("the notice offers the import once and the Settings row keeps it", async ()
   await waitFor(() => assert.ok(button("Later")));
   assert.match(
     document.body.textContent,
-    /need your permission to move: 2 in all/,
+    /\(2 in all\) that macOS lets this version read only after you confirm each one/,
   );
   assert.match(document.body.textContent, /Sign in again/);
   await act(async () => button("Later").click());
@@ -116,7 +116,7 @@ test("the notice offers the import once and the Settings row keeps it", async ()
   assert.deepEqual(host.calls, ["describe", "dismiss"]);
   // Settings still offers it.
   assert.match(document.body.textContent, /Import from the previous version/);
-  assert.match(document.body.textContent, /haven't moved: 2/);
+  assert.match(document.body.textContent, /not yet imported: 2/);
   await act(async () => button("Import").click());
   await waitFor(() =>
     assert.match(document.body.textContent, /Quit and reopen MetaWork/),

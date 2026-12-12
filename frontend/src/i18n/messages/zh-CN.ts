@@ -1797,18 +1797,18 @@ export const zhCN: Record<MessageId, string> = {
   "account.api_fallback": "Metask API",
   "account.model_fallback": "可用模型",
   "account.unknown_provider": "来源未知",
-  "legacy_import.notice_title": "有些保存的密钥没有迁移过来",
+  "legacy_import.notice_title": "旧版保存的密钥需要你确认后导入",
   "legacy_import.notice_body":
-    "旧版 MetaWork 保存的 {count} 项模型 API Key 和连接器密钥，需要你允许后才能迁移。选择「导入」后，请退出并重新打开 MetaWork，macOS 会为每一项询问一次，请选择「允许」。也可以以后在设置里导入，或者重新填写。",
+    "旧版 MetaWork 保存了 {count} 项模型 API Key 和连接器密钥，macOS 要你逐项确认后，新版才能读取。选择「导入」后，请退出并重新打开 MetaWork：每一项都会弹出一个钥匙串对话框，输入这台 Mac 的登录密码，再点「允许」。点「拒绝」的那一项不会导入，之后可以在设置里再次导入，或者重新填写。",
   "legacy_import.sign_in": "请重新登录。使用登录授权的连接器也需要重新授权。",
   "legacy_import.import": "导入",
   "legacy_import.later": "以后再说",
   "legacy_import.failed": "未能安排导入，请重试。",
   "legacy_import.settings_title": "从旧版导入",
   "legacy_import.settings_help":
-    "旧版保存的 {count} 项模型 API Key 和连接器密钥还没有迁移。导入时 macOS 会为每一项询问一次。",
+    "旧版保存的 {count} 项模型 API Key 和连接器密钥还没有导入。导入时，每一项都会弹出一个钥匙串对话框：输入这台 Mac 的登录密码，再点「允许」。",
   "legacy_import.requested":
-    "退出并重新打开 MetaWork 后开始导入，macOS 会为每一项询问一次。",
+    "退出并重新打开 MetaWork 后开始导入。每一项都会弹出一个钥匙串对话框：输入这台 Mac 的登录密码，再点「允许」；点「拒绝」的不会导入。",
   "settings.title": "设置",
   "settings.back": "返回主界面",
   "settings.sections": "设置分区",

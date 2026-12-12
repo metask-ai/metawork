@@ -2038,9 +2038,9 @@ export const enUS = {
   "account.api_fallback": "Metask API",
   "account.model_fallback": "Available model",
   "account.unknown_provider": "Unknown provider",
-  "legacy_import.notice_title": "Some saved keys weren't moved",
+  "legacy_import.notice_title": "Import keys saved by the previous version",
   "legacy_import.notice_body":
-    "Model API keys and connector secrets saved by the previous version of MetaWork need your permission to move: {count} in all. Choose Import, then quit and reopen MetaWork. macOS asks once for each one; choose Allow. You can also import them later in Settings, or enter them again.",
+    "The previous version of MetaWork saved model API keys and connector secrets ({count} in all) that macOS lets this version read only after you confirm each one. Choose Import, then quit and reopen MetaWork: a keychain dialog opens for each one. Enter your Mac login password, then choose Allow. An item you deny isn't imported; you can import it again later in Settings, or enter it again.",
   "legacy_import.sign_in":
     "Sign in again. Connectors that use sign-in need to be authorized again too.",
   "legacy_import.import": "Import",
@@ -2048,9 +2048,9 @@ export const enUS = {
   "legacy_import.failed": "The import couldn't be arranged. Try again.",
   "legacy_import.settings_title": "Import from the previous version",
   "legacy_import.settings_help":
-    "Model API keys and connector secrets from the previous version that haven't moved: {count}. macOS asks once for each one while they're imported.",
+    "Model API keys and connector secrets from the previous version not yet imported: {count}. While importing, a keychain dialog opens for each one: enter your Mac login password, then choose Allow.",
   "legacy_import.requested":
-    "Quit and reopen MetaWork to import them. macOS asks once for each one.",
+    "Quit and reopen MetaWork to import them. A keychain dialog opens for each one: enter your Mac login password, then choose Allow. Items you deny aren't imported.",
   "settings.title": "Settings",
   "settings.back": "Back to main view",
   "settings.sections": "Settings sections",
