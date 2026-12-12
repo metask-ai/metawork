@@ -96,6 +96,8 @@ pub const Gate = enum {
 };
 
 pub const Writer = struct {
+    /// The store's health as the writer last learned it; Control projects it.
+    health: TaskPersistenceHealth = .unavailable,
     /// A durable change no commit has covered yet.
     dirty: bool = false,
     /// A durable Agent event boundary the current drain pass applied that no
@@ -158,7 +160,7 @@ pub const Writer = struct {
     pub fn gate(self: *Writer, kind: WriteKind) Gate {
         const c = self.control();
         const configured = c.task_persistence.enabled or c.task_persistence.restore_failed;
-        const unconfigured = c.task_persistence_health == .unavailable and !configured;
+        const unconfigured = self.health == .unavailable and !configured;
         return switch (kind) {
             .projection => if (self.ordinaryPending())
                 .outcome_unknown
@@ -170,8 +172,8 @@ pub const Writer = struct {
                 .busy
             else
                 .open,
-            .handoff => if (!c.task_persistence.enabled or c.task_persistence_health == .degraded or
-                !c.task_persistence_health.allowsWrite(.after_readback))
+            .handoff => if (!c.task_persistence.enabled or self.health == .degraded or
+                !self.health.allowsWrite(.after_readback))
                 .unavailable
             else if (self.ordinaryPending())
                 .outcome_unknown
@@ -183,24 +185,24 @@ pub const Writer = struct {
                 .busy
             else if (!configured)
                 .not_configured
-            else if (!c.task_persistence_health.allowsWrite(.retry_failed))
+            else if (!self.health.allowsWrite(.retry_failed))
                 .unavailable
             else
                 .open,
             .recovery_binding => if (unconfigured)
                 .not_configured
-            else if (!c.task_persistence_health.operational())
+            else if (!self.health.operational())
                 .unavailable
             else if (self.blocked())
                 .busy
             else
                 .open,
             .background_projection => if (!self.dirty or c.shutting_down or
-                !c.task_persistence_health.operational() or self.blocked())
+                !self.health.operational() or self.blocked())
                 .busy
             else
                 .open,
-            .checkpoint_detach => if (c.task_persistence_health.operational()) .open else .unavailable,
+            .checkpoint_detach => if (self.health.operational()) .open else .unavailable,
         };
     }
 
@@ -445,7 +447,7 @@ pub const Writer = struct {
         if (c.task_persistence.restore_incompatible) return false;
         if (!c.task_persistence.enabled) return false;
         if (c.task_runtime.approvalHistoryWorkerActive()) return false;
-        return switch (c.task_persistence_health) {
+        return switch (self.health) {
             .read_failed, .corrupt, .write_failed, .outcome_unknown => true,
             .unavailable, .ready, .degraded => false,
         };
@@ -466,13 +468,13 @@ pub const Writer = struct {
             c.bumpRevision();
             return .outcome_unknown;
         }
-        if (self.dirty and !self.blocked() and c.task_persistence_health == .write_failed) {
+        if (self.dirty and !self.blocked() and self.health == .write_failed) {
             self.queueProjection() catch return .unavailable;
             c.bumpRevision();
             return .outcome_unknown;
         }
         if (self.blocked()) return .unavailable;
-        if (!self.recoveryAvailable()) return switch (c.task_persistence_health) {
+        if (!self.recoveryAvailable()) return switch (self.health) {
             .ready, .degraded => .not_required,
             else => .unavailable,
         };
@@ -570,7 +572,7 @@ pub const Writer = struct {
 
     pub fn commitIfConfigured(self: *Writer, purpose: HistoryWritePurpose) Error!void {
         const c = self.control();
-        if (c.task_persistence_health == .unavailable and
+        if (self.health == .unavailable and
             !c.task_persistence.enabled and
             !c.task_persistence.restore_failed)
             return;
@@ -599,7 +601,7 @@ pub const Writer = struct {
             error.TaskPersistenceFailed,
             => {},
             else => {
-                if (c.task_persistence_health.operational()) {
+                if (self.health.operational()) {
                     self.setHealth(.write_failed, .unknown);
                     c.bumpRevision();
                 }
@@ -609,15 +611,15 @@ pub const Writer = struct {
 
     pub fn setHealth(self: *Writer, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
         const c = self.control();
-        const previous = c.task_persistence_health;
+        const previous = self.health;
         if (previous == health) return;
-        c.task_persistence_health = health;
+        self.health = health;
         if (origin) |cause| product_log.storageHealthChanged(c.log_sink, .history, previous, health, cause);
     }
 
     pub fn markWriteFailed(self: *Writer, origin: ?product_log.Origin) void {
         const c = self.control();
-        if (c.task_persistence_health == .write_failed) return;
+        if (self.health == .write_failed) return;
         self.setHealth(.write_failed, origin);
         c.bumpRevision();
     }
@@ -677,7 +679,7 @@ pub const Writer = struct {
         // Retry failed memory scrubs using the Store's retained credential
         // lease, even if its execution owner has already retired.
         c.syncHistoryCredentials(null, null);
-        if (!c.task_persistence_health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
+        if (!self.health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
         var scratch = c.buildTaskStateWireWithCheckpoint(checkpoint_override) catch |err| {
             self.markWriteFailed(if (err == error.OutOfMemory) .internal else .unknown);
             return err;
@@ -699,7 +701,7 @@ pub const Writer = struct {
             .committed => {
                 self.dirty = false;
                 self.event_pending = false;
-                if (c.task_persistence_health != .ready) {
+                if (self.health != .ready) {
                     self.setHealth(.ready, .unknown);
                     c.bumpRevision();
                 }

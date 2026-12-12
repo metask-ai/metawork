@@ -405,7 +405,7 @@ test "deleting a Task created while history was unreadable leaves the directorie
     }
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
     defer control.deinit();
-    try std.testing.expectEqualStrings("read_failed", @tagName(control.task_persistence_health));
+    try std.testing.expectEqualStrings("read_failed", @tagName(control.history_writer.health));
     try installControlExecution(&control);
     var input = productControlTaskInput();
     input.workspace_root = home;
@@ -2181,7 +2181,7 @@ const CoverageCommitProbe = struct {
         self.observations[self.count] = .{
             .phase = phase,
             .coverage = coverage,
-            .healthy = control.task_persistence_health == .ready,
+            .healthy = control.history_writer.health == .ready,
             .bytes_match = std.mem.indexOf(u8, bytes, json) != null and
                 std.mem.indexOf(u8, bytes, "exclude_on_product_terminal") == null,
         };
@@ -3543,7 +3543,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                 try std.testing.expect(task.runtime.restore_job == null);
                 try std.testing.expect(!task.runtime.worker_leases.hasLive());
                 try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
-                try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
+                try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
                 try checkpoint_store.verify(original_blob);
                 try checkpoint_store.verify(baseline_blob);
                 continue;
@@ -4420,7 +4420,7 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     configuration.task_persistence = persistence.capabilityRestored(history);
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
     defer restored.deinit();
-    try std.testing.expect(restored.task_persistence_health != .degraded);
+    try std.testing.expect(restored.history_writer.health != .degraded);
     try std.testing.expect(restored.testTaskConst(id) != null);
     try restored.startCustomProviders(home, vault.port());
     defer restored.stopCustomProviders();
@@ -8302,7 +8302,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
         }
     };
     control.task_persistence.instance_fn = Identity.get;
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     control.inbox.start(true);
     _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
     const binding = control.inbox.binding;
@@ -10537,7 +10537,7 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try std.testing.expect(run.terminal_observed);
     try std.testing.expect(!run.event_stream_finalized);
     try std.testing.expect(task_state.terminalPayload(run).?.exclude_on_product_terminal);
-    try std.testing.expect(control.task_persistence_health == .ready);
+    try std.testing.expect(control.history_writer.health == .ready);
     const commits_after_cancel = persistence.count;
     try control.cancel(target_id, run_id);
     try std.testing.expectEqual(commits_after_cancel, persistence.count);
@@ -10614,7 +10614,7 @@ test "Product Control coverage saves queued compact cancellation without enterin
     try persistence.expect(0, "stopping", .pending);
     try std.testing.expect(persistence.count >= 2);
     try persistence.expect(persistence.count - 1, "aborted", .excluded);
-    try std.testing.expect(control.task_persistence_health == .ready);
+    try std.testing.expect(control.history_writer.health == .ready);
     try waitControlSnapshot(&control, "\"phase\":\"aborted\"");
     fake_core.lock();
     const compact_calls = fake_core.compact_calls;
@@ -10736,7 +10736,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
     try control.drainAgentEvents();
     try std.testing.expect(persistence.count >= 2);
     try persistence.expect(persistence.count - 1, "failed", .excluded);
-    try std.testing.expect(control.task_persistence_health == .ready);
+    try std.testing.expect(control.history_writer.health == .ready);
     fake_core.lock();
     const run_calls_after = fake_core.run_calls;
     const compact_calls_after = fake_core.compact_calls;
@@ -10801,7 +10801,7 @@ test "a terminal diagnostic Core cut or encoded badly never stops history" {
             truncated = terminal.diagnostic_truncated;
         }
         try product_control.TestSupport.commitTaskHistory(&control);
-        try std.testing.expect(control.task_persistence_health == .ready);
+        try std.testing.expect(control.history_writer.health == .ready);
         try std.testing.expect(diagnostic.len != 0);
         try std.testing.expect(std.unicode.utf8ValidateSlice(diagnostic));
         try std.testing.expectEqual(text.len > 512, truncated);
@@ -12717,7 +12717,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expect(task.runtime.attachment == .detached);
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
             try std.testing.expectEqual(.cancelled, task.runtime.last_restore_failure.?);
-            try std.testing.expectEqual(.ready, control.task_persistence_health);
+            try std.testing.expectEqual(.ready, control.history_writer.health);
             try std.testing.expectEqual(@as(u64, 1), task.durable.binding_epoch);
             try std.testing.expectEqual(original_execution_generation, task.durable.execution_generation);
             for (0..10) |_| control.syncLifecycle();
@@ -12841,7 +12841,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expect(task.runtime.attachment == .detached);
             try std.testing.expectEqual(@as(u64, if (case.result == .committed) 2 else 1), task.durable.binding_epoch);
             if (case.result == .outcome_unknown) {
-                try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
+                try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
                 try std.testing.expectEqual(main_commits, history.main_commits);
                 try std.testing.expectEqual(@as(usize, 1), history.worker_commits);
                 try std.testing.expectEqual(@as(usize, 0), history.resolutions);

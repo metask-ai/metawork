@@ -64,7 +64,6 @@ const control_fields = [_]Field{
     .{ .name = "task_runtime", .type_name = "runtime.Runtime", .category = .facade },
     .{ .name = "log_sink", .type_name = "?contract.Sink", .category = .component },
     .{ .name = "task_persistence", .type_name = "persistence.Capability", .category = .component },
-    .{ .name = "task_persistence_health", .type_name = "persistence.Health", .category = .loose_component_state },
     .{ .name = "drafts_port", .type_name = "?runtime.DraftsPort", .category = .component },
     .{ .name = "history_writer", .type_name = "history_writer.Writer", .category = .component },
     .{ .name = "checkpoint_store", .type_name = "?*checkpoint_store.FileStore", .category = .component },
@@ -131,7 +130,7 @@ const control_fields = [_]Field{
 
 /// Control fields in the categories that must reach 0. Ratchet: it only
 /// falls, and each PR lowers it by what it moves out.
-const misplaced_control_fields = 5;
+const misplaced_control_fields = 4;
 
 fn typeNameMatches(comptime pattern: []const u8, comptime actual: []const u8) bool {
     if (pattern.len > 0 and pattern[pattern.len - 1] == '#') {

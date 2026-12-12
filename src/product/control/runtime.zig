@@ -1711,7 +1711,6 @@ pub const Runtime = struct {
     task_runtime: task_runtime.Runtime,
     log_sink: ?product_log.Sink,
     task_persistence: TaskPersistence,
-    task_persistence_health: TaskPersistenceHealth,
     /// Set by Application once its drafts store runs.
     drafts_port: ?DraftsPort = null,
     /// When Task history is written, and what follows an unknown outcome.
@@ -2048,7 +2047,6 @@ pub const Runtime = struct {
             .task_runtime = product_tasks,
             .log_sink = configuration.log_sink,
             .task_persistence = configuration.task_persistence,
-            .task_persistence_health = task_persistence_health,
             .checkpoint_store = configuration.checkpoint_store.file_store,
             .checkpoint_store_health = .init(checkpoint_store_health),
             .schedule = schedule,
@@ -2056,7 +2054,7 @@ pub const Runtime = struct {
             .change_notifier = configuration.change_notifier,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
-            .history_writer = .{ .timer = configuration.history_readback_timer },
+            .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .updates = update.Runtime.init(configuration.product_version, .{
@@ -2092,7 +2090,7 @@ pub const Runtime = struct {
         preview_executor_owned = false;
         // The next Task number of the history read from disk, restored or not.
         var history_next_task_id: ?u64 = null;
-        if (control.task_persistence_health == .ready or control.task_persistence_health == .degraded) {
+        if (control.history_writer.health == .ready or control.history_writer.health == .degraded) {
             if (configuration.task_persistence.restore_fn) |restore| {
                 const loaded = restore(configuration.task_persistence.context) catch |err| failed: {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -2374,7 +2372,7 @@ pub const Runtime = struct {
         const receipt = lifecycle.FileDeliveryReceipt.init(id, input.location.relative, inspected.size_bytes, inspected.sha256) catch return .restricted;
         const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err|
             return if (err == error.ToolCapacity) .busy else .failed;
-        if (!added and self.task_persistence_health == .ready) return .registered;
+        if (!added and self.history_writer.health == .ready) return .registered;
         self.history_writer.commitIfConfigured(.required) catch |err| {
             if (added and err != error.TaskPersistenceOutcomeUnknown) {
                 self.task_runtime.discardUserOutput(target.task_id, target.run_id, id);
@@ -4944,7 +4942,7 @@ pub const Runtime = struct {
     /// null while the history's records could not be read.
     pub fn draftsHistoryIdentity(self: *Runtime) ?[32]u8 {
         if (!self.task_persistence.enabled) return null;
-        switch (self.task_persistence_health) {
+        switch (self.history_writer.health) {
             .unavailable, .read_failed, .corrupt => return null,
             else => {},
         }
@@ -4963,7 +4961,7 @@ pub const Runtime = struct {
     /// Every Task and registered Workspace, ascending, while the history was
     /// read completely; null otherwise, when nothing may be pruned.
     pub fn draftsLive(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error!?DraftsLive {
-        if (!self.task_persistence.enabled or self.task_persistence_health != .ready) return null;
+        if (!self.task_persistence.enabled or self.history_writer.health != .ready) return null;
         var tasks: std.ArrayList(u64) = .empty;
         errdefer tasks.deinit(allocator);
         try self.task_runtime.appendTaskIds(allocator, &tasks);
@@ -8056,7 +8054,7 @@ pub const Runtime = struct {
     fn writeLiveContextFields(self: *Runtime, writer: *std.Io.Writer, include_revision: bool, text: *const view_read.Text) Error!void {
         const schedule_persistence_ready =
             self.schedule.persistenceHealth() == .ready;
-        const task_persistence_ready = self.task_persistence_health.operational();
+        const task_persistence_ready = self.history_writer.health.operational();
         const background_schedule_wake = self.schedule.backgroundAvailable();
         const attachments_available = self.attachments.available();
         const mcp_capabilities = if (self.mcp) |*runtime|
@@ -8067,7 +8065,7 @@ pub const Runtime = struct {
         if (include_revision) writer.print("\"revision\":\"{d}\",", .{self.revision}) catch return error.SnapshotTooLarge;
         writer.print("\"capabilities\":{{\"taskHistoryPersistence\":{},\"taskHistoryPersistenceHealth\":\"{s}\",\"taskHistoryRecoveryAvailable\":{},\"retainedTaskHistoryCount\":\"{d}\",\"conversationRecovery\":true,\"executionRebind\":true,\"structuredPlan\":false,\"typedOutputs\":true,\"typedFileChanges\":true,\"persistentWorkspacePermissions\":false,\"permissionProfiles\":{},\"automaticWorkspaces\":{},\"scheduledTasks\":{},\"scheduledTaskPersistence\":{},\"scheduledTaskPersistenceHealth\":\"{s}\",\"scheduledTaskRecoveryAvailable\":{},\"backgroundScheduleWake\":{},\"localSkillManagement\":{},\"skillManagementHealth\":\"{s}\",\"composerSkillVersion\":\"{d}\",\"managementSkillVersion\":\"{d}\",\"customProviderManagement\":{},\"customProviderSecretCapture\":{},\"customModelTest\":{},\"mcpManagement\":{},\"mcpConnectionApproval\":{},\"mcpSecretCapture\":{},\"mcpSecretMaxBytes\":{d},\"mcpOAuth\":{},\"attachments\":{{\"enabled\":{},\"imageFormats\":{s},\"maxFiles\":\"{d}\",\"maxFileBytes\":\"{d}\",\"maxStagedBytes\":\"{d}\"}}}},\"permissions\":{{\"availableProfiles\":", .{
             task_persistence_ready,
-            @tagName(self.task_persistence_health),
+            @tagName(self.history_writer.health),
             self.taskHistoryRecoveryAvailable(),
             self.task_runtime.retainedTaskCount(),
             permission_profiles_available,
@@ -8821,7 +8819,7 @@ pub const Runtime = struct {
         const metask_input = self.taskMetaskInput(query.task_id, metask_use);
         return .{
             .shutting_down = self.shutting_down,
-            .task_persistence_ready = self.task_persistence_health.operational(),
+            .task_persistence_ready = self.history_writer.health.operational(),
             .checkpoint_store_ready = self.checkpoint_store != null and
                 self.checkpoint_store_health.load(.acquire) == .ready,
             .execution_admission = if (binding == .blocked) .unavailable else .available,
@@ -9478,7 +9476,7 @@ pub const Runtime = struct {
     }
 
     fn reconcileCheckpointStoreNoFail(self: *Runtime) void {
-        if (self.task_persistence_health != .ready or
+        if (self.history_writer.health != .ready or
             self.checkpoint_store_health.load(.acquire) != .ready)
             return;
         const store = self.checkpoint_store orelse return;
@@ -9490,7 +9488,7 @@ pub const Runtime = struct {
     }
 
     fn cleanupFileChangeStoreNoFail(self: *Runtime) void {
-        if (self.task_persistence_health != .ready) return;
+        if (self.history_writer.health != .ready) return;
         const store = self.file_change_store orelse return;
         self.task_runtime.cleanupFileChangeStoreNoFail(
             store,
@@ -9501,7 +9499,7 @@ pub const Runtime = struct {
     /// A Task's attachments go with it. Their directory outlives it only when
     /// deletion stopped between the history commit and the files.
     fn cleanupAttachmentStoreNoFail(self: *Runtime) void {
-        if (self.task_persistence_health != .ready) return;
+        if (self.history_writer.health != .ready) return;
         const referenced = self.task_runtime.historyTaskIds(self.allocator) catch return;
         defer self.allocator.free(referenced);
         self.attachments.cleanupOrphanTaskFiles(self.task_runtime.owned_task_floor, referenced);
@@ -9525,7 +9523,7 @@ pub const Runtime = struct {
         // that cannot be read hide none: the reservation stays complete.
         if (self.schedule.highestOccurrenceTaskId()) |highest| reservation.claim(highest);
         self.task_runtime.reserveTaskNumbers(reservation.next);
-        switch (self.task_persistence_health) {
+        switch (self.history_writer.health) {
             .read_failed, .corrupt => self.task_runtime.owned_task_floor = reservation.newHistoryFloor(),
             .ready, .degraded, .unavailable, .write_failed, .outcome_unknown => {},
         }
@@ -10335,10 +10333,10 @@ pub const Runtime = struct {
         const ready = status.ready orelse return;
         // Maintenance is also not ready while the original transaction is
         // unresolved. Keep that stronger fact visible until token resolution.
-        if (!ready and self.task_persistence_health != .outcome_unknown) {
+        if (!ready and self.history_writer.health != .outcome_unknown) {
             // The snapshot historically projects write_failed here even when
             // the initial open failed. No credential write was attempted then.
-            const initial_failure = status.restore_failed and self.task_persistence_health == .read_failed;
+            const initial_failure = status.restore_failed and self.history_writer.health == .read_failed;
             self.history_writer.markWriteFailed(if (initial_failure) null else .unknown);
         }
     }
@@ -12357,7 +12355,7 @@ test "approval checkpoint restores before the first Run independently of the Tas
         defer restored.deinit();
         if (case.anchor_revision == 2) {
             const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
-            try std.testing.expect(restored.task_persistence_health != .degraded);
+            try std.testing.expect(restored.history_writer.health != .degraded);
             try std.testing.expectEqual(@as(u64, 2), task.durable.approval_revision);
             try std.testing.expectEqual(.full_access, task.durable.permission_profile);
             try std.testing.expectEqual(@as(u64, 0), task.durable.next_run_generation);
@@ -12370,7 +12368,7 @@ test "approval checkpoint restores before the first Run independently of the Tas
             try std.testing.expect(task_test_policy.checkpointMatchesCurrentHistory(task, record));
         } else {
             try std.testing.expect(restored.testTask(3) == null);
-            try std.testing.expectEqual(.degraded, restored.task_persistence_health);
+            try std.testing.expectEqual(.degraded, restored.history_writer.health);
         }
     }
 }
@@ -13857,7 +13855,7 @@ test "an Agent event drain leaves an unknown history outcome to the writer's one
     try startTestTools(&control, 5);
     history.outcome = .outcome_unknown;
     control.history_writer.commitProjection();
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     const commits = history.commits;
     for (0..5) |index| try queue.pushResult(index);
     try control.drainAgentEvents();
@@ -14406,7 +14404,7 @@ test "Workspace upsert unknown outcome stays usable and heals once the writer re
     try std.testing.expectEqual(@as(usize, 1), control.workspace.count(.manual));
     try std.testing.expectEqual(
         TaskPersistenceHealth.outcome_unknown,
-        control.task_persistence_health,
+        control.history_writer.health,
     );
     persistence.result = .committed;
     persistence.resolution_result = .committed;
@@ -14417,7 +14415,7 @@ test "Workspace upsert unknown outcome stays usable and heals once the writer re
     // No command reads the outcome back; the writer does, then writes what
     // memory holds.
     for (0..3) |_| try settleTestHistoryWriter(&control);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expect(!control.history_writer.blocked());
     try std.testing.expect(!control.history_writer.dirty);
 }
@@ -14930,7 +14928,7 @@ test "a Task saved by a newer build restores read-only and commits keep its fram
         );
         source.task_runtime.next_recent_order = 2;
         source.task_persistence = persistence.capability(null);
-        source.task_persistence_health = .ready;
+        source.history_writer.health = .ready;
         try source.history_writer.commit(null, .projection, null);
     }
     const newer_storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
@@ -14949,7 +14947,7 @@ test "a Task saved by a newer build restores read-only and commits keep its fram
         .{ .task_persistence = persistence.capability(newer) },
     );
     defer restored.deinit();
-    try std.testing.expectEqual(TaskPersistenceHealth.degraded, restored.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.degraded, restored.history_writer.health);
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
     try std.testing.expect(task.read_only_history != null);
     try std.testing.expectError(error.TaskReadOnly, restored.renameTask(3, "renamed"));
@@ -14987,7 +14985,7 @@ test "Task state round trip restores product history without fabricating a Sessi
         );
         source.task_runtime.next_recent_order = 2;
         source.task_persistence = persistence.capability(null);
-        source.task_persistence_health = .ready;
+        source.history_writer.health = .ready;
         try source.history_writer.commit(null, .projection, null);
         try std.testing.expectEqual(@as(usize, 1), persistence.commits);
         var running_tool = try testEnvelope(
@@ -15341,7 +15339,7 @@ test "clean shutdown persists an acknowledged completion without an eager commit
         var source = try testRuntime();
         defer source.deinit();
         source.task_persistence = persistence.capability(null);
-        source.task_persistence_health = .ready;
+        source.history_writer.health = .ready;
         const run = &source.testTaskSlots()[0].?.durable.runs[0].?;
         _ = commitTerminal(run, .completed, .completed, null, .reusable, "", false);
         finalizeTestTerminalEvents(&source);
@@ -15398,7 +15396,7 @@ test "one damaged Task record does not poison surviving history" {
     );
     defer restored.deinit();
     try std.testing.expect(restored.testTask(3) != null);
-    try std.testing.expectEqual(TaskPersistenceHealth.degraded, restored.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.degraded, restored.history_writer.health);
     var snapshot_storage: [96 * 1024]u8 = undefined;
     const snapshot = try restored.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
@@ -15409,7 +15407,7 @@ test "one damaged Task record does not poison surviving history" {
 
     try installTestExecution(&restored);
     try restored.renameTask(3, "Recovered history");
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.history_writer.health);
 }
 
 test "Automatic Workspace history survives an unavailable allocator" {
@@ -15424,7 +15422,7 @@ test "Automatic Workspace history survives an unavailable allocator" {
         source.testTaskSlots()[0].?.durable.project_id = null;
         source.task_runtime.next_recent_order = 2;
         source.task_persistence = persistence.capability(null);
-        source.task_persistence_health = .ready;
+        source.history_writer.health = .ready;
         try source.history_writer.commit(null, .projection, null);
     }
 
@@ -15440,7 +15438,7 @@ test "Automatic Workspace history survives an unavailable allocator" {
         },
     );
     defer restored.deinit();
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.history_writer.health);
     try std.testing.expect(!restored.automaticWorkspacesAvailable());
     const restored_workspace = restored.workspace.facts(1) orelse
         return error.TestUnexpectedResult;
@@ -15485,12 +15483,12 @@ test "Task persistence restore failure remains diagnostic while product mutation
     );
     defer control.deinit();
     try installTestExecution(&control);
-    try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.history_writer.health);
     _ = try control.openWorkspace(.{
         .workspace_root = root_path,
         .trust = .explicitly_trusted,
     });
-    try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.history_writer.health);
 }
 
 test "explicit Task history recovery is revision bound and preserves live Product state" {
@@ -15506,7 +15504,7 @@ test "explicit Task history recovery is revision bound and preserves live Produc
     var control = try testRuntime();
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .corrupt;
+    control.history_writer.health = .corrupt;
     const title_before = control.testTaskSlots()[0].?.durable.title;
     const revision = control.currentRevision();
 
@@ -15521,7 +15519,7 @@ test "explicit Task history recovery is revision bound and preserves live Produc
         PersistenceRecoveryOutcome.outcome_unknown,
         control.recoverTaskHistory(revision),
     );
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     try std.testing.expectEqualStrings(title_before, control.testTaskSlots()[0].?.durable.title);
     try std.testing.expect(control.canCreateTask());
     try std.testing.expect(control.taskHistoryRecoveryAvailable());
@@ -15531,7 +15529,7 @@ test "explicit Task history recovery is revision bound and preserves live Produc
     // The writer reads the unknown recovery back by itself, then writes what
     // memory holds; nothing is written over the unknown outcome first.
     for (0..3) |_| try settleTestHistoryWriter(&control);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expectEqual(@as(usize, 1), persistence.recoveries);
     try std.testing.expectEqual(@as(usize, 1), persistence.resolutions);
     try std.testing.expectEqualStrings(title_before, control.testTaskSlots()[0].?.durable.title);
@@ -15559,20 +15557,20 @@ test "Task persistence failure publishes metadata and retries the next save" {
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     try control.renameTask(3, "published in memory");
     try std.testing.expectEqualStrings(
         "published in memory",
         control.testTaskSlots()[0].?.durable.title,
     );
-    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
     try control.renameTask(3, "still failing");
     try std.testing.expectEqual(@as(usize, 1), records.count);
     try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "unknown" });
     persistence.result = .committed;
     try control.renameTask(3, "saved on retry");
     try std.testing.expectEqualStrings("saved on retry", control.testTaskSlots()[0].?.durable.title);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try control.renameTask(3, "saved again");
     try std.testing.expectEqual(@as(usize, 2), records.count);
     try records.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
@@ -15586,7 +15584,7 @@ test "ordinary unknown retains its token, backs off, and backfills newer memory 
     var control = try testRuntimeWith(.{ .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     try control.renameTask(3, "first candidate");
     const token = control.history_writer.ordinary_unknown.?;
     const commits = persistence.commits;
@@ -15611,7 +15609,7 @@ test "ordinary unknown retains its token, backs off, and backfills newer memory 
     try std.testing.expectEqual(commits + 1, persistence.commits);
     try std.testing.expect(control.history_writer.ordinary_unknown == null);
     try std.testing.expect(!control.history_writer.blocked());
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     var restored = try task_persistence.decode(std.testing.allocator, persistence.storage[0..persistence.len], control.taskPersistenceLimits());
     defer restored.deinit();
     try std.testing.expectEqualStrings("newer memory", restored.value.tasks[0].title);
@@ -15638,7 +15636,7 @@ test "a history readback that stays unknown backs off from one second to one min
     var control = try testRuntimeWith(.{ .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel } });
     defer control.deinit();
     control.task_persistence = history.capability();
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     try control.renameTask(3, "unknown");
     for (0..8) |round| {
         // Without a run clock only the timer makes the next readback due.
@@ -15667,32 +15665,32 @@ test "credential maintenance not ready preserves ordinary unknown health through
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
     control.task_persistence.credentials_fn = Harness.credentials;
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     try control.renameTask(3, "unconfirmed candidate");
     const token = control.history_writer.ordinary_unknown.?;
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     const revision = control.currentRevision();
     control.syncHistoryCredentials(null, null);
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     try std.testing.expectEqual(revision, control.currentRevision());
     try control.renameTask(3, "newer unsaved memory");
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     // The writer's own readback stays unknown and moves the revision on.
     try settleTestHistoryWriter(&control);
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     try std.testing.expectEqualSlices(u8, &token, &control.history_writer.ordinary_unknown.?);
     try std.testing.expectEqual(@as(usize, 1), persistence.commits);
     try std.testing.expect(control.history_writer.blocked());
     try settleTestHistoryWriter(&control);
-    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     persistence.resolution_result = .committed;
     persistence.result = .committed;
     // "Recover history" reads back at once, whatever the backoff says.
     try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
     for (0..3) |_| try settleTestHistoryWriter(&control);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expect(control.history_writer.ordinary_unknown == null);
     try std.testing.expectEqual(@as(usize, 0), persistence.recoveries);
 }
@@ -15832,7 +15830,7 @@ test "Product ownership: history writer readbacks after an unknown outcome are p
         var control = try testRuntime();
         defer control.deinit();
         control.task_persistence = history.capability();
-        control.task_persistence_health = .ready;
+        control.history_writer.health = .ready;
         const start = history.readbacks();
         try history_unknown_dispositions.leaveUnknown(&control, row.write);
         const commits = history.commits.load(.acquire);
@@ -15869,10 +15867,10 @@ test "a credential sync that finds the store busy leaves history health as it wa
     var control = try testRuntime();
     defer control.deinit();
     control.task_persistence = .{ .enabled = true, .credentials_fn = Busy.credentials };
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     const revision = control.currentRevision();
     control.syncHistoryCredentials(null, null);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expectEqual(revision, control.currentRevision());
 }
 
@@ -15887,7 +15885,7 @@ test "Task invariant rejection preserves the last good persistence candidate" {
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
 
     try control.history_writer.commit(null, .projection, null);
     const committed_len = persistence.len;
@@ -15914,7 +15912,7 @@ test "Task invariant rejection preserves the last good persistence candidate" {
     );
     try std.testing.expectEqual(
         TaskPersistenceHealth.write_failed,
-        control.task_persistence_health,
+        control.history_writer.health,
     );
 }
 
@@ -15936,13 +15934,13 @@ test "Task persistence failure rolls back deletion before physical release" {
     task.durable.archived = true;
     control.releaseTaskAttachmentNoFail(task, .cold_start);
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     const tracked_before_delete = control.projection_bytes;
 
     try std.testing.expectError(error.TaskPersistenceFailed, control.deleteTask(3));
     try std.testing.expect(control.testTask(3) != null);
     try std.testing.expectEqual(tracked_before_delete, control.projection_bytes);
-    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
     var snapshot_storage: [128 * 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
@@ -15953,7 +15951,7 @@ test "Task persistence failure rolls back deletion before physical release" {
     persistence.result = .committed;
     try control.deleteTask(3);
     try std.testing.expect(control.testTask(3) == null);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
 }
 
 test "idle history writer admits unrelated model selection and deletion during approval" {
@@ -16009,7 +16007,7 @@ test "writer release advances pending deletion before deferred history projectio
     finalizeTestTerminalEvents(&control);
     control.releaseTaskAttachmentNoFail(task, .cold_start);
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
 
     var held: TestHeldApprovalJob = .{};
     try held.hold(&control);
@@ -16023,7 +16021,7 @@ test "writer release advances pending deletion before deferred history projectio
     held.finish();
     control.syncLifecycle();
     try std.testing.expect(control.testTask(3) == null);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expect(!control.history_writer.dirty);
     try std.testing.expect(!control.history_writer.blocked());
     control.syncLifecycle();
@@ -16075,7 +16073,7 @@ test "pending Task deletion waits for the background readback of an earlier ordi
     try std.testing.expect(control.testTask(3) == null);
     try std.testing.expectEqual(@as(usize, 2), persistence.resolutions);
     try std.testing.expectEqual(@as(usize, 2), persistence.commits);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expect(control.history_writer.ordinary_unknown == null);
 }
 
@@ -16112,14 +16110,14 @@ test "Task persistence failure keeps Workspace state and retries later" {
         .trust = .explicitly_trusted,
     });
     try std.testing.expect(control.workspace.facts(root_id) != null);
-    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
     persistence.result = .committed;
     const source_id = try control.openWorkspace(.{
         .workspace_root = source_path,
         .trust = .explicitly_trusted,
     });
     try std.testing.expect(control.workspace.facts(source_id) != null);
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
 }
 
 test "explicit Schedule recovery is revision bound and reopens only its Product store" {
@@ -16159,7 +16157,7 @@ test "explicit Schedule recovery is revision bound and reopens only its Product 
     );
     try std.testing.expectEqual(SchedulePersistenceHealth.ready, control.schedule.persistenceHealth());
     try std.testing.expectEqual(@as(usize, 1), persistence.recoveries);
-    try std.testing.expectEqual(TaskPersistenceHealth.unavailable, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.unavailable, control.history_writer.health);
 }
 
 test "Product Control snapshot serializer keeps durable Metask intent after authorization loss" {
@@ -16280,7 +16278,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(commits + 2, persistence.commits);
 
     control.task_persistence = task_history.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     const readback_id = try control.createScheduledTask(.{
         .title = "Wait for history readback",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
@@ -16320,7 +16318,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(before_readback + 2, task_history.resolutions);
     try std.testing.expect(control.history_writer.ordinary_unknown == null);
 
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     const waiting_id = try control.createScheduledTask(.{
         .title = "Wait for history",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
@@ -20783,7 +20781,7 @@ test "approval unknown commit is read back by the writer without retrying or qua
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(@as(usize, 3), history.resolutions);
         try std.testing.expectEqual(@as(usize, 0), history.recoveries);
-        try std.testing.expectEqual(.ready, control.task_persistence_health);
+        try std.testing.expectEqual(.ready, control.history_writer.health);
         try std.testing.expect(!control.task_runtime.approvalHistoryBlocked());
         try std.testing.expectEqual(final == .committed, task.durable.permission_review_delegated);
         try std.testing.expectEqual(@as(u64, if (final == .committed) 2 else 1), task.durable.approval_revision);
@@ -24523,7 +24521,7 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
         saved_1000 = try saved.allocator().dupe(u8, try records.encoded(1000));
 
         control.task_persistence = history.capability(null);
-        control.task_persistence_health = .ready;
+        control.history_writer.health = .ready;
         try TestSupport.commitTaskHistory(&control);
         try std.testing.expect(history.len > large.len);
     }
@@ -24531,7 +24529,7 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
         .task_persistence = history.capability(storage[0..history.len]),
     });
     defer restored.deinit();
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.history_writer.health);
     var records = try readTestToolRecords(&restored, 3, 7);
     defer records.deinit();
     try std.testing.expectEqual(@as(usize, 1000), records.entries.items.len);
@@ -24570,14 +24568,14 @@ test "two long Runs and a third Task's Run interleave within the global budget a
         for ([_][2]u64{ .{ 3, 7 }, .{ 4, 8 }, .{ 5, 9 } }) |ids|
             try std.testing.expect(findRun(control.testTask(ids[0]).?.durable.runs, ids[1]).?.event_projection_failure == null);
         control.task_persistence = history.capability(null);
-        control.task_persistence_health = .ready;
+        control.history_writer.health = .ready;
         try TestSupport.commitTaskHistory(&control);
     }
     var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{
         .task_persistence = history.capability(storage[0..history.len]),
     });
     defer restored.deinit();
-    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.history_writer.health);
     for ([_][3]u64{ .{ 3, 7, long_run_calls }, .{ 4, 8, long_run_calls }, .{ 5, 9, 10 } }) |expected| {
         var records = try readTestToolRecords(&restored, expected[0], expected[1]);
         defer records.deinit();
@@ -24660,7 +24658,7 @@ test "a full global budget leaves a recording gap, refuses a new Run, restores w
 
     // Saved at a full budget, the history restores whole under the same one.
     control.task_persistence = history.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     try TestSupport.commitTaskHistory(&control);
     var restored_limits = testLimits();
     restored_limits.max_projection_bytes = control.limits.max_projection_bytes;
@@ -24669,7 +24667,7 @@ test "a full global budget leaves a recording gap, refuses a new Run, restores w
             .task_persistence = history.capability(storage[0..history.len]),
         });
         defer restored.deinit();
-        try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.task_persistence_health);
+        try std.testing.expectEqual(TaskPersistenceHealth.ready, restored.history_writer.health);
         var records = try readTestToolRecords(&restored, 3, 7);
         defer records.deinit();
         try std.testing.expectEqual(@as(usize, 8), records.entries.items.len);
@@ -24764,7 +24762,7 @@ test "a history store from a newer build is never offered for recovery" {
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
     for ([_]TaskPersistenceHealth{ .read_failed, .corrupt, .write_failed }) |health| {
-        control.task_persistence_health = health;
+        control.history_writer.health = health;
         control.task_persistence.restore_incompatible = false;
         try std.testing.expect(control.taskHistoryRecoveryAvailable());
         // A build that meets a migration it does not know, such as one from
@@ -24845,7 +24843,7 @@ test "projection gap preserves completion, continuation and completion-seen pers
 
     try std.testing.expect(control.task_runtime.markCompletionSeen(3, run.id));
     control.task_persistence = persistence.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     try control.replaceTracked(&control.testTaskSlots()[0].?.durable.workspace_root, "/tmp/metawork-test", control.limits.max_workspace_bytes);
     try control.history_writer.commit(null, .projection, null);
     var restored = try task_persistence.decode(std.testing.allocator, storage[0..persistence.len], control.taskPersistenceLimits());
@@ -26386,7 +26384,7 @@ test "full approval lane keeps confirmation pending and retires confirmed blob a
     defer control.deinit();
     control.checkpoint_store = &store;
     control.task_persistence = history.capability(null);
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
 
     const blob = "unreferenced checkpoint";
     var digest: [32]u8 = undefined;
@@ -26504,7 +26502,7 @@ test "approval shutdown settles joined history outcomes before releasing Task re
                 try std.testing.expect(!task.durable.permission_review_delegated);
                 try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
                 try std.testing.expect(control.task_runtime.approvalHistoryBlocked());
-                try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
+                try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
             },
         }
     }
@@ -26625,13 +26623,13 @@ test "approval projection writes deferred facts off-thread and its unknown readb
         history.released.store(true, .release);
         for (0..2000) |_| {
             control.syncLifecycle();
-            if (control.history_writer.background_unknown != null or control.task_persistence_health == .write_failed) break;
+            if (control.history_writer.background_unknown != null or control.history_writer.health == .write_failed) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         if (case.projection == .failed) {
             try std.testing.expect(control.history_writer.background_unknown == null);
             try std.testing.expect(control.history_writer.dirty);
-            try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+            try std.testing.expectEqual(.write_failed, control.history_writer.health);
             try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
             try std.testing.expectEqual(@as(u64, 2), task.durable.approval_revision);
             for (0..10) |_| control.syncLifecycle();
@@ -26644,7 +26642,7 @@ test "approval projection writes deferred facts off-thread and its unknown readb
                 if (!control.history_writer.blocked()) break;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
-            try std.testing.expectEqual(.ready, control.task_persistence_health);
+            try std.testing.expectEqual(.ready, control.history_writer.health);
             try std.testing.expect(!control.history_writer.dirty);
             try std.testing.expectEqual(@as(usize, 3), history.worker_commits);
             try std.testing.expectEqual(@as(usize, 0), history.resolutions);
@@ -26659,7 +26657,7 @@ test "approval projection writes deferred facts off-thread and its unknown readb
             continue;
         }
         const retained = control.history_writer.background_unknown orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
+        try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
         try std.testing.expectEqual(@as(u64, 2), task.durable.approval_revision);
@@ -26684,7 +26682,7 @@ test "approval projection writes deferred facts off-thread and its unknown readb
         try std.testing.expect(HeldExecutor.cancel(&held, &held));
         control.syncLifecycle();
         try std.testing.expectEqualSlices(u8, &retained, &control.history_writer.background_unknown.?);
-        try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
+        try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
         try std.testing.expect(!control.task_runtime.approval_cleanup_leases.hasLive());
         try std.testing.expectEqual(@as(usize, 1), history.resolutions);
         try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
@@ -26706,7 +26704,7 @@ test "approval projection writes deferred facts off-thread and its unknown readb
         try std.testing.expect(control.history_writer.background_unknown == null);
         try std.testing.expect(!control.history_writer.blocked());
         try std.testing.expect(!control.history_writer.dirty);
-        try std.testing.expectEqual(.ready, control.task_persistence_health);
+        try std.testing.expectEqual(.ready, control.history_writer.health);
         try std.testing.expectEqual(@as(usize, 3), history.resolutions);
         try std.testing.expectEqual(@as(usize, 3), history.worker_commits);
         try std.testing.expectEqual(main_commits, history.main_commits);
@@ -27214,7 +27212,7 @@ test "history import degradation survives normalized startup metadata" {
     capability.restore_degraded = true;
     var control = try testRuntimeWith(.{ .task_persistence = capability });
     defer control.deinit();
-    try std.testing.expectEqual(TaskPersistenceHealth.degraded, control.task_persistence_health);
+    try std.testing.expectEqual(TaskPersistenceHealth.degraded, control.history_writer.health);
 }
 
 test "learned short credentials scrub Runtime retained and readonly originals without changing tags" {
@@ -27535,7 +27533,7 @@ test "trusted delivery and image metadata survive full display capacity beside e
         try std.testing.expectEqual(commits + 1, history.commits);
         try std.testing.expectEqual(revision + 1, control.revision);
         try std.testing.expect(control.encoded_views.get(key) == null);
-        try std.testing.expect(control.task_persistence_health == .ready);
+        try std.testing.expect(control.history_writer.health == .ready);
         try std.testing.expect(run.first_event_rejection == null);
         var saved = try task_persistence.decode(std.testing.allocator, storage[0..history.len], testTaskPersistenceLimits());
         defer saved.deinit();
