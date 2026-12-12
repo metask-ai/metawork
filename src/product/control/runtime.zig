@@ -16016,6 +16016,164 @@ test "credential maintenance not ready preserves ordinary unknown health through
     try std.testing.expectEqual(@as(usize, 0), persistence.recoveries);
 }
 
+/// A history store whose writes and readbacks keep an unknown outcome. It
+/// counts what reaches it, and on which thread.
+const TestUnknownHistory = struct {
+    main_thread: std.Thread.Id,
+    commits: std.atomic.Value(usize) = .init(0),
+    main_readbacks: std.atomic.Value(usize) = .init(0),
+    worker_readbacks: std.atomic.Value(usize) = .init(0),
+
+    fn commit(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.commits.fetchAdd(1, .acq_rel);
+        candidate.token = @splat(29);
+        return .outcome_unknown;
+    }
+
+    fn resolve(context: ?*anyopaque, _: task_persistence.CommitToken) TaskPersistenceCommit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.main_thread)
+            _ = self.main_readbacks.fetchAdd(1, .acq_rel)
+        else
+            _ = self.worker_readbacks.fetchAdd(1, .acq_rel);
+        return .outcome_unknown;
+    }
+
+    fn capability(self: *@This()) TaskPersistence {
+        return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve, .recover_fn = commit };
+    }
+
+    fn readbacks(self: *@This()) struct { main: usize, worker: usize } {
+        return .{ .main = self.main_readbacks.load(.acquire), .worker = self.worker_readbacks.load(.acquire) };
+    }
+};
+
+/// Lifecycle passes until no history job runs; the job itself runs on the
+/// approval executor.
+fn settleTestHistoryWriter(control: *Runtime) !void {
+    for (0..2000) |_| {
+        control.syncLifecycle();
+        if (!control.task_runtime.approvalHistoryWorkerActive()) return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+// What the history writer does after each kind of write ends with an unknown
+// outcome (docs/plans/product-owner-architecture.md §1.5), pinned before S1
+// moves the writer into its own component. A row that changes is an intended
+// behavior change and is listed in that PR.
+const history_unknown_dispositions = struct {
+    const Write = enum {
+        /// A best-effort commit on the main thread, such as after a command.
+        ordinary,
+        /// A best-effort commit the approval lane wrote for the writer.
+        background_projection,
+        /// A required commit: Schedule occurrences, deletion.
+        required,
+        /// An Inbox handoff's confirmed commit.
+        handoff,
+        /// A model selection's confirmed commit.
+        model_intent,
+        /// An approval mode change's confirmed commit.
+        approval,
+    };
+    const Readbacks = struct { main: usize = 0, worker: usize = 0 };
+    const Row = struct {
+        write: Write,
+        /// Readbacks three plain lifecycle passes issue.
+        wakes: Readbacks,
+        /// Readbacks the next attempt to write the same kind issues.
+        next_write: Readbacks,
+        /// Readbacks the user's "recover history" issues.
+        recovery: Readbacks,
+    };
+    const rows = [_]Row{
+        .{ .write = .ordinary, .wakes = .{}, .next_write = .{ .main = 1 }, .recovery = .{ .main = 1 } },
+        .{ .write = .background_projection, .wakes = .{}, .next_write = .{}, .recovery = .{ .worker = 1 } },
+        .{ .write = .required, .wakes = .{}, .next_write = .{ .main = 1 }, .recovery = .{ .main = 1 } },
+        .{ .write = .handoff, .wakes = .{}, .next_write = .{ .main = 1 }, .recovery = .{ .main = 1 } },
+        .{ .write = .model_intent, .wakes = .{}, .next_write = .{}, .recovery = .{ .worker = 1 } },
+        .{ .write = .approval, .wakes = .{}, .next_write = .{}, .recovery = .{ .worker = 1 } },
+    };
+
+    /// Leaves the writer holding an unknown outcome of `write`.
+    fn leaveUnknown(control: *Runtime, write: Write) !void {
+        switch (write) {
+            .ordinary => try control.renameTask(3, "unknown ordinary write"),
+            .background_projection => {
+                control.approval_history_dirty = true;
+                try settleTestHistoryWriter(control);
+                try std.testing.expect(control.approval_history_unknown != null);
+            },
+            .required, .handoff => try std.testing.expectError(
+                error.TaskPersistenceOutcomeUnknown,
+                control.commitTaskStateWithCheckpoint(null, .required),
+            ),
+            .model_intent => try std.testing.expectError(
+                error.TaskPersistenceOutcomeUnknown,
+                control.selectTaskModel(3, testTaskModelSelectionInput(control, 0, "fixture-model")),
+            ),
+            .approval => control.testTask(3).?.approval_change = .{
+                .revision = 2,
+                .target = .full_access,
+                .phase = .outcome_unknown,
+                .unknown_history = .{ .token = @splat(31), .mode_commit = false },
+            },
+        }
+        try std.testing.expect(control.approvalHistoryBlocked());
+    }
+
+    /// Attempts the next write of the same kind; none may go through.
+    fn writeAgain(control: *Runtime, write: Write) !void {
+        switch (write) {
+            .ordinary, .background_projection, .approval => try control.renameTask(3, "newer memory"),
+            .required => try std.testing.expect(control.requiredHistoryBlocked()),
+            .handoff => try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.handoffReady()),
+            .model_intent => try std.testing.expectError(
+                error.TaskBusy,
+                control.selectTaskModel(3, testTaskModelSelectionInput(control, 0, "fixture-model")),
+            ),
+        }
+    }
+};
+
+test "Product ownership: history writer readbacks after an unknown outcome are pinned (S1 table)" {
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.task_persistence_health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        const commits = history.commits.load(.acquire);
+        const start = history.readbacks();
+
+        for (0..3) |_| try settleTestHistoryWriter(&control);
+        const after_wakes = history.readbacks();
+        try std.testing.expectEqual(row.wakes.main, after_wakes.main - start.main);
+        try std.testing.expectEqual(row.wakes.worker, after_wakes.worker - start.worker);
+
+        try history_unknown_dispositions.writeAgain(&control, row.write);
+        try settleTestHistoryWriter(&control);
+        const after_write = history.readbacks();
+        try std.testing.expectEqual(row.next_write.main, after_write.main - after_wakes.main);
+        try std.testing.expectEqual(row.next_write.worker, after_write.worker - after_wakes.worker);
+        // An unknown outcome is never written over.
+        try std.testing.expectEqual(commits, history.commits.load(.acquire));
+
+        try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+        try settleTestHistoryWriter(&control);
+        const after_recovery = history.readbacks();
+        try std.testing.expectEqual(row.recovery.main, after_recovery.main - after_write.main);
+        try std.testing.expectEqual(row.recovery.worker, after_recovery.worker - after_write.worker);
+        try std.testing.expect(control.approvalHistoryBlocked());
+        try std.testing.expectEqual(commits, history.commits.load(.acquire));
+    }
+}
+
 test "Task invariant rejection preserves the last good persistence candidate" {
     const persistence_storage = try std.testing.allocator.alloc(
         u8,
