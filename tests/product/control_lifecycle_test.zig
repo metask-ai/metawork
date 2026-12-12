@@ -6114,6 +6114,15 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     try control.setTaskArchived(task_id, false);
     try control.renameTask(task_id, "Still usable");
     persistence.result = .committed;
+    // The writer's timer comes due, and its readback decides the unknown
+    // write; no command reads it back.
+    control.onHistoryReadbackTimer();
+    for (0..10_000) |_| {
+        control.syncLifecycle();
+        if (!control.history_writer.blocked()) break;
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(!control.history_writer.blocked());
     try control.renameTask(task_id, "Saved after retry");
     fake_core.setCheckpointGeneration(1);
     const continuation_id = try runPreparedTask(&control, task_id, .{
@@ -7551,6 +7560,97 @@ test "interactive Product Task remains accepted when history commit outcome is u
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"tasks\":[]") == null);
 }
 
+test "a message queued behind an unknown history write starts once the writer reads it back, with no other command (W2)" {
+    const Timer = struct {
+        armed: usize = 0,
+        last_delay_ms: u64 = 0,
+        fn arm(context: ?*anyopaque, delay_ms: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.armed += 1;
+            self.last_delay_ms = delay_ms;
+            return true;
+        }
+        fn cancel(_: ?*anyopaque) void {}
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 1,
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(
+        std.testing.io,
+        std.testing.allocator,
+        root_storage[0..root_len],
+    );
+    defer automatic_root.deinit();
+    var task_persistence: TaskPersistenceProbe = .{ .result = .outcome_unknown };
+    var timer: Timer = .{};
+    var control = try product_control.Runtime.init(
+        std.testing.allocator,
+        std.testing.io,
+        runtime.runtimePort(),
+        .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        },
+        .{
+            .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+            .task_persistence = task_persistence.capability(),
+            .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel },
+        },
+    );
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "First" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    // The history write's outcome is unknown, and the writer's readbacks
+    // stay unknown while the store does.
+    for (0..2000) |_| {
+        control.syncLifecycle();
+        if (timer.armed != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(@as(usize, 1), timer.armed);
+    try std.testing.expectEqual(@as(u64, 1_000), timer.last_delay_ms);
+    try std.testing.expect(control.history_writer.blocked());
+
+    const sent = try control.sendInput("queued", task_id, .{ .text = "Go on" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    for (0..20) |_| control.syncLifecycle();
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+    fake_core.unlock();
+
+    // The store recovers. Application runs the writer's timer out; nothing
+    // else writes history, and plain wakes carry the message into its Run.
+    task_persistence.result = .committed;
+    control.onHistoryReadbackTimer();
+    var run_calls: usize = 1;
+    for (0..2000) |_| {
+        control.syncLifecycle();
+        fake_core.lock();
+        run_calls = fake_core.run_calls;
+        fake_core.unlock();
+        if (run_calls == 2) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(@as(usize, 2), run_calls);
+    try std.testing.expect(!control.history_writer.blocked());
+}
+
 test "Product multimodal admission consumes staging and publishes metadata-only history" {
     fake_core.reset();
     const runtime = try createTestComposition(.{
@@ -8228,6 +8328,14 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try std.testing.expect(control.history_writer.pending_handoff != null);
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.lookupHandoffReceipt(binding, source.account, &instance, "create-1"));
     persistence.result = .committed;
+    // The writer reads the handoff's write back by itself and the handoff
+    // completes then; no command reads it back.
+    for (0..10_000) |_| {
+        control.syncLifecycle();
+        if (control.history_writer.pending_handoff == null) break;
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(control.history_writer.pending_handoff == null);
     const id = (try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1")).?;
     persistence.result = .committed;
     const replay = try control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual);
@@ -12748,9 +12856,19 @@ test "recovery binding confirmation retains candidates and never writes on the m
             }
             try std.testing.expectEqual(.outcome_unknown, restore.binding_commit);
             const retained = restore.unknown_history orelse return error.TestUnexpectedResult;
+            // The writer reads the binding back once by itself. The readback
+            // stays unknown, the candidate stays, and the next readback waits
+            // for the writer's timer or the user.
+            for (0..2000) |_| {
+                control.syncLifecycle();
+                if (history.resolutions == 1 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
             for (0..10) |_| control.syncLifecycle();
             try std.testing.expectEqual(@as(usize, 1), history.worker_commits);
-            try std.testing.expectEqual(@as(usize, 0), history.resolutions);
+            try std.testing.expectEqual(@as(usize, 1), history.resolutions);
+            try std.testing.expectEqualSlices(u8, &retained, &restore.unknown_history.?);
+            try std.testing.expectEqual(.outcome_unknown, restore.binding_commit);
             var held = HeldExecutor{};
             const copy = retained;
             try control.task_runtime.queueRecoveryHistory(task_id, .{ .resolution = copy }, history.capability(null), .{ .context = &held, .enqueue_fn = HeldExecutor.enqueue, .cancel_fn = HeldExecutor.cancel }, .{ .notify_fn = Harness.wake });
@@ -12758,16 +12876,15 @@ test "recovery binding confirmation retains candidates and never writes on the m
             control.syncLifecycle();
             try std.testing.expectEqualSlices(u8, &retained, &restore.unknown_history.?);
             try std.testing.expectEqual(.outcome_unknown, restore.binding_commit);
-            for (0..2) |resolution| {
-                try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-                for (0..2000) |_| {
-                    control.syncLifecycle();
-                    if (history.resolutions == resolution + 1 and !control.task_runtime.approvalHistoryWorkerActive()) break;
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-                }
-                try std.testing.expectEqual(resolution + 1, history.resolutions);
-                if (resolution == 0) try std.testing.expectEqualSlices(u8, &retained, &restore.unknown_history.?);
+            // The user's "recover history" reads back at once; this readback
+            // decides.
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+            for (0..2000) |_| {
+                control.syncLifecycle();
+                if (history.resolutions == 2 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
+            try std.testing.expectEqual(@as(usize, 2), history.resolutions);
         }
         for (0..2000) |_| {
             control.syncLifecycle();
@@ -13095,15 +13212,16 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 var source = try store.openVerified(baseline, &cancelled);
                 source.deinit();
                 try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unconfirmed baseline cannot execute" }));
-                for (0..10) |_| control.syncLifecycle();
-                try std.testing.expectEqual(@as(usize, 1), history.mode_writes);
-                try std.testing.expectEqual(@as(usize, 0), history.resolutions);
-                try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+                // The writer reads the baseline back once by itself. It stays
+                // unknown, and the next readback waits for the writer's timer
+                // or the user.
                 for (0..2000) |_| {
                     control.syncLifecycle();
-                    if (!control.task_runtime.approvalJobFor(task_id)) break;
+                    if (history.resolutions == 1 and !control.task_runtime.approvalJobFor(task_id)) break;
                     try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 }
+                for (0..10) |_| control.syncLifecycle();
+                try std.testing.expectEqual(@as(usize, 1), history.mode_writes);
                 try std.testing.expectEqual(@as(usize, 1), history.resolutions);
                 try std.testing.expectEqualSlices(u8, &retained, &task.approval_change.?.unknown_history.?.token);
                 try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
@@ -13173,9 +13291,16 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             new_source.deinit();
             try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unknown mode cannot execute" }));
             const writes = history.mode_writes;
+            // The writer reads the mode back once by itself; it stays unknown.
+            for (0..2000) |_| {
+                control.syncLifecycle();
+                if (history.resolutions == 1 and !control.task_runtime.approvalJobFor(task_id)) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
             for (0..10) |_| control.syncLifecycle();
             try std.testing.expectEqual(writes, history.mode_writes);
-            try std.testing.expectEqual(@as(usize, 0), history.resolutions);
+            try std.testing.expectEqual(@as(usize, 1), history.resolutions);
+            try std.testing.expectEqualSlices(u8, &retained, &task.approval_change.?.unknown_history.?.token);
             fake_core.lock();
             const premature_restores = fake_core.checkpoint_restores;
             fake_core.unlock();
@@ -13205,16 +13330,10 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 try std.testing.expectEqual(@as(u64, if (case.candidate_is_canonical) 2 else 1), saved.durable.approval_revision);
                 try std.testing.expect(!saved.runtime.hasAttachedSession());
             }
-            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-            for (0..2000) |_| {
-                control.syncLifecycle();
-                if (!control.task_runtime.approvalJobFor(task_id)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            }
-            try std.testing.expectEqual(@as(usize, 1), history.resolutions);
             try std.testing.expectEqualSlices(u8, &retained, &task.approval_change.?.unknown_history.?.token);
             try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
             try std.testing.expectEqual(writes, history.mode_writes);
+            // The user's "recover history" reads back at once; it decides.
             try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
             for (0..5000) |_| {
                 control.syncLifecycle();

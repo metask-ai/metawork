@@ -406,12 +406,16 @@ pub const Store = struct {
         return self.commitGeneration(candidate, self.currentEpoch(), confirmed);
     }
 
+    /// A confirmed commit returns the same outcomes as an ordinary one: an
+    /// unknown outcome is read back by the writer's background job through
+    /// `resolve`, never here.
     pub fn commitGeneration(self: *Store, candidate: *wire.Candidate, epoch: u64, confirmed: bool) wire.Commit {
+        _ = confirmed;
         self.mutex.lockUncancelable(self.io);
         defer self.unlockDatabase();
         const current = self.currentEpoch();
         if (current == 0 or epoch != current) return .failed;
-        return self.commitLocked(candidate, confirmed);
+        return self.commitLocked(candidate);
     }
 
     fn currentEpoch(self: *Store) u64 {
@@ -476,14 +480,16 @@ pub const Store = struct {
         return .{ .allocator = self.allocator, .bytes = bytes, .values = values };
     }
 
-    fn commitLocked(self: *Store, candidate: *wire.Candidate, confirmed: bool) wire.Commit {
+    fn commitLocked(self: *Store, candidate: *wire.Candidate) wire.Commit {
         candidate.token = null;
         candidate.failure = null;
         // A scoped request refused before prepare has not written any rows.
         const blocked: wire.Commit = if (candidate.header_scope != null) .failed else .outcome_unknown;
         if (self.pending_publication != null) return blocked;
         if (self.incompatible or self.restore_failed) return .failed;
-        if (self.pending != null and self.resolvePending() == .outcome_unknown) return blocked;
+        // An unknown write is read back only through `resolve`, by the
+        // writer's background job; a commit never does it on the way.
+        if (self.pending != null) return blocked;
         if (self.database == null or self.requires_reopen) self.refreshConfirmedWithCause() catch |err| {
             candidate.failure_origin = log.storageFailureOrigin(err);
             return .failed;
@@ -512,7 +518,7 @@ pub const Store = struct {
         if (prepared.failure_cause) |err| candidate.failure_origin = log.storageFailureOrigin(err);
         if (outcome == .outcome_unknown or (outcome == .committed and !self.sanitizePending())) {
             self.pending = prepared;
-            return if (confirmed) self.resolveLocked(token) else .outcome_unknown;
+            return .outcome_unknown;
         }
         prepared.deinit();
         if (outcome != .committed) self.requires_reopen = true;
@@ -564,11 +570,11 @@ pub const Store = struct {
         if (self.incompatible) return .failed;
         if (self.pending_publication != null) {
             if (!self.resolvePublication()) return .outcome_unknown;
-            return self.commitLocked(candidate, true);
+            return self.commitLocked(candidate);
         }
         if (self.pending != null) {
             if (self.resolvePending() == .outcome_unknown) return .outcome_unknown;
-            return self.commitLocked(candidate, true);
+            return self.commitLocked(candidate);
         }
         const token = self.newToken() catch return .failed;
         candidate.token = token;
@@ -1157,11 +1163,54 @@ test "SQLite history confirms unknown without replay and backfills failed unrela
     state.tasks[1].title = "unrelated change";
     store.database.?.test_hooks.lose_ack_after_commit = true;
     bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
-    try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    var recovered = try wire.decodeRecovering(a, bytes, store.limits);
+    defer recovered.deinit();
+    var candidate: wire.Candidate = .{ .value = recovered.value, .preserved = recovered.preserved };
+    // A confirmed commit returns its unknown outcome; the writer's readback,
+    // not the commit, decides it.
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&candidate, true));
+    try std.testing.expect(store.pending != null);
+    try std.testing.expectEqual(wire.Commit.committed, store.resolve(candidate.token.?));
     const loaded = try product.loadHistory(arena.allocator(), std.testing.allocator, store.database.?.capability(), store.limits);
     try std.testing.expectEqualStrings("pending change", loaded.value.tasks[0].title);
     try std.testing.expectEqualStrings("unrelated change", loaded.value.tasks[1].title);
     try std.testing.expect(store.pending == null);
+}
+
+test "SQLite history never reads back a pending write on the way to another commit" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
+    var unknown: wire.Candidate = .{ .value = try testHistory(arena.allocator(), 1, 1, "landed without an answer") };
+    store.database.?.test_hooks.lose_ack_after_commit = true;
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&unknown, false));
+    const token = unknown.token.?;
+    const witness = store.repository.?.witness;
+
+    // The write did land, so a readback would decide it at once. Neither an
+    // ordinary nor a confirmed commit performs one: both wait, the pending
+    // write stays as it is, and a scoped handoff is refused before any row.
+    var newer: wire.Candidate = .{ .value = try testHistory(arena.allocator(), 1, 1, "newer memory") };
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&newer, false));
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&newer, true));
+    newer.header_scope = .{ .task_ids = &.{1} };
+    try std.testing.expectEqual(wire.Commit.failed, store.commit(&newer, true));
+    newer.header_scope = null;
+    try std.testing.expect(store.pending != null);
+    try std.testing.expect(std.meta.eql(witness, store.repository.?.witness));
+
+    try std.testing.expectEqual(wire.Commit.committed, store.resolve(token));
+    try std.testing.expect(store.pending == null);
+    try std.testing.expectEqual(wire.Commit.committed, store.commit(&newer, false));
+    const loaded = try product.loadHistory(arena.allocator(), a, store.database.?.capability(), store.limits);
+    try std.testing.expectEqualStrings("newer memory", loaded.value.tasks[0].runs[0].assistant);
 }
 
 test "SQLite history slot reuse restores Task and Workspace identity order" {

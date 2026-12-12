@@ -5,6 +5,16 @@
 //! unknown. It is a component of Control, not an aggregate: Task history and
 //! Workspace registration share one store.
 //!
+//! A write whose outcome is unknown is never written over and never read
+//! back on the main thread. The writer reads it back on the approval lane,
+//! one readback at a time, whatever kind of write it was: a best-effort or
+//! required commit, a handoff, a model selection, an approval mode change or
+//! a restore's binding. A readback that stays unknown waits 1 s, then twice
+//! as long each time up to 60 s, before the next; the user's "recover
+//! history" may try again at once. Until a readback decides, everything the
+//! unknown write froze stays frozen: no write is retried, no candidate
+//! dropped, no outcome guessed.
+//!
 //! The writer has two halves until S5 of the plan: the writes it makes on
 //! the main thread, and the jobs on the approval lane, whose slots are still
 //! Task's. Task reaches the writer through three approval callbacks
@@ -106,6 +116,26 @@ pub const Writer = struct {
     timer: ReadbackTimer = .{},
     /// Whether `timer` is armed.
     timer_armed: bool = false,
+    /// The readback on the approval lane, and whose unknown write it reads.
+    readback: ?Readback = null,
+    /// How long the readback after one that stayed unknown waits; 0 before
+    /// the first such readback.
+    readback_backoff_ms: u64 = 0,
+    /// When, on the run clock, the next readback is due; null when it is due
+    /// now. Without a run clock only the timer or the user makes it due.
+    readback_due_ms: ?u64 = null,
+
+    const Readback = enum {
+        /// `ordinary_unknown`, and the handoff that waits on it.
+        ordinary,
+        /// `background_unknown`.
+        background,
+        /// An approval mode change's or a restore binding's write; its token
+        /// is Task's.
+        adoption,
+    };
+    pub const first_backoff_ms: u64 = std.time.ms_per_s;
+    pub const max_backoff_ms: u64 = std.time.ms_per_min;
 
     fn control(self: *Writer) *Runtime {
         return @alignCast(@fieldParentPtr("history_writer", self));
@@ -130,7 +160,7 @@ pub const Writer = struct {
         const configured = c.task_persistence.enabled or c.task_persistence.restore_failed;
         const unconfigured = c.task_persistence_health == .unavailable and !configured;
         return switch (kind) {
-            .projection => if (!self.resolveOrdinary())
+            .projection => if (self.ordinaryPending())
                 .outcome_unknown
             else if (c.task_runtime.approvalChangePending() or self.blocked())
                 .busy
@@ -138,14 +168,12 @@ pub const Writer = struct {
                 .open,
             .required => if (self.requiredBlocked())
                 .busy
-            else if (!self.resolveOrdinary())
-                .outcome_unknown
             else
                 .open,
             .handoff => if (!c.task_persistence.enabled or c.task_persistence_health == .degraded or
                 !c.task_persistence_health.allowsWrite(.after_readback))
                 .unavailable
-            else if (!self.resolveOrdinary() or self.pending_handoff != null)
+            else if (self.ordinaryPending())
                 .outcome_unknown
             else if (self.requiredBlocked() or c.task_runtime.approvalChangePending())
                 .busy
@@ -176,37 +204,111 @@ pub const Writer = struct {
         };
     }
 
-    fn resolveOrdinary(self: *Writer) bool {
-        const c = self.control();
-        const token = self.ordinary_unknown orelse return self.pending_handoff == null;
-        c.syncHistoryCredentials(null, null);
-        const outcome = c.task_persistence.resolveCommit(token);
-        if (outcome == .outcome_unknown) return false;
-        self.ordinary_unknown = null;
-        if (self.pending_handoff) |*transaction| {
-            if (transaction.created) |*created| created.task.reveal();
-            c.finishHandoff(transaction, outcome == .committed);
-            self.pending_handoff = null;
-            self.setHealth(if (outcome == .committed) .ready else .write_failed, .unknown);
-            c.bumpRevision();
-        }
-        return true;
+    /// An ordinary write, or a handoff that waits on it, has no known outcome.
+    fn ordinaryPending(self: *const Writer) bool {
+        return self.ordinary_unknown != null or self.pending_handoff != null;
     }
 
     /// Whether a required commit must wait. Required commits get every wake
     /// before an opportunistic projection.
-    pub fn requiredBlocked(self: *Writer) bool {
+    pub fn requiredBlocked(self: *const Writer) bool {
+        return self.backgroundBlocked() or self.ordinaryPending();
+    }
+
+    /// The readback of `ordinary_unknown` decided: the write landed or it did
+    /// not. A handoff that waited on it ends now; otherwise what memory has
+    /// that the store may not is written again.
+    fn settleOrdinary(self: *Writer, committed: bool) void {
         const c = self.control();
-        if (self.backgroundBlocked()) return true;
-        if (self.ordinary_unknown == null) return self.pending_handoff != null;
-        if (!self.resolveOrdinary()) return true;
-        if (!c.shutting_down) _ = c.change_notifier.notify();
-        return false;
+        self.ordinary_unknown = null;
+        if (self.pending_handoff) |*transaction| {
+            if (transaction.created) |*created| created.task.reveal();
+            c.finishHandoff(transaction, committed);
+            self.pending_handoff = null;
+            self.setHealth(if (committed) .ready else .write_failed, .unknown);
+        } else {
+            self.dirty = true;
+            self.setHealth(.ready, .unknown);
+        }
+        c.bumpRevision();
+    }
+
+    /// Which unknown write the next readback reads; null when none waits.
+    fn readbackTarget(self: *const Writer) ?Readback {
+        if (self.ordinary_unknown != null) return .ordinary;
+        if (self.background_unknown != null) return .background;
+        if (self.controlConst().task_runtime.approvalHistoryBlocked()) return .adoption;
+        return null;
+    }
+
+    /// Hands one readback to the approval lane, whatever its backoff says.
+    fn startReadback(self: *Writer, target: Readback) !void {
+        const c = self.control();
+        if (c.task_runtime.approvalHistoryWorkerActive()) return error.TaskBusy;
+        switch (target) {
+            .ordinary, .background => {
+                if (!c.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
+                c.syncHistoryCredentials(null, null);
+                const token = if (target == .ordinary) self.ordinary_unknown.? else self.background_unknown.?;
+                var input: task_runtime.HistoryInput = .{ .resolution = token };
+                errdefer input.deinit();
+                try c.task_runtime.queueApprovalProjection(input, c.task_persistence, c.approvalExecutor(), c.approvalNotifier());
+            },
+            .adoption => try c.task_runtime.queueTaskHistoryReadback(c.task_persistence, c.approvalExecutor(), c.approvalNotifier()),
+        }
+        self.readback = target;
+    }
+
+    /// One readback stayed unknown: the next one waits, longer each time.
+    fn backOff(self: *Writer) void {
+        const c = self.control();
+        self.readback_backoff_ms = if (self.readback_backoff_ms == 0)
+            first_backoff_ms
+        else
+            @min(self.readback_backoff_ms *| 2, max_backoff_ms);
+        self.readback_due_ms = if (c.run_clock.now()) |now| now +| self.readback_backoff_ms else std.math.maxInt(u64);
+        self.cancelTimer();
+        if (self.timer.enabled and !c.shutting_down)
+            self.timer_armed = self.timer.arm_after(self.timer.context, self.readback_backoff_ms);
+    }
+
+    /// A readback decided: the next unknown write starts without waiting.
+    fn resetBackoff(self: *Writer) void {
+        self.readback_backoff_ms = 0;
+        self.readback_due_ms = null;
+        self.cancelTimer();
+    }
+
+    fn readbackDue(self: *const Writer) bool {
+        const due = self.readback_due_ms orelse return true;
+        const now = self.controlConst().run_clock.now() orelse return false;
+        return now >= due;
+    }
+
+    /// Starts the readback an unknown write waits for, once its backoff has
+    /// passed. A finished readback of Task's own write is judged here: Task
+    /// reaped it, so the writer sees only whether Task still waits.
+    fn pumpReadback(self: *Writer) void {
+        const c = self.control();
+        if (c.shutting_down) return;
+        if (c.task_runtime.approvalHistoryWorkerActive()) return;
+        if (self.readback == .adoption) {
+            self.readback = null;
+            if (self.readbackTarget() == .adoption) self.backOff() else self.resetBackoff();
+        }
+        const target = self.readbackTarget() orelse return;
+        if (!self.readbackDue()) return;
+        self.startReadback(target) catch |err| switch (err) {
+            // Task has no token to read back: the transaction ends its own way.
+            error.ApprovalUnavailable => {},
+            else => self.backOff(),
+        };
     }
 
     /// Application ran the readback timer out.
     pub fn onTimer(self: *Writer) void {
         self.timer_armed = false;
+        self.readback_due_ms = null;
     }
 
     pub fn cancelTimer(self: *Writer) void {
@@ -243,23 +345,30 @@ pub const Writer = struct {
         return task_persistence.OwnedCandidate.capture(c.allocator, .{ .value = scratch.state, .preserved = scratch.preserved });
     }
 
-    pub fn queueProjection(self: *Writer, resolve_only: bool) !void {
+    /// Hands the writer's own best-effort commit to the approval lane.
+    pub fn queueProjection(self: *Writer) !void {
         const c = self.control();
         if (!c.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
-        if (resolve_only and !c.task_runtime.approvalHistoryWorkerActive()) c.syncHistoryCredentials(null, null);
-        var input: task_runtime.HistoryInput = if (resolve_only)
-            .{ .resolution = self.background_unknown orelse return error.TaskBusy }
-        else
-            .{ .candidate = try self.captureCandidate(null) };
+        var input: task_runtime.HistoryInput = .{ .candidate = try self.captureCandidate(null) };
         errdefer input.deinit();
         try c.task_runtime.queueApprovalProjection(input, c.task_persistence, c.approvalExecutor(), c.approvalNotifier());
-        if (!resolve_only) self.dirty = false;
+        self.dirty = false;
     }
 
     /// The approval lane finished the writer's own job: a projection or the
     /// readback of `background_unknown`.
     fn finishProjection(self: *Writer, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
         const c = self.control();
+        if (completion.readback) {
+            const target = self.readback orelse .background;
+            self.readback = null;
+            const decided = if (completion.commit) |result| result != .outcome_unknown else false;
+            if (decided) self.resetBackoff() else if (!c.shutting_down) self.backOff();
+            if (target == .ordinary) {
+                if (decided) self.settleOrdinary(completion.commit.? == .committed);
+                return;
+            }
+        }
         if (completion.commit) |result| switch (result) {
             .committed, .failed => {
                 if (completion.readback) {
@@ -319,10 +428,12 @@ pub const Writer = struct {
         return changed;
     }
 
-    /// Hands a pending projection to the approval lane when nothing blocks.
+    /// Starts a due readback, else hands a pending projection to the approval
+    /// lane when nothing blocks.
     pub fn flushProjection(self: *Writer) void {
+        self.pumpReadback();
         if (self.gate(.background_projection) != .open) return;
-        self.queueProjection(false) catch |err| switch (err) {
+        self.queueProjection() catch |err| switch (err) {
             error.QueueFull, error.TaskBusy => {},
             else => self.markWriteFailed(.unknown),
         };
@@ -346,28 +457,21 @@ pub const Writer = struct {
         c.syncLifecycle();
         if (c.shutting_down) return .shutting_down;
         if (expected_revision != c.revision) return .stale_revision;
-        // An approval candidate owns the indeterminate history transaction.
-        // Resolve it on the bounded executor; never quarantine or rewrite it.
-        const resolved_pending = self.ordinary_unknown != null;
-        if (!self.resolveOrdinary()) return .outcome_unknown;
-        defer if (resolved_pending and !self.blocked()) {
-            _ = c.change_notifier.notify();
-        };
-        if (self.background_unknown != null) {
-            self.queueProjection(true) catch return .unavailable;
+        // An unknown write owns the indeterminate history transaction. Read
+        // it back on the bounded executor now, whatever the backoff says;
+        // never quarantine or rewrite it.
+        if (self.readbackTarget()) |target| {
+            if (self.readback != null) return .outcome_unknown;
+            self.startReadback(target) catch return .unavailable;
             c.bumpRevision();
             return .outcome_unknown;
         }
         if (self.dirty and !self.blocked() and c.task_persistence_health == .write_failed) {
-            self.queueProjection(false) catch return .unavailable;
+            self.queueProjection() catch return .unavailable;
             c.bumpRevision();
             return .outcome_unknown;
         }
-        if (self.blocked()) {
-            c.task_runtime.queueTaskHistoryReadback(c.task_persistence, c.approvalExecutor(), c.approvalNotifier()) catch return .unavailable;
-            c.bumpRevision();
-            return .outcome_unknown;
-        }
+        if (self.blocked()) return .unavailable;
         if (!self.recoveryAvailable()) return switch (c.task_persistence_health) {
             .ready, .degraded => .not_required,
             else => .unavailable,
@@ -376,7 +480,7 @@ pub const Writer = struct {
         defer scratch.deinit();
         if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return .failed;
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
-        return switch (if (resolved_pending) c.task_persistence.commitConfirmed(&candidate) else c.task_persistence.recover(&candidate)) {
+        return switch (c.task_persistence.recover(&candidate)) {
             .committed => recovered: {
                 self.setHealth(.ready, .unknown);
                 self.dirty = false;
@@ -557,10 +661,6 @@ pub const Writer = struct {
     pub fn commit(self: *Writer, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
         const c = self.control();
         const started_ms = c.run_clock.now();
-        // A required check first resolves what it can; what it resolved is
-        // not this commit's to announce.
-        if (purpose == .required and self.requiredBlocked()) return error.TaskBusy;
-        const resolved_pending = self.ordinary_unknown != null;
         switch (self.gate(if (purpose == .required) .required else .projection)) {
             .open => {},
             .outcome_unknown => return error.TaskPersistenceOutcomeUnknown,
@@ -574,9 +674,6 @@ pub const Writer = struct {
             },
             .not_configured, .unavailable => unreachable,
         }
-        defer if (resolved_pending and !c.shutting_down and !self.blocked()) {
-            _ = c.change_notifier.notify();
-        };
         // Retry failed memory scrubs using the Store's retained credential
         // lease, even if its execution owner has already retired.
         c.syncHistoryCredentials(null, null);
