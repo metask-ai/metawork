@@ -2,7 +2,7 @@ import {
   approvalModes,
   type ApprovalMode,
   type TaskView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import type { ApprovalRequest } from "./mode-state.ts";
 import { SelectionMenu } from "../../components/ui/SelectionMenu.tsx";
 import { Button } from "../../components/ui/button.tsx";

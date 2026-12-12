@@ -44,13 +44,13 @@ import {
   restoredHandoffDraft,
   type HandoffDraft,
 } from "../features/inbox/handoff-drafts.ts";
-import type { WireOriginalMessage } from "../bridge/drafts.ts";
+import type { WireOriginalMessage } from "../contracts/drafts.ts";
 import { useHostDrafts } from "./host-drafts.ts";
 import type {
   HandoffSource,
   InboxMessage,
   InboxTaskView,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 import { newComposerOperationId } from "../features/composer/drafts.ts";
 import {
   useCallback,
@@ -232,14 +232,14 @@ import {
   BridgeClient,
   BridgeCommandTimeoutError,
   RendererBridgeContractError,
-} from "../bridge/client.ts";
-import { AppConnection } from "../bridge/connection.ts";
+} from "../services/client.ts";
+import { AppConnection } from "../services/connection.ts";
 import {
   AttachmentCleanupError,
   type AttachmentAddOperation,
   type AddSource,
   type AddView,
-} from "../bridge/attachment-receive.ts";
+} from "../services/attachment-receive.ts";
 import type {
   TaskCreateReason,
   TaskCompactReason,
@@ -267,7 +267,7 @@ import type {
   AppSnapshot,
   UiResponsePayload,
   ReasoningEffort,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
 import {
@@ -390,7 +390,7 @@ type LocalTaskSubmission = {
   reason?: MutationReason;
   blockingTaskId?: string;
   reusableDraft?: boolean;
-  inputSize?: import("../bridge/contracts.ts").InputSizeLimit;
+  inputSize?: import("../contracts/contracts.ts").InputSizeLimit;
 };
 import {
   ArchiveNotice,
@@ -463,7 +463,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHostQuery, setSearchHostQuery] = useState("");
   const [searchCursor, setSearchCursor] = useState<
-    import("../bridge/contracts.ts").SearchCursor | null
+    import("../contracts/contracts.ts").SearchCursor | null
   >(null);
   const openGlobalSearch = useCallback(
     (opener?: HTMLElement) => {
@@ -594,7 +594,7 @@ export default function App() {
     [],
   );
   const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
-    import("../bridge/contracts.ts").MediaTarget
+    import("../contracts/contracts.ts").MediaTarget
   > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
   const attachmentBusyRef = useRef(false);
@@ -1575,34 +1575,34 @@ export default function App() {
   );
   const loadAttachmentThumbnail = useCallback(
     (
-      target: import("../bridge/contracts.ts").MediaTarget,
-      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+      target: import("../contracts/contracts.ts").MediaTarget,
+      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
     ) => client.attachmentThumbnail(target, options),
     [client],
   );
   const loadAttachmentPreview = useCallback(
     (
-      target: import("../bridge/contracts.ts").MediaTarget,
-      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+      target: import("../contracts/contracts.ts").MediaTarget,
+      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
     ) => client.previewAttachment(target, options),
     [client],
   );
   const loadFilePreview = useCallback(
     (
       target: FileTarget,
-      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
     ) => client.previewFile(target, options),
     [client],
   );
   const describeFile = useCallback(
     (
       target: FileTarget,
-      options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
     ) => client.describeFile(target, options),
     [client],
   );
   const runFileAction = useCallback<
-    import("../bridge/contracts.ts").FileActionHandler
+    import("../contracts/contracts.ts").FileActionHandler
   >(
     (target, action, signal) => client.fileAction(target, action, signal),
     [client],
@@ -1646,7 +1646,7 @@ export default function App() {
         workspaceId: string,
         workspaceEpoch: string,
         path: string,
-        options?: import("../bridge/contracts.ts").FilePreviewLoadOptions,
+        options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
       ) =>
         client.listWorkspaceDirectory(
           taskId,
@@ -2988,7 +2988,7 @@ export default function App() {
   }
   async function runAccountCommand(
     invoke: () => Promise<
-      import("../bridge/contracts.ts").AccountCommandResult
+      import("../contracts/contracts.ts").AccountCommandResult
     >,
     cancelling = false,
   ) {

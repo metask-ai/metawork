@@ -1,5 +1,8 @@
-import { MetaWorkError } from "./metawork-error.ts";
-import type { FilePreviewImage, PreviewMediaType } from "./contracts.ts";
+import { MetaWorkError } from "../contracts/metawork-error.ts";
+import type {
+  FilePreviewImage,
+  PreviewMediaType,
+} from "../contracts/contracts.ts";
 import { Slots, PreviewCapacityError } from "./preview-slots.ts";
 
 export class PreviewImageSecurityError extends MetaWorkError {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { BridgeClient } from "../bridge/client.ts";
-import type { HostSettings, SettingsChange } from "../bridge/settings.ts";
+import type { BridgeClient } from "../services/client.ts";
+import type { HostSettings, SettingsChange } from "../contracts/settings.ts";
 import { useI18n } from "../i18n/context.ts";
 import { registerLocalePersistence } from "../i18n/locale-persistence.ts";
 import { importLegacyPreferences } from "./legacy-preferences-import.ts";

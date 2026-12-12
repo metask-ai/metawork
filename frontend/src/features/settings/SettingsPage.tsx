@@ -3,7 +3,7 @@ import type {
   AccountView,
   ModelsView,
   AppSnapshot,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { TaskSummary, WorkspaceView } from "../../bridge/contracts.ts";
+import type { TaskSummary, WorkspaceView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { SearchField } from "../../components/ui/search-field.tsx";

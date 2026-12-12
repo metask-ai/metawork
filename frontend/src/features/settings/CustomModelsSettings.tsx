@@ -5,7 +5,7 @@ import type {
   ModelMetadata,
   ModelsView,
   Protocol,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Badge } from "../../components/ui/badge.tsx";

@@ -742,7 +742,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | PR | 内容 | 为什么排在这里 | App.tsx 预计减少 |
 |---|---|---|---|
 | A | 边界守卫改成表驱动，用今天的目录名落地 R1–R6、R9、R10，每条带合成违规样例；清掉今天 5 处 features → app 导入（`product-identity.ts` 搬到 account；`FeedbackReports` 改收自己声明的窄端口 `AutomaticErrorReportsSetting`，由 App 从 `useHostSettings` 适配后传入，`HostSettingsControl` 不搬；`new-task-model-selection.ts` 搬到 `app-state/`）。不改行为。**实施说明见 §10.4** | 改名之前必须先有 R1，否则改名会让规则静默失效 | 约 0（新增 12 行、删 3 行：2 行 import 路径，其余是端口适配） |
-| B | 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
+| B | **12-12 做了合同、fixture 和 `services/` 三件；`app-state/` → `stores/` 没在这个 PR 做，仍待做。实施记录见 §10.5。** 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
 | C | `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350 |
 | D | `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300 |
 | 1 | 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60 |
@@ -891,6 +891,34 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
   node --test scripts/attachment-removal.test.mjs scripts/composer-submission.test.mjs scripts/feedback-interaction.test.mjs scripts/model-setup.test.mjs scripts/run-error-report.test.mjs scripts/skill-import-interaction.test.mjs scripts/task-archive-visibility.test.mjs scripts/task-panel.test.mjs
   ```
 - 全量 `npm run test:node` 交给 CI。
+
+### 10.5 PR B 实施记录（12-12，基于 main `b7582d0b`）
+
+**做了什么**（全部 `git mv`，第一个提交只有移动）：
+- 10 个合同文件和 `__fixtures__/`（23 个样本）从 `frontend/src/bridge/` 搬到 `frontend/src/contracts/`。
+- 其余 9 个文件（`client.ts`、`connection.ts`、`snapshot/` 两个、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`attachment-receive.ts`、`window-chrome.ts`、`renderer-errors.ts`）改名到 `frontend/src/services/`。前端不再有 `bridge/` 目录。
+- `feedbackStageBytes`、`utf8Parts` 从 `contracts/feedback.ts` 移进 `services/client.ts`，放在唯一的使用方 `stageFeedback` 旁边，不新开顶层条目；D13 拆 `client.ts` 时随反馈请求一起去 `services/requests/`。
+- **没做 `app-state/` → `stores/`**：本 PR 的说明只要求 D6。R1 登记表里因此还是 `app-state`，层表的注释写明它暂不改名。
+
+**守卫**（`scripts/test-support/frontend-boundaries.mjs`）：
+- R1 登记表换成 `app`、`app-state`、`components`、`contracts`、`features`、`i18n`、`platform`、`services`、`styles`；`contracts/` 按目录成层，原来按文件列的 `contractFiles` 删掉。
+- `contracts/` 只导入 `contracts/`，`platform/` 只取类型；`services/` 导入 `services/`、`contracts/`，`platform/` 只取类型；两层都不导入 React、不放 `.tsx`。
+- 按方案放宽：`components/`（含 `ai/`、`ui/`）可以只取 `contracts/` 的类型。`components/ai/` 那条旧的正则用例照旧不许导入 `contracts/`、`services/`，等于原来不许导入 `bridge/`。
+- R9 改成只有 `services/` 能碰 `window.zero`。
+- 新增 R11：`services/` 的顶层条目是一张「条目 → 走哪条通道」的登记表（`registeredServiceEntries`），含方案列的 11 项；`requests/`、`react/` 还不存在，先登记，`react/` 到 PR C 再单独成层，在那之前按 `services/` 的规则（不导入 React）检查。不在表里的文件，代码和非代码都报 R11。
+- 合成样例：R1 加旧目录 `bridge/`；R5 加 `contracts/` 导入 `services/`、`app-state/`、`platform/` 的值，`components/` 值导入合同、导入 `services/` 的类型；R6 加 `contracts/view.tsx`；R11 加 `services/theme.ts`、`services/format-date.ts`、`services/utils/retry.ts`、`services/README.md`。正例加 `components/` 只取合同类型。
+
+**和方案数字的差异**（方案基线 `78e677d9`，本 PR 基线 `b7582d0b`）：
+
+| 项 | 方案 | 实测 | 原因 |
+|---|---|---|---|
+| 外部导入合同 | 约 109（`contracts.ts` 99） | 122 处，99 个文件；`contracts.ts` 112 | 多出的 13 处是 `import("…/contracts.ts")` 类型引用，方案没数 |
+| 外部导入通信层 | 约 20 | 20 | 一致 |
+| 实际改写的前端 import | 约 130 | 179 处，117 个文件 | 另有 37 处是原 `bridge/` 内部、合同和通信层之间的相互导入 |
+| 脚本里的路径串 | 131（64 + 67） | 181：合同 44、通信层 69、fixture 68 | 方案只数了 `frontend/src/bridge/` 前缀，漏了 Vite 的 `"/src/bridge/…"` 写法 47 处（`client.ts` 41 等）和 `resolve(sourceRoot, "bridge", …)` 2 处；fixture 多 1 处是 `38c223af` 新加的样本 |
+| `build.zig` 的 `@embedFile` | 21 行 | 22 行 | `38c223af` 新加 `permission-sensitive-read.fixture`；样本共 23 个，只有 `skill-builtin.fixture` 没被嵌入 |
+| 文档 | `project-structure.md:51`、`transition-compatibility.md:150,165` | `project-structure.md:52,60`、`transition-compatibility.md:151,166` | 行号后移一行；`project-structure.md:60` 那段也写了 `bridge/`，一并改 |
+| Zig 注释 | 3 行 | 3 行 | 一致 |
 
 ## 11. 长期文档要改的地方（问题 9）
 

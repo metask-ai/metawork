@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 
-import type { AppSnapshot } from "../../bridge/contracts.ts";
+import type { AppSnapshot } from "../../contracts/contracts.ts";
 import {
   acceptUiResponse,
   beginUiResponse,

@@ -1,5 +1,5 @@
 import { useEventCallback } from "../../components/ui/useEventCallback.ts";
-import type { FeedbackRequest } from "../../bridge/feedback.ts";
+import type { FeedbackRequest } from "../../contracts/feedback.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
 import { RunFiles } from "./RunFiles.tsx";
@@ -36,7 +36,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { maxPreviewImageBytes } from "../../bridge/contracts.ts";
+import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
 import {
   createRailPosition,
@@ -59,7 +59,7 @@ import type {
   RunView,
   TaskView,
   UiResponsePayload,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   Activity,
   Composer,

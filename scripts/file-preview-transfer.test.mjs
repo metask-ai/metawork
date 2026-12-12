@@ -6,9 +6,9 @@ import {
   decodeFileDescription,
   decodeFilePreview,
   decodeWorkspaceDirectory,
-} from "../frontend/src/bridge/decode-contracts.ts";
-import { FilePreviewLoader } from "../frontend/src/bridge/file-preview.ts";
-import { commands } from "../frontend/src/bridge/commands.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
+import { FilePreviewLoader } from "../frontend/src/services/file-preview.ts";
+import { commands } from "../frontend/src/contracts/commands.ts";
 
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=",

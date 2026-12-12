@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 import {
   decodeFileActionResult,
   decodeFileActionCancel,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/output-action.fixture",
+      "../frontend/src/contracts/__fixtures__/output-action.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -341,7 +341,7 @@ test("Save shared fixture is strict and cannot masquerade as a read or reveal re
   const wire = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/output-save.fixture",
+        "../frontend/src/contracts/__fixtures__/output-save.fixture",
         import.meta.url,
       ),
       "utf8",

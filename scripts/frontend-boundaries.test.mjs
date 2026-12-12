@@ -88,6 +88,9 @@ const violationSamples = [
   // R1: only registered top-level entries; no import may leave the table.
   ["R1", { "lib/x.ts": "export const x = 1;" }],
   ["R1", { "app-state2/store.ts": "export const x = 1;" }],
+  // The old transport directory: its files live in contracts/ and services/.
+  ["R1", { "bridge/client.ts": "export const x = 1;" }],
+  ["R1", { "features/x/a.ts": 'import { c } from "../../bridge/client.ts";' }],
   // was: App composition belongs in app/.
   ["R1", { "App.tsx": "export default function App() { return null; }" }],
   ["R1", { "features/x/a.ts": 'import { y } from "../../lib/y.ts";' }],
@@ -124,9 +127,9 @@ const violationSamples = [
   // R4: lower layers and side branches never import features or app/.
   ["R4", { "app-state/s.ts": 'import { y } from "../features/x/y.ts";' }],
   ["R4", { "i18n/x.ts": 'import App from "../app/App.tsx";' }],
-  // was: bridge/ imports no product layer.
-  ["R4", { "bridge/client.ts": 'import { y } from "../features/x/y.ts";' }],
-  ["R4", { "bridge/contracts.ts": 'import "../app/App.tsx";' }],
+  // was: bridge/ (now services/ and contracts/) imports no product layer.
+  ["R4", { "services/client.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "contracts/contracts.ts": 'import "../app/App.tsx";' }],
   // was: components are reusable UI, below app/ and features.
   [
     "R4",
@@ -137,47 +140,82 @@ const violationSamples = [
   // R5: the order among lower layers.
   [
     "R5",
-    { "bridge/client.ts": 'import { store } from "../app-state/store.ts";' },
+    { "services/client.ts": 'import { store } from "../app-state/store.ts";' },
+  ],
+  // contracts/ imports no other layer, only platform/ types.
+  [
+    "R5",
+    {
+      "contracts/contracts.ts":
+        'import { BridgeClient } from "../services/client.ts";',
+    },
   ],
   [
     "R5",
-    { "bridge/contracts.ts": 'import { BridgeClient } from "./client.ts";' },
+    {
+      "contracts/x.ts":
+        'import type { C } from "../services/snapshot/view-cache.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "contracts/x.ts":
+        'import { readLocalPreference } from "../platform/x.ts";',
+    },
+  ],
+  [
+    "R5",
+    { "contracts/x.ts": 'import { store } from "../app-state/store.ts";' },
   ],
   [
     "R5",
     {
       "app-state/x.ts":
-        'import type { BridgeClient } from "../bridge/client.ts";',
+        'import type { BridgeClient } from "../services/client.ts";',
     },
   ],
   [
     "R5",
     {
-      "bridge/x.ts": 'import { readLocalPreference } from "../platform/x.ts";',
+      "services/connection.ts":
+        'import { readLocalPreference } from "../platform/x.ts";',
     },
   ],
   // was: bridge/ and app-state/ import no UI layer.
   [
     "R5",
-    { "bridge/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
+    {
+      "services/connection.ts":
+        'import { Icon } from "../components/ui/Icon.tsx";',
+    },
   ],
   [
     "R5",
-    { "bridge/x.ts": 'import type { MessageId } from "../i18n/context.ts";' },
+    {
+      "services/connection.ts":
+        'import type { MessageId } from "../i18n/context.ts";',
+    },
   ],
   [
     "R5",
     { "app-state/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
   ],
   ["R5", { "app-state/x.ts": 'export * from "../i18n/context.ts";' }],
-  // was: components import neither bridge/ nor app-state/. Strict today, even
-  // for contract types; PR B allows contract types once they have their own
-  // directory.
+  // was: components import neither bridge/ nor app-state/. They may now take
+  // contract types, but no contract value and nothing from services/.
   [
     "R5",
     {
       "components/FileMenu.tsx":
-        'import type { FileView } from "../bridge/contracts.ts";',
+        'import { emptyView } from "../contracts/contracts.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/ui/x.tsx":
+        'import type { BridgeClient } from "../../services/client.ts";',
     },
   ],
   [
@@ -188,27 +226,42 @@ const violationSamples = [
     },
   ],
   // i18n may take contract types only.
-  ["R5", { "i18n/x.ts": 'import { commands } from "../bridge/contracts.ts";' }],
-  ["R5", { "i18n/x.ts": 'import type { C } from "../bridge/client.ts";' }],
+  [
+    "R5",
+    { "i18n/x.ts": 'import { commands } from "../contracts/contracts.ts";' },
+  ],
+  ["R5", { "i18n/x.ts": 'import type { C } from "../services/client.ts";' }],
   ["R5", { "platform/x.ts": 'import { t } from "../i18n/runtime.ts";' }],
   // R6: the transport and the store stay React-free.
-  ["R6", { "bridge/x.ts": 'import { useState } from "react";' }],
-  ["R6", { "bridge/x.ts": 'import type { ReactNode } from "react";' }],
-  ["R6", { "bridge/view.tsx": "export const view = <div />;" }],
+  ["R6", { "services/connection.ts": 'import { useState } from "react";' }],
   [
     "R6",
     {
-      "bridge/decode-contracts.ts":
+      "services/snapshot/view-cache.ts":
+        'import type { ReactNode } from "react";',
+    },
+  ],
+  ["R6", { "services/snapshot/view.tsx": "export const view = <div />;" }],
+  [
+    "R6",
+    {
+      "contracts/decode-contracts.ts":
         'import { createRoot } from "react-dom/client";',
     },
   ],
+  ["R6", { "contracts/view.tsx": "export const view = <div />;" }],
   // was: app-state/ is React-free and holds no .tsx.
   ["R6", { "app-state/x.ts": 'import { useMemo } from "react";' }],
   ["R6", { "app-state/x.tsx": "export const x = 1;" }],
-  // R9, was: window.zero only in bridge/.
+  // R9, was: window.zero only in bridge/ (now services/).
   ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
   ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
-  ["R9", { "bridge/contracts.ts": "export const raw = window.zero;" }],
+  ["R9", { "contracts/contracts.ts": "export const raw = window.zero;" }],
+  // R11: services/ holds only its registered Host/SDK channel entries.
+  ["R11", { "services/theme.ts": "export const theme = {};" }],
+  ["R11", { "services/format-date.ts": "export const format = () => '';" }],
+  ["R11", { "services/utils/retry.ts": "export const retry = () => {};" }],
+  ["R11", { "services/README.md": "" }],
 ];
 
 test("each boundary rule rejects its synthetic violation", () => {
@@ -232,7 +285,8 @@ test("the boundary check reads real imports, not text", () => {
       "features/mcp/a.ts": [
         'import { b } from "./b.ts";',
         'import { c } from "./nested/c.ts";',
-        'import { BridgeCommandTimeoutError } from "../../bridge/client.ts";',
+        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+        'import { emptyView } from "../../contracts/contracts.ts";',
         'import { store } from "../../app-state/store.ts";',
         'import { Button } from "../../components/ui/button.tsx";',
         'import { useI18n } from "../../i18n/context.ts";',
@@ -241,22 +295,31 @@ test("the boundary check reads real imports, not text", () => {
     },
     // Type-only, in every spelling, where only types are allowed.
     {
-      "i18n/a.ts": 'import type { TaskView } from "../bridge/contracts.ts";',
-      "i18n/b.ts": 'import { type TaskView } from "../bridge/contracts.ts";',
-      "i18n/c.ts": 'export type { TaskView } from "../bridge/contracts.ts";',
-      "i18n/d.ts": 'type T = import("../bridge/contracts.ts").TaskView;',
-      "bridge/settings.ts":
+      "i18n/a.ts": 'import type { TaskView } from "../contracts/contracts.ts";',
+      "i18n/b.ts": 'import { type TaskView } from "../contracts/contracts.ts";',
+      "i18n/c.ts": 'export type { TaskView } from "../contracts/contracts.ts";',
+      "i18n/d.ts": 'type T = import("../contracts/contracts.ts").TaskView;',
+      "components/FileMenu.tsx":
+        'import type { FileView } from "../contracts/contracts.ts";',
+      "components/ai/x.tsx":
+        'import { type TaskView } from "../../contracts/contracts.ts";',
+      "contracts/settings.ts":
         'import type { Locale } from "../platform/local-preferences.ts";',
-      "bridge/client.ts":
+      "services/client.ts":
         'import type { P } from "../platform/local-preferences.ts";',
     },
-    // app-state takes contract values; bridge/ takes its own contracts.
+    // app-state takes contract values; services/ takes contract values.
     {
       "app-state/store.ts":
-        'import { emptyView } from "../bridge/contracts.ts";',
-      "bridge/client.ts": 'import { commands } from "./commands.ts";',
-      "bridge/snapshot/view-cache.ts":
-        'import { decode } from "../decode-contracts.ts";',
+        'import { emptyView } from "../contracts/contracts.ts";',
+      "contracts/contracts.ts": 'import { commands } from "./commands.ts";',
+      "services/client.ts":
+        'import { commands } from "../contracts/commands.ts";',
+      "services/snapshot/view-cache.ts":
+        'import { decode } from "../../contracts/decode-contracts.ts";',
+      "services/requests/mcp.ts":
+        'import { BridgeClient } from "../client.ts";',
+      "services/react/HostProvider.ts": 'import { c } from "../client.ts";',
     },
     // Assets and stylesheets have no layer; the root entries compose all.
     {
@@ -268,7 +331,7 @@ test("the boundary check reads real imports, not text", () => {
       "vite-env.d.ts": "declare const version: string;",
       "index.css": "",
       "styles/tokens.css": "",
-      "bridge/__fixtures__/view.fixture": "",
+      "contracts/__fixtures__/view.fixture": "",
       "components/ai/README.md": "",
     },
   ])
@@ -324,7 +387,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
 
     assert.doesNotMatch(
       source,
-      /from\s+["']\.\.\/(?:features|bridge|app-state|app)\//,
+      /from\s+["']\.\.\/(?:features|contracts|services|app-state|app)\//,
       `${path} must not import product or transport owners`,
     );
     assert.doesNotMatch(
@@ -673,7 +736,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
   const chromeBridge = await readFile(
-    resolve(sourceRoot, "bridge", "window-chrome.ts"),
+    resolve(sourceRoot, "services", "window-chrome.ts"),
     "utf8",
   );
   const manifest = await readFile(
@@ -787,7 +850,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
 test("timed-out mutations resync from Host state without automatic replay", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const client = await readFile(
-    resolve(sourceRoot, "bridge", "client.ts"),
+    resolve(sourceRoot, "services", "client.ts"),
     "utf8",
   );
 

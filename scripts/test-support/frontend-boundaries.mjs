@@ -5,11 +5,11 @@
 // real tree and the synthetic violation samples in
 // scripts/frontend-boundaries.test.mjs go through the same function.
 //
-// Layer names are today's directory names. The approved plan
-// (docs/plans/frontend-architecture.md §9) renames them in one mechanical PR:
-// app-state/ → stores/, the contract files of bridge/ → contracts/, the rest
-// of bridge/ → services/. That PR edits this table. A rename that forgets
-// it fails R1 on every file it moved, instead of the rules going quiet.
+// Layer names are the directory names. The approved plan
+// (docs/plans/frontend-architecture.md §9) gave the contracts their own
+// directory, contracts/, and renamed the rest of the old bridge/ to
+// services/. app-state/ keeps its name for now. A rename that forgets this
+// table fails R1 on every file it moved, instead of the rules going quiet.
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -20,33 +20,44 @@ import ts from "typescript";
 export const registeredDirectories = [
   "app",
   "app-state",
-  "bridge",
   "components",
+  "contracts",
   "features",
   "i18n",
   "platform",
+  "services",
   "styles",
 ];
 export const registeredRootFiles = ["main.tsx", "bootstrap.ts", "index.css"];
 // Plus any root `*.d.ts` (ambient declarations).
 
 /**
- * The contract files: pure data and pure functions — wire types, decoding,
- * the generated wire format, command and event names, error classes. They
- * live in bridge/ today and form their own layer under it.
+ * R11: services/ carries the Host/SDK channel — the only adapter of
+ * window.zero — and nothing else: no business orchestration, theme,
+ * localization, local capability or global state. Its top-level entries are
+ * registered here with the channel each one serves; a new entry names its
+ * channel in this list, where review sees it.
  */
-export const contractFiles = [
-  "contracts.ts",
-  "decode-contracts.ts",
-  "generated-wire.ts",
-  "wire-codec.ts",
-  "commands.ts",
-  "drafts.ts",
-  "feedback.ts",
-  "settings.ts",
-  "contract-error.ts",
-  "metawork-error.ts",
-].map((name) => `bridge/${name}`);
+export const registeredServiceEntries = {
+  "client.ts":
+    "every Host command and event: transport, timeouts and connection-level state",
+  "requests/":
+    "the typed requests of one Host namespace each, split out of client.ts (D13)",
+  "react/":
+    "the React binding of the Host session (PR C); it gets its own layer row then, and until then the services/ rules hold",
+  "connection.ts":
+    "revision and Host signal events, and the scoped snapshot reads they trigger",
+  "snapshot/":
+    "snapshot and snapshot chunk reads, and the view cache they fill",
+  "file-preview.ts": "file, media and thumbnail preview transfer",
+  "preview-image-pool.ts":
+    "decode admission for preview bytes received over that transfer",
+  "preview-slots.ts":
+    "the bounded queue for preview preparation, receipt and decode",
+  "attachment-receive.ts": "attachment add: staged chunks and their cleanup",
+  "window-chrome.ts": "window chrome connect, refresh, control and disconnect",
+  "renderer-errors.ts": "Renderer error reports",
+};
 
 const any = "any";
 
@@ -66,7 +77,7 @@ export const layers = {
       "feature",
       "app-state",
       "contracts",
-      "bridge",
+      "services",
       "components",
       "i18n",
       "platform",
@@ -83,17 +94,18 @@ export const layers = {
     react: false,
     tsx: false,
   },
-  bridge: {
-    values: ["bridge", "contracts"],
+  services: {
+    values: ["services", "contracts"],
     types: ["platform"],
     react: false,
     tsx: false,
   },
-  // Today components/ (with ai/ and ui/) takes nothing from bridge/, not
-  // even contract types. Once the contracts have their own directory (PR B),
-  // this becomes: contract types only, the way Cherry Studio lets its
-  // renderer take only types from its contracts.
-  components: { values: ["components", "i18n", "platform"] },
+  // components/ (with ai/ and ui/) may take contract types only, the way
+  // Cherry Studio lets its renderer take only types from its contracts.
+  components: {
+    values: ["components", "i18n", "platform"],
+    types: ["contracts"],
+  },
   i18n: { values: ["i18n", "platform"], types: ["contracts"] },
   platform: { values: ["platform"] },
   styles: { values: ["styles"] },
@@ -102,11 +114,8 @@ export const layers = {
 /** Composition: what lower layers and side branches must never reach. */
 const composition = new Set(["entry", "app", "features"]);
 
-/**
- * R9: the only files that may touch the raw Host channel. Contract files
- * may not; they move out of bridge/ in PR B.
- */
-const rawChannelLayers = new Set(["bridge"]);
+/** R9: the only layer that may touch the raw Host channel. */
+const rawChannelLayers = new Set(["services"]);
 
 /**
  * R10, the migration ratchet: the most distinct `client.<member>` an app/
@@ -122,7 +131,6 @@ export const clientMemberCaps = {
   "app/legacy-preferences-import.ts": 1,
 };
 
-const contractFileSet = new Set(contractFiles);
 const codeExtension = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 
 function isRegisteredEntry(path) {
@@ -137,7 +145,6 @@ export function layerOf(path) {
   const parts = path.split("/");
   if (parts.length === 1)
     return codeExtension.test(path) ? { layer: "entry" } : null;
-  if (contractFileSet.has(path)) return { layer: "contracts" };
   if (parts[0] === "features") return { layer: "features", feature: parts[1] };
   return { layer: parts[0] };
 }
@@ -252,6 +259,12 @@ export function clientMemberCounts(files) {
   return counts;
 }
 
+/** The top-level entry of services/ a path belongs to, as R11 registers it. */
+function serviceEntry(path) {
+  const parts = path.split("/");
+  return parts.length > 2 ? `${parts[1]}/` : parts[1];
+}
+
 function isReact(specifier) {
   return /^react(?:-dom)?(?:\/|$)/.test(specifier);
 }
@@ -300,6 +313,16 @@ export function checkBoundaries(files, options = {}) {
       );
       continue;
     }
+    if (path.startsWith("services/")) {
+      const entry = serviceEntry(path);
+      if (!Object.hasOwn(registeredServiceEntries, entry))
+        report(
+          "R11",
+          path,
+          null,
+          `services/${entry} is not a registered entry: services/ carries only the Host/SDK channel`,
+        );
+    }
     if (!codeExtension.test(path)) continue;
     const from = layerOf(path);
     const rule = layers[from.layer];
@@ -312,7 +335,7 @@ export function checkBoundaries(files, options = {}) {
         "R9",
         path,
         "window.zero",
-        "only bridge/ touches the raw Host channel",
+        "only services/ touches the raw Host channel",
       );
 
     const { file, references } = moduleReferences(path, source);

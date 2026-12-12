@@ -1,4 +1,4 @@
-import type { PendingUi, AppSnapshot } from "../../bridge/contracts.ts";
+import type { PendingUi, AppSnapshot } from "../../contracts/contracts.ts";
 
 export type UiRequestIdentity = {
   taskId: string;

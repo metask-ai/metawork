@@ -27,7 +27,7 @@ const initialViewScope = {
   ...JSON.parse(
     readFileSync(
       new URL(
-        "../../frontend/src/bridge/__fixtures__/product-view.fixture",
+        "../../frontend/src/contracts/__fixtures__/product-view.fixture",
         import.meta.url,
       ),
       "utf8",

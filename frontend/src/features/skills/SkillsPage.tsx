@@ -13,7 +13,7 @@ import type {
   SkillCatalogView,
   SkillManagementView,
   SkillMutationResult,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Markdown } from "../../components/ai/Markdown.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";

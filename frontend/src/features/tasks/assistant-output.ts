@@ -10,7 +10,7 @@ import type {
   FileReferenceView,
   TaskView,
   RunView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { deriveRunPresentation } from "./run-presentation.ts";
 import { transferredRunIds } from "../../app-state/run-input.ts";
 

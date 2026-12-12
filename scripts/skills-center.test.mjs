@@ -305,7 +305,7 @@ test("Skills route uses canonical management and enablement commands", async () 
     "utf8",
   );
   const commands = await readFile(
-    join(process.cwd(), "frontend/src/bridge/commands.ts"),
+    join(process.cwd(), "frontend/src/contracts/commands.ts"),
     "utf8",
   );
   const page = await readFile(

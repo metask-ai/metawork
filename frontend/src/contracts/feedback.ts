@@ -103,23 +103,6 @@ export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
   };
 }
 
-/** Bytes per staged part: escaped, the largest still fits one Bridge message. */
-export const feedbackStageBytes = 128 * 1024;
-
-/** UTF-8 parts no longer than `limit`, never splitting a character. */
-export function utf8Parts(bytes: Uint8Array, limit = feedbackStageBytes) {
-  const parts: Uint8Array[] = [];
-  let start = 0;
-  while (start < bytes.length) {
-    let end = Math.min(bytes.length, start + limit);
-    while (end < bytes.length && end > start && (bytes[end]! & 0xc0) === 0x80)
-      end--;
-    parts.push(bytes.subarray(start, end));
-    start = end;
-  }
-  return parts;
-}
-
 export function decodeFeedbackStage(value: unknown) {
   const item = object(value, "$", ["stagedBytes"]);
   return u64WireInteger(item.stagedBytes, "$.stagedBytes");

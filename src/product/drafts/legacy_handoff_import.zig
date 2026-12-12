@@ -8,8 +8,8 @@
 //! Remove together: this file, `legacy_handoff_import` in
 //! src/product/drafts.zig, `importLegacy` in src/app/drafts_coordinator.zig,
 //! the `metawork.drafts.importLegacy` command (src/bridge/commands.zig,
-//! app.zon, src/bridge/dispatcher.zig, frontend/src/bridge/commands.ts,
-//! frontend/src/bridge/client.ts), the Renderer half
+//! app.zon, src/bridge/dispatcher.zig, frontend/src/contracts/commands.ts,
+//! frontend/src/services/client.ts), the Renderer half
 //! (frontend/src/app/legacy-handoff-drafts-import.ts), their
 //! guard entries and tests, and the entry in docs/transition-compatibility.md.
 //! Left on users' machines after removal: the old localStorage keys in a

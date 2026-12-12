@@ -10,12 +10,12 @@ import {
   assertDisconnected,
   assertWindowChromeHandled,
   decodeWindowChromeEnvironment,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 import {
   bindWindowTitlebar,
   installWindowChromeBridge,
-} from "../frontend/src/bridge/window-chrome.ts";
-import { commands } from "../frontend/src/bridge/commands.ts";
+} from "../frontend/src/services/window-chrome.ts";
+import { commands } from "../frontend/src/contracts/commands.ts";
 
 const fixture = JSON.parse(
   readFileSync(

@@ -1,4 +1,4 @@
-import type { TaskActionBlocker } from "../bridge/contracts.ts";
+import type { TaskActionBlocker } from "../contracts/contracts.ts";
 import type { MessageId } from "./context.ts";
 import type { Locale } from "./runtime.ts";
 

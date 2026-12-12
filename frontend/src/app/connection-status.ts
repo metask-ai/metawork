@@ -1,4 +1,4 @@
-import type { AppConnectionStatus } from "../bridge/connection.ts";
+import type { AppConnectionStatus } from "../services/connection.ts";
 import type { MessageId } from "../i18n/context.ts";
 import {
   attentionStatus,

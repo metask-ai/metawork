@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { productVersion } from "./product-identity.ts";
-import type { UpdateView } from "../../bridge/contracts.ts";
+import type { UpdateView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";

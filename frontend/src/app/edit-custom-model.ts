@@ -1,5 +1,5 @@
-import type { BridgeClient } from "../bridge/client.ts";
-import type { CustomProviderView, ModelsView } from "../bridge/contracts.ts";
+import type { BridgeClient } from "../services/client.ts";
+import type { CustomProviderView, ModelsView } from "../contracts/contracts.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,

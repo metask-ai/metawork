@@ -1,4 +1,4 @@
-import type { McpAuthorizationFailure } from "../../bridge/contracts.ts";
+import type { McpAuthorizationFailure } from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 
 /**

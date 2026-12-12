@@ -5,7 +5,7 @@ import type {
   ModelsView,
   NewTaskModelSelectionIntent,
   ReasoningEffortChoice,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 
 /**
  * The vendor mark of a model option: an official model's catalog family, or

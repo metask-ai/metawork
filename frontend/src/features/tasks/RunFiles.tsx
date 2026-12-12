@@ -3,7 +3,7 @@ import type {
   DeliveredOutputView,
   FileDescriptionResult,
   FileTarget,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";

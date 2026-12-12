@@ -1,4 +1,4 @@
-import type { ScheduledTaskCalendarFrequency } from "../../bridge/contracts.ts";
+import type { ScheduledTaskCalendarFrequency } from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
 import { cn, controlFocus } from "../../components/ui/utils.ts";

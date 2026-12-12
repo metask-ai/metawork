@@ -4,18 +4,18 @@ import {
   maxSnapshotBytes,
   maxSnapshotPreparationSteps,
   maxSnapshotChunkBytes,
-} from "../generated-wire.ts";
+} from "../../contracts/generated-wire.ts";
 import { ViewCache } from "./view-cache.ts";
-import { commands } from "../commands.ts";
-import { RendererBridgeContractError } from "../contract-error.ts";
+import { commands } from "../../contracts/commands.ts";
+import { RendererBridgeContractError } from "../../contracts/contract-error.ts";
 import {
   initialViewScope,
   cloneViewScope,
   sameViewScope,
   type ViewScope,
   type AppSnapshot,
-} from "../contracts.ts";
-import { decodeAppSnapshot } from "../decode-contracts.ts";
+} from "../../contracts/contracts.ts";
+import { decodeAppSnapshot } from "../../contracts/decode-contracts.ts";
 
 type SnapshotJson =
   | null

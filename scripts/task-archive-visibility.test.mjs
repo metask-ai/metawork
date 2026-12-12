@@ -82,12 +82,15 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
-  "/src/bridge/client.ts",
+  "/src/services/client.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const initialSnapshot = JSON.parse(
-  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+    "utf8",
+  ),
 );
 
 test.beforeEach(() => {
@@ -2354,7 +2357,7 @@ test("a loaded empty index confirms the last Task removal and closes its deletio
 
 test("generation replacement isolates old archive replies from a newer operation", async (ctx) => {
   const { AppConnection } = await vite.ssrLoadModule(
-    "/src/bridge/connection.ts",
+    "/src/services/connection.ts",
   );
   const start = AppConnection.prototype.start;
   let connection;

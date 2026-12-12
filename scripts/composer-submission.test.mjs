@@ -184,10 +184,10 @@ async function renderSubmissionApp(
   });
   globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
   const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -408,7 +408,7 @@ test("a sent draft stays on the Host until its input is accepted", async (ctx) =
 
 test("App sends a selected Skill and its message from the first unscoped draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const refresh = ctx.mock.method(
     BridgeClient.prototype,
     "refreshSkillCatalog",
@@ -484,9 +484,9 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   const fixture = await renderSubmissionApp(ctx);
   fixture.snapshot.capabilities.attachments.enabled = true;
   await fixture.publish();
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const { AttachmentAddOperation } = await vite.ssrLoadModule(
-    "/src/bridge/attachment-receive.ts",
+    "/src/services/attachment-receive.ts",
   );
   const file = new File(["image bytes"], "capture.png", { type: "image/png" });
   const descriptor = (token, name) => ({
@@ -580,9 +580,9 @@ async function renderPendingPasteApp(ctx, options) {
   const fixture = await renderSubmissionApp(ctx, options);
   fixture.snapshot.capabilities.attachments.enabled = true;
   await fixture.publish();
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const { AttachmentAddOperation } = await vite.ssrLoadModule(
-    "/src/bridge/attachment-receive.ts",
+    "/src/services/attachment-receive.ts",
   );
   let resolveFinish,
     finishing = false,
@@ -634,7 +634,7 @@ async function renderPendingPasteApp(ctx, options) {
 
 async function renderSkillAttachmentApp(ctx) {
   const f = await renderPendingPasteApp(ctx, { newTask: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   ctx.mock.method(BridgeClient.prototype, "refreshSkillCatalog", async () => ({
     accepted: true,
     reason: null,
@@ -730,7 +730,7 @@ test("App image paste reports unavailable attachments without starting a writer"
   assert.ok(await screen.findByRole("menuitem", { name: "Add Skill" }));
   assert.equal(screen.queryByRole("menuitem", { name: "Add files" }), null);
   await user.keyboard("{Escape}");
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () =>
     assert.fail("Unavailable attachments must not reserve resources"),
   );
@@ -1144,10 +1144,10 @@ test("App unknown creation retains identity and never implicitly creates another
 
 test("Composer shows loading on a cold directory switch, then uses that directory's Skill", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { newTask: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const fresh = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "frontend/src/contracts/__fixtures__/skill-catalog-ready.fixture",
       "utf8",
     ),
   );
@@ -1205,7 +1205,7 @@ test("Composer shows loading on a cold directory switch, then uses that director
 
 test("streaming task revisions keep the Skill reader quiet and failed scoped reads explain themselves without error codes", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { active: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let reads = 0;
   let failure = "QueueFull";
   ctx.mock.method(
@@ -1262,10 +1262,10 @@ test("a restarted Automatic task opens both Skill pickers using its Workspace ca
     continuationUnavailableReason: "session_recovery_required",
     continuationRecoveryAvailable: true,
   });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const catalog = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "frontend/src/contracts/__fixtures__/skill-catalog-ready.fixture",
       "utf8",
     ),
   );
@@ -1311,10 +1311,10 @@ test("a restarted Automatic task opens both Skill pickers using its Workspace ca
 
 test("an unavailable composer Skill scope shows no failure and rereads when its version moves", async (ctx) => {
   const f = await renderSubmissionApp(ctx, { active: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const ready = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+      "frontend/src/contracts/__fixtures__/skill-catalog-ready.fixture",
       "utf8",
     ),
   );
@@ -1515,7 +1515,7 @@ test("App rejected creation restores the attachment grant with its draft", async
 
 test("App releases rejected draft grants before staging new files", async (ctx) => {
   const fixture = await renderPendingPasteApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const released = [];
   ctx.mock.method(
     BridgeClient.prototype,
@@ -1573,7 +1573,7 @@ test("App releases rejected identity before the follow-up Snapshot finishes", as
   const user = userEvent.setup({ document });
   await user.type(fixture.textarea, "Reject with delayed refresh{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 1));
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let releaseRead;
   const delayed = new Promise((resolve) => {
     releaseRead = resolve;
@@ -1648,7 +1648,7 @@ test("A Metask draft waits out its connection, then sends the same text", async 
 
 test("An existing Task offers model catalog retry while preserving its draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const refresh = ctx.mock.method(
     BridgeClient.prototype,
     "refreshModelsCatalog",
@@ -1680,7 +1680,7 @@ test("An existing Task offers model catalog retry while preserving its draft", a
 
 test("A retryable Session close offers an epoch-bound action without sending input", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const close = ctx.mock.method(
     BridgeClient.prototype,
     "retrySessionClose",
@@ -1783,7 +1783,7 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   };
   fixture.snapshot.models.defaultSelectionDisplayName = "kimi-k3.1-pro";
   await fixture.publish();
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let settle;
   const setEffort = ctx.mock.method(
     BridgeClient.prototype,
@@ -1942,7 +1942,7 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   );
   await user.type(fixture.textarea, "How can we forecast the weather?{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 1));
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   assert.deepEqual(
     BridgeClient.prototype.createTask.mock.calls[0].arguments[1],
     {
@@ -1963,7 +1963,7 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
   const run = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   ).tasks[0].runs[0];
@@ -2108,7 +2108,7 @@ test("App late send result preserves another Task's draft and focus", async (ctx
 
 test("App composes MCP installation cards only into their owning Task and Run", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { active: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const user = userEvent.setup({ document });
   const calls = [];
   ctx.mock.method(
@@ -2173,7 +2173,7 @@ test("App composes MCP installation cards only into their owning Task and Run", 
 
 test("Task information shows the directory name and opens the bound Workspace by identity", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const user = userEvent.setup({ document });
   const workspace = fixture.snapshot.workspaces[0];
   const openWorkspace = ctx.mock.method(
@@ -2244,7 +2244,7 @@ test("Task information shows the directory name and opens the bound Workspace by
 
 test("App explains Workspace selection failures below the Composer and preserves the draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const user = userEvent.setup({ document });
   const pick = ctx.mock.method(
     BridgeClient.prototype,
@@ -2570,7 +2570,7 @@ test("App keeps the current Run draft editable through a transient snapshot fail
     target: { value: "unsent before transport loss" },
   });
   editor.focus();
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let reads = 0;
   let releaseRead;
   const recovered = new Promise((resolve) => {
@@ -3108,7 +3108,7 @@ test("a lost reply whose submission the Host received is never marked Not execut
 
 test("an unanswered receipt keeps a lost submission unknown while the Task still runs", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { active: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   // In this flow the receipt question is the only read of a single Run page.
   ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) => {
     if (scope.runLimit === 1 && scope.receipts.length)
@@ -3125,7 +3125,7 @@ test("an unanswered receipt keeps a lost submission unknown while the Task still
 
 test("a receipt answer in flight when the reply is lost cannot deny the submission", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const reads = [];
   ctx.mock.method(
     BridgeClient.prototype,
@@ -3275,7 +3275,9 @@ for (const missingSource of [false, true]) {
         ],
       },
     ];
-    const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+    const { BridgeClient } = await vite.ssrLoadModule(
+      "/src/services/client.ts",
+    );
     const selection = ctx.mock.method(
       BridgeClient.prototype,
       "selectTaskModel",
@@ -3466,7 +3468,7 @@ test("creation rejection after security refresh releases its session for an expl
 test("a working directory opened outside the project list becomes a project only on successful first creation", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const project = fixture.snapshot.workspaces[0];
   const directory = {
     ...structuredClone(project),
@@ -3682,7 +3684,7 @@ for (const path of ["fresh", "lost", "not-created"]) {
     async (ctx) => {
       const fixture = await renderSubmissionApp(ctx, { newTask: true });
       const { BridgeClient } = await vite.ssrLoadModule(
-        "/src/bridge/client.ts",
+        "/src/services/client.ts",
       );
       const account = "a".repeat(64);
       const storeId = "c".repeat(32);
@@ -4045,9 +4047,9 @@ async function renderReferenceApp(ctx) {
     conversationOutputs: [{ ...output, runId: run.id }],
   });
   await fixture.publish();
-  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const { AttachmentAddOperation } = await vite.ssrLoadModule(
-    "/src/bridge/attachment-receive.ts",
+    "/src/services/attachment-receive.ts",
   );
   const sources = [];
   let rejection = null;

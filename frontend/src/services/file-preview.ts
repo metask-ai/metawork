@@ -4,7 +4,7 @@ import {
   PreviewImageSecurityError as StaleSecurity,
 } from "./preview-image-pool.ts";
 import type { NativeSdkJson } from "@native-sdk/cli";
-import { maxPreviewVideoBytes } from "./contracts.ts";
+import { maxPreviewVideoBytes } from "../contracts/contracts.ts";
 import type {
   AttachmentThumbnailResult,
   FileDescriptionResult,
@@ -15,8 +15,8 @@ import type {
   MediaTarget,
   FilePreviewVideo,
   WorkspaceDirectory,
-} from "./contracts.ts";
-import { commands } from "./commands.ts";
+} from "../contracts/contracts.ts";
+import { commands } from "../contracts/commands.ts";
 import {
   decodeAttachmentThumbnail,
   decodeFileDescription,
@@ -24,7 +24,7 @@ import {
   decodePreviewChunk,
   decodePreviewRelease,
   decodeWorkspaceDirectory,
-} from "./decode-contracts.ts";
+} from "../contracts/decode-contracts.ts";
 
 const abortError = () => new DOMException("Preview cancelled", "AbortError");
 function check(signal: AbortSignal) {

@@ -3,7 +3,7 @@ import type {
   InstructionUse,
   ModelsView,
   TaskView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";

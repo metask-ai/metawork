@@ -1,4 +1,4 @@
-import type { AccountView } from "../../bridge/contracts.ts";
+import type { AccountView } from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";

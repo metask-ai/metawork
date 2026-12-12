@@ -2,9 +2,12 @@ import {
   rendererLocationFiles,
   rendererStandardErrorNames,
   type rendererErrorKinds,
-} from "./generated-wire.ts";
-import { commands } from "./commands.ts";
-import { MetaWorkError, type OwnedErrorName } from "./metawork-error.ts";
+} from "../contracts/generated-wire.ts";
+import { commands } from "../contracts/commands.ts";
+import {
+  MetaWorkError,
+  type OwnedErrorName,
+} from "../contracts/metawork-error.ts";
 
 type Kind = (typeof rendererErrorKinds)[number];
 type Name = OwnedErrorName | (typeof rendererStandardErrorNames)[number];

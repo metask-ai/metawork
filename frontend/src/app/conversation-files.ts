@@ -4,7 +4,7 @@ import type {
   RunView,
   TaskView,
   WorkspaceView,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";

@@ -46,18 +46,19 @@ Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能
 
 ### Renderer
 
-| 稳定根                        | Owner                     | 边界                                                                                          |
-| ----------------------------- | ------------------------- | --------------------------------------------------------------------------------------------- |
-| `frontend/src/app/`           | Renderer composition      | React composition、窗口级协调与产品 action wiring                                             |
-| `frontend/src/bridge/`        | Renderer Bridge client    | `window.zero` 的唯一 browser-side adapter、runtime decode 与 connection/snapshot transport    |
-| `frontend/src/app-state/`     | Renderer projection       | canonical Host snapshot、selector 与无副作用派生状态                                          |
-| `frontend/src/features/`      | 用户可见 feature          | 按产品能力分区的交互与呈现，不拥有 Host 领域状态                                              |
-| `frontend/src/components/ui/` | Foundation UI             | 无产品语义的基础交互 primitive                                                                |
-| `frontend/src/components/ai/` | AI presentation           | 复用 Foundation UI 的对话呈现 primitive，不拥有 Task、Run 或 AgentCore 语义                   |
-| `frontend/src/i18n/`          | Renderer localization     | message catalog、formatter 与 locale runtime                                                  |
-| `frontend/src/platform/`      | Renderer-local capability | browser-side 本地偏好与已登记的标准 WebView Clipboard 写入；不拥有 Product 或通用原生平台能力 |
+| 稳定根                        | Owner                     | 边界                                                                                                        |
+| ----------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `frontend/src/app/`           | Renderer composition      | React composition、窗口级协调与产品 action wiring                                                           |
+| `frontend/src/services/`      | Renderer Bridge client    | Host/SDK 通道：`window.zero` 的唯一 browser-side adapter 与 connection/snapshot transport；只放通道代码     |
+| `frontend/src/contracts/`     | Renderer Bridge contract  | wire 类型、runtime decode、command/event 名与错误类，只有纯数据和纯函数；`__fixtures__/` 放跨语言 wire 样本 |
+| `frontend/src/app-state/`     | Renderer projection       | canonical Host snapshot、selector 与无副作用派生状态                                                        |
+| `frontend/src/features/`      | 用户可见 feature          | 按产品能力分区的交互与呈现，不拥有 Host 领域状态                                                            |
+| `frontend/src/components/ui/` | Foundation UI             | 无产品语义的基础交互 primitive                                                                              |
+| `frontend/src/components/ai/` | AI presentation           | 复用 Foundation UI 的对话呈现 primitive，不拥有 Task、Run 或 AgentCore 语义                                 |
+| `frontend/src/i18n/`          | Renderer localization     | message catalog、formatter 与 locale runtime                                                                |
+| `frontend/src/platform/`      | Renderer-local capability | browser-side 本地偏好与已登记的标准 WebView Clipboard 写入；不拥有 Product 或通用原生平台能力               |
 
-React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、解析 AgentCore raw data 或拥有 Host lifecycle。feature 可以消费 `app-state/` selector、`bridge/` typed surface 与共享 component，不得导入其他 feature 的内部文件。`components/ai/` 可以向下依赖 Foundation UI 和共享 Renderer 工具，不得反向导入 `features/`、`app-state/`、`bridge/` 或 `app/`。
+React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、解析 AgentCore raw data 或拥有 Host lifecycle。feature 可以消费 `app-state/` selector、`contracts/` 与 `services/` 的 typed surface，以及共享 component，不得导入其他 feature 的内部文件。`components/ai/` 可以向下依赖 Foundation UI 和共享 Renderer 工具，不得反向导入 `features/`、`app-state/`、`contracts/`、`services/` 或 `app/`。
 
 ### 支撑根
 

@@ -1,4 +1,4 @@
-import type { TaskView } from "../../bridge/contracts.ts";
+import type { TaskView } from "../../contracts/contracts.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";

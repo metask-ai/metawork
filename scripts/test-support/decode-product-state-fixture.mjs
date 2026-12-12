@@ -1,9 +1,9 @@
 import {
   decodeRunProcessPage,
   decodeAppSnapshot,
-} from "../../frontend/src/bridge/decode-contracts.ts";
+} from "../../frontend/src/contracts/decode-contracts.ts";
 import { productViewFixture } from "./product-view-fixture.mjs";
-import { initialViewScope } from "../../frontend/src/bridge/contracts.ts";
+import { initialViewScope } from "../../frontend/src/contracts/contracts.ts";
 
 const wireFields = { deriveTaskActions: false };
 

@@ -1038,8 +1038,8 @@ test("Product Models contract has one protocol axis and no ProviderKind", () => 
     "src/product/schedule.zig",
     "src/automation/enabled.zig",
     "src/automation/disabled.zig",
-    "frontend/src/bridge/contracts.ts",
-    "frontend/src/bridge/decode-contracts.ts",
+    "frontend/src/contracts/contracts.ts",
+    "frontend/src/contracts/decode-contracts.ts",
   ];
   const retiredIdentifiers =
     /\bProviderKind\b|\bCustomProviderProtocol\b|\bprovider_kind\b|\bproviderKindForProtocol\b|\bprotocolForProviderKind\b/u;
@@ -1159,7 +1159,7 @@ test("Product Models owns custom providers independently of Account", () => {
   const control = read("src/product/control/runtime.zig");
   const app = read("src/app.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  const bridgeClient = read("frontend/src/bridge/client.ts");
+  const bridgeClient = read("frontend/src/services/client.ts");
   const modelSettings = read(
     "frontend/src/features/settings/CustomModelsSettings.tsx",
   );
@@ -3997,7 +3997,7 @@ test("all active test roots are connected without test-count assertions", () => 
 
 test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   const zigCommands = read("src/bridge/commands.zig");
-  const rendererCommands = read("frontend/src/bridge/commands.ts");
+  const rendererCommands = read("frontend/src/contracts/commands.ts");
   const appManifest = read("app.zon");
   const commandPattern =
     /"(metawork\.[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+)"/g;
@@ -4576,7 +4576,7 @@ test("Host URL handoff preserves denied WebView navigation", () => {
 
 test("system notification text is one closed vocabulary across Host and Renderer", () => {
   const contract = read("src/bridge/notification_text.zig");
-  const wire = read("frontend/src/bridge/contracts.ts");
+  const wire = read("frontend/src/contracts/contracts.ts");
   const binding = read("frontend/src/features/tasks/notification-text.ts");
   const window = read("src/app/window.zig");
 
@@ -4787,7 +4787,7 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
   assert.equal(
     existsSync(
       new URL(
-        "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+        "frontend/src/contracts/__fixtures__/workbench-snapshot.fixture",
         root,
       ),
     ),

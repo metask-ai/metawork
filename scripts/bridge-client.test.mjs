@@ -6,7 +6,7 @@ import {
   BridgeClient,
   BridgeCommandTimeoutError,
   RendererBridgeContractError,
-} from "../frontend/src/bridge/client.ts";
+} from "../frontend/src/services/client.ts";
 import { declareImageInput } from "../frontend/src/features/settings/model-declaration.ts";
 
 function bridgeWith(invoke) {
@@ -43,7 +43,7 @@ test("notification navigation decodes an exact connection-scoped Task identity",
     JSON.parse(
       readFileSync(
         new URL(
-          "../frontend/src/bridge/__fixtures__/task-open.fixture",
+          "../frontend/src/contracts/__fixtures__/task-open.fixture",
           import.meta.url,
         ),
         "utf8",
@@ -1232,7 +1232,7 @@ test("Skill import commands bind targets and revisions without source authority 
   const preview = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/skill-import-preview.fixture",
+        "../frontend/src/contracts/__fixtures__/skill-import-preview.fixture",
         import.meta.url,
       ),
       "utf8",

@@ -5,7 +5,7 @@ import type {
   DraftValue,
   DraftWriteOutcome,
   WireHandoffRecord,
-} from "../../bridge/drafts.ts";
+} from "../../contracts/drafts.ts";
 
 /** The Host commands the store uses (BridgeClient implements them). */
 export type DraftHost = {

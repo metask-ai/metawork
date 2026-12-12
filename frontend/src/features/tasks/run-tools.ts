@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import type { RunProcessPage } from "../../bridge/contracts.ts";
+import type { RunProcessPage } from "../../contracts/contracts.ts";
 
 export type RunToolsLoader = (
   taskId: string,

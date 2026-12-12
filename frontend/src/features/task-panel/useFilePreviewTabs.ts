@@ -4,7 +4,7 @@ import type {
   FileReferenceView,
   FilePreviewLoadOptions,
   FileTarget,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   createTaskPanelPreviewTab,
   createTaskPanelWorkspaceTab,

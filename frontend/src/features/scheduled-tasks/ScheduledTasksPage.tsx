@@ -6,7 +6,7 @@ import type {
   ScheduledTaskMutation,
   ScheduledTaskView,
   AppSnapshot,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   modelOptionId,
   readyModelOptions,
@@ -27,7 +27,7 @@ import { Switch } from "../../components/ui/switch.tsx";
 import { cn, controlFocus } from "../../components/ui/utils.ts";
 import { type MessageId, useI18n } from "../../i18n/context.ts";
 import { persistenceRecoveryErrorMessageId } from "../../i18n/persistence-recovery.ts";
-import { BridgeCommandTimeoutError } from "../../bridge/client.ts";
+import { BridgeCommandTimeoutError } from "../../services/client.ts";
 
 import {
   ScheduleRecurrencePicker,
@@ -334,7 +334,7 @@ export function ScheduledTasksPage({
   onRunNow: (id: string, epoch: string) => Promise<{ taskId: string }>;
   onDelete: (id: string, epoch: string) => Promise<void>;
   onRecover: () => Promise<{
-    outcome: import("../../bridge/contracts.ts").PersistenceRecoveryOutcome;
+    outcome: import("../../contracts/contracts.ts").PersistenceRecoveryOutcome;
   }>;
   onOpenTask: (taskId: string) => void;
 }) {

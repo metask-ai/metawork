@@ -1,6 +1,9 @@
 import { useRef, useState } from "react";
-import type { RunView } from "../../bridge/contracts.ts";
-import { runDiagnostics, type FeedbackRequest } from "../../bridge/feedback.ts";
+import type { RunView } from "../../contracts/contracts.ts";
+import {
+  runDiagnostics,
+  type FeedbackRequest,
+} from "../../contracts/feedback.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { CopyButton } from "../../components/ui/CopyButton.tsx";

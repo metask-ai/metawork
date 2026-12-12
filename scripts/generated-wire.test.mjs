@@ -5,7 +5,7 @@ import {
   decodeSnapshotDescriptor,
   decodeTaskApprovalResultWire,
   maxSnapshotBytes,
-} from "../frontend/src/bridge/generated-wire.ts";
+} from "../frontend/src/contracts/generated-wire.ts";
 
 test("committed Renderer wire is generated from current Host types", async () => {
   await generateRendererWire({ check: true });
