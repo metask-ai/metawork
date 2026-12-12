@@ -235,6 +235,40 @@ const violationSamples = [
   ],
   ["R5", { "i18n/x.ts": 'import type { C } from "../services/client.ts";' }],
   ["R5", { "platform/x.ts": 'import { t } from "../i18n/runtime.ts";' }],
+  // services/react/ binds the channel to React: it takes services/ and
+  // contracts/ only, and nothing below it takes it.
+  [
+    "R5",
+    { "services/react/x.ts": 'import { store } from "../../stores/store.ts";' },
+  ],
+  [
+    "R5",
+    {
+      "services/react/x.tsx":
+        'import { Button } from "../../components/ui/button.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/connection.ts":
+        'import { useHostSession } from "./react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/x.ts":
+        'import type { HostSession } from "../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/x.tsx":
+        'import { useHostSession } from "../services/react/host.tsx";',
+    },
+  ],
   // R6: the transport and the store stay React-free.
   ["R6", { "services/connection.ts": 'import { useState } from "react";' }],
   [
@@ -260,6 +294,7 @@ const violationSamples = [
   ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
   ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
   ["R9", { "contracts/contracts.ts": "export const raw = window.zero;" }],
+  ["R9", { "services/react/host.tsx": "export const raw = window.zero;" }],
   // R11: services/ holds only its registered Host/SDK channel entries.
   ["R11", { "services/theme.ts": "export const theme = {};" }],
   ["R11", { "services/format-date.ts": "export const format = () => '';" }],
@@ -282,6 +317,14 @@ const violationSamples = [
   ],
   ["R12", { "app/App.tsx": 'export { type X } from "@native-sdk/cli/x";' }],
   ["R12", { "main.tsx": 'import "@native-sdk/cli";' }],
+  ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
+  [
+    "R12",
+    {
+      "services/react/x.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+    },
+  ],
   ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
 ];
 
@@ -341,6 +384,19 @@ test("the boundary check reads real imports, not text", () => {
       "services/requests/mcp.ts":
         'import { BridgeClient } from "../client.ts";',
       "services/react/HostProvider.ts": 'import { c } from "../client.ts";',
+    },
+    // The React binding of the session takes React, services/ and contracts/.
+    {
+      "services/react/host.tsx": [
+        'import { useState } from "react";',
+        'import { BridgeClient } from "../client.ts";',
+        'import type { ViewScope } from "../../contracts/contracts.ts";',
+        "export const view = <div />;",
+      ].join("\n"),
+      "features/mcp/McpPage.tsx":
+        'import { useHostSession } from "../../services/react/host.tsx";',
+      "app/provider.tsx":
+        'import { HostProvider } from "../services/react/host.tsx";',
     },
     // services/ and the global declaration entry take the Native SDK types.
     {

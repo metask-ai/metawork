@@ -234,11 +234,17 @@ import {
   type SlashCommandState,
 } from "../features/composer/slash.ts";
 import {
-  BridgeClient,
   BridgeCommandTimeoutError,
   RendererBridgeContractError,
 } from "../services/client.ts";
-import { AppConnection } from "../services/connection.ts";
+import {
+  useHostClient,
+  useHostConnection,
+  useHostSession,
+} from "../services/react/host.tsx";
+import { snapshotStore } from "../stores/snapshot.ts";
+import { snapshotWriter } from "../stores/snapshot-writer.ts";
+import { AppProvider } from "./provider.tsx";
 import {
   AttachmentCleanupError,
   type AttachmentAddOperation,
@@ -416,6 +422,14 @@ function handoffInput(
 }
 
 export default function App() {
+  return (
+    <AppProvider>
+      <AppContent />
+    </AppProvider>
+  );
+}
+
+function AppContent() {
   const { locale, t } = useI18n();
   const inputRetryActions = useRef(new Set<string>());
   const [appState, dispatchApp] = useReducer(appReducer, initialAppState);
@@ -614,15 +628,20 @@ export default function App() {
   const [approvalRequests, setApprovalRequests] = useState(
     approvalRequestsRef.current.view(),
   );
-  const latestSnapshotRef = useRef<AppSnapshot | null>(null);
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
   const [reasoningEffortPending, setReasoningEffortPending] = useState(false);
-  const [connectionBusy, setConnectionBusy] = useState(false);
   const [accountCancelBusy, setAccountCancelBusy] = useState(false);
-  const [bridgeReady, setBridgeReady] = useState(false);
-  const [bridgeGeneration, setBridgeGeneration] = useState("0");
+  const {
+    generation: bridgeGeneration,
+    ready: bridgeReady,
+    viewSyncFailed,
+    unavailable: bridgeUnavailable,
+    retrying: connectionBusy,
+    refresh: refreshSnapshot,
+    retry: retryViewSynchronization,
+  } = useHostSession();
+  const hostConnection = useHostConnection();
   const bridgeGenerationRef = useRef("0");
-  const [viewSyncFailed, setViewSyncFailed] = useState(false);
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
@@ -633,7 +652,7 @@ export default function App() {
     failed: failUiResponse,
     observeSnapshot: observeUiResponseSnapshot,
   } = useUiResponseStates();
-  const client = useMemo(() => new BridgeClient(), []);
+  const client = useHostClient();
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // Transition T4: old credentials the identity migration left for the user.
@@ -657,7 +676,6 @@ export default function App() {
     taskId: string;
   } | null>(null);
   const notificationRequest = useRef(0);
-  const connection = useRef<AppConnection | null>(null);
   const pendingTaskSelection = useRef<string | null>(null);
   const pendingTaskDraftSource = useRef<{
     taskId: string;
@@ -671,11 +689,6 @@ export default function App() {
   const executionBusyRef = useRef(false);
   const accountCancelBusyRef = useRef<object | null>(null);
   const workspaceBusyRef = useRef(false);
-  const connectionBusyRef = useRef(false);
-  const connectionRetryRef = useRef<{
-    promise: Promise<void>;
-    replace: boolean;
-  } | null>(null);
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
   const taskInformationTrigger = useRef<HTMLButtonElement>(null);
   const taskPanelOpeners = useRef(new Map<string, HTMLButtonElement>());
@@ -799,10 +812,9 @@ export default function App() {
               !answer ||
               bridgeGenerationRef.current !== request.generation ||
               answer.securityEpoch !== request.snapshot.securityEpoch ||
-              answer.securityEpoch !==
-                latestSnapshotRef.current?.securityEpoch ||
+              answer.securityEpoch !== snapshotStore.get()?.securityEpoch ||
               answer.historyEpoch !== request.snapshot.historyEpoch ||
-              answer.historyEpoch !== latestSnapshotRef.current?.historyEpoch
+              answer.historyEpoch !== snapshotStore.get()?.historyEpoch
             )
               continue;
             const unexecuted = new Set(
@@ -852,10 +864,9 @@ export default function App() {
                   bridgeGenerationRef.current !== request.generation ||
                   canonical.securityEpoch !== request.snapshot.securityEpoch ||
                   canonical.securityEpoch !==
-                    latestSnapshotRef.current?.securityEpoch ||
+                    snapshotStore.get()?.securityEpoch ||
                   canonical.historyEpoch !== request.snapshot.historyEpoch ||
-                  canonical.historyEpoch !==
-                    latestSnapshotRef.current?.historyEpoch
+                  canonical.historyEpoch !== snapshotStore.get()?.historyEpoch
                 )
                   break;
                 const task = canonical.tasks.find((item) => item.id === taskId);
@@ -900,9 +911,9 @@ export default function App() {
               if (
                 matched.size &&
                 bridgeGenerationRef.current === request.generation &&
-                latestSnapshotRef.current?.securityEpoch ===
+                snapshotStore.get()?.securityEpoch ===
                   request.snapshot.securityEpoch &&
-                latestSnapshotRef.current?.historyEpoch ===
+                snapshotStore.get()?.historyEpoch ===
                   request.snapshot.historyEpoch
               ) {
                 if (activeTaskIdRef.current === taskId) {
@@ -917,9 +928,9 @@ export default function App() {
                       !matched.has(entry.operationId) ||
                       (activeTaskIdRef.current === taskId &&
                         !taskHasSubmission(
-                          latestSnapshotRef.current?.tasks.find(
-                            (task) => task.id === taskId,
-                          ),
+                          snapshotStore
+                            .get()
+                            ?.tasks.find((task) => task.id === taskId),
                           entry.operationId,
                         )),
                   ),
@@ -965,8 +976,7 @@ export default function App() {
               local: true,
               diagnostic:
                 diagnosticSecurityEpoch &&
-                diagnosticSecurityEpoch ===
-                  latestSnapshotRef.current?.securityEpoch
+                diagnosticSecurityEpoch === snapshotStore.get()?.securityEpoch
                   ? status.diagnostic
                   : undefined,
             }
@@ -1763,12 +1773,13 @@ export default function App() {
   }, [searchPage]);
   useLayoutEffect(() => {
     if (searchSelection === null) return;
+    const latest = snapshotStore.get();
     if (
       !searchOpen ||
       route !== "workbench" ||
       appState.activeTaskId !== searchSelection ||
-      !latestSnapshotRef.current ||
-      !selectableTask(latestSnapshotRef.current, searchSelection)
+      !latest ||
+      !selectableTask(latest, searchSelection)
     ) {
       setSearchSelection(null);
       if (searchOpen) setSearchSelectionUnavailable(true);
@@ -1917,7 +1928,6 @@ export default function App() {
     newTaskDrafts.invalidateAttachments,
     taskDrafts.invalidateAttachments,
   ]);
-  const bridgeUnavailable = viewSyncFailed || !bridgeReady;
   const inboxPage = useInbox(
     client,
     snapshot.inbox,
@@ -2005,12 +2015,6 @@ export default function App() {
     )
       setRenameEditor(null);
   }, [renameEditor, renameTarget, settingsOpen, route, snapshotLoaded]);
-  const refreshSnapshot = useCallback(() => {
-    const current = connection.current;
-    return current
-      ? current.refresh()
-      : Promise.reject(new Error("App connection is unavailable"));
-  }, []);
   const inputContinuation = pendingInputContinuation(activeTask);
   const taskCanCompose =
     newTaskDraftActive || Boolean(activeTask?.inputAcceptance.available);
@@ -2441,9 +2445,9 @@ export default function App() {
         )
           return;
         if (
-          !latestSnapshotRef.current?.taskIndex.some(
-            (task) => task.id === target.taskId,
-          )
+          !snapshotStore
+            .get()
+            ?.taskIndex.some((task) => task.id === target.taskId)
         ) {
           pendingTaskSelection.current = null;
           notificationUnavailable();
@@ -2469,148 +2473,138 @@ export default function App() {
     closeGlobalSearch,
     refreshSnapshot,
   ]);
+  // The snapshot acceptance hub. HostProvider owns the connection; the steps
+  // below write state of several features, in this order, before rendering.
   useEffect(() => {
-    let cancelled = false;
-    const current = new AppConnection(client, {
+    const removeHub = hostConnection.listen({
       onSnapshot: (next, generation) => {
-        if (!cancelled) {
-          observeUiResponseSnapshot(next);
-          if (
-            latestSnapshotRef.current &&
-            latestSnapshotRef.current.securityEpoch !== next.securityEpoch
-          )
-            setHistoryRequests((goals) =>
-              narrowHistoryGoals(goals, taskReadingMemory.reading),
-            );
-          if (
-            latestSnapshotRef.current &&
-            (latestSnapshotRef.current.securityEpoch !== next.securityEpoch ||
-              latestSnapshotRef.current.historyEpoch !== next.historyEpoch)
-          )
-            inputHistoryReader.clear();
-          latestSnapshotRef.current = next;
-          observeAccountFeedback(
-            next.account,
-            accountFeedbackRequest.current.observed,
+        const previous = snapshotStore.get();
+        observeUiResponseSnapshot(next);
+        if (previous && previous.securityEpoch !== next.securityEpoch)
+          setHistoryRequests((goals) =>
+            narrowHistoryGoals(goals, taskReadingMemory.reading),
           );
-          accountFeedbackRequest.current.observed = true;
-          publishApprovalObservations(
-            approvalRequestsRef.current.observe(next, generation),
-          );
-          setApprovalRequests(approvalRequestsRef.current.view());
-          setLocalSubmissions((entries) =>
-            entries.flatMap((entry) => {
-              if (
-                taskHasSubmission(
-                  next.tasks.find((task) => task.id === entry.taskId),
-                  entry.operationId,
-                )
-              )
-                return [];
-              const observed = next.receipts.some(
-                (receipt) =>
-                  receipt.taskId === entry.taskId &&
-                  receipt.operationId === entry.operationId &&
-                  receipt.observed,
-              );
-              return [
-                {
-                  ...entry,
-                  state:
-                    observed &&
-                    (entry.state === "unknown" || entry.state === "submitting")
-                      ? ("accepted" as const)
-                      : entry.state,
-                },
-              ];
-            }),
-          );
-          reconcileSubmissionProjection(next, generation);
-          const projectedTaskIds = next.taskIndex.map((task) => task.id);
-          setHistoryRequests((goals) => {
-            if (Object.keys(goals).every((id) => projectedTaskIds.includes(id)))
-              return goals;
-            return Object.fromEntries(
-              Object.entries(goals).filter(([id]) =>
-                projectedTaskIds.includes(id),
-              ),
-            );
-          });
-          const discardedAttachments = taskDrafts.pruneDrafts([
-            ...projectedTaskIds,
-            ...pendingTaskDraftRetention.current,
-          ]);
-          for (const attachment of discardedAttachments)
-            void client
-              .releaseAttachment(attachment.token)
-              .catch(() => undefined);
-          for (const taskId of projectedTaskIds)
-            pendingTaskDraftRetention.current.delete(taskId);
-          for (const [key, session] of submissionSessions.current) {
-            const taskId = session.targetTaskId;
+        if (
+          previous &&
+          (previous.securityEpoch !== next.securityEpoch ||
+            previous.historyEpoch !== next.historyEpoch)
+        )
+          inputHistoryReader.clear();
+        snapshotWriter.accept(next);
+        observeAccountFeedback(
+          next.account,
+          accountFeedbackRequest.current.observed,
+        );
+        accountFeedbackRequest.current.observed = true;
+        publishApprovalObservations(
+          approvalRequestsRef.current.observe(next, generation),
+        );
+        setApprovalRequests(approvalRequestsRef.current.view());
+        setLocalSubmissions((entries) =>
+          entries.flatMap((entry) => {
             if (
-              taskId &&
-              !selectableTask(next, taskId) &&
-              !pendingTaskDraftRetention.current.has(taskId)
+              taskHasSubmission(
+                next.tasks.find((task) => task.id === entry.taskId),
+                entry.operationId,
+              )
             )
-              releaseNewTaskSubmission(key);
-          }
-          dispatchApp({
-            type: "snapshot.accepted",
-            snapshot: next,
-            receivedAt: performance.now(),
-            generation,
-          });
-          const pendingTaskId = pendingTaskSelection.current;
+              return [];
+            const observed = next.receipts.some(
+              (receipt) =>
+                receipt.taskId === entry.taskId &&
+                receipt.operationId === entry.operationId &&
+                receipt.observed,
+            );
+            return [
+              {
+                ...entry,
+                state:
+                  observed &&
+                  (entry.state === "unknown" || entry.state === "submitting")
+                    ? ("accepted" as const)
+                    : entry.state,
+              },
+            ];
+          }),
+        );
+        reconcileSubmissionProjection(next, generation);
+        const projectedTaskIds = next.taskIndex.map((task) => task.id);
+        setHistoryRequests((goals) => {
+          if (Object.keys(goals).every((id) => projectedTaskIds.includes(id)))
+            return goals;
+          return Object.fromEntries(
+            Object.entries(goals).filter(([id]) =>
+              projectedTaskIds.includes(id),
+            ),
+          );
+        });
+        const discardedAttachments = taskDrafts.pruneDrafts([
+          ...projectedTaskIds,
+          ...pendingTaskDraftRetention.current,
+        ]);
+        for (const attachment of discardedAttachments)
+          void client
+            .releaseAttachment(attachment.token)
+            .catch(() => undefined);
+        for (const taskId of projectedTaskIds)
+          pendingTaskDraftRetention.current.delete(taskId);
+        for (const [key, session] of submissionSessions.current) {
+          const taskId = session.targetTaskId;
           if (
-            pendingTaskId &&
-            next.taskIndex.some((task) => task.id === pendingTaskId)
-          ) {
-            const source = pendingTaskDraftSource.current;
-            if (source?.taskId === pendingTaskId) {
-              const draft = newTaskDrafts.currentDraft(source.draftId);
-              if (draft && source.generation === bridgeGenerationRef.current) {
-                taskDrafts.setDraft(pendingTaskId, draft);
-                newTaskDrafts.clearDraft(source.draftId);
-              }
-              pendingTaskDraftSource.current = null;
+            taskId &&
+            !selectableTask(next, taskId) &&
+            !pendingTaskDraftRetention.current.has(taskId)
+          )
+            releaseNewTaskSubmission(key);
+        }
+        dispatchApp({
+          type: "snapshot.accepted",
+          snapshot: next,
+          receivedAt: performance.now(),
+          generation,
+        });
+        const pendingTaskId = pendingTaskSelection.current;
+        if (
+          pendingTaskId &&
+          next.taskIndex.some((task) => task.id === pendingTaskId)
+        ) {
+          const source = pendingTaskDraftSource.current;
+          if (source?.taskId === pendingTaskId) {
+            const draft = newTaskDrafts.currentDraft(source.draftId);
+            if (draft && source.generation === bridgeGenerationRef.current) {
+              taskDrafts.setDraft(pendingTaskId, draft);
+              newTaskDrafts.clearDraft(source.draftId);
             }
-            pendingTaskSelection.current = null;
-            dispatchApp({
-              type: "task.selected",
-              taskId: pendingTaskId,
-            });
+            pendingTaskDraftSource.current = null;
           }
+          pendingTaskSelection.current = null;
+          dispatchApp({
+            type: "task.selected",
+            taskId: pendingTaskId,
+          });
         }
       },
       onStatus: (next) => {
-        if (!cancelled) {
-          if (next.kind === "connected") setRootRenderBlockReason(null);
-          else if (
-            next.kind !== "recovering" &&
-            next.failure === "bootstrap_failed"
-          )
-            setRootRenderBlockReason("bootstrap_failed");
-          setConnectionBusy(next.kind === "recovering");
-          const status = connectionStatus(next);
-          updateFeedbackState((current) =>
-            observeFeedback(
-              current,
-              "connection",
-              "condition",
-              next.kind === "connected" ? null : status,
-            ),
-          );
-        }
-      },
-      onReady: (ready) => {
-        if (!cancelled) setBridgeReady(ready);
+        if (next.kind === "connected") setRootRenderBlockReason(null);
+        else if (
+          next.kind !== "recovering" &&
+          next.failure === "bootstrap_failed"
+        )
+          setRootRenderBlockReason("bootstrap_failed");
+        const status = connectionStatus(next);
+        updateFeedbackState((current) =>
+          observeFeedback(
+            current,
+            "connection",
+            "condition",
+            next.kind === "connected" ? null : status,
+          ),
+        );
       },
       onSecurityInvalidated: (securityEpoch, generation) => {
-        if (cancelled) return;
         inputHistoryReader.clear();
         invalidateFeedbackSecurity();
-        latestSnapshotRef.current = null;
+        snapshotWriter.clear();
         // Where each Task was read holds no Host content: keep it, and ask
         // again only for the history it needs.
         setHistoryRequests((goals) =>
@@ -2625,46 +2619,28 @@ export default function App() {
         });
       },
       onGeneration: (generation) => {
-        if (!cancelled) {
-          inputHistoryReader.clear();
-          resetFeedbackContext();
-          setHistoryRequests({});
-          taskReadingMemory.reading.clear();
-          taskReadingMemory.processDisclosure.clear();
-          taskReadingMemory.toolDisclosure.clear();
-          bridgeGenerationRef.current = generation;
-          approvalRequestsRef.current.reset(generation);
-          latestSnapshotRef.current = null;
-          setApprovalRequests({});
-          if (attachmentOperation.current) {
-            attachmentOperation.current.cancelled = true;
-            void attachmentOperation.current.add
-              .cancel()
-              .catch(() => undefined);
-          }
-          dispatchApp({ type: "generation.started", generation });
-          setBridgeGeneration(generation);
+        inputHistoryReader.clear();
+        resetFeedbackContext();
+        setHistoryRequests({});
+        taskReadingMemory.reading.clear();
+        taskReadingMemory.processDisclosure.clear();
+        taskReadingMemory.toolDisclosure.clear();
+        bridgeGenerationRef.current = generation;
+        approvalRequestsRef.current.reset(generation);
+        snapshotWriter.clear();
+        setApprovalRequests({});
+        if (attachmentOperation.current) {
+          attachmentOperation.current.cancelled = true;
+          void attachmentOperation.current.add.cancel().catch(() => undefined);
         }
-      },
-      onViewSyncFailed: (failed) => {
-        if (!cancelled) setViewSyncFailed(failed);
+        dispatchApp({ type: "generation.started", generation });
       },
     });
-    connection.current = current;
-    void current.start().catch(() => undefined);
-    const onPageHide = () => {
-      void current.stop();
-    };
-    window.addEventListener("pagehide", onPageHide);
     return () => {
-      cancelled = true;
-      if (connection.current === current) connection.current = null;
-      setBridgeReady(false);
+      removeHub();
       setRootRenderBlockReason(null);
-      window.removeEventListener("pagehide", onPageHide);
-      void current.stop();
     };
-  }, [client, observeUiResponseSnapshot, taskDrafts.pruneDrafts]);
+  }, [hostConnection, observeUiResponseSnapshot, taskDrafts.pruneDrafts]);
   useEffect(() => {
     const management =
       route === "skills"
@@ -2674,8 +2650,8 @@ export default function App() {
           : route === "scheduled-tasks"
             ? "schedules"
             : "none";
-    void connection.current
-      ?.setScope({
+    void hostConnection
+      .setScope({
         taskId: route === "workbench" ? appState.activeTaskId : null,
         beforeRunId: route === "workbench" ? historyCursor : null,
         runLimit: 4,
@@ -2694,6 +2670,7 @@ export default function App() {
       })
       .catch(() => undefined);
   }, [
+    hostConnection,
     route,
     appState.activeTaskId,
     bridgeGeneration,
@@ -2706,7 +2683,7 @@ export default function App() {
   // A record that turns unknown owns its own reconciliation: the snapshot that
   // reveals it may already have been read, and an idle Host publishes no other.
   useEffect(() => {
-    const snapshot = latestSnapshotRef.current;
+    const snapshot = snapshotStore.get();
     if (snapshot) reconcileSubmissionProjection(snapshot, bridgeGeneration);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localSubmissions, bridgeGeneration]);
@@ -2952,44 +2929,6 @@ export default function App() {
       return next;
     });
   }
-  async function retryViewSynchronization(
-    replaceConnection = false,
-    expectedGeneration?: string,
-  ): Promise<void> {
-    if (
-      expectedGeneration &&
-      expectedGeneration !== bridgeGenerationRef.current
-    )
-      return;
-    const pending = connectionRetryRef.current;
-    if (pending) {
-      await pending.promise;
-      if (replaceConnection && !pending.replace)
-        await retryViewSynchronization(true, expectedGeneration);
-      return;
-    }
-    const promise = (async () => {
-      connectionBusyRef.current = true;
-      setConnectionBusy(true);
-      try {
-        const current = connection.current;
-        if (!current) throw new Error("App connection is not available");
-        await current.retry({ replaceConnection });
-      } catch {
-        // The connection owner publishes the final failure and readiness.
-      } finally {
-        connectionBusyRef.current = false;
-        setConnectionBusy(false);
-      }
-    })();
-    connectionRetryRef.current = { promise, replace: replaceConnection };
-    try {
-      await promise;
-    } finally {
-      if (connectionRetryRef.current?.promise === promise)
-        connectionRetryRef.current = null;
-    }
-  }
   async function runAccountCommand(
     invoke: () => Promise<
       import("../contracts/contracts.ts").AccountCommandResult
@@ -3035,12 +2974,8 @@ export default function App() {
         await refreshSnapshot().catch(() => undefined);
         if (!current()) return false;
         accountFeedbackRequest.current.awaitingSync = false;
-        if (latestSnapshotRef.current)
-          observeAccountFeedback(
-            latestSnapshotRef.current.account,
-            false,
-            true,
-          );
+        const latest = snapshotStore.get();
+        if (latest) observeAccountFeedback(latest.account, false, true);
         startCycle("account.feedback.sending");
         updateFeedbackState((state) =>
           settleFeedback(
@@ -3063,8 +2998,8 @@ export default function App() {
         await refreshSnapshot();
         if (!current()) return false;
         accountFeedbackRequest.current.awaitingSync = false;
-        if (latestSnapshotRef.current)
-          observeAccountFeedback(latestSnapshotRef.current.account, true, true);
+        const latest = snapshotStore.get();
+        if (latest) observeAccountFeedback(latest.account, true, true);
       } catch {
         // Acceptance remains acceptance. The connection owns the sync failure.
         if (current()) accountFeedbackRequest.current.awaitingSync = false;
@@ -3073,7 +3008,7 @@ export default function App() {
     } catch {
       if (!current()) return false;
       accountFeedbackRequest.current.awaitingSync = false;
-      const observedAccount = latestSnapshotRef.current?.account;
+      const observedAccount = snapshotStore.get()?.account;
       accountFeedbackRequest.current.unknown = {
         observation: observedAccount
           ? JSON.stringify([
@@ -3188,9 +3123,8 @@ export default function App() {
       if (
         result.outcome === "completed" ||
         (result.outcome === "failed" &&
-          latestSnapshotRef.current?.tasks.find(
-            (task) => task.id === result.taskId,
-          )?.approvalResult?.outcome === "failed")
+          snapshotStore.get()?.tasks.find((task) => task.id === result.taskId)
+            ?.approvalResult?.outcome === "failed")
       )
         observeLocalFeedback(`permission:${result.taskId}`, null);
       else if (result.outcome === "failed" && result.reason)
@@ -3254,9 +3188,9 @@ export default function App() {
     const intent = approvalRequestsRef.current.view()[taskId]?.intent;
     try {
       await refreshSnapshot();
-      const observed = latestSnapshotRef.current?.tasks.find(
-        (task) => task.id === taskId,
-      );
+      const observed = snapshotStore
+        .get()
+        ?.tasks.find((task) => task.id === taskId);
       if (intent && observed && !observed.approvalChange) {
         const result = approvalRequestsRef.current.unconfirmed(intent);
         if (result) publishApprovalObservations([result]);
@@ -3519,9 +3453,8 @@ export default function App() {
       await refreshSnapshot().catch(() => undefined);
       const confirmed =
         error instanceof BridgeCommandTimeoutError &&
-        latestSnapshotRef.current?.taskIndex.find(
-          (current) => current.id === task.id,
-        )?.projectId === projectId;
+        snapshotStore.get()?.taskIndex.find((current) => current.id === task.id)
+          ?.projectId === projectId;
       settleOperationFeedback(
         token,
         confirmed
@@ -3562,9 +3495,8 @@ export default function App() {
       await refreshSnapshot().catch(() => undefined);
       const confirmed =
         error instanceof BridgeCommandTimeoutError &&
-        latestSnapshotRef.current?.taskIndex.find(
-          (current) => current.id === task.id,
-        )?.pinned === pinned;
+        snapshotStore.get()?.taskIndex.find((current) => current.id === task.id)
+          ?.pinned === pinned;
       settleOperationFeedback(
         token,
         confirmed
@@ -3609,9 +3541,10 @@ export default function App() {
       await refreshSnapshot().catch(() => undefined);
       const confirmed =
         error instanceof BridgeCommandTimeoutError &&
-        latestSnapshotRef.current?.workspaces.find(
-          (current) => current.id === workspace.id,
-        )?.projectPinned === pinned;
+        snapshotStore
+          .get()
+          ?.workspaces.find((current) => current.id === workspace.id)
+          ?.projectPinned === pinned;
       settleOperationFeedback(
         token,
         confirmed
@@ -3822,8 +3755,7 @@ export default function App() {
       });
       if (
         generation !== bridgeGenerationRef.current ||
-        latestSnapshotRef.current?.inbox.accountScope !==
-          draft.source.account ||
+        snapshotStore.get()?.inbox.accountScope !== draft.source.account ||
         composerDraftScopeRef.current !== scope ||
         attachmentAudience.current.route !== "workbench"
       )
@@ -3917,9 +3849,8 @@ export default function App() {
       const current = () =>
         bridgeGenerationRef.current === generation &&
         composerDraftScopeRef.current === scope &&
-        latestSnapshotRef.current?.inbox.binding === binding &&
-        latestSnapshotRef.current.inbox.accountScope ===
-          handoff.source.account &&
+        snapshotStore.get()?.inbox.binding === binding &&
+        snapshotStore.get()?.inbox.accountScope === handoff.source.account &&
         attachmentAudience.current.route === "workbench";
       try {
         const detail = await client.readInboxTask(
@@ -4050,8 +3981,7 @@ export default function App() {
     else if (taskId) taskDrafts.holdSubmitted(taskId);
     composerDraftRef.current = emptyComposerDraft();
     const anchor = localReadingAnchor(
-      latestSnapshotRef.current?.tasks.find((task) => task.id === taskId) ??
-        null,
+      snapshotStore.get()?.tasks.find((task) => task.id === taskId) ?? null,
       ++localSubmissionSequence.current,
     );
     const retained = localSubmissionsRef.current.filter(
@@ -4376,7 +4306,10 @@ export default function App() {
         if (requestedGeneration !== bridgeGenerationRef.current) return;
         taskDrafts.invalidateAttachments();
         newTaskDrafts.invalidateAttachments();
-        await retryViewSynchronization(true, requestedGeneration);
+        await retryViewSynchronization({
+          replaceConnection: true,
+          expectedGeneration: requestedGeneration,
+        });
       }, remainingFiles);
     } catch (error) {
       setAttachmentError(errorText(error));
@@ -4567,7 +4500,10 @@ export default function App() {
         if (generation !== bridgeGenerationRef.current) return;
         taskDrafts.invalidateAttachments();
         newTaskDrafts.invalidateAttachments();
-        await retryViewSynchronization(true, generation);
+        await retryViewSynchronization({
+          replaceConnection: true,
+          expectedGeneration: generation,
+        });
       },
     });
   }
@@ -4586,9 +4522,8 @@ export default function App() {
     const token = controller.begin(
       scope,
       taskId
-        ? (latestSnapshotRef.current?.tasks.find(
-            (task) => task.id === taskId,
-          ) ?? null)
+        ? (snapshotStore.get()?.tasks.find((task) => task.id === taskId) ??
+            null)
         : null,
       localSubmissionsRef.current
         .filter(
@@ -4615,7 +4550,7 @@ export default function App() {
         controller.settle(
           token,
           error instanceof BridgeCommandTimeoutError ? "unknown" : "failed",
-          diagnosticSecurityEpoch === latestSnapshotRef.current?.securityEpoch
+          diagnosticSecurityEpoch === snapshotStore.get()?.securityEpoch
             ? errorText(error)
             : undefined,
         );
@@ -4916,9 +4851,7 @@ export default function App() {
   async function renameTask() {
     const editor = renameEditor;
     const task = editor
-      ? latestSnapshotRef.current?.taskIndex.find(
-          (task) => task.id === editor.taskId,
-        )
+      ? snapshotStore.get()?.taskIndex.find((task) => task.id === editor.taskId)
       : null;
     if (
       !editor ||
@@ -4942,9 +4875,8 @@ export default function App() {
       } catch (error) {
         if (await refreshAfterTimeout(error)) {
           const confirmed =
-            latestSnapshotRef.current?.taskIndex.find(
-              (entry) => entry.id === taskId,
-            )?.title === editor.draft.trim();
+            snapshotStore.get()?.taskIndex.find((entry) => entry.id === taskId)
+              ?.title === editor.draft.trim();
           setRenameEditor((current) =>
             current !== editor
               ? current
@@ -4969,9 +4901,9 @@ export default function App() {
     }
   }
   function publishArchiveResult(taskId: string, archived: boolean) {
-    const task = latestSnapshotRef.current?.taskIndex.find(
-      (entry) => entry.id === taskId,
-    );
+    const task = snapshotStore
+      .get()
+      ?.taskIndex.find((entry) => entry.id === taskId);
     if (!task || task.archived !== archived) return;
     if (archived)
       setArchiveNotice({
@@ -5011,9 +4943,8 @@ export default function App() {
           if (!current()) return;
           publishArchiveResult(taskId, archived);
           if (
-            latestSnapshotRef.current?.taskIndex.find(
-              (item) => item.id === taskId,
-            )?.archived !== archived
+            snapshotStore.get()?.taskIndex.find((item) => item.id === taskId)
+              ?.archived !== archived
           ) {
             setTaskArchiveErrors((current) => ({
               ...current,
@@ -5128,7 +5059,7 @@ export default function App() {
   }
   function selectSearchResult(result: SearchResult) {
     if (!searchOpen || searchSelection !== null) return;
-    const latest = latestSnapshotRef.current;
+    const latest = snapshotStore.get();
     if (
       !latest ||
       !matchesSearchPage(latest) ||
@@ -5616,7 +5547,7 @@ export default function App() {
   }
   const historyTaskId = newTaskDraftActive ? null : activeTask?.id;
   function composerHistoryIsCurrent() {
-    const latest = latestSnapshotRef.current;
+    const latest = snapshotStore.get();
     return Boolean(
       historyTaskId &&
       composerDraftScopeRef.current === composerDraftScope &&
@@ -5643,7 +5574,7 @@ export default function App() {
             composerHistoryIsCurrent() &&
             taskDrafts.commitDraft(historyTaskId, draft),
           load: () => {
-            const initial = latestSnapshotRef.current;
+            const initial = snapshotStore.get();
             const draft = taskDrafts.currentDraft(historyTaskId);
             if (!initial || !draft)
               return Promise.reject(new Error("Input history unavailable"));
@@ -6994,7 +6925,7 @@ export default function App() {
                   snapshot.models,
                   async () => {
                     await refreshSnapshot();
-                    return latestSnapshotRef.current?.models ?? null;
+                    return snapshotStore.get()?.models ?? null;
                   },
                   input,
                 );
@@ -7557,9 +7488,9 @@ export default function App() {
           onDismiss={() => setArchiveNotice(null)}
           onUndo={() => {
             const taskId = archiveNotice.taskId;
-            const task = latestSnapshotRef.current?.taskIndex.find(
-              (entry) => entry.id === taskId,
-            );
+            const task = snapshotStore
+              .get()
+              ?.taskIndex.find((entry) => entry.id === taskId);
             if (!task?.archived) return;
             void setArchived(false, task).then(() =>
               window.requestAnimationFrame(() => {

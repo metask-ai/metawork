@@ -10,6 +10,8 @@
 // directory, contracts/, renamed the rest of the old bridge/ to services/,
 // and renamed app-state/ to stores/. A rename that forgets this table fails
 // R1 on every file it moved, instead of the rules going quiet.
+// services/react/ is a layer of its own: the only part of services/ that may
+// use React.
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -44,7 +46,7 @@ export const registeredServiceEntries = {
   "requests/":
     "the typed requests of one Host namespace each, split out of client.ts (D13)",
   "react/":
-    "the React binding of the Host session (PR C); it gets its own layer row then, and until then the services/ rules hold",
+    "the React binding of that channel: HostProvider, which holds the client and its connection, and the session hooks (a layer row of its own)",
   "connection.ts":
     "revision and Host signal events, and the scoped snapshot reads they trigger",
   "snapshot/":
@@ -78,6 +80,7 @@ export const layers = {
       "stores",
       "contracts",
       "services",
+      "services/react",
       "components",
       "i18n",
       "platform",
@@ -100,6 +103,8 @@ export const layers = {
     react: false,
     tsx: false,
   },
+  // The React binding of the Host session, over the rest of services/.
+  "services/react": { values: ["services/react", "services", "contracts"] },
   // components/ (with ai/ and ui/) may take contract types only, the way
   // Cherry Studio lets its renderer take only types from its contracts.
   components: {
@@ -155,6 +160,8 @@ export function layerOf(path) {
   if (parts.length === 1)
     return codeExtension.test(path) ? { layer: "entry" } : null;
   if (parts[0] === "features") return { layer: "features", feature: parts[1] };
+  if (parts[0] === "services" && parts[1] === "react" && parts.length > 2)
+    return { layer: "services/react" };
   return { layer: parts[0] };
 }
 
