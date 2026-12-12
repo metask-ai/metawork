@@ -242,6 +242,8 @@ pub const Prepared = struct {
     chunks: []const []const sql.Mutation,
     changed_rows: usize,
     deleted_rows: usize,
+    /// Every row of the prepared history, changed or not.
+    total_rows: usize,
     pub fn deinit(self: *Prepared) void {
         const a = self.arena.child_allocator;
         if (self.next_index) |index| index.deinit();
@@ -420,7 +422,7 @@ pub const Repository = struct {
         }
         try chunks.append(a, mutations.items[first..]);
         if (chunks.items.len > sql.Limits.exec_chunks) return error.AtomicGroupCapacity;
-        return .{ .arena = arena, .next_index = next_index, .previous = self.witness, .next = next, .mutations = mutations.items, .chunks = try chunks.toOwnedSlice(a), .changed_rows = changed, .deleted_rows = deleted };
+        return .{ .arena = arena, .next_index = next_index, .previous = self.witness, .next = next, .mutations = mutations.items, .chunks = try chunks.toOwnedSlice(a), .changed_rows = changed, .deleted_rows = deleted, .total_rows = rows.len };
     }
 
     pub fn commit(self: *Repository, prepared: *Prepared) sql.MutationOutcome {

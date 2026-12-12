@@ -1,4 +1,4 @@
-import { MetaWorkError } from "./metawork-error.ts";
+import { MetaWorkError } from "../contracts/metawork-error.ts";
 import {
   initialViewScope,
   cloneViewScope,
@@ -6,12 +6,12 @@ import {
   sameViewPageScope,
   type ViewScope,
   type AppSnapshot,
-} from "./contracts.ts";
+} from "../contracts/contracts.ts";
 import { BridgeClient } from "./client.ts";
 import {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
-} from "./contract-error.ts";
+} from "../contracts/contract-error.ts";
 
 export class AppScopeSupersededError extends MetaWorkError {
   constructor() {

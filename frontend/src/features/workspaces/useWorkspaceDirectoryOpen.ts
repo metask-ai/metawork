@@ -3,7 +3,7 @@ import type {
   WorkspaceOpenFailureReason,
   WorkspaceOpenResult,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 /** Host failure reasons, plus a request that produced no Host result. */
 export type WorkspaceOpenFailure =

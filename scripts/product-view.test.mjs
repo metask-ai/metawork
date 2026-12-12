@@ -4,12 +4,12 @@ import test from "node:test";
 import {
   decodeViewScope,
   decodeAppSnapshot,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/product-view.fixture",
+      "../frontend/src/contracts/__fixtures__/product-view.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -30,7 +30,7 @@ test("archived reply time decodes from the Host summary and requires an archived
   const archived = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/archived-task-summary.fixture",
+        "../frontend/src/contracts/__fixtures__/archived-task-summary.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -281,7 +281,7 @@ test("Product view rejects invalid safety epochs and missing or misassociated hi
 const deliveredOutput = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/delivered-output.fixture",
+      "../frontend/src/contracts/__fixtures__/delivered-output.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -413,7 +413,7 @@ test("Product bounded Host search shares Native wire and rejects oversized or st
   const page = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/search-page.fixture",
+        "../frontend/src/contracts/__fixtures__/search-page.fixture",
         import.meta.url,
       ),
       "utf8",

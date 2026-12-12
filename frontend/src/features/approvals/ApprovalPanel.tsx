@@ -7,7 +7,7 @@ import type {
   PermissionChoice,
   TaskView,
   UiResponsePayload,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { diagnoseRepeatedPermission } from "./permission-diagnostics.ts";
 import type { UiResponsePhase } from "./response-state.ts";

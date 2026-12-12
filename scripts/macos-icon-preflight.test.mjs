@@ -8,7 +8,7 @@ import {
   parseActoolVersionReport,
   requireSupportedActoolVersion,
   validateMacosIconComposerSource,
-} from "./native-sdk-compat/macos-icon-composer.mjs";
+} from "./macos-icon-preflight.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),

@@ -1,5 +1,8 @@
 import { useEffect, useRef } from "react";
-import type { TaskActionBlocker, TaskSummary } from "../../bridge/contracts.ts";
+import type {
+  TaskActionBlocker,
+  TaskSummary,
+} from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";

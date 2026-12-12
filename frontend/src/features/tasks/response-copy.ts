@@ -1,4 +1,4 @@
-import type { RunInputView, RunView } from "../../bridge/contracts.ts";
+import type { RunInputView, RunView } from "../../contracts/contracts.ts";
 import { renderMarkdownForClipboard } from "../../components/ai/Markdown.tsx";
 import {
   writePlainClipboard,

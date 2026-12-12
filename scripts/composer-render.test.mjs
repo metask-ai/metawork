@@ -1794,7 +1794,7 @@ test("A failed queued resume names the Task blocking its Session", () => {
   const fixture = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/session-pressure.fixture",
+        "../frontend/src/contracts/__fixtures__/session-pressure.fixture",
         import.meta.url,
       ),
       "utf8",

@@ -1,4 +1,4 @@
-import type { UpdateView } from "../../bridge/contracts.ts";
+import type { UpdateView } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 
 type Diagnostic = NonNullable<UpdateView["checkDiagnostic"]>;

@@ -1,13 +1,10 @@
-import { decodeSkillScope } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeSkillScope } from "../frontend/src/contracts/decode-contracts.ts";
 // Verification-only aggregation over the current scoped data plane. This is not
 // a Renderer state or atomic Product snapshot; command authority remains Host-owned.
-import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
-import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
-import { decodeRunProcessPage } from "../frontend/src/bridge/decode-contracts.ts";
-import {
-  initialAppState,
-  appReducer,
-} from "../frontend/src/app-state/store.ts";
+import { fetchAppSnapshot } from "../frontend/src/services/snapshot/snapshot-client.ts";
+import { initialViewScope } from "../frontend/src/contracts/contracts.ts";
+import { decodeRunProcessPage } from "../frontend/src/contracts/decode-contracts.ts";
+import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
 
 function retryable(message) {
   return Object.assign(new Error(message), { retryableSnapshotRead: true });

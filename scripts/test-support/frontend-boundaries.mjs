@@ -5,11 +5,13 @@
 // real tree and the synthetic violation samples in
 // scripts/frontend-boundaries.test.mjs go through the same function.
 //
-// Layer names are today's directory names. The approved plan
-// (docs/plans/frontend-architecture.md §9) renames them in one mechanical PR:
-// app-state/ → stores/, the contract files of bridge/ → contracts/, the rest
-// of bridge/ → services/. That PR edits this table. A rename that forgets
-// it fails R1 on every file it moved, instead of the rules going quiet.
+// Layer names are the directory names. The approved plan
+// (docs/plans/frontend-architecture.md §9) gave the contracts their own
+// directory, contracts/, renamed the rest of the old bridge/ to services/,
+// and renamed app-state/ to stores/. A rename that forgets this table fails
+// R1 on every file it moved, instead of the rules going quiet.
+// services/react/ is a layer of its own: the only part of services/ that may
+// use React.
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -19,34 +21,45 @@ import ts from "typescript";
  */
 export const registeredDirectories = [
   "app",
-  "app-state",
-  "bridge",
   "components",
+  "contracts",
   "features",
   "i18n",
   "platform",
+  "services",
+  "stores",
   "styles",
 ];
 export const registeredRootFiles = ["main.tsx", "bootstrap.ts", "index.css"];
 // Plus any root `*.d.ts` (ambient declarations).
 
 /**
- * The contract files: pure data and pure functions — wire types, decoding,
- * the generated wire format, command and event names, error classes. They
- * live in bridge/ today and form their own layer under it.
+ * R11: services/ carries the Host/SDK channel — the only adapter of
+ * window.zero — and nothing else: no business orchestration, theme,
+ * localization, local capability or global state. Its top-level entries are
+ * registered here with the channel each one serves; a new entry names its
+ * channel in this list, where review sees it.
  */
-export const contractFiles = [
-  "contracts.ts",
-  "decode-contracts.ts",
-  "generated-wire.ts",
-  "wire-codec.ts",
-  "commands.ts",
-  "drafts.ts",
-  "feedback.ts",
-  "settings.ts",
-  "contract-error.ts",
-  "metawork-error.ts",
-].map((name) => `bridge/${name}`);
+export const registeredServiceEntries = {
+  "client.ts":
+    "every Host command and event: transport, timeouts and connection-level state",
+  "requests/":
+    "the typed requests of one Host namespace each, split out of client.ts (D13)",
+  "react/":
+    "the React binding of that channel: HostProvider, which holds the client and its connection, and the session hooks (a layer row of its own)",
+  "connection.ts":
+    "revision and Host signal events, and the scoped snapshot reads they trigger",
+  "snapshot/":
+    "snapshot and snapshot chunk reads, and the view cache they fill",
+  "file-preview.ts": "file, media and thumbnail preview transfer",
+  "preview-image-pool.ts":
+    "decode admission for preview bytes received over that transfer",
+  "preview-slots.ts":
+    "the bounded queue for preview preparation, receipt and decode",
+  "attachment-receive.ts": "attachment add: staged chunks and their cleanup",
+  "window-chrome.ts": "window chrome connect, refresh, control and disconnect",
+  "renderer-errors.ts": "Renderer error reports",
+};
 
 const any = "any";
 
@@ -64,16 +77,17 @@ export const layers = {
   features: {
     values: [
       "feature",
-      "app-state",
+      "stores",
       "contracts",
-      "bridge",
+      "services",
+      "services/react",
       "components",
       "i18n",
       "platform",
     ],
   },
-  "app-state": {
-    values: ["app-state", "contracts"],
+  stores: {
+    values: ["stores", "contracts"],
     react: false,
     tsx: false,
   },
@@ -83,17 +97,20 @@ export const layers = {
     react: false,
     tsx: false,
   },
-  bridge: {
-    values: ["bridge", "contracts"],
+  services: {
+    values: ["services", "contracts"],
     types: ["platform"],
     react: false,
     tsx: false,
   },
-  // Today components/ (with ai/ and ui/) takes nothing from bridge/, not
-  // even contract types. Once the contracts have their own directory (PR B),
-  // this becomes: contract types only, the way Cherry Studio lets its
-  // renderer take only types from its contracts.
-  components: { values: ["components", "i18n", "platform"] },
+  // The React binding of the Host session, over the rest of services/.
+  "services/react": { values: ["services/react", "services", "contracts"] },
+  // components/ (with ai/ and ui/) may take contract types only, the way
+  // Cherry Studio lets its renderer take only types from its contracts.
+  components: {
+    values: ["components", "i18n", "platform"],
+    types: ["contracts"],
+  },
   i18n: { values: ["i18n", "platform"], types: ["contracts"] },
   platform: { values: ["platform"] },
   styles: { values: ["styles"] },
@@ -102,11 +119,59 @@ export const layers = {
 /** Composition: what lower layers and side branches must never reach. */
 const composition = new Set(["entry", "app", "features"]);
 
+/** R9: the only layer that may touch the raw Host channel. */
+const rawChannelLayers = new Set(["services"]);
+
 /**
- * R9: the only files that may touch the raw Host channel. Contract files
- * may not; they move out of bridge/ in PR B.
+ * R12: the Native SDK package, which types window.zero and its payloads.
+ * Only services/ imports it, type-only imports included, so the SDK's types
+ * stay behind the one channel adapter. The root declaration file that brings
+ * window.zero's global type into the program is the one exception.
  */
-const rawChannelLayers = new Set(["bridge"]);
+const nativeSdkPackage = "@native-sdk/cli";
+export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
+
+/**
+ * R7: the Host access points. Getting the client, whether through
+ * `useHostClient` or by importing services/client.ts for a value, is for a
+ * feature's hooks (`features/<x>/hooks.ts` or `features/<x>/hooks/`) and
+ * app/provider.tsx. services/ itself is the implementation. While app/ files
+ * still name client members, R10 caps them and R7 lets them be.
+ * The connection handle, `useHostConnection`, installs the snapshot
+ * acceptance hub and sets the view scope: only app/ takes it.
+ */
+const hostClientModule = "services/client.ts";
+const hostBindingModule = "services/react/host.tsx";
+const hostClientHook = "useHostClient";
+const hostConnectionHook = "useHostConnection";
+function isHostAccessPoint(path) {
+  return (
+    path === "app/provider.tsx" ||
+    /^features\/[^/]+\/(?:hooks\.ts|hooks\/.+)$/.test(path)
+  );
+}
+/**
+ * Files outside the access points that still import services/client.ts for a
+ * value, each with the PR that removes it. The real tree must still need each
+ * entry.
+ */
+export const hostAccessExceptions = {
+  "features/scheduled-tasks/ScheduledTasksPage.tsx":
+    "BridgeCommandTimeoutError for instanceof; PR 1 moves the error classes out of client.ts (plan §13)",
+};
+
+/**
+ * R8: a store's write side, `stores/<name>-writer.ts`, which holds the store
+ * and is the only module that can change it. Only app/ imports it, types
+ * included. The one exception is the store's own read module,
+ * `stores/<name>.ts`, and it takes the read side alone: the binding
+ * `<name>Source` (camel case), by name. Anything else it takes from the
+ * writer, a namespace or `export *` included, could hand the writes on.
+ */
+const storeWriter = /^stores\/([^/]+)-writer\.ts$/;
+function storeSource(name) {
+  return `${name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())}Source`;
+}
 
 /**
  * R10, the migration ratchet: the most distinct `client.<member>` an app/
@@ -122,7 +187,6 @@ export const clientMemberCaps = {
   "app/legacy-preferences-import.ts": 1,
 };
 
-const contractFileSet = new Set(contractFiles);
 const codeExtension = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 
 function isRegisteredEntry(path) {
@@ -137,8 +201,9 @@ export function layerOf(path) {
   const parts = path.split("/");
   if (parts.length === 1)
     return codeExtension.test(path) ? { layer: "entry" } : null;
-  if (contractFileSet.has(path)) return { layer: "contracts" };
   if (parts[0] === "features") return { layer: "features", feature: parts[1] };
+  if (parts[0] === "services" && parts[1] === "react" && parts.length > 2)
+    return { layer: "services/react" };
   return { layer: parts[0] };
 }
 
@@ -168,10 +233,42 @@ function isTypeOnlyExport(node) {
 }
 
 /**
+ * The names an import declaration binds, "*" for a namespace; with
+ * `types` false, only those bound as values.
+ */
+function importedNames(node, types) {
+  const clause = node.importClause;
+  if (!clause || (clause.isTypeOnly && !types)) return [];
+  const names = clause.name ? ["default"] : [];
+  const bindings = clause.namedBindings;
+  if (bindings && ts.isNamespaceImport(bindings)) names.push("*");
+  else if (bindings)
+    for (const element of bindings.elements)
+      if (types || !element.isTypeOnly)
+        names.push((element.propertyName ?? element.name).text);
+  return names;
+}
+
+/**
+ * The names an export declaration passes on, "*" for all; with `types`
+ * false, only those passed on as values.
+ */
+function exportedNames(node, types) {
+  if (node.isTypeOnly && !types) return [];
+  const clause = node.exportClause;
+  if (!clause || ts.isNamespaceExport(clause)) return ["*"];
+  return clause.elements
+    .filter((element) => types || !element.isTypeOnly)
+    .map((element) => (element.propertyName ?? element.name).text);
+}
+
+/**
  * Every module reference of one file: import and export declarations,
  * `import x = require(…)`, `import(…)` calls and `import("…")` types.
  * Comments and strings are not references. `specifier` is null for an
- * `import()` whose target is not a literal.
+ * `import()` whose target is not a literal. `names` lists what the
+ * reference binds, types included, and `values` what it binds as values;
+ * "*" means the whole module.
  */
 export function moduleReferences(path, source) {
   const file = ts.createSourceFile(
@@ -187,11 +284,15 @@ export function moduleReferences(path, source) {
       references.push({
         specifier: node.moduleSpecifier.text,
         typeOnly: isTypeOnlyImport(node),
+        names: importedNames(node, true),
+        values: importedNames(node, false),
       });
     else if (ts.isExportDeclaration(node) && node.moduleSpecifier)
       references.push({
         specifier: node.moduleSpecifier.text,
         typeOnly: isTypeOnlyExport(node),
+        names: exportedNames(node, true),
+        values: exportedNames(node, false),
       });
     else if (
       ts.isImportEqualsDeclaration(node) &&
@@ -200,6 +301,8 @@ export function moduleReferences(path, source) {
       references.push({
         specifier: node.moduleReference.expression.text,
         typeOnly: node.isTypeOnly,
+        names: ["*"],
+        values: node.isTypeOnly ? [] : ["*"],
       });
     else if (
       ts.isCallExpression(node) &&
@@ -210,6 +313,8 @@ export function moduleReferences(path, source) {
         specifier:
           argument && ts.isStringLiteralLike(argument) ? argument.text : null,
         typeOnly: false,
+        names: ["*"],
+        values: ["*"],
       });
     } else if (
       ts.isImportTypeNode(node) &&
@@ -219,6 +324,8 @@ export function moduleReferences(path, source) {
       references.push({
         specifier: node.argument.literal.text,
         typeOnly: true,
+        names: ["*"],
+        values: [],
       });
     ts.forEachChild(node, visit);
   };
@@ -252,8 +359,45 @@ export function clientMemberCounts(files) {
   return counts;
 }
 
+/** The top-level entry of services/ a path belongs to, as R11 registers it. */
+function serviceEntry(path) {
+  const parts = path.split("/");
+  return parts.length > 2 ? `${parts[1]}/` : parts[1];
+}
+
 function isReact(specifier) {
   return /^react(?:-dom)?(?:\/|$)/.test(specifier);
+}
+
+function isNativeSdk(specifier) {
+  return (
+    specifier === nativeSdkPackage ||
+    specifier.startsWith(`${nativeSdkPackage}/`)
+  );
+}
+
+/** Whether a reference to `target` reaches the Host connection (R7). */
+function reachesHostConnection(target, values) {
+  if (!target.startsWith("services/react/")) return false;
+  return (
+    values.includes(hostConnectionHook) ||
+    (target === hostBindingModule && values.includes("*"))
+  );
+}
+
+/** Whether a store's read module takes only its read side (R8). */
+function takesReadSideOnly(name, names) {
+  return names.length > 0 && names.every((each) => each === storeSource(name));
+}
+
+/** Whether a reference to `target` reaches the Host client (R7). */
+function reachesHostClient(target, typeOnly, values) {
+  if (target === hostClientModule) return !typeOnly;
+  if (!target.startsWith("services/react/")) return false;
+  return (
+    values.includes(hostClientHook) ||
+    (target === hostBindingModule && values.includes("*"))
+  );
 }
 
 /** The rule a disallowed import breaks, by the layers it crosses. */
@@ -281,11 +425,15 @@ function allows(from, to, typeOnly) {
  * @param {Map<string, string>} files every file under frontend/src, by path
  *   relative to it with "/" separators. Only .ts/.tsx contents are read; any
  *   other file only counts as a top-level entry (R1).
- * @param {{ clientMemberCaps?: Record<string, number> }} [options]
+ * @param {{
+ *   clientMemberCaps?: Record<string, number>,
+ *   hostAccessExceptions?: Record<string, string>,
+ * }} [options]
  * @returns {{ rule: string, file: string, target: string | null, message: string }[]}
  */
 export function checkBoundaries(files, options = {}) {
   const caps = options.clientMemberCaps ?? clientMemberCaps;
+  const accessExceptions = options.hostAccessExceptions ?? hostAccessExceptions;
   const violations = [];
   const report = (rule, file, target, message) =>
     violations.push({ rule, file, target, message });
@@ -300,6 +448,16 @@ export function checkBoundaries(files, options = {}) {
       );
       continue;
     }
+    if (path.startsWith("services/")) {
+      const entry = serviceEntry(path);
+      if (!Object.hasOwn(registeredServiceEntries, entry))
+        report(
+          "R11",
+          path,
+          null,
+          `services/${entry} is not a registered entry: services/ carries only the Host/SDK channel`,
+        );
+    }
     if (!codeExtension.test(path)) continue;
     const from = layerOf(path);
     const rule = layers[from.layer];
@@ -312,11 +470,20 @@ export function checkBoundaries(files, options = {}) {
         "R9",
         path,
         "window.zero",
-        "only bridge/ touches the raw Host channel",
+        "only services/ touches the raw Host channel",
       );
 
+    // R7 sorts out the layers that may reach services/ at all; R5 keeps the
+    // rest away. app/ files still under R10's caps are left to it until
+    // they migrate.
+    const hostAccessChecked =
+      composition.has(from.layer) &&
+      !isHostAccessPoint(path) &&
+      !Object.hasOwn(accessExceptions, path) &&
+      !(from.layer === "app" && Object.hasOwn(caps, path));
+
     const { file, references } = moduleReferences(path, source);
-    for (const { specifier, typeOnly } of references) {
+    for (const { specifier, typeOnly, names, values } of references) {
       if (specifier === null) {
         report(
           "R1",
@@ -329,6 +496,17 @@ export function checkBoundaries(files, options = {}) {
       if (!specifier.startsWith(".")) {
         if (rule.react === false && isReact(specifier))
           report("R6", path, specifier, `${from.layer} must stay React-free`);
+        if (
+          isNativeSdk(specifier) &&
+          from.layer !== "services" &&
+          !nativeSdkImportExceptions.includes(path)
+        )
+          report(
+            "R12",
+            path,
+            specifier,
+            `only services/ imports ${nativeSdkPackage}, types included`,
+          );
         continue;
       }
       const target = posix.normalize(
@@ -354,6 +532,32 @@ export function checkBoundaries(files, options = {}) {
           target,
           `${from.layer} may not ${typeOnly ? "type-import" : "import"} ${to.layer}`,
         );
+      const takesConnection =
+        composition.has(from.layer) &&
+        from.layer !== "app" &&
+        reachesHostConnection(target, values);
+      if (
+        takesConnection ||
+        (hostAccessChecked && reachesHostClient(target, typeOnly, values))
+      )
+        report(
+          "R7",
+          path,
+          target,
+          takesConnection
+            ? "only app/ holds the Host connection"
+            : "only a feature's hooks and app/provider.tsx get the Host client",
+        );
+      const writer = storeWriter.exec(target);
+      if (
+        writer &&
+        from.layer !== "app" &&
+        !(
+          path === `stores/${writer[1]}.ts` &&
+          takesReadSideOnly(writer[1], names)
+        )
+      )
+        report("R8", path, target, "only app/ writes a store");
     }
 
     if (from.layer === "app") {

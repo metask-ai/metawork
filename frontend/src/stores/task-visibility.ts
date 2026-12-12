@@ -1,4 +1,4 @@
-import type { TaskSummary, AppSnapshot } from "../bridge/contracts.ts";
+import type { TaskSummary, AppSnapshot } from "../contracts/contracts.ts";
 
 /**
  * A Task participates in active navigation only while its owning Workspace is

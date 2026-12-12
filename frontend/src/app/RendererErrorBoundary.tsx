@@ -1,5 +1,5 @@
 import { Component, type ReactNode } from "react";
-import { reportRendererError } from "../bridge/renderer-errors.ts";
+import { reportRendererError } from "../services/renderer-errors.ts";
 
 export class RendererErrorBoundary extends Component<{ children: ReactNode }> {
   state = { failed: false };

@@ -9,10 +9,13 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
   customModelsUnavailableNotice,
   modelSetupNotice,
-} from "../frontend/src/app-state/model-setup.ts";
+} from "../frontend/src/stores/model-setup.ts";
 
 const fixture = JSON.parse(
-  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+    "utf8",
+  ),
 );
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -78,7 +81,7 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
-  "/src/bridge/client.ts",
+  "/src/services/client.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");

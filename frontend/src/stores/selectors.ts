@@ -4,7 +4,7 @@ import type {
   TaskSummary,
   AppSnapshot,
   WorkspaceView,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 import type { AppState } from "./store.ts";
 import { selectableTask } from "./task-visibility.ts";
 

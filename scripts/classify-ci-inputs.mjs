@@ -22,7 +22,7 @@ const packagingInputs = new Set([
   "scripts/package-metadata.mjs",
   "scripts/main-package-contents.mjs",
   "scripts/macos-executable-integrity.mjs",
-  "scripts/native-sdk-compat/macos-icon-composer.mjs",
+  "scripts/macos-icon-preflight.mjs",
   "scripts/verify-native-automation-isolation.mjs",
   "scripts/verify-frontend-build.mjs",
   "scripts/generate-renderer-wire.mjs",

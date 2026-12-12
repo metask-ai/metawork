@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { ViewCache } from "../frontend/src/bridge/snapshot/view-cache.ts";
-import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
-import { viewBlockNames } from "../frontend/src/bridge/contracts.ts";
-import { decodeAppSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { ViewCache } from "../frontend/src/services/snapshot/view-cache.ts";
+import { fetchAppSnapshot } from "../frontend/src/services/snapshot/snapshot-client.ts";
+import { viewBlockNames } from "../frontend/src/contracts/contracts.ts";
+import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/product-view.fixture",
+      "../frontend/src/contracts/__fixtures__/product-view.fixture",
       import.meta.url,
     ),
     "utf8",

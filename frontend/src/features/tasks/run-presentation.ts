@@ -3,7 +3,7 @@ import type {
   RunModelError,
   RunPhase,
   RunView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { translate, type Locale } from "../../i18n/runtime.ts";
 import { formatDateTime } from "../../i18n/formatters.ts";
 

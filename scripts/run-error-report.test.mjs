@@ -9,7 +9,10 @@ import { createServer } from "vite";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const fixture = JSON.parse(
-  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+    "utf8",
+  ),
 );
 const modelError = JSON.parse(
   readFileSync("src/product/control/model_error.fixture", "utf8"),
@@ -80,7 +83,7 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
-const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 

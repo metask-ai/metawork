@@ -1,6 +1,6 @@
 import { sameSnapshotValue } from "./snapshot-value.ts";
-import type { AppSnapshot } from "../bridge/contracts.ts";
-import { emptyViewVersions, initialViewScope } from "../bridge/contracts.ts";
+import type { AppSnapshot } from "../contracts/contracts.ts";
+import { emptyViewVersions, initialViewScope } from "../contracts/contracts.ts";
 import { selectableTask } from "./task-visibility.ts";
 export type AppState = {
   snapshot: AppSnapshot;

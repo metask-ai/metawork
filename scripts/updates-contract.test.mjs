@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 import {
   decodeUpdateView,
   decodeUpdateCommandResult,
   decodeUpdateWebsiteResult,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 
 const fixture = JSON.parse(
   readFileSync(
