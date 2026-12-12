@@ -67,6 +67,7 @@
 | [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0 至 `<R0>` 的前一个版本 |
 | [交接草稿的一次性导入](#交接草稿的一次性导入)         | 过渡 | 0.3.0 至 `<D>` 的前一个版本  |
 | [正式版身份迁移](#正式版身份迁移) | 过渡 | 0.1.0 至 `<V>` 的前一个版本 |
+| [正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装) | 过渡 | Windows 0.3.5 至 `<V>` 的前一个版本 |
 | [读取工具认旧路径](#读取工具认旧路径) | 长期 | macOS 0.1.0 至 `<V>` 的前一个版本 |
 | [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
 | [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
@@ -75,11 +76,11 @@
 ### Inno 安装迁移
 
 - **做什么**：NSIS 安装器找到当前用户的 Inno 安装时，预选旧目录，保护旧 WebView2 profile，运行 Inno 卸载程序，清理旧入口，再恢复桌面快捷方式和任务栏固定项。行为见 [Windows 分发](windows-distribution.md#现有-inno-用户)。
-- **代码**：`packaging/windows/migration.ps1`；`packaging/windows/migration.nsh` 中的 `MetaWorkFindLegacy`、`MetaWorkSelectDirectory`、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`、`NATIVE_HOOK_POSTUNINSTALL` 及 `MW_INNO`、`MW_RECOVERY`。入口是 `app.zon` 的 `installer.hooks`。测试是 `scripts/ci/windows-migration.ps1` 的 Inno 场景，它下载并核验 0.3.4 安装器；`scripts/ci/windows-migration-hooks.nsi` 检查钩子的 include 位置。没有 guard。
+- **代码**：`packaging/windows/migration.ps1`；`packaging/windows/migration.nsh` 中的 `MetaWorkFindLegacy`、`MetaWorkSelectDirectory`、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`、`NATIVE_HOOK_POSTUNINSTALL` 及 `MW_INNO`、`MW_RECOVERY`。入口是 `app.zon` 的 `installer.hooks`。测试是 `scripts/ci/windows-migration.ps1` 的 Inno 场景，它下载并核验 0.3.4 安装器；`scripts/ci/windows-migration-hooks.nsi` 检查钩子的 include 位置。没有 guard。`migration.nsh` 把两个身份传给 `migration.ps1`：`-AppId` 是安装包的 app_id（从 `app.zon` 读出，旧 profile 复制到它的目录、日志也写在那里），`-InnoAppId` 是 Inno 时代的包运行时的身份（核对旧镜像、清理它的通知注册），借用[正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装)的 `MW_LEGACY_ID`。
 - **owner**：Windows 分发。
 - **为什么需要**：0.1.2–0.3.4 的 Windows 安装器是 Inno，0.3.5 起是 Native SDK 生成的 NSIS。
-- **删除条件**：在 0.4.0 删除；如果正式版身份切换先于 0.4.0 发布，就在切换的那个版本删除，免得为新身份重写迁移脚本和钩子里的 `com.metask.metawork.dev`。
-- **删除后旧版本用户怎么升级**：先安装最后一个仍含迁移的版本，再升级。直接运行删除后的安装器不会识别 Inno 安装，会与它并存（推断）。旧目录下的 `bin\metawork.exe.WebView2` 备份和 `%LOCALAPPDATA%\com.metask.metawork.dev\migration.log` 留在用户机器上；中断过的迁移留下的 `HKCU\Software\Metask\MetaWork\InnoMigration` 也不再被卸载程序清除。
+- **删除条件**：待定。在 0.4.0 删除；原先还规定「正式版身份切换先于 0.4.0 发布时，在切换的那个版本删除」，理由是免得为新身份重写钩子和脚本里写死的 `com.metask.metawork.dev`。现在它们不再写死身份，切换以后照样能用，这条理由已不成立。建议只按 0.4.0 删除，让 Inno 时代的用户也能直接升级到切换的版本。
+- **删除后旧版本用户怎么升级**：先安装最后一个仍含迁移的版本，再升级。直接运行删除后的安装器不会识别 Inno 安装，会与它并存（推断）。旧目录下的 `bin\metawork.exe.WebView2` 备份和 `%LOCALAPPDATA%\<当时安装包的 app_id>\migration.log` 留在用户机器上；中断过的迁移留下的 `HKCU\Software\Metask\MetaWork\InnoMigration` 也不再被卸载程序清除。
 
 ### 单实例旧协议对端
 
@@ -191,13 +192,33 @@
   - 用户同意后的导入：`src/app/identity_migration/legacy_import.zig`。`run` 描述还在等用户同意的项并记下回答（记录的 `import_requested`、`import_notice_answered`），`settle` 和 `importAtLaunch` 在每次启动由 `root.zig` 的 macOS 凭据步骤调用。`src/app.zig` 只引用它一次，并且只在 macOS 上切换到正式版身份以后的 release 构建里装上 Bridge host（`legacy_credentials_enabled`）。命令 `metawork.identity.legacyCredentials` 登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/bridge/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `legacyCredentials` 处理，Renderer 经 `frontend/src/bridge/client.ts` 的 `legacyCredentials` 调用、`frontend/src/bridge/legacy-credentials.ts` 解码。Renderer 侧集中在 `frontend/src/features/legacy-import/`，只有 `frontend/src/app/App.tsx` 使用它：外壳里的一次性说明，和交给设置页通用分区的那一行（`SettingsPage` 的 `legacyImport`）；文案是 `legacy_import.*`。MCP 的 `configuration.readEnteredSecretLocators` 是 owner 的只读能力，不是过渡代码。
   - 启动点：`src/app/startup_migration.zig` 定义一次性启动迁移在启动中的四个位置，不是过渡代码。
   - 用到的 owner 能力不是过渡代码，也不认识任何身份：Task 历史的数据根搬迁（`src/product/task/history_relocation.zig`、`Repository.relocate`、`history_store.Store.relocation`），Models 的 `providers.readCredentialAccounts`，MCP 的 `configuration.readCredentialLocators`。
-  - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T3 spells the retired identity only in its legacy module`、`transition T3 is reached only from one row of Application's startup migrations` 和 `transition T4's import of what was left for the user has one command and one host`（命令名只在命令表和 `app.zon` 里，处理只注册一次，`legacy_import.zig` 只被 `src/app.zig` 引用一次，host 只在上述构建里装上），以及 `scripts/frontend-boundaries.test.mjs` 的 `transition T4 keeps the import of old credentials in one feature that only the App uses`，都用违规样本证明生效。字面量规则里有临时条目：`app.zon` 在正式版身份切换时删除；`packaging/windows/migration.nsh`、`packaging/windows/migration.ps1`、`scripts/ci/windows-migration.ps1` 在安装器改为正式版 id 时删除。
+  - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T3 spells the retired identity only in its legacy module`、`transition T3 is reached only from one row of Application's startup migrations` 和 `transition T4's import of what was left for the user has one command and one host`（命令名只在命令表和 `app.zon` 里，处理只注册一次，`legacy_import.zig` 只被 `src/app.zig` 引用一次，host 只在上述构建里装上），以及 `scripts/frontend-boundaries.test.mjs` 的 `transition T4 keeps the import of old credentials in one feature that only the App uses`，都用违规样本证明生效。字面量规则里只剩一个临时条目：`app.zon`，在正式版身份切换时删除。[安装器退役旧安装](#正式版身份安装器退役旧安装)的模块和 CI 场景也在它的允许列表里。
   - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根（等待期间反复尝试租约）、同版本另一个实例已经改名（包括旧根在取租约时消失）、没有旧根而数据根的位置被文件占着、新旧数据根并存、凭据新旧并存（包括 Account 一对里只有一个冲突、上次失败后 owner 写了自己的值）、读回不一致、owner 文件解不开、改名失败、改名后记录读不出来、迁移完成后旧数据再次出现、一项失败不挡后面的项几种情况；macOS 的部分覆盖启动时不读任何旧值、按 owner 和条目留给用户、新服务名下已有值的不读就退役、只记存在的条目、不在没有条目的地方新建占位值、每次启动结清清单（重新登录、重新填写、owner 不再引用、条目不在了；owner 文件不在时留着）、只提示一次、下次启动只导入用户要求的且只读确实存在的、拒绝的留下、已经搬过的退役、没有记录或没有留下的值时什么都不提供；`legacy_import.zig` 的测试覆盖 MCP 只导入用户填的密钥；`src/app.zig` 的测试钉住 host 只在 macOS 上切换后的 release 构建里装上，并在每个目标上编译它。`src/bridge/dispatcher.zig` 里有这条命令的断言（`zig build test-drafts`），`scripts/legacy-import.test.mjs` 测 Renderer 的说明和设置行。
 - **owner**：Application（启动顺序、数据根、凭据搬迁的机制）。路径改写和搬迁记录归 Product Control；要搬的账户名由 Account、Models、MCP 各自列出。
 - **为什么需要**：0.1.0 至 `<V>` 的前一个版本以开发身份发布，数据和凭据都在开发身份的位置和服务名下；从 `<V>` 起正式版用自己的身份。
 - **和存储布局迁移的约定**：同一次启动里先改名数据根，再做布局迁移，然后历史跟随搬迁、搬凭据。身份迁移只决定数据根在哪，不读布局；后两步通过 owner 当前的代码读文件，布局迁移做没做过都一样。两边不读写对方的进度。后合入的一方带上组合测试：用 0.3.7 的数据一次跨过两次迁移，每两步之间注入崩溃。
 - **删除条件**：`<V>` 之后再发出两个对外版本。可以和[用户设置的一次性导入](#用户设置的一次性导入)在同一个变更里删除。
 - **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本并打开一次，等迁移完成，再升级。直接升级时，macOS 以空数据启动，旧数据原样留在 `~/Library/Application Support/MetaWork Dev`；两个平台上登录状态、模型 Key 和 MCP 凭据都留在旧服务名下，显示为缺失。删除以后，数据根里的 `.metawork-identity.json` 留在用户机器上，以后没有程序再读；没搬走的旧凭据（包括 macOS 上还在等用户导入的）留在旧服务名下。历史库的数据根搬迁记录和读取它的代码不删除。
+
+### 正式版身份：安装器退役旧安装
+
+- **做什么**：0.3.5 起、`<V>` 以前的 Windows NSIS 安装包以 `com.metask.metawork.dev` 安装：卸载项、快捷方式的 AUMID、`%LOCALAPPDATA%` 下 Native SDK 的目录都按这个 id。正式版身份的安装包遇到这样的安装时先把它退役，再照常安装，结果只剩一个 MetaWork，装在原来的目录：
+  - Native SDK 只认自己 app_id 的安装，并在任何安装钩子之前，把装着别的 app_id 镜像的目录判为另一个应用、拒绝安装（缺口 G1）。所以退役放在这次检查之前：交互安装由 GUIINIT 把目录页预选为旧安装的目录（只在 Native SDK 也认定那里是旧身份的镜像时），在欢迎页离开时说明将移除旧版程序、数据和设置保留，用户确认后退役。静默安装（`/S`）在检查之前没有任何钩子：装进旧目录时按 G1 以退出码 1 结束，旧安装原样不动；`/D=` 指向另一个目录时在 PREINSTALL 里退役，安装位置随之改变。
+  - 卸载项登记的目录先按 Native SDK 的规则认归属：`app\native-install.json` 是旧身份，`app.next`、`app.prev` 也没有别的应用的镜像。登记的路径还要是完整写法（不含 8.3 短名、连续的反斜杠和以点或空格结尾的名字），否则中止。
+  - 认定是旧安装时：进程还在运行就先关闭，交互时征得同意，静默时以退出码 2 结束；记下桌面快捷方式和指向旧目录的任务栏固定项；移除旧安装。旧卸载程序同时满足三条时就地运行它（`/S _?=`）：签名有效且证书的组织名正是卸载项的发布者（同一个常量）；正式版身份没有已装在别处（旧卸载程序会不问归属地删掉共用的开始菜单快捷方式和协议）；没有进行中的 Inno 迁移（它的 POSTUNINSTALL 会删掉那条记录）。否则按镜像自己的注册项清单移除旧卸载程序会移除的东西，不跟随 junction，共用的协议键、开始菜单和桌面快捷方式只在仍指向旧目录时才删。
+  - 认不出是旧安装时（目录被删、被别的应用占用、镜像读不出或不是旧身份）：只删登记，即卸载项、通知注册和目标在这个目录下的快捷方式；不查进程，不删这个目录里的任何文件，任务栏固定项也不动，不把这个目录记为可续做的位置。
+  - 退役完成后，才把旧 id 目录下的 WebView2 profile 和 `State\windows.zon` 复制到新 id 的目录：目标已存在时不复制，profile 仍被 WebView2 占用时最多等 10 秒，之后跳过并记日志，原件不动。退役失败、用户继续用 0.3.x 时，不会留下一份过期的副本。上次中途停下留下的临时副本在下一次运行时清掉。
+  - 移除后核对旧卸载项、镜像、启动器和仍指向旧目录的协议注册都已不在。任何一步失败就中止安装，旧安装还在时绝不继续装。进度记在 `HKCU\Software\Metask\MetaWork\IdentityMigration`：中途停下的退役由下一次运行续做；装好以后（POSTINSTALL）以新的 AUMID 重建桌面快捷方式、改写任务栏固定项，再删除这个键。取消发生在退役之后、安装之前时，旧程序已经移除，数据还在，重新运行安装包会装进原目录并恢复这些入口。
+  - PREINSTALL 先退役，再做 Inno 迁移：旧 NSIS 卸载程序会删掉 Inno 迁移的记录。
+  - 切换以前的安装包本身就是旧身份，不编入这些步骤，行为不变。
+- **代码**：
+  - 模块：`packaging/windows/identity-retire.nsh` 是入口，旧身份的值只写在这里；它在 PowerShell 里运行 `packaging/windows/identity-retire.ps1`，身份由它传入。`migration.nsh` 引入一次，在编译时从 `app.zon` 读出安装包的 app_id（`MW_APP_ID`），等于旧身份时只编入空函数。调用四处：`migration.nsh` 的 `MetaWorkSelectDirectory`（GUIINIT）、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`，以及 `close-running.nsh` 里安装程序那一份 `MetaWorkCloseSdkApp`（欢迎页离开）。和 Inno 迁移共用 `migration.nsh` 的日志、失败提示和关闭进程的函数。
+  - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T2 is reached only from the installer hooks' four places`；旧身份的字面量由[正式版身份迁移](#正式版身份迁移)的字面量规则管，这个模块和它的 CI 场景在允许列表里。都用违规样本证明生效。
+  - 测试：`scripts/packaging-identity-retire.test.mjs` 在临时目录里测 worker 的身份、路径、目录归属、只删登记、按目标判断快捷方式（含重定向的桌面）、签名者、临时副本清理和不跟随 junction 的检查；注册表操作换成记录器，不碰注册表。`scripts/ci/windows-identity-retire.ps1` 在 CI Windows x64 打包任务里运行：从同一份镜像另打一个身份的安装包，在托管机上真实安装、退役和卸载，结束时自己清理。交互安装要开窗口，留给实机验证。
+- **owner**：Windows 分发。
+- **为什么需要**：0.3.5 至 `<V>` 的前一个版本的 Windows 安装包以开发身份安装；从 `<V>` 起以 `com.metask.metawork` 安装。不退役的话，装进原目录会被拒绝；装到别的目录会出现两个 MetaWork，之后卸载旧版还会删掉两者共用的开始菜单快捷方式和 `metawork://` 协议注册。
+- **删除条件**：`<V>` 之后再发出两个对外版本，和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除。
+- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，再升级。直接运行删除后的安装包时，装进 0.3.x 所在的目录会提示这个目录属于另一个应用、装不上；改装到别的目录会出现两个 MetaWork。删除以后，`%LOCALAPPDATA%\com.metask.metawork.dev`（旧的 WebView2 profile、窗口状态和 Native SDK 的旧日志）留在用户机器上；只有安装中途停下才会留下的 `HKCU\Software\Metask\MetaWork\IdentityMigration`，以后没有程序再读。
 
 ### 读取工具认旧路径
 
@@ -244,7 +265,7 @@
 
 [隔离](#隔离)和 guard 规则只约束新增的过渡兼容。现有条目不为隔离改造，按各自的删除条件到期删除。下面记录它们不满足隔离规则的事实，作为已知情况：
 
-- **Inno 安装迁移**：`migration.nsh` 同时承载长期钩子（安装日志、`close-running.nsh` 的 include）和迁移，没有独立模块；Inno 卸载键与 `InnoMigration` 字面量没有 guard；`scripts/ci/windows-migration.ps1` 把 NSIS 安装、修复、卸载测试和迁移场景混在一起；钩子与脚本里的 `com.metask.metawork.dev` 是写死的。
+- **Inno 安装迁移**：`migration.nsh` 同时承载长期钩子（安装日志、`close-running.nsh` 的 include）和迁移，没有独立模块；Inno 卸载键与 `InnoMigration` 字面量没有 guard；`scripts/ci/windows-migration.ps1` 把 NSIS 安装、修复、卸载测试和迁移场景混在一起；Inno 时代的身份借用安装器退役旧安装的 `MW_LEGACY_ID`，那一项删除时，如果这项还在，要把这个值写回 `migration.nsh`。
 - **单实例旧协议对端**：分散在协议、协调器和提示文字三个文件中，revision 1 字面量没有 guard。
 - **历史库一次性导入**：`Store.legacy` 的 `wire.FileStore` 同时持有数据根写锁和所有 SQL 文件操作的目录句柄；framed 编解码还被大量测试当作序列化工具。删除时要先把这两项移出。现有 guard 只管旧 store 的 commit 和 recover，不限制 `workbench-history.store` 字面量。
 - **其余过渡项**：都写在各自 store 的现行模块里，没有独立模块和 guard。
