@@ -37,9 +37,10 @@ pub fn main(init: std.process.Init) !void {
     var downloads: download.Http = .{ .engine = &engine };
     var local: component.TestFetcher = .{ .input_dir = if (args.len == 3) args[2] else null };
     var meter: Meter = .{ .inner = downloads.fetcher() };
+    // Product's Runtime stands alone here, in place of Product Control.
     // Without a wake, reports are collected before each answer.
-    var office = try component.Component.init(init.gpa, io, args[1], @embedFile("office_input_lock"), if (local.input_dir != null) local.fetcher() else meter.fetcher(), .{}, null);
-    defer office.deinit();
+    const office = try component.TestHarness.create(init.gpa, io, args[1], @embedFile("office_input_lock"), if (local.input_dir != null) local.fetcher() else meter.fetcher(), null);
+    defer office.destroy();
     office.start();
     var buffer: [1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &buffer);
@@ -52,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, line, "diagnostics")) {
             const bytes = try std.json.Stringify.valueAlloc(init.gpa, .{
                 .appVersion = @import("metawork_app_identity").version,
-                .inputDigest = office.installer.spec.sha256,
+                .inputDigest = office.coordinator.installer.spec.sha256,
                 .mirror = meter.mirror.load(.monotonic),
                 .upstream = meter.upstream.load(.monotonic),
             }, .{});

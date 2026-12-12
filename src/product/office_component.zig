@@ -167,6 +167,25 @@ pub const Event = union(enum) {
     finished: Result,
 };
 
+/// The locked component the Runtime describes.
+pub const Description = struct {
+    version: []const u8,
+    python: []const u8,
+    bytes: u64,
+    installed_bytes: u64,
+};
+
+/// How Application reaches the Runtime Product Control holds, on the main
+/// thread. Times are milliseconds on Application's clock.
+pub const Management = struct {
+    context: *anyopaque,
+    /// Once, at startup: the Runtime learns the locked component and starts
+    /// recovery. Null while Product is shutting down.
+    recover_fn: *const fn (*anyopaque, Description) ?Command,
+    request_fn: *const fn (*anyopaque, u64, u32, Action) Answer,
+    report_fn: *const fn (*anyopaque, u64, Job, Event) void,
+};
+
 pub const Answer = struct {
     accepted: bool,
     /// Work to hand to Application; null when nothing new starts.
@@ -177,21 +196,31 @@ pub const Answer = struct {
 /// thread and does no I/O: Application runs each job it starts and reports
 /// back by job id.
 pub const Runtime = struct {
-    view: Snapshot,
+    /// Before recovery reports, the installed state is not known yet.
+    view: Snapshot = .{ .phase = .verifying, .version = "", .python = "", .bytes = 0, .installedBytes = 0 },
+    version: [64]u8 = undefined,
+    version_len: usize = 0,
+    python: [32]u8 = undefined,
+    python_len: usize = 0,
     job: ?Job = null,
     kind: enum { recover, install } = .recover,
     next: Job = 1,
 
-    /// Before recovery reports, the installed state is not known yet.
-    pub fn init(version: []const u8, python: []const u8, bytes: u64, installed_bytes: u64) Runtime {
-        return .{ .view = .{ .phase = .verifying, .version = version, .python = python, .bytes = bytes, .installedBytes = installed_bytes } };
-    }
-
-    pub fn recover(self: *Runtime) Command {
+    pub fn recover(self: *Runtime, description: Description) Command {
         std.debug.assert(self.job == null);
+        self.version_len = copy(&self.version, description.version);
+        self.python_len = copy(&self.python, description.python);
+        self.view.bytes = description.bytes;
+        self.view.installedBytes = description.installed_bytes;
         self.kind = .recover;
         self.view.phase = .verifying;
         return .{ .recover = self.begin() };
+    }
+
+    fn copy(buffer: []u8, text: []const u8) usize {
+        const len = @min(buffer.len, text.len);
+        @memcpy(buffer[0..len], text[0..len]);
+        return len;
     }
 
     /// A user action on the revision the user saw.
@@ -240,8 +269,12 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Valid while the Runtime is neither changed nor moved.
     pub fn snapshot(self: *const Runtime) Snapshot {
-        return self.view;
+        var view = self.view;
+        view.version = self.version[0..self.version_len];
+        view.python = self.python[0..self.python_len];
+        return view;
     }
 
     fn begin(self: *Runtime) Job {
@@ -252,14 +285,18 @@ pub const Runtime = struct {
     }
 };
 
+const test_description: Description = .{ .version = "3.13.15+20260901", .python = "3.13.15", .bytes = 1000, .installed_bytes = 4000 };
+
 fn testRuntime() Runtime {
-    return Runtime.init("3.13.15+20260901", "3.13.15", 1000, 4000);
+    return .{};
 }
 
 test "Office component state starts verifying and settles on what recovery found" {
     var runtime = testRuntime();
     try std.testing.expectEqual(Phase.verifying, runtime.snapshot().phase);
-    const recovery = runtime.recover();
+    const recovery = runtime.recover(test_description);
+    try std.testing.expectEqualStrings("3.13.15+20260901", runtime.snapshot().version);
+    try std.testing.expectEqual(@as(u64, 4000), runtime.snapshot().installedBytes);
     // Nothing can be installed until recovery has reported.
     try std.testing.expect(!runtime.request(1, .install).accepted);
     try std.testing.expect(runtime.report(recovery.recover, .{ .finished = .absent }));
@@ -267,7 +304,7 @@ test "Office component state starts verifying and settles on what recovery found
     try std.testing.expectEqual(@as(?Failure, null), runtime.snapshot().reason);
 
     var damaged = testRuntime();
-    try std.testing.expect(damaged.report(damaged.recover().recover, .{ .finished = .{ .repair = .checksum } }));
+    try std.testing.expect(damaged.report(damaged.recover(test_description).recover, .{ .finished = .{ .repair = .checksum } }));
     try std.testing.expectEqual(Phase.repair_required, damaged.snapshot().phase);
     try std.testing.expectEqual(Failure.checksum, damaged.snapshot().reason.?);
     try std.testing.expect(!damaged.request(1, .install).accepted);
@@ -278,7 +315,7 @@ test "Office component state starts verifying and settles on what recovery found
 
 test "Office component installation runs once per revision and reports progress" {
     var runtime = testRuntime();
-    _ = runtime.report(runtime.recover().recover, .{ .finished = .absent });
+    _ = runtime.report(runtime.recover(test_description).recover, .{ .finished = .absent });
     const revision = runtime.snapshot().revision;
     const answer = runtime.request(revision, .install);
     try std.testing.expect(answer.accepted);
@@ -310,7 +347,7 @@ test "Office component installation runs once per revision and reports progress"
 
 test "Office component drops reports for any job but the current one" {
     var runtime = testRuntime();
-    const recovery = runtime.recover().recover;
+    const recovery = runtime.recover(test_description).recover;
     _ = runtime.report(recovery, .{ .finished = .absent });
     try std.testing.expect(!runtime.report(recovery, .{ .finished = .ready }));
     try std.testing.expectEqual(Phase.not_installed, runtime.snapshot().phase);
@@ -330,7 +367,7 @@ test "Office component drops reports for any job but the current one" {
 
 test "Office component cancellation is idempotent and never moves a finished job back" {
     var runtime = testRuntime();
-    _ = runtime.report(runtime.recover().recover, .{ .finished = .absent });
+    _ = runtime.report(runtime.recover(test_description).recover, .{ .finished = .absent });
     _ = runtime.request(runtime.snapshot().revision, .install);
     const current = runtime.snapshot().revision;
     const job = runtime.job.?;
@@ -352,6 +389,6 @@ test "Office component cancellation is idempotent and never moves a finished job
     }
     // Recovery can be cancelled too, as quitting does.
     var starting = testRuntime();
-    const recovery = starting.recover().recover;
+    const recovery = starting.recover(test_description).recover;
     try std.testing.expectEqual(recovery, starting.request(1, .cancel).command.?.cancel);
 }

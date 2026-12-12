@@ -3238,6 +3238,7 @@ fn wireAgentCore(
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
     product_control_runtime.addImport("metawork_product_update", product_update);
+    product_control_runtime.addImport("metawork_product_office_component", office_component);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
     product_control_runtime.addImport("metawork_account_contract", account_contract);
     product_control_runtime.addImport("metawork_product_models_contract", models_contract);

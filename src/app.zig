@@ -245,7 +245,7 @@ const App = struct {
     interactive_launch: bool = true,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
-    office_component: ?office_component.Component = null,
+    office_component: ?office_component.Coordinator = null,
     component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
@@ -504,15 +504,6 @@ const App = struct {
                     mcp_management_host.confirmation_available,
             },
         };
-        if (app_identity.artifact_kind != .automation and self.component_data_root.len != 0) {
-            self.component_downloads = .{ .engine = self.completion_transport.http };
-            const host = self.platform.dispatcherPlatform();
-            self.office_component = office_component.Component.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, self.control_configuration.log_sink) catch |err| unavailable: {
-                if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
-                break :unavailable null;
-            };
-            if (self.office_component) |*component| component.start();
-        }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
             self.io,
@@ -669,6 +660,16 @@ const App = struct {
                 .channel = self.env_map.get("METAWORK_UPDATE_CHANNEL"),
             };
             startUpdateChecks(&self.updates.?);
+            if (self.component_data_root.len != 0) {
+                // Product Control holds the component's state; this
+                // coordinator runs its jobs, as the update one does.
+                self.component_downloads = .{ .engine = self.completion_transport.http };
+                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, control_storage.officeComponentManagement(), self.control_configuration.log_sink) catch |err| unavailable: {
+                    if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
+                    break :unavailable null;
+                };
+                if (self.office_component) |*component| component.start();
+            }
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
             self.startInbox(control_storage, native_runtime.app_active);

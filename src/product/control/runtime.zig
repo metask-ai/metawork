@@ -4,6 +4,7 @@ const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
 const update = @import("metawork_product_update");
+const office_component = @import("metawork_product_office_component");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 pub const HandoffAction = handoff.Action;
@@ -1503,6 +1504,11 @@ pub const Runtime = struct {
     pub const testTaskSlots = if (builtin.is_test) TestSupport.taskSlots else struct {};
 
     updates: update.Runtime,
+    /// The Office Python component's state. Application's installer runs
+    /// the jobs it starts and reports back through `officeComponentManagement`.
+    office_python: office_component.Runtime = .{},
+    /// When the current installation began, for the state log.
+    office_python_started_ms: ?u64 = null,
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
@@ -11410,6 +11416,58 @@ pub const Runtime = struct {
         self.updateChanged();
     }
 
+    pub fn officeComponentManagement(self: *Runtime) office_component.Management {
+        return .{ .context = self, .recover_fn = officeComponentRecover, .request_fn = officeComponentRequest, .report_fn = officeComponentReport };
+    }
+
+    fn officeComponentRecover(context: *anyopaque, description: office_component.Description) ?office_component.Command {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down) return null;
+        return self.office_python.recover(description);
+    }
+    fn officeComponentRequest(context: *anyopaque, now_ms: u64, revision: u32, action: office_component.Action) office_component.Answer {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.shutting_down and action != .cancel) return .{ .accepted = false };
+        const before = self.office_python.snapshot();
+        const answer = self.office_python.request(revision, action);
+        if (answer.accepted) if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
+            .component = product_log.literal("office-python"),
+            .target = product_log.literal(office_component.target),
+            .version = product_log.Version.init(before.version),
+            .action = action,
+        });
+        if (answer.command) |command| if (command == .install) {
+            self.office_python_started_ms = now_ms;
+        };
+        self.recordOfficeComponentChange(before, now_ms);
+        return answer;
+    }
+    fn officeComponentReport(context: *anyopaque, now_ms: u64, job: office_component.Job, event: office_component.Event) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        const before = self.office_python.snapshot();
+        if (self.office_python.report(job, event)) self.recordOfficeComponentChange(before, now_ms);
+    }
+    fn recordOfficeComponentChange(self: *Runtime, before: office_component.Snapshot, now_ms: u64) void {
+        const after = self.office_python.snapshot();
+        if (after.phase == before.phase and after.reason == before.reason) return;
+        if (after.phase == .not_installed) return; // nothing was ever installed
+        const sink = self.log_sink orelse return;
+        sink.record(if (after.reason != null) .warn else .info, .@"component.state_changed", .{
+            .component = product_log.literal("office-python"),
+            .target = product_log.literal(office_component.target),
+            .version = product_log.Version.init(after.version),
+            .stage = after.phase,
+            .elapsed_ms = if (self.office_python_started_ms) |started| @as(i64, @intCast(now_ms -| started)) else @as(i64, 0),
+            .origin = if (after.reason) |why| @as(product_log.Origin, switch (why) {
+                .network, .archive => .external_service,
+                .checksum => if (after.phase == .repair_required) .environment else .external_service,
+                .no_space, .storage, .imports, .blocked, .timeout => .environment,
+            }) else @as(?product_log.Origin, null),
+            .reason = after.reason,
+            .bytes = after.received,
+        });
+    }
+
     pub fn inboxManagement(self: *Runtime) inbox.Management {
         return .{ .context = self, .call_fn = inboxCall, .record_detail_fn = inboxRecordDetail };
     }
@@ -11472,6 +11530,35 @@ pub const Runtime = struct {
         return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, through_order, tool_page_source_bytes) catch |err| return @errorCast(err);
     }
 };
+
+test "Office component state lives in Control and is logged as it changes" {
+    var records: TestRunLog = .{ .only = .@"component.state_changed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    const management = control.officeComponentManagement();
+    const description: office_component.Description = .{ .version = "3.13.15+20260901", .python = "3.13.15", .bytes = 100, .installed_bytes = 400 };
+    const recovery = management.recover_fn(management.context, description).?.recover;
+    try std.testing.expectEqual(office_component.Phase.verifying, control.office_python.snapshot().phase);
+    management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } });
+    try records.expect(0, .@"component.state_changed", .warn, .{
+        .stage = "repair_required",
+        .reason = "checksum",
+        .origin = "environment",
+        .version = "3.13.15+20260901",
+        .component = "office-python",
+    });
+    const answer = management.request_fn(management.context, 20, control.office_python.snapshot().revision, .repair);
+    try std.testing.expect(answer.accepted);
+    const job = answer.command.?.install.job;
+    management.report_fn(management.context, 25, job + 1, .{ .finished = .ready }); // not the current job
+    try std.testing.expectEqual(office_component.Phase.downloading, control.office_python.snapshot().phase);
+    management.report_fn(management.context, 520, job, .{ .finished = .ready });
+    try std.testing.expectEqual(office_component.Phase.ready, control.office_python.snapshot().phase);
+    try records.expect(2, .@"component.state_changed", .info, .{ .stage = "ready", .elapsed_ms = @as(i64, 500) });
+    control.beginShutdown();
+    try std.testing.expect(!management.request_fn(management.context, 600, control.office_python.snapshot().revision, .reinstall).accepted);
+    try std.testing.expectEqual(@as(?office_component.Command, null), management.recover_fn(management.context, description));
+}
 
 test "updates Control publishes committed facts through the canonical live context" {
     var control = try testRuntime();

@@ -1,7 +1,8 @@
 //! Application's half of the Office Python component: the jobs Product's
 //! `Runtime` starts. The installer downloads, verifies, assembles, publishes
 //! and recovers, on one worker, and reports each job's stages and end by job
-//! id. It decides no state; `Component` composes it with the Runtime.
+//! id. It decides no state: Product Control holds the Runtime, and
+//! `Coordinator` carries commands and reports between the two.
 const std = @import("std");
 const builtin = @import("builtin");
 const model = @import("metawork_product_office_component");
@@ -25,81 +26,44 @@ pub const Wake = struct {
     }
 };
 
-/// The Product Runtime and the Application installer, composed: actions go
-/// to the Runtime, the work it starts goes to the installer, and what the
-/// installer reports goes back to the Runtime on the main thread.
-pub const Component = struct {
+/// Hands the commands of the Runtime Product Control holds to the installer,
+/// and the installer's reports back, on the main thread. It holds no state
+/// of its own, the way the update coordinator runs update jobs.
+pub const Coordinator = struct {
     installer: Installer,
-    runtime: model.Runtime,
-    log_sink: ?log.Sink,
-    started: ?Io.Timestamp = null,
+    management: model.Management,
 
-    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, sink: ?log.Sink) !Component {
-        const installer = try Installer.init(a, io, data_dir, input_lock, fetcher, wake, sink);
-        const spec = installer.spec;
-        return .{ .installer = installer, .runtime = .init(spec.version, spec.python, spec.bytes, spec.installedBytes), .log_sink = sink };
+    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, management: model.Management, sink: ?log.Sink) !Coordinator {
+        return .{ .installer = try Installer.init(a, io, data_dir, input_lock, fetcher, wake, sink), .management = management };
     }
 
-    /// Starts recovery once the Component has its final address. Until it
-    /// reports, the component shows verifying.
-    pub fn start(self: *Component) void {
-        self.installer.run(self.runtime.recover());
+    /// Starts recovery once the Coordinator has its final address.
+    pub fn start(self: *Coordinator) void {
+        const command = self.management.recover_fn(self.management.context, self.installer.description()) orelse return;
+        self.installer.run(command);
     }
 
-    pub fn deinit(self: *Component) void {
+    pub fn deinit(self: *Coordinator) void {
         self.installer.deinit();
     }
 
-    pub fn snapshot(self: *const Component) model.Snapshot {
-        return self.runtime.snapshot();
-    }
-
-    pub fn request(self: *Component, revision: u32, action: model.Action) bool {
-        const before = self.runtime.snapshot();
-        const answer = self.runtime.request(revision, action);
-        if (answer.accepted) if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
-            .component = log.literal("office-python"),
-            .target = log.literal(model.target),
-            .version = log.Version.init(self.installer.spec.version),
-            .action = action,
-        });
-        if (answer.command) |command| {
-            if (command == .install) self.started = Io.Timestamp.now(self.installer.io, .awake);
-            self.installer.run(command);
-        }
-        self.recordChange(before);
+    pub fn request(self: *Coordinator, revision: u32, action: model.Action) bool {
+        const answer = self.management.request_fn(self.management.context, self.nowMs(), revision, action);
+        if (answer.command) |command| self.installer.run(command);
         return answer.accepted;
     }
 
-    /// On the main thread, after a wake: hand each report to the Runtime.
-    pub fn drain(self: *Component) void {
+    /// After a wake: hand each report to Product.
+    pub fn drain(self: *Coordinator) void {
         var buffer: [Installer.mailbox_capacity + 1]Installer.Posted = undefined;
         for (self.installer.take(&buffer)) |posted| {
-            const before = self.runtime.snapshot();
-            if (self.runtime.report(posted.job, posted.event)) self.recordChange(before);
+            self.management.report_fn(self.management.context, self.nowMs(), posted.job, posted.event);
             if (posted.event == .finished) self.installer.settle(posted.job);
         }
     }
 
-    fn recordChange(self: *Component, before: model.Snapshot) void {
-        const after = self.runtime.snapshot();
-        if (after.phase == before.phase and after.reason == before.reason) return;
-        if (after.phase == .not_installed) return; // nothing was ever installed
-        const sink = self.log_sink orelse return;
-        sink.record(if (after.reason != null) .warn else .info, .@"component.state_changed", .{
-            .component = log.literal("office-python"),
-            .target = log.literal(model.target),
-            .version = log.Version.init(self.installer.spec.version),
-            .stage = after.phase,
-            .elapsed_ms = if (self.started) |begun| begun.durationTo(.now(self.installer.io, .awake)).toMilliseconds() else @as(i64, 0),
-            .origin = if (after.reason) |why| @as(log.Origin, switch (why) {
-                .network, .archive => .external_service,
-                .checksum => if (after.phase == .repair_required) .environment else .external_service,
-                .no_space, .storage, .imports, .blocked, .timeout => .environment,
-            }) else @as(?log.Origin, null),
-            .reason = after.reason,
-            .bytes = after.received,
-        });
+    fn nowMs(self: *const Coordinator) u64 {
+        return @intCast(@max(0, Io.Timestamp.now(self.installer.io, .awake).toMilliseconds()));
     }
 };
 
@@ -144,6 +108,10 @@ pub const Installer = struct {
         const path = try std.fs.path.join(arena.allocator(), &.{ data_dir, directory_name, "office-python" });
         const root = try Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
         return .{ .arena = arena, .io = io, .root = root, .root_path = path, .spec = spec, .fetcher = fetcher, .log_sink = sink, .wake = wake };
+    }
+
+    pub fn description(self: *const Installer) model.Description {
+        return .{ .version = self.spec.version, .python = self.spec.python, .bytes = self.spec.bytes, .installed_bytes = self.spec.installedBytes };
     }
 
     pub fn deinit(self: *Installer) void {
@@ -315,7 +283,9 @@ pub const Installer = struct {
     const Found = union(enum) { absent, published: Gen, repair: model.Failure };
 
     /// Startup recovery under the install lock: clean up interrupted and
-    /// retired work, then verify the published generation.
+    /// retired work, then check the published generation without reading
+    /// its contents. Contents are digested only when a generation is
+    /// assembled, before it is published, and when it is repaired.
     fn recover(self: *Installer) !model.Result {
         const lock = try self.acquireInstallLock();
         defer lock.close(self.io);
@@ -324,7 +294,7 @@ pub const Installer = struct {
             .repair => |reason| return .{ .repair = reason },
             .published => |gen| gen,
         };
-        self.verifyGeneration(&gen) catch |err| {
+        self.checkPublished(&gen) catch |err| {
             if (err == error.Cancelled) return err;
             return .{ .repair = .checksum };
         };
@@ -443,6 +413,84 @@ pub const Installer = struct {
         return std.mem.eql(u8, std.fs.path.basenamePosix(parent), "__pycache__") and std.mem.endsWith(u8, path, ".pyc");
     }
 
+    /// Written beside the inventory right after full verification: the size
+    /// of every listed file, so that startup can check them from metadata.
+    const sizes_name = "sizes.json";
+
+    fn bookkeeping(path: []const u8) bool {
+        for ([_][]const u8{ "inventory.json", "owner.sha256", "in-use", sizes_name }) |name| if (std.mem.eql(u8, path, name)) return true;
+        return builtin.os.tag == .macos and std.mem.eql(u8, path, image_reference);
+    }
+
+    /// Records the sizes of the files just verified.
+    fn recordSizes(self: *Installer, gen: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.arena.child_allocator);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        const dir = try self.root.openDir(self.io, gen, .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        const index = try dir.readFileAlloc(self.io, "inventory.json", tmp, .limited(4 * 1024 * 1024));
+        const entries = try std.json.parseFromSliceLeaky(std.json.Value, tmp, index, .{});
+        if (entries != .object) return error.BadArchive;
+        var out: Io.Writer.Allocating = .init(tmp);
+        try out.writer.writeByte('{');
+        var it = entries.object.iterator();
+        var first = true;
+        while (it.next()) |entry| {
+            const stat = try dir.statFile(self.io, entry.key_ptr.*, .{ .follow_symlinks = false });
+            if (!first) try out.writer.writeByte(',');
+            first = false;
+            try std.json.Stringify.value(entry.key_ptr.*, .{}, &out.writer);
+            try out.writer.print(":{d}", .{stat.size});
+        }
+        try out.writer.writeByte('}');
+        try dir.writeFile(self.io, .{ .sub_path = sizes_name, .data = out.written() });
+    }
+
+    /// The startup check: the inventory is the locked one, and every listed
+    /// file exists with its recorded size. Only metadata is read, so a
+    /// same-size change to a file's contents is not found here; using the
+    /// interpreter finds it.
+    fn checkPublished(self: *Installer, gen: []const u8) !void {
+        const a = self.arena.child_allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        const dir = try self.root.openDir(self.io, gen, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(self.io);
+        const index = try dir.readFileAlloc(self.io, "inventory.json", tmp, .limited(4 * 1024 * 1024));
+        var sum: [32]u8 = undefined;
+        Sha256.hash(index, &sum, .{});
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(sum, .lower), self.spec.indexSha256)) return error.Checksum;
+        const entries = try std.json.parseFromSliceLeaky(std.json.Value, tmp, index, .{});
+        const recorded = try dir.readFileAlloc(self.io, sizes_name, tmp, .limited(4 * 1024 * 1024));
+        const sizes = try std.json.parseFromSliceLeaky(std.json.Value, tmp, recorded, .{});
+        if (entries != .object or sizes != .object or sizes.object.count() != entries.object.count()) return error.Checksum;
+        var total: u64 = 0;
+        var sizes_it = sizes.object.iterator();
+        while (sizes_it.next()) |entry| {
+            if (entry.value_ptr.* != .integer or entry.value_ptr.integer < 0 or !entries.object.contains(entry.key_ptr.*)) return error.Checksum;
+            total += @intCast(entry.value_ptr.integer);
+        }
+        if (total != self.spec.installedBytes) return error.Checksum;
+        var walk = try dir.walk(a);
+        defer walk.deinit();
+        var count: usize = 0;
+        while (try walk.next(self.io)) |entry| {
+            try self.checkCancel();
+            if (entry.kind == .directory) continue;
+            if (entry.kind != .file) return error.BadArchive;
+            const path = try tmp.dupe(u8, entry.path);
+            if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
+            if (bookkeeping(path)) continue;
+            const expected = sizes.object.get(path) orelse if (bytecodeCache(path)) continue else return error.Checksum;
+            const stat = try entry.dir.statFile(self.io, entry.basename, .{ .follow_symlinks = false });
+            if (stat.size != @as(u64, @intCast(expected.integer))) return error.Checksum;
+            count += 1;
+        }
+        if (count != entries.object.count()) return error.Checksum;
+    }
+
     fn verifyGeneration(self: *Installer, gen: []const u8) !void {
         const a = self.arena.child_allocator;
         var arena = std.heap.ArenaAllocator.init(a);
@@ -466,8 +514,7 @@ pub const Installer = struct {
             if (entry.kind != .file) return error.BadArchive;
             const path = try tmp.dupe(u8, entry.path);
             if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
-            if (std.mem.eql(u8, path, "inventory.json") or std.mem.eql(u8, path, "owner.sha256") or std.mem.eql(u8, path, "in-use")) continue;
-            if (builtin.os.tag == .macos and std.mem.eql(u8, path, image_reference)) continue;
+            if (bookkeeping(path)) continue;
             const expected = entries.object.get(path) orelse if (bytecodeCache(path)) continue else return error.Checksum;
             if (expected != .string) return error.BadArchive;
             // The walk has already refused links. On Windows, std 0.16 opens a
@@ -569,6 +616,7 @@ pub const Installer = struct {
                         break :matched std.mem.eql(u8, d.readFile(self.io, "owner.sha256", &mark) catch "", self.spec.sha256);
                     } else false;
                     if (matches) if (self.verifyGeneration(&gen)) |_| {
+                        try self.recordSizes(&gen);
                         return .ready;
                     } else |err| if (err == error.Cancelled) return err;
                 }
@@ -619,6 +667,7 @@ pub const Installer = struct {
         }
         try self.stage(.verifying);
         try self.verifyGeneration("staging/payload");
+        try self.recordSizes("staging/payload");
         try self.checkCancel();
         try self.probe("staging/payload");
         try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
@@ -836,7 +885,52 @@ test {
     _ = download;
 }
 
-fn awaitTest(c: *Component) !void {
+/// Product's Runtime alone, in place of Product Control, driving a
+/// Coordinator: for the tests here and the process-boundary test host.
+pub const TestHarness = struct {
+    allocator: Allocator,
+    runtime: model.Runtime = .{},
+    coordinator: Coordinator = undefined,
+
+    pub fn create(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, sink: ?log.Sink) !*TestHarness {
+        const self = try a.create(TestHarness);
+        errdefer a.destroy(self);
+        self.* = .{ .allocator = a };
+        self.coordinator = try Coordinator.init(a, io, data_dir, input_lock, fetcher, .{}, .{ .context = self, .recover_fn = recover, .request_fn = request_, .report_fn = report }, sink);
+        return self;
+    }
+    pub fn destroy(self: *TestHarness) void {
+        self.coordinator.deinit();
+        self.allocator.destroy(self);
+    }
+    pub fn start(self: *TestHarness) void {
+        self.coordinator.start();
+    }
+    pub fn request(self: *TestHarness, revision: u32, action: model.Action) bool {
+        return self.coordinator.request(revision, action);
+    }
+    pub fn drain(self: *TestHarness) void {
+        self.coordinator.drain();
+    }
+    pub fn snapshot(self: *const TestHarness) model.Snapshot {
+        return self.runtime.snapshot();
+    }
+
+    fn recover(context: *anyopaque, description: model.Description) ?model.Command {
+        const self: *TestHarness = @ptrCast(@alignCast(context));
+        return self.runtime.recover(description);
+    }
+    fn request_(context: *anyopaque, _: u64, revision: u32, action: model.Action) model.Answer {
+        const self: *TestHarness = @ptrCast(@alignCast(context));
+        return self.runtime.request(revision, action);
+    }
+    fn report(context: *anyopaque, _: u64, job: model.Job, event: model.Event) void {
+        const self: *TestHarness = @ptrCast(@alignCast(context));
+        _ = self.runtime.report(job, event);
+    }
+};
+
+fn awaitTest(c: *TestHarness) !void {
     for (0..60000) |_| {
         c.drain();
         if (!c.snapshot().busy()) return;
@@ -845,8 +939,8 @@ fn awaitTest(c: *Component) !void {
     return error.InstallTimeout;
 }
 
-fn testComponent(path: []const u8, fetcher: *TestFetcher, sink: ?log.Sink) !Component {
-    return Component.init(std.testing.allocator, std.testing.io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, sink);
+fn testComponent(path: []const u8, fetcher: *TestFetcher, sink: ?log.Sink) !*TestHarness {
+    return TestHarness.create(std.testing.allocator, std.testing.io, path, @embedFile("office_input_lock"), fetcher.fetcher(), sink);
 }
 
 test "Office component consent, cancellation, bad digest, storage failure and crash cleanup" {
@@ -858,32 +952,32 @@ test "Office component consent, cancellation, bad digest, storage failure and cr
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
     var fetcher: TestFetcher = .{ .pause = true };
-    var c = try testComponent(path, &fetcher, null);
-    defer c.deinit();
+    const c = try testComponent(path, &fetcher, null);
+    defer c.destroy();
     try std.testing.expectEqual(model.Phase.verifying, c.snapshot().phase);
     c.start();
-    try awaitTest(&c);
+    try awaitTest(c);
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);
     try std.testing.expectEqual(0, fetcher.calls());
-    try std.testing.expectError(error.FileNotFound, c.installer.root.access(io, "staging", .{}));
+    try std.testing.expectError(error.FileNotFound, c.coordinator.installer.root.access(io, "staging", .{}));
     const revision = c.snapshot().revision;
     try std.testing.expect(c.request(revision, .install));
     try std.testing.expect(c.request(revision, .install)); // shares the running job
     try std.testing.expect(c.request(c.snapshot().revision, .cancel));
-    try awaitTest(&c);
+    try awaitTest(c);
     try std.testing.expectEqual(model.Phase.cancelled, c.snapshot().phase);
     try std.testing.expect(!c.request(c.snapshot().revision, .cancel));
     try std.testing.expectEqual(model.Phase.cancelled, c.snapshot().phase);
     fetcher.pause = false;
     fetcher.reject = true;
     try std.testing.expect(c.request(c.snapshot().revision, .install));
-    try awaitTest(&c);
+    try awaitTest(c);
     try std.testing.expectEqual(model.Failure.checksum, c.snapshot().reason.?);
     fetcher.full = true;
     try std.testing.expect(c.request(c.snapshot().revision, .install));
-    try awaitTest(&c);
+    try awaitTest(c);
     try std.testing.expectEqual(model.Failure.no_space, c.snapshot().reason.?);
-    try std.testing.expectError(error.FileNotFound, c.installer.root.access(io, "current", .{}));
+    try std.testing.expectError(error.FileNotFound, c.coordinator.installer.root.access(io, "current", .{}));
 }
 
 test "Office component mirror paths are generic and spell names as upstream does" {
@@ -998,6 +1092,7 @@ const SmallGeneration = struct {
         var inventory: [128]u8 = undefined;
         const index = try std.fmt.bufPrint(&inventory, "{{\"{s}\":\"{s}\"}}", .{ module, std.fmt.bytesToHex(digest, .lower) });
         try gen.writeFile(io, .{ .sub_path = "inventory.json", .data = index });
+        try gen.writeFile(io, .{ .sub_path = Installer.sizes_name, .data = std.fmt.comptimePrint("{{\"{s}\":{d}}}", .{ module, source.len }) });
         try gen.writeFile(io, .{ .sub_path = "owner.sha256", .data = installer.spec.sha256 });
         try installer.root.writeFile(io, .{ .sub_path = "current", .data = name });
         Sha256.hash(index, &digest, .{});
@@ -1006,18 +1101,18 @@ const SmallGeneration = struct {
 
     fn narrow(self: *const SmallGeneration, installer: *Installer) void {
         installer.spec.indexSha256 = &self.index;
-        installer.spec.installedBytes = 1024;
+        installer.spec.installedBytes = source.len;
         installer.spec.executable = module;
     }
 
     /// A launch of the Host over the same data directory.
     fn relaunch(self: *const SmallGeneration, path: []const u8) !model.Phase {
         var fetcher: TestFetcher = .{};
-        var c = try testComponent(path, &fetcher, null);
-        defer c.deinit();
-        self.narrow(&c.installer);
+        const c = try testComponent(path, &fetcher, null);
+        defer c.destroy();
+        self.narrow(&c.coordinator.installer);
         c.start();
-        try awaitTest(&c);
+        try awaitTest(c);
         return c.snapshot().phase;
     }
 };
@@ -1051,6 +1146,60 @@ test "Office component stays ready after Python writes bytecode beside the modul
         try gen.deleteFile(io, extra);
     }
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
+}
+
+test "Office component startup finds a missing or resized file from metadata, and leaves contents to use" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var small: SmallGeneration = .{};
+    {
+        var fetcher: TestFetcher = .{};
+        var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+        defer installer.deinit();
+        try small.publish(&installer);
+    }
+    const gen = try tmp.dir.openDir(io, "components/office-python/" ++ SmallGeneration.name, .{});
+    defer gen.close(io);
+    try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
+    // A listed file deleted, or of another size, needs repair.
+    try gen.deleteFile(io, SmallGeneration.module);
+    try std.testing.expectEqual(model.Phase.repair_required, try small.relaunch(path));
+    try gen.writeFile(io, .{ .sub_path = SmallGeneration.module, .data = "VALUE = 12\n" });
+    try std.testing.expectEqual(model.Phase.repair_required, try small.relaunch(path));
+    // Intended trade-off: startup reads no contents, so a change that keeps
+    // the size is not found here. Using the interpreter finds it, and the
+    // content digest runs again on assembly and repair.
+    try gen.writeFile(io, .{ .sub_path = SmallGeneration.module, .data = "VALUE = 2\n" });
+    try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
+    // Without recorded sizes there is nothing to check against.
+    try gen.writeFile(io, .{ .sub_path = SmallGeneration.module, .data = SmallGeneration.source });
+    try gen.deleteFile(io, Installer.sizes_name);
+    try std.testing.expectEqual(model.Phase.repair_required, try small.relaunch(path));
+}
+
+test "Office component records the sizes of a verified generation" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var fetcher: TestFetcher = .{};
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+    defer installer.deinit();
+    var small: SmallGeneration = .{};
+    try small.publish(&installer);
+    small.narrow(&installer);
+    try installer.root.deleteFile(io, SmallGeneration.name ++ "/" ++ Installer.sizes_name);
+    try installer.verifyGeneration(SmallGeneration.name);
+    try installer.recordSizes(SmallGeneration.name);
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"python/Lib/mod.py\":10}", try installer.root.readFile(io, SmallGeneration.name ++ "/" ++ Installer.sizes_name, &buffer));
+    try installer.checkPublished(SmallGeneration.name);
 }
 
 test "Office component publication retries a rename refused for a moment, within its budget" {
@@ -1104,16 +1253,16 @@ test "Office component retires an idle generation under another name and removes
     const cut_short = "retired-33333333333333333333333333333333";
     var records: log.testing.Records = .{ .only = .@"component.retired" };
     var fetcher: TestFetcher = .{};
-    var c = try testComponent(path, &fetcher, records.sink());
-    defer c.deinit();
-    const root = c.installer.root;
+    const c = try testComponent(path, &fetcher, records.sink());
+    defer c.destroy();
+    const root = c.coordinator.installer.root;
     for ([_][]const u8{ idle, unmarked, cut_short }) |name| try root.createDirPath(io, name);
     try root.writeFile(io, .{ .sub_path = idle ++ "/owner.sha256", .data = "ab" ** 32 });
     // No process maps an image of this generation.
     try root.writeFile(io, .{ .sub_path = idle ++ "/" ++ Installer.image_reference, .data = "" });
     try root.writeFile(io, .{ .sub_path = cut_short ++ "/leftover", .data = "" });
     c.start();
-    try awaitTest(&c);
+    try awaitTest(c);
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);
     try std.testing.expectError(error.FileNotFound, root.access(io, cut_short, .{}));
     try root.access(io, unmarked, .{});
@@ -1257,96 +1406,89 @@ test "Office component installs and repairs the real pinned runtime and collects
     var fetcher: TestFetcher = .{ .input_dir = input_dir };
     var old: Installer.Gen = undefined;
     {
-        var c = try testComponent(path, &fetcher, null);
-        defer c.deinit();
+        const c = try testComponent(path, &fetcher, null);
+        defer c.destroy();
         var other_fetcher: TestFetcher = .{ .input_dir = input_dir };
-        var other = try testComponent(path, &other_fetcher, null);
-        defer other.deinit();
+        const other = try testComponent(path, &other_fetcher, null);
+        defer other.destroy();
         c.start();
         other.start();
-        try awaitTest(&c);
-        try awaitTest(&other);
+        try awaitTest(c);
+        try awaitTest(other);
         try std.testing.expect(c.request(c.snapshot().revision, .install));
         try std.testing.expect(other.request(other.snapshot().revision, .install));
-        try awaitTest(&c);
-        try awaitTest(&other);
+        try awaitTest(c);
+        try awaitTest(other);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
         try std.testing.expectEqual(model.Phase.ready, other.snapshot().phase);
-        try std.testing.expectEqual(c.installer.spec.inputs.len, fetcher.calls() + other_fetcher.calls());
+        try std.testing.expectEqual(c.coordinator.installer.spec.inputs.len, fetcher.calls() + other_fetcher.calls());
         try std.testing.expectEqual(@as(usize, 0), fetcher.upstream_calls + other_fetcher.upstream_calls);
         var buf: [128]u8 = undefined;
-        old = Installer.generation(try c.installer.root.readFile(io, "current", &buf)).?;
-        const name = try std.fs.path.join(a, &.{ &old, c.installer.spec.executable });
+        old = Installer.generation(try c.coordinator.installer.root.readFile(io, "current", &buf)).?;
+        const name = try std.fs.path.join(a, &.{ &old, c.coordinator.installer.spec.executable });
         defer a.free(name);
         // A script run without -B writes bytecode into the generation; the
         // next launch still finds it ready.
-        const exe = try std.fs.path.join(a, &.{ c.installer.root_path, &old, c.installer.spec.executable });
+        const exe = try std.fs.path.join(a, &.{ c.coordinator.installer.root_path, &old, c.coordinator.installer.spec.executable });
         defer a.free(exe);
         const ran = try std.process.run(a, io, .{ .argv = &.{ exe, "-I", "-c", "import docx, pptx, openpyxl, lxml.etree" } });
         defer a.free(ran.stdout);
         defer a.free(ran.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ran.term);
         {
-            var again = try testComponent(path, &fetcher, null);
-            defer again.deinit();
+            const again = try testComponent(path, &fetcher, null);
+            defer again.destroy();
             again.start();
-            try awaitTest(&again);
+            try awaitTest(again);
             try std.testing.expectEqual(model.Phase.ready, again.snapshot().phase);
         }
         if (builtin.os.tag == .macos) {
-            const installed = try c.installer.root.openDir(io, &old, .{});
+            const installed = try c.coordinator.installer.root.openDir(io, &old, .{});
             defer installed.close(io);
             try installed.deleteFile(io, Installer.image_reference);
             try installed.writeFile(io, .{ .sub_path = Installer.image_reference, .data = "unrelated inode" });
-            try std.testing.expectError(error.Checksum, c.installer.verifyGeneration(&old));
+            try std.testing.expectError(error.Checksum, c.coordinator.installer.verifyGeneration(&old));
             try installed.deleteFile(io, Installer.image_reference);
-            try c.installer.verifyGeneration(&old); // Existing verified installs gain a reference without a download.
+            try c.coordinator.installer.verifyGeneration(&old); // Existing verified installs gain a reference without a download.
         }
-        try c.installer.root.deleteFile(io, name);
+        try c.coordinator.installer.root.deleteFile(io, name);
     }
     {
-        var records: log.testing.Records = .{ .only = .@"component.state_changed" };
-        var c = try testComponent(path, &fetcher, records.sink());
-        defer c.deinit();
+        // A missing interpreter is found at startup without reading contents.
+        const c = try testComponent(path, &fetcher, null);
+        defer c.destroy();
         c.start();
-        try awaitTest(&c);
-        try records.expect(0, .@"component.state_changed", .warn, .{
-            .stage = "repair_required",
-            .reason = "checksum",
-            .origin = "environment",
-            .version = c.installer.spec.version,
-            .component = "office-python",
-            .target = model.target,
-        });
+        try awaitTest(c);
         try std.testing.expectEqual(model.Phase.repair_required, c.snapshot().phase);
+        try std.testing.expectEqual(model.Failure.checksum, c.snapshot().reason.?);
         try std.testing.expect(c.request(c.snapshot().revision, .repair));
-        try awaitTest(&c);
+        try awaitTest(c);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
-        try c.installer.root.access(io, &old, .{});
+        try c.coordinator.installer.root.access(io, &old, .{});
     }
     {
         const lease_name = try std.fs.path.join(a, &.{ "components", "office-python", &old, "in-use" });
         defer a.free(lease_name);
         const lease = try tmp.dir.createFile(io, lease_name, .{ .read = true, .lock = .shared });
         defer lease.close(io);
-        var held = try testComponent(path, &fetcher, null);
-        defer held.deinit();
+        const held = try testComponent(path, &fetcher, null);
+        defer held.destroy();
         held.start();
-        try awaitTest(&held);
-        try held.installer.root.access(io, &old, .{});
+        try awaitTest(held);
+        try held.coordinator.installer.root.access(io, &old, .{});
     }
-    var c = try testComponent(path, &fetcher, null);
-    defer c.deinit();
+    const c = try testComponent(path, &fetcher, null);
+    defer c.destroy();
     c.start();
-    try awaitTest(&c);
+    try awaitTest(c);
     try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
-    try std.testing.expectError(error.FileNotFound, c.installer.root.access(io, &old, .{}));
+    try std.testing.expectError(error.FileNotFound, c.coordinator.installer.root.access(io, &old, .{}));
 
     // A second process holds the same OS lock through a partial install, then
     // exits without cleaning it up. A newly launched owner must wait for it.
     var pointer: [128]u8 = undefined;
-    const active = Installer.generation(try c.installer.root.readFile(io, "current", &pointer)).?;
-    const exe = try std.fs.path.join(a, &.{ c.installer.root_path, &active, c.installer.spec.executable });
+    const active = Installer.generation(try c.coordinator.installer.root.readFile(io, "current", &pointer)).?;
+    const exe = try std.fs.path.join(a, &.{ c.coordinator.installer.root_path, &active, c.coordinator.installer.spec.executable });
     defer a.free(exe);
     const hold_lock =
         \\import os, pathlib, sys
@@ -1363,20 +1505,20 @@ test "Office component installs and repairs the real pinned runtime and collects
         \\sys.stdin.buffer.read(1)
         \\os._exit(17)
     ;
-    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "-I", "-c", hold_lock }, .cwd = .{ .path = c.installer.root_path }, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "-I", "-c", hold_lock }, .cwd = .{ .path = c.coordinator.installer.root_path }, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(io);
     var child_buffer: [32]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &child_buffer);
     try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
-    var observer = try testComponent(path, &fetcher, null);
-    defer observer.deinit();
+    const observer = try testComponent(path, &fetcher, null);
+    defer observer.destroy();
     observer.start();
     observer.drain();
     try std.testing.expectEqual(model.Phase.verifying, observer.snapshot().phase);
-    try observer.installer.root.access(io, "staging/pending", .{});
+    try observer.coordinator.installer.root.access(io, "staging/pending", .{});
     try child.stdin.?.writeStreamingAll(io, "x");
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 17 }, try child.wait(io));
-    try awaitTest(&observer);
+    try awaitTest(observer);
     try std.testing.expectEqual(model.Phase.ready, observer.snapshot().phase);
-    try std.testing.expectError(error.FileNotFound, observer.installer.root.access(io, "staging", .{}));
+    try std.testing.expectError(error.FileNotFound, observer.coordinator.installer.root.access(io, "staging", .{}));
 }
