@@ -4682,6 +4682,10 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
         !oneOf(record.state, &.{ "allowed_once", "denied" })) return error.Invalid;
     const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
     if (record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) return error.Invalid;
+    // In an unattended Run the reviewer never denies: a step it would
+    // refuse goes to a person, so only its allowances are its answers.
+    if (std.mem.eql(u8, run.permission_interaction, "noninteractive") and
+        !std.mem.eql(u8, record.state, "allowed_once")) return error.Invalid;
     const reason = record.review_reason orelse return error.Invalid;
     if (!validText(reason, task_state.ui_record_detail_capacity, false) or
         std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.Invalid;
@@ -6447,6 +6451,30 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         records[0].answered_by = source;
         try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
     }
+
+    // In an unattended Run the reviewer allows; it never denies, because a
+    // step it would refuse goes to a person.
+    records[0] = .{
+        .request_id = 1,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "allowed_once",
+        .detail = "{}",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+        .answered_by = "reviewer",
+        .review_reason = "Bounded.",
+        .review = .{ .outcome = "allow_once", .cause = null, .reason = "Bounded." },
+    };
+    try validateTask(task, testLimits());
+    records[0].state = "denied";
+    records[0].review = .{ .outcome = "deny", .cause = null, .reason = "Bounded." };
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    // In an attended Run of the same Task it may.
+    records[0].run_id = 2;
+    try validateTask(task, testLimits());
 }
 
 test "permission review audit restores bounded reviewer reasons and rejects invalid attribution" {

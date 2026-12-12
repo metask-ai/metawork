@@ -894,6 +894,32 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
+test "scheduled task store keeps every approval mode under its stored name" {
+    for ([_]scheduled.PermissionProfile{ .approval_required, .auto_review, .full_access }) |profile| {
+        var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 16 * 1024 });
+        defer store.deinit();
+        const id = try store.create(.{
+            .title = "Review",
+            .binding = .{
+                .model_ref = .{ .source_id = "metask:test", .model_id = "gpt-test" },
+                .source_generation = 9,
+                .protocol = .openai_chat_completions,
+            },
+            .permission_profile = profile,
+            .input = "Review",
+            .recurrence = .{ .once = .{ .at_unix_seconds = 3_000 } },
+        }, 1_000);
+        var output: [max_store_bytes]u8 = undefined;
+        const bytes = try encode(&output, &store);
+        const stored = try std.fmt.allocPrint(std.testing.allocator, "\"permission_profile\":\"{s}\"", .{@tagName(profile)});
+        defer std.testing.allocator.free(stored);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, stored) != null);
+        var restored = try decode(std.testing.allocator, bytes, .{ .max_items = 1, .max_projection_bytes = 16 * 1024 });
+        defer restored.deinit();
+        try std.testing.expectEqual(profile, restored.find(id).?.permission_profile);
+    }
+}
+
 test "scheduled task store round trips bounded occurrence history" {
     var store = try scheduled.Store.init(std.testing.allocator, .{
         .max_items = 4,

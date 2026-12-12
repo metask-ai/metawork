@@ -1408,7 +1408,7 @@ pub const ProcessEntry = union(enum) {
                 if (input.submission) |sub| try addSubmissionBoundary(&items, scratch, run.id, sub) else if (input.order) |order_value| try items.append(scratch, .{ .boundary = order_value });
             };
             for (owner.durable.ui_history) |*slot| if (slot.*) |*record| {
-                if (record.run_id == run.id and record.isUserDenial())
+                if (record.run_id == run.id and record.splitsProcessGroup())
                     try items.append(scratch, .{ .boundary = record.order });
             };
             if (owner.pendingApprovalOrder(run.id)) |order_value|

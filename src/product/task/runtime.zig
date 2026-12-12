@@ -6570,6 +6570,14 @@ pub const Runtime = struct {
         return announceableApprovalRequestId(task) != null;
     }
 
+    /// Whether this Task's active Run is still its occurrence's own Run, the
+    /// one nobody may be watching. False once the user's own Run is the
+    /// active one, and for every Task a schedule did not create.
+    pub fn unattendedRunActive(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return activeUnattendedRunConst(task) != null;
+    }
+
     /// When this Task's unattended wait on a person reaches its limit, by
     /// the wall clock. Null when no such wait is being timed.
     pub fn unattendedWaitExpiry(self: *const Runtime, task_id: u64) ?u64 {
@@ -6578,24 +6586,72 @@ pub const Runtime = struct {
         return wait.since_unix_ms +| unattended_wait_limit_ms;
     }
 
-    /// The earliest moment any unattended wait reaches its limit: when the
-    /// composition must run a lifecycle pass again. Null when none waits.
+    /// The earliest moment a lifecycle pass must run for an unattended
+    /// wait: a wait's limit, or the retry of a release that failed. Null
+    /// when none waits.
     pub fn earliestUnattendedExpiry(self: *const Runtime) ?u64 {
         var earliest: ?u64 = null;
         for (self.tasks) |entry| {
             const task = entry orelse continue;
             const wait = task.unattended_wait orelse continue;
-            const at = wait.since_unix_ms +| unattended_wait_limit_ms;
+            const at = unattendedWaitDue(wait);
             earliest = if (earliest) |value| @min(value, at) else at;
         }
         return earliest;
     }
 
+    /// Starts the clock on each unattended request that waits on a person
+    /// now and has none yet: one adopted this pass, or one the reviewer
+    /// just handed over. Time with the reviewer never counts. Whether any
+    /// clock started (a card now shows its deadline).
+    pub fn startUnattendedWaits(self: *Runtime, now_unix_ms: ?u64) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const run = activeUnattendedRun(task) orelse continue;
+            if (task.successor_due_run_id == run.id) continue;
+            const request_id = announceableApprovalRequestId(task) orelse continue;
+            if (task.unattended_wait) |wait|
+                if (wait.run_id == run.id and wait.request_id == request_id) continue;
+            // Without the wall clock nothing can be timed; the next pass
+            // that has it starts the clock.
+            const now = now_unix_ms orelse continue;
+            task.unattended_wait = .{ .run_id = run.id, .request_id = request_id, .since_unix_ms = now };
+            run.noteProjectionChange();
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Takes, by value, when each running scheduled Task's plan is due
+    /// again (Control reads it from Schedule, and only while Schedule would
+    /// really fire it). Whether a waiting card's deadline changed.
+    pub fn notePlanDues(self: *Runtime, dues: []const PlanDue) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            var next: ?u64 = null;
+            for (dues) |due| if (due.task_id == task.durable.id) {
+                next = due.due_unix_ms;
+                break;
+            };
+            if (next == task.plan_due_unix_ms) continue;
+            task.plan_due_unix_ms = next;
+            const wait = task.unattended_wait orelse continue;
+            const run = task_state.findRun(task.durable.runs, wait.run_id) orelse continue;
+            run.noteProjectionChange();
+            changed = true;
+        }
+        return changed;
+    }
+
     /// Settles unattended Runs' approval waits after this pass adopted its
     /// requests. A Run whose plan Schedule found due again is marked; a
     /// request that now waits on a person starts its clock; a request whose
-    /// wait reached the limit, or whose Run is marked, ends unanswered. Time
-    /// with the reviewer does not count.
+    /// wait reached the limit, or whose Run is marked, ends unanswered.
+    /// A release that fails keeps the clock and is tried again a minute
+    /// later; a request that went away meanwhile clears the wait on the
+    /// next pass.
     fn settleUnattendedWaits(self: *Runtime, now_unix_ms: ?u64, successor_due: []const u64) LifecycleSync {
         var result: LifecycleSync = .{};
         for (successor_due) |task_id| {
@@ -6603,6 +6659,7 @@ pub const Runtime = struct {
             const run = activeUnattendedRun(task) orelse continue;
             task.successor_due_run_id = run.id;
         }
+        result.changed = self.startUnattendedWaits(now_unix_ms);
         for (self.tasks) |entry| {
             const task = entry orelse continue;
             const run = activeUnattendedRun(task) orelse {
@@ -6621,29 +6678,21 @@ pub const Runtime = struct {
                     task.unattended_wait = null;
                     continue;
                 }
+                const wait = task.unattended_wait orelse continue;
+                if (wait.run_id != run.id or wait.request_id != request_id) continue;
                 const now = now_unix_ms orelse continue;
-                const timed = if (task.unattended_wait) |wait|
-                    wait.run_id == run.id and wait.request_id == request_id
-                else
-                    false;
-                if (!timed) {
-                    task.unattended_wait = .{ .run_id = run.id, .request_id = request_id, .since_unix_ms = now };
-                    // The card shows when the wait ends.
-                    run.noteProjectionChange();
-                    result.changed = true;
-                    continue;
-                }
-                if (now -| task.unattended_wait.?.since_unix_ms < unattended_wait_limit_ms) continue;
+                if (now < unattendedWaitDue(wait)) continue;
             }
-            // Ended either way: a release that failed found the request gone
-            // or its Session closing, and a request still there starts again.
-            task.unattended_wait = null;
-            var access = task.runtime.acquireAccess() catch continue;
+            var access = task.runtime.acquireAccess() catch {
+                retryUnattendedRelease(task, now_unix_ms);
+                continue;
+            };
             defer access.deinit();
             if (self.releaseUnanswered(task, &access, run, request_id)) {
+                task.unattended_wait = null;
                 result.changed = true;
                 result.durable_changed = true;
-            }
+            } else retryUnattendedRelease(task, now_unix_ms);
         }
         return result;
     }
@@ -6652,6 +6701,13 @@ pub const Runtime = struct {
     /// `unanswered`, then releases the Agent's wait, so AgentCore denies the
     /// step with its own "nobody could be asked" text and the Run goes on.
     /// The record and the release stand or fall together.
+    ///
+    /// Like a policy answer, it is delivered before this pass's history
+    /// commit, not after it as a person's answer is. Nothing is lost by it:
+    /// a failed commit keeps the record in memory, where the occurrence's
+    /// result reads it, and the next commit writes it (history commits are
+    /// best-effort for answers too); a crash before any commit ends the Run
+    /// as interrupted, so no result claims the step was skipped.
     fn releaseUnanswered(
         self: *Runtime,
         task: *task_state.Task,
@@ -6697,6 +6753,7 @@ pub const Runtime = struct {
             task.runtime.permission_review = previous_review;
             return false;
         };
+        run.permission_unanswered +|= 1;
         self.recordPermissionAnswer(task.durable.id, &task.durable.ui_history[history_slot].?);
         return true;
     }
@@ -10055,12 +10112,7 @@ pub const Runtime = struct {
         const operations = self.syncOperationRecords(effects.events);
         result.changed = operations.changed or result.changed;
         result.durable_changed = operations.durable_changed or result.durable_changed;
-        for (self.tasks) |entry| if (entry) |task| {
-            task.plan_due_unix_ms = null;
-        };
-        for (effects.plan_dues) |due| if (self.find(due.task_id)) |task| {
-            task.plan_due_unix_ms = due.due_unix_ms;
-        };
+        if (self.notePlanDues(effects.plan_dues)) result.changed = true;
         const unattended = self.settleUnattendedWaits(effects.now_unix_ms, effects.successor_due);
         result.changed = unattended.changed or result.changed;
         result.durable_changed = unattended.durable_changed or result.durable_changed;
@@ -12764,6 +12816,22 @@ fn activeUnattendedRunConst(task: *const task_state.Task) ?*const task_state.Run
     return activeUnattendedRun(@constCast(task));
 }
 
+/// How long a release that failed waits before the next attempt. The
+/// clock keeps running: the request stays past its limit until a release
+/// succeeds or the request goes away.
+const unattended_release_retry_ms: u64 = std.time.ms_per_min;
+
+/// When a timed wait next needs a pass: its limit, or after a failed
+/// release, the retry.
+fn unattendedWaitDue(wait: task_state.Task.UnattendedWait) u64 {
+    return @max(wait.since_unix_ms +| unattended_wait_limit_ms, wait.retry_at_unix_ms);
+}
+
+fn retryUnattendedRelease(task: *task_state.Task, now_unix_ms: ?u64) void {
+    const now = now_unix_ms orelse return;
+    if (task.unattended_wait) |*wait| wait.retry_at_unix_ms = now +| unattended_release_retry_ms;
+}
+
 /// The active unattended Run `run_id` names, when its plan is due again.
 fn successorDueRun(task: *task_state.Task, run_id: u64) ?*task_state.RunRecord {
     const run = activeUnattendedRun(task) orelse return null;
@@ -13657,7 +13725,7 @@ fn pushUiRecord(
         stored.after_output_count = task.runtime.pending_ui_after_output_count;
         task.runtime.pending_ui_request_id = 0;
         task.runtime.pending_ui_order = 0;
-        if (stored.isUserDenial() != was_boundary) {
+        if (stored.splitsProcessGroup() != was_boundary) {
             if (task_state.findRun(task.durable.runs, stored.run_id)) |run| run.noteProcessGroupChange();
         }
     } else {
@@ -16003,6 +16071,89 @@ test "Host search matches Unicode case variants and preserves raw UTF-8 through 
     }
     try std.testing.expect(pages > 0 and pages < 8);
     try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "an unattended wait is timed only from the moment it waits on a person, and a release that fails keeps its clock" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    task.durable.permission_interaction = .noninteractive;
+    task.durable.permission_review_delegated = true;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "scheduled")};
+    runs[0].?.permission_interaction = .noninteractive;
+    task.durable.runs = &runs;
+    task.runtime.active_run_id = 7;
+    task.runtime.active_operation = .{ .run = 7 };
+    task.runtime.pending_ui_request_id = 3;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    try std.testing.expect(runtime.unattendedRunActive(1));
+    try std.testing.expect(runtime.awaitingUnattendedApproval(1));
+
+    // With the reviewer: nobody is waited on yet, and no clock runs.
+    const identity: task_attachment.PermissionReviewIdentity = .{ .task_id = 1, .run_id = 7, .run_generation = 1, .execution_generation = 1, .binding_epoch = 1, .workspace_epoch = 1, .route_id = 1, .request_id = 3, .policy_generation = 1, .delegation_generation = task.runtime.permission_review.generation };
+    task.runtime.permission_review.phase = .reviewing;
+    task.runtime.permission_review.identity = identity;
+    try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+    try std.testing.expect(!runtime.startUnattendedWaits(1_000));
+    _ = runtime.settleUnattendedWaits(1_000 + 3 * std.time.ms_per_hour, &.{});
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expect(!runtime.unattendedWaitingOnUser(1));
+
+    // Handed to a person: the clock starts now, whatever the review took.
+    const handed = 1_000 + 3 * std.time.ms_per_hour;
+    task.runtime.permission_review.settle(3, .{ .cause = .reviewer_concern, .reason = "Sends data out." });
+    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+    try std.testing.expect(runtime.startUnattendedWaits(handed));
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(@as(?u64, handed + unattended_wait_limit_ms), runtime.earliestUnattendedExpiry());
+    try std.testing.expect(runtime.unattendedWaitingOnUser(1));
+
+    // One millisecond short of the limit nothing is released.
+    _ = runtime.settleUnattendedWaits(handed + unattended_wait_limit_ms - 1, &.{});
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(@as(u64, 0), task.unattended_wait.?.retry_at_unix_ms);
+    // At the limit the release is tried; this Task has no Session to reach,
+    // so it fails: the clock stays, and the next try is a minute later.
+    const due = handed + unattended_wait_limit_ms;
+    const failed = runtime.settleUnattendedWaits(due, &.{});
+    try std.testing.expect(!failed.durable_changed);
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(due + std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    try std.testing.expectEqual(@as(?u64, due + std.time.ms_per_min), runtime.earliestUnattendedExpiry());
+    // Before the retry nothing is tried; at it, it is tried again.
+    _ = runtime.settleUnattendedWaits(due + 1, &.{});
+    try std.testing.expectEqual(due + std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    _ = runtime.settleUnattendedWaits(due + std.time.ms_per_min, &.{});
+    try std.testing.expectEqual(due + 2 * std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+
+    // Once the user's own Run is the active one, nothing is unattended.
+    runs[0].?.permission_interaction = .interactive;
+    try std.testing.expect(!runtime.unattendedRunActive(1));
+    try std.testing.expect(!runtime.awaitingUnattendedApproval(1));
+    _ = runtime.settleUnattendedWaits(due + 3 * std.time.ms_per_min, &.{});
+    try std.testing.expect(task.unattended_wait == null);
+}
+
+test "a plan's next due time moves a waiting card's deadline, and only a waiting card" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    // No wait: the time is kept, but no card changes.
+    try std.testing.expect(!runtime.notePlanDues(&.{.{ .task_id = 1, .due_unix_ms = 9_000 }}));
+    try std.testing.expectEqual(@as(?u64, 9_000), task.plan_due_unix_ms);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "scheduled")};
+    task.durable.runs = &runs;
+    task.unattended_wait = .{ .run_id = 7, .request_id = 3, .since_unix_ms = 1_000 };
+    try std.testing.expectEqual(@as(?u64, 9_000), unattendedDeadline(&task, 7, 3));
+    // The plan is paused, deleted, or Schedule would not fire it: back to
+    // the two-hour limit.
+    try std.testing.expect(runtime.notePlanDues(&.{}));
+    try std.testing.expectEqual(@as(?u64, 1_000 + unattended_wait_limit_ms), unattendedDeadline(&task, 7, 3));
+    try std.testing.expect(!runtime.notePlanDues(&.{}));
 }
 
 test "Schedule terminal observation stays with the initial Run after later Runs start or finish" {

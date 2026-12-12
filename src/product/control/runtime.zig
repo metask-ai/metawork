@@ -6586,12 +6586,12 @@ pub const Runtime = struct {
     /// Schedule and handed to Task by value: an unattended wait ends then at
     /// the latest, which its card shows. Display only, so memory pressure
     /// leaves the cards with the two-hour limit alone.
-    fn collectPlanDues(self: *Runtime) []const task_runtime.PlanDue {
+    fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
         self.plan_dues.clearRetainingCapacity();
         const capacity = self.limits.max_scheduled_tasks;
         self.schedule_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
         self.plan_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
-        for (self.schedule.taskDues(self.schedule_dues.allocatedSlice()[0..capacity])) |due|
+        for (self.schedule.taskDues(binding, self.schedule_dues.allocatedSlice()[0..capacity])) |due|
             self.plan_dues.appendAssumeCapacity(.{ .task_id = due.task_id, .due_unix_ms = due.due_unix_seconds *| std.time.ms_per_s });
         return self.plan_dues.items;
     }
@@ -6602,7 +6602,9 @@ pub const Runtime = struct {
         const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
         if (due == self.unattended_wait_armed_at) return;
         if (due) |at| {
-            if (timer.arm_at(timer.context, at)) self.unattended_wait_armed_at = at;
+            // A timer the platform refused is tried again on every pass: the
+            // wait itself also ends on the first pass past its limit.
+            self.unattended_wait_armed_at = if (timer.arm_at(timer.context, at)) at else null;
         } else {
             timer.cancel(timer.context);
             self.unattended_wait_armed_at = null;
@@ -6955,6 +6957,10 @@ pub const Runtime = struct {
         self.advanceTaskInputs();
         self.flushApprovalProjectionNoFail();
         self.syncPermissionReviews();
+        // A request the reviewer just handed to a person waits on one from
+        // now: its clock starts here, not on whatever wakes the next pass.
+        if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
+        self.rearmUnattendedWaitTimerNoFail();
         self.retireQuiescentCredentials();
         if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
     }
@@ -6975,11 +6981,14 @@ pub const Runtime = struct {
         // it before Task reconciliation so this wake also installs/rejects the
         // candidate; snapshot reads never supply another lifecycle turn.
         changed = self.syncApprovalChanges() or changed;
+        // One Account sample serves this pass's plan due times, reconcile
+        // and timer alike.
+        const schedule_authority = self.scheduleAuthority();
         const task_sync = self.task_runtime.reconcileLifecycle(.{
             .now_ms = self.run_clock.now(),
             .now_unix_ms = self.run_clock.nowUnixMs(),
             .successor_due = self.successor_due_tasks.items,
-            .plan_dues = self.collectPlanDues(),
+            .plan_dues = self.collectPlanDues(schedule_authority.binding()),
             .events = self.eventDrainStatus(),
             .join_rebind_closes = self.shutting_down and self.executor_shutdown,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -7005,8 +7014,6 @@ pub const Runtime = struct {
             durable_changed = true;
         }
         self.task_runtime.gateScheduledContinuations(&self.schedule, scheduleHasPendingContinuation);
-        // One Account sample serves this settle's reconcile and timer alike.
-        const schedule_authority = self.scheduleAuthority();
         if (self.schedule.reconcileNoFail(
             schedule_authority.binding(),
             self.scheduleRedaction(),
@@ -9167,10 +9174,16 @@ pub const Runtime = struct {
             .preflight_fn = scheduleTaskPreflight,
             .launch_fn = scheduleTaskLaunch,
             .observe_fn = scheduleTaskObservation,
+            .unattended_run_fn = scheduleTaskUnattendedRun,
             .awaiting_approval_fn = scheduleTaskAwaitingApproval,
             .waiting_on_user_fn = scheduleTaskWaitingOnUser,
             .successor_due_fn = scheduleTaskSuccessorDue,
         };
+    }
+
+    fn scheduleTaskUnattendedRun(context: *anyopaque, task_id: u64) bool {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.unattendedRunActive(task_id);
     }
 
     fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
@@ -11434,7 +11447,12 @@ pub const Runtime = struct {
     }
 
     fn publishScheduleChangesNoFail(self: *Runtime) void {
-        if (self.schedule.takeChanged()) self.bumpRevision();
+        if (self.schedule.takeChanged()) {
+            // An edited, paused or deleted plan moves its waiting cards'
+            // deadlines now, not on the next pass.
+            _ = self.task_runtime.notePlanDues(self.collectPlanDues(self.scheduleAuthority().binding()));
+            self.bumpRevision();
+        }
     }
 
     pub fn updateManagement(self: *Runtime) update.Management {

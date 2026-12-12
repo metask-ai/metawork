@@ -616,6 +616,7 @@ pub const Store = struct {
         if (item.epoch == std.math.maxInt(u64))
             return error.ScheduledTaskIdentityExhausted;
         item.deferral = null;
+        item.successor_of_task_id = 0;
         if (enabled) {
             item.next_run_at_unix_seconds = try nextUnconsumedAtOrAfter(item, item.recurrence, now_unix_seconds);
             item.enabled = item.next_run_at_unix_seconds != null;
@@ -804,6 +805,7 @@ pub const Store = struct {
         if (item.health != .needs_attention or item.failure_reason != reason)
             item.pending_attention = origin;
         item.deferral = null;
+        item.successor_of_task_id = 0;
         item.enabled = false;
         item.health = .needs_attention;
         item.failure_reason = reason;

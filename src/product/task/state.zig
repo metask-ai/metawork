@@ -1327,6 +1327,8 @@ pub const RunRecord = struct {
     provider_retries: u32 = 0,
     permission_asks: u32 = 0,
     permission_auto_allowed: u32 = 0,
+    /// Requests of an unattended Run that ended unanswered.
+    permission_unanswered: u32 = 0,
     /// Latest monotonic Agent execution observation. These fields are
     /// runtime-only: an interrupted process never persists in-flight state.
     agent_phase: ?agent.RunStatePhase = null,
@@ -1524,6 +1526,12 @@ pub const UiRecord = struct {
 
     pub fn isUserDenial(self: *const UiRecord) bool {
         return self.answered_by == .user and (self.state == .denied or self.state == .denied_session);
+    }
+
+    /// The conversation shows a line at this record, so the Run's process
+    /// groups split there: a user's denial, or a step nobody answered.
+    pub fn splitsProcessGroup(self: *const UiRecord) bool {
+        return self.isUserDenial() or self.state == .unanswered;
     }
 
     pub fn detailSlice(self: *const UiRecord) []const u8 {
@@ -1878,6 +1886,8 @@ pub const Task = struct {
         run_id: u64,
         request_id: u64,
         since_unix_ms: u64,
+        /// After a release that failed: not before this.
+        retry_at_unix_ms: u64 = 0,
     };
 
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {

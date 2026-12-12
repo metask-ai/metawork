@@ -410,6 +410,9 @@ pub const TaskEffects = struct {
     preflight_fn: *const fn (*anyopaque, TaskLaunch) TaskPreflight,
     launch_fn: *const fn (*anyopaque, TaskLaunch) TaskLaunchOutcome,
     observe_fn: *const fn (*anyopaque, u64) TaskObservation,
+    /// Query: the Task's active Run is still its occurrence's own Run, the
+    /// one nobody may be watching (not a Run the user started there).
+    unattended_run_fn: *const fn (*anyopaque, u64) bool,
     /// Query: the Task's active Run is an occurrence's Run with an approval
     /// request pending, which nobody may answer.
     awaiting_approval_fn: *const fn (*anyopaque, u64) bool,
@@ -422,6 +425,10 @@ pub const TaskEffects = struct {
 
     fn hasActive(self: TaskEffects, task_id: u64) bool {
         return self.has_active_fn(self.context, task_id);
+    }
+
+    fn unattendedRun(self: TaskEffects, task_id: u64) bool {
+        return self.unattended_run_fn(self.context, task_id);
     }
 
     fn awaitingApproval(self: TaskEffects, task_id: u64) bool {
@@ -1185,8 +1192,12 @@ pub const Runtime = struct {
             // answer: that step is denied, and this point waits for the Run
             // to end instead of being skipped. Schedule only registers the
             // fact; the Task ends the wait in its own next pass. A later
-            // retry still blocked by the same Task keeps waiting.
-            if (item.successor_of_task_id == blocking_task_id or tasks.awaitingApproval(blocking_task_id)) {
+            // retry keeps waiting only while that same occurrence's Run is
+            // still the one going: once a Run the user started in the Task
+            // blocks, the point is skipped as before.
+            const own_run = tasks.unattendedRun(blocking_task_id);
+            if (!own_run) item.successor_of_task_id = 0;
+            if (own_run and (item.successor_of_task_id == blocking_task_id or tasks.awaitingApproval(blocking_task_id))) {
                 // Registered on every retry: the Task treats it as one fact,
                 // and a registration that was lost is made again.
                 tasks.successorDue(blocking_task_id);
@@ -1553,14 +1564,20 @@ pub const Runtime = struct {
     }
 
     /// When each plan whose latest occurrence's Task may still be running is
-    /// due again: the latest an unattended wait of that Task can last.
+    /// due again: the latest an unattended wait of that Task can last. Only
+    /// plans Schedule would really fire then: none while the timer is off
+    /// (no background wake, persistence not ready, no execution binding), or
+    /// for a plan held by its Account.
     pub const TaskDue = struct { task_id: u64, due_unix_seconds: u64 };
 
-    pub fn taskDues(self: *const Runtime, out: []TaskDue) []TaskDue {
+    pub fn taskDues(self: *const Runtime, binding: ExecutionBinding, out: []TaskDue) []TaskDue {
+        if (!self.background_available or self.persistence_health != .ready or !binding.available)
+            return out[0..0];
         var count: usize = 0;
         for (self.store.items) |*entry| {
             const item = &(entry.* orelse continue);
             if (!item.enabled or item.health != .ready) continue;
+            if (binding.admit(item.bindingView()) == .hold) continue;
             const due = item.next_run_at_unix_seconds orelse continue;
             const latest = item.last_occurrence orelse continue;
             if (latest.result != .submitted or latest.task_id == 0 or latest.task_outcome != null) continue;
@@ -1846,6 +1863,8 @@ const TestEffects = struct {
 
 const TestTasks = struct {
     launched_profile: ?PermissionProfile = null,
+    /// The active Task's Run is still its occurrence's own Run.
+    unattended_task_id: u64 = 0,
     /// The active Task's occurrence Run waits on an approval.
     awaiting_task_id: u64 = 0,
     waiting_on_user_task_id: u64 = 0,
@@ -1901,6 +1920,11 @@ const TestTasks = struct {
         return self.successor_due_ids[0..self.successor_due_len];
     }
 
+    fn unattendedRun(context: *anyopaque, task_id: u64) bool {
+        const self: *TestTasks = @ptrCast(@alignCast(context));
+        return task_id != 0 and (self.unattended_task_id == task_id or self.awaiting_task_id == task_id);
+    }
+
     fn awaitingApproval(context: *anyopaque, task_id: u64) bool {
         const self: *TestTasks = @ptrCast(@alignCast(context));
         return self.awaiting_task_id != 0 and self.awaiting_task_id == task_id;
@@ -1924,6 +1948,7 @@ const TestTasks = struct {
             .preflight_fn = preflight,
             .launch_fn = launch,
             .observe_fn = observe,
+            .unattended_run_fn = unattendedRun,
             .awaiting_approval_fn = awaitingApproval,
             .waiting_on_user_fn = waitingOnUser,
             .successor_due_fn = successorDue,
@@ -3102,6 +3127,7 @@ test "a due point whose previous run waits on an approval waits for that run ins
     // The step was denied and the run goes on, no longer waiting: the
     // retry still waits for it rather than skipping, and registers again.
     tasks.awaiting_task_id = 0;
+    tasks.unattended_task_id = 42;
     effects.now = 3860;
     runtime.onTimer(testBinding(), redaction, tasks.effects());
     try std.testing.expectEqualSlices(u64, &.{ 42, 42 }, tasks.successorDueIds());
@@ -3109,6 +3135,7 @@ test "a due point whose previous run waits on an approval waits for that run ins
     try std.testing.expectEqual(@as(usize, 0), effects.notifications);
     // Once it ends, the point runs, late, at the time it was planned for.
     tasks.active_task_id = 0;
+    tasks.unattended_task_id = 0;
     effects.now = 3920;
     runtime.onTimer(testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 44), tasks.next_task_id);
@@ -3145,6 +3172,58 @@ test "a due point skips as before when the previous run is busy, not waiting on 
     tasks.awaiting_task_id = 42;
     try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(@as(usize, 0), tasks.successor_due_len);
+}
+
+test "a due point that waited for an occurrence's run is skipped once a run the user started blocks instead" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("hourly", "inspect");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 3600 } };
+    const id = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    tasks.active_task_id = 42;
+    tasks.awaiting_task_id = 42;
+    effects.now = 3800;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.successor_of_task_id);
+    // The occurrence's run ended; the user goes on in the same Task and
+    // leaves that run's card unanswered. Nothing bounds an attended wait, so
+    // the point no longer waits for it: it is skipped, and says so.
+    tasks.awaiting_task_id = 0;
+    effects.now = 3860;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqualSlices(u64, &.{42}, tasks.successorDueIds());
+    const item = runtime.store.find(id).?;
+    try std.testing.expectEqual(@as(u64, 0), item.successor_of_task_id);
+    try std.testing.expectEqual(state.OccurrenceResult.skipped, item.last_occurrence.?.result);
+    try std.testing.expectEqual(FailureReason.previous_task_running, item.last_occurrence.?.reason.?);
+    try std.testing.expectEqual(NotificationKind.skipped, effects.notification_kind.?);
+}
+
+test "pausing a plan forgets which run its due point was waiting for" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("hourly", "inspect");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 3600 } };
+    const id = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    tasks.active_task_id = 42;
+    tasks.awaiting_task_id = 42;
+    effects.now = 3800;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.successor_of_task_id);
+    _ = try runtime.setEnabled(id, 1, false, testBinding(), redaction);
+    try std.testing.expectEqual(@as(u64, 0), runtime.store.find(id).?.successor_of_task_id);
 }
 
 test "a running occurrence projects whether its run waits on a person" {

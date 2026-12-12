@@ -6692,6 +6692,8 @@ const UnattendedClock = struct {
     now_unix_ms: u64 = 1_700_000_000_000,
     armed_at: ?u64 = null,
     arm_count: usize = 0,
+    /// How many next arms the platform refuses.
+    refuse: usize = 0,
 
     fn nowUnixMs(context: ?*anyopaque) ?u64 {
         const self: *@This() = @ptrCast(@alignCast(context.?));
@@ -6700,8 +6702,12 @@ const UnattendedClock = struct {
 
     fn arm(context: ?*anyopaque, at: u64) bool {
         const self: *@This() = @ptrCast(@alignCast(context.?));
-        self.armed_at = at;
         self.arm_count += 1;
+        if (self.refuse != 0) {
+            self.refuse -= 1;
+            return false;
+        }
+        self.armed_at = at;
         return true;
     }
 
@@ -6714,6 +6720,230 @@ const UnattendedClock = struct {
         return .{ .context = self, .enabled = true, .arm_at = arm, .cancel = cancel };
     }
 };
+
+/// A Control with one scheduled plan, a fixture Core raising permission
+/// requests, and the wall clock and wait timer under the test's hand.
+/// Initialized in place: the configuration points into it.
+const ScheduledApproval = struct {
+    runtime: *lifecycle.Runtime,
+    tmp: std.testing.TmpDir,
+    automatic_root: product_control.AutomaticWorkspaceRoot,
+    schedule_support: TestScheduleSupport = .{},
+    task_persistence: TaskPersistenceProbe = .{},
+    clock: UnattendedClock = .{},
+    approvals_announced: usize = 0,
+    control: product_control.Runtime,
+
+    const Options = struct {
+        plan: fixture.Plan = .ui_wait,
+        approval_mode: product_control.ApprovalMode = .manual,
+        sensitive_places: []const product_control.SensitivePlace = &.{},
+    };
+
+    fn announce(context: ?*anyopaque, value: product_control.RunNotification) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (value.kind == .needs_approval) self.approvals_announced += 1;
+        return true;
+    }
+
+    fn init(self: *@This(), options: Options) !void {
+        fake_core.reset();
+        fake_core.setNextPlan(options.plan);
+        self.runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 2 });
+        errdefer {
+            shutdownTestComposition(self.runtime) catch unreachable;
+            deinitTestComposition(self.runtime);
+        }
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root_len = try self.tmp.dir.realPath(std.testing.io, &root_storage);
+        self.automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
+        errdefer self.automatic_root.deinit();
+        self.schedule_support = .{};
+        self.task_persistence = .{};
+        self.clock = .{};
+        self.approvals_announced = 0;
+        var configuration = productControlConfiguration();
+        configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
+        configuration.directories.sensitive_places = options.sensitive_places;
+        configuration.schedule_timer = self.schedule_support.timer();
+        configuration.schedule_persistence = self.schedule_support.persistence();
+        configuration.schedule_notifier = self.schedule_support.notifier();
+        configuration.task_persistence = self.task_persistence.capability();
+        configuration.run_clock = .{ .context = &self.clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs };
+        configuration.unattended_wait_timer = self.clock.timer();
+        configuration.run_notifier = .{ .context = self, .enabled = true, .notify_fn = announce };
+        self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 2,
+            .max_scheduled_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        errdefer self.control.deinit();
+        try installControlExecution(&self.control);
+    }
+
+    fn deinit(self: *@This()) void {
+        self.control.deinit();
+        self.automatic_root.deinit();
+        self.tmp.cleanup();
+        shutdownTestComposition(self.runtime) catch unreachable;
+        deinitTestComposition(self.runtime);
+    }
+
+    /// Creates a one-time plan in `mode` and runs it now; the occurrence's Task.
+    fn runNow(self: *@This(), mode: product_control.ApprovalMode) !u64 {
+        const id = try self.control.createScheduledTask(.{
+            .title = "Unattended approval",
+            .model_selection = try product_control.TestSupport.fixtureModelSelection(&self.control),
+            .approval_mode = mode,
+            .input = "Perform an operation requiring permission",
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        return self.control.runScheduledTaskNow(id, 1);
+    }
+
+    fn unavailableCallbacks() usize {
+        fake_core.lock();
+        defer fake_core.unlock();
+        return fake_core.ui_unavailable_callbacks;
+    }
+
+    fn waitUnavailableCallbacks(self: *@This(), count: usize) !void {
+        for (0..10_000) |_| {
+            try self.control.drainAgentEvents();
+            if (unavailableCallbacks() >= count) return;
+            std.Thread.yield() catch {};
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task_id = try scenario.runNow(.manual);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    const task = scenario.control.testTask(task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    scenario.clock.now_unix_ms += std.time.ms_per_hour;
+    try scenario.control.respondUi(task_id, run_id, request_id, .{ .permission = .deny_once });
+    try scenario.control.drainAgentEvents();
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expectEqual(@as(?u64, null), scenario.clock.armed_at);
+    scenario.clock.now_unix_ms += 3 * std.time.ms_per_hour;
+    scenario.control.onUnattendedWaitTimer();
+    fake_core.releaseControlled();
+    try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"completed\"");
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    const record = task.durable.ui_history[0].?;
+    try std.testing.expectEqual(task_state.UiRecordState.denied, record.state);
+    try std.testing.expectEqual(.user, record.answered_by.?);
+    try waitControlSnapshot(&scenario.control, "\"taskOutcome\":\"completed\"");
+    var storage: [256 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"unapprovedSteps\":true") == null);
+}
+
+test "once its plan is due again, an unattended Run's later request ends unanswered when it arrives: no card, no notice, not counted" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .plan = .ui_wait_repeated });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.repeated_permission_count = 2;
+    scenario.control.setScheduleBackgroundAvailableNoFail(true);
+    const schedule_id = try scenario.control.createScheduledTask(.{
+        .title = "Hourly",
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control),
+        .approval_mode = .manual,
+        .input = "Perform two operations requiring permission",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 3_600 } },
+    });
+    scenario.schedule_support.now = 2_000;
+    scenario.control.onScheduledTaskTimer();
+    const task_id = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    // A Task first seen with its request already waiting announces nothing,
+    // so count from here.
+    const announced = scenario.approvals_announced;
+    scenario.schedule_support.now = 5_600;
+    scenario.control.onScheduledTaskTimer();
+    // The first request ends at the next pass; the second, raised after it,
+    // ends as soon as Product takes it.
+    try scenario.waitUnavailableCallbacks(2);
+    for (0..100) |_| try scenario.control.drainAgentEvents();
+    const task = scenario.control.testTask(task_id).?;
+    const run = task.durable.runs[0].?;
+    try std.testing.expectEqual(@as(u32, 1), run.permission_asks);
+    try std.testing.expectEqual(@as(u32, 2), run.permission_unanswered);
+    try std.testing.expectEqual(announced, scenario.approvals_announced);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+    for (task.durable.ui_history[0..2]) |entry| try std.testing.expectEqual(task_state.UiRecordState.unanswered, entry.?.state);
+    // The records split the Run's process groups like a person's denial.
+    try std.testing.expect(task.durable.ui_history[0].?.splitsProcessGroup());
+}
+
+test "a full-access scheduled run waits on a person before reading a sensitive location" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .sensitive_places = &test_places });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.permission_tool_name = "Read";
+    fake_core.permission_arguments_json = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
+    const task_id = try scenario.runNow(.full_access);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    var storage: [512 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"unattendedDeadlineUnixMs\":null") == null);
+    try std.testing.expectEqual(product_control.PermissionProfile.full_access, try scenario.control.taskPermissionProfile(task_id));
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_answered_callbacks);
+    fake_core.unlock();
+    try std.testing.expect(scenario.control.testTask(task_id).?.unattended_wait != null);
+}
+
+test "quitting while a scheduled run waits interrupts it and records nobody's answer" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task_id = try scenario.runNow(.manual);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    scenario.control.shutdownExecutor();
+    const task = scenario.control.testTask(task_id).?;
+    const terminal = task_state.productTerminalFacts(&task.durable.runs[0].?).?;
+    try std.testing.expectEqual(task_state.RunOutcome.interrupted, terminal.outcome);
+    try std.testing.expectEqual(@as(?task_state.RunCause, .app_shutdown), terminal.cause);
+    // Past the limit, the stopped Product does nothing more. (Closing the
+    // Session ended the callback's wait as it does for any card.)
+    scenario.clock.now_unix_ms += 3 * std.time.ms_per_hour;
+    scenario.control.onUnattendedWaitTimer();
+    try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_unanswered);
+    for (task.durable.ui_history) |entry| if (entry) |record|
+        try std.testing.expect(record.state != .unanswered);
+}
+
+test "an unattended wait timer the platform refused is armed again on the next pass" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    scenario.clock.refuse = 1;
+    _ = try scenario.runNow(.manual);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    for (0..20) |_| try scenario.control.drainAgentEvents();
+    scenario.control.syncLifecycle();
+    try std.testing.expectEqual(@as(?u64, scenario.clock.now_unix_ms + 2 * std.time.ms_per_hour), scenario.clock.armed_at);
+    try std.testing.expect(scenario.clock.arm_count >= 2);
+}
 
 test "a scheduled run waits on its approval, ends it unanswered at the limit, and completes with that step not done" {
     fake_core.reset();
