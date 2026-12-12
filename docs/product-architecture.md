@@ -689,7 +689,7 @@ Run worker 对开始前已登记的可见成果复用冻结的 Workspace 文件�
 
 正式 SQL 不存在时，单向导入旧 canonical framed store（删除条件见[过渡兼容](transition-compatibility.md#历史库一次性导入)），保留合法事实、只读 payload、无法解释的完整记录及身份高水位；不读取更早的 JSON envelope 或开发期废弃格式。导入在同目录临时库中完成，经完整 loader 校验、WAL TRUNCATE 和连接关闭后才 rename 发布。原 framed 文件原样保留；成功迁移后不再读取、清洗、写回或自动合并它，本阶段不删除或自动隔离。既有 SQL（包括已发布版本创建的库）直接使用 SQL，不为核对旧来源重新读取 `.store`。正式 SQL 一旦存在就不退回旧 store。缺 canonical 但存在恢复证据不是首次启动；未知 schema 版本不得保存、quarantine 或替换正式库，即使显式恢复也必须拒绝。损坏或不可读的当前版本历史不自动覆盖，沿既有显式恢复入口保全原件和现存 DB/WAL/SHM 组件，再发布经验证的关闭候选。
 
-数据根整体搬走以后（目前只有正式版身份迁移在 macOS 上这样做，见[过渡兼容](transition-compatibility.md#正式版身份迁移)），Application 在加载前把「旧根 → 新根」交给历史库。Product Control 在读出历史之后、交出 restore 之前，把它自己记下的绝对路径改到新根：Workspace 和 Task 的根（两者逐字节一致）、`locator_kind` 为 `absolute_path` 的文件引用，以及只读 payload 和保留帧里以旧根开头的整段 JSON 字符串；并在同一个事务里向 `data_root_relocations` 写一行（旧根、新根）。只有正好是旧根或在它下面的路径才改，只是前缀相同的不改；对话文本、工具输入输出和 AgentCore checkpoint 不改写。搬迁记录是 Product Control 的长期数据，不在逐行 diff 的表里；对话里旧路径的读取按它把旧前缀映射到当前位置。已经搬过的历史再搬一次时不改任何行，也不重复记录；搬迁失败时原样交出历史，下次启动再试。
+数据根整体搬走以后（目前只有正式版身份迁移在 macOS 上这样做，见[过渡兼容](transition-compatibility.md#正式版身份迁移)），Application 在加载前把「旧根 → 新根」交给历史库。Product Control 在读出历史之后、交出 restore 之前，把它自己记下的绝对路径改到新根：Workspace 和 Task 的根（两者逐字节一致）、`locator_kind` 为 `absolute_path` 的文件引用，以及只读 payload 和保留帧里以旧根开头的整段 JSON 字符串；并在同一个事务里向 `data_root_relocations` 写一行（旧根、新根）。只有正好是旧根或在它下面的路径才改，只是前缀相同的不改；对话文本、工具输入输出、审批记录（工具参数的投影）和 AgentCore checkpoint 不改写，Task 授权的键也不改写（见下文 Task 授权的「数据根搬迁」）。搬迁记录是 Product Control 的长期数据，不在逐行 diff 的表里；对话里旧路径的读取按它把旧前缀映射到当前位置。已经搬过的历史再搬一次时不改任何行，也不重复记录；搬迁失败时原样交出历史，下次启动再试。
 
 framed 恢复分类必须包含实际 Task 恢复约束：仅解码或局部校验通过、但完整恢复失败的 Task 继续保留原帧，不能使整批导入或随后携带保留帧的正常保存失败。同 kind、同身份的多条保留帧仍是不同 occurrence，必须保留各自 payload、顺序事实和重复次数，不能按身份覆盖或按内容去重。Automatic Workspace 的 owner 无法恢复时，其 scope 原帧一并保留；只读映射只引用已恢复的 Task，高水位不因降级而倒退。默认审批偏好的导入回退复用 Runtime 判定并反馈启动降级事实，不改变历史 Task/Run 的权限；执行资源、I/O 或提交失败仍中止导入，不发布空候选代替有效记录。当前 SQL 加载与业务候选继续严格校验，导入恢复不构成静默 SQL 修复路径。
 
@@ -733,6 +733,7 @@ Task 授权保存的是用户在审批卡片上选择「记住」的结果（判
   - 普通读取和完全访问下的 WebFetch 直接放行，不写记录，这和 AgentCore 自行放行时一样；
   - 以上记录都不带审核理由。
 - **解码**：严格解码。被凭据扫描遮盖过的 digest 仍是合法历史，但不再命中任何请求。
+- **数据根搬迁**：历史跟着数据根搬迁时（见上文），授权的键不改写。键是判断时比较用的，不是记下的路径：`exact_call` 是参数摘要；路径键经过规范化，在 macOS 和 Windows 上折叠大小写，`sensitive_read` 取 OS 解析出的最终路径。macOS 上的路径键全是小写，而记下的旧根含大写（`/Users/…/Library/Application Support/…`），所以不会被当成旧根下的路径改写，只读 payload 里的也一样。旧根下的授权（自动 Workspace 里的文件、MetaWork 数据目录里的路径）搬迁后不再命中，同一操作按没有记住过处理：敏感位置的读取交给人，写入按 Task 的审批方式交给审核或卡片。记住的允许因此失效，记住的拒绝也不再自动拒绝。数据目录以外的授权不受影响。
 - **切换模式**：不清除授权。完全访问模式下，记住的允许不起作用，记住的拒绝照样生效。
 - **一次性硬切换**：MetaWork 从此不再把 Session 授权交给 AgentCore，Host 规则也随之改变。从旧 checkpoint 恢复的 Core Session 授权会被 Core 判为失效，用户以前的「记住」选择要再确认一次。不做迁移。
 

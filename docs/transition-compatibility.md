@@ -177,7 +177,7 @@
 
 - **做什么**：`<V>` 以前的正式版以开发身份 `com.metask.metawork.dev` 运行。正式版构建第一次启动时，把这些数据和凭据一次性迁到正式版身份 `com.metask.metawork`，此后不再迁移：
   - macOS 的数据根从 `~/Library/Application Support/MetaWork Dev` 整体改名为 `~/Library/Application Support/MetaWork/Data`。改名在建出新数据根之前、持有旧数据根的单实例租约时完成，同一卷上一次改名，从不复制。旧数据根被另一个进程占着时（旧版还开着），这次启动停下，提示先退出旧版，不在新位置建任何东西。Windows 的数据根不变。
-  - 数据根改名以后，Task 历史在加载时把它自己记下的绝对路径（Workspace 和 Task 的根、按绝对路径定位的文件引用、原样保留的记录里的同样路径）从旧根改到新根，并在同一个事务里写下一条数据根搬迁记录（历史库的 `data_root_relocations`，见 [Product 架构](product-architecture.md#43-workbench-历史存储)）。对话和 AgentCore checkpoint 里的旧路径不改写。
+  - 数据根改名以后，Task 历史在加载时把它自己记下的绝对路径（Workspace 和 Task 的根、按绝对路径定位的文件引用、原样保留的记录里的同样路径）从旧根改到新根，并在同一个事务里写下一条数据根搬迁记录（历史库的 `data_root_relocations`，见 [Product 架构](product-architecture.md#43-workbench-历史存储)）。对话、审批记录和 AgentCore checkpoint 里的旧路径不改写；Task 记住的授权也不改写，旧根下的授权搬迁后不再命中，同一操作按没有记住过处理（见 [Product 架构](product-architecture.md#43-workbench-历史存储) 的 Task 授权）。
   - 凭据在各 owner 读凭据之前，从旧服务名 `com.metask.metawork.dev.account`、`….account.custom-providers`、`….mcp` 搬到 `com.metask.metawork.account`、`….models`、`….mcp`。要搬的账户名由 Account、Models、MCP 只读地列出；每一项读旧、写新、读回核对，相同才删旧；新服务名下已经有值时，以新的为准，读回以后删旧（不同只会出现在上一次失败、owner 随后运行并写了自己的值的时候）。Account 的 refresh token 和与它绑定的进行中标记作为一个单元：新服务名下任何一个有了自己的值，新的一对保留，旧的一对一起删。Models 排队等删除的槽位先删，不搬。macOS 上旧值只经包里签名为旧身份的助手读取，没有助手或助手明确拒绝时，这些值留在原处，记为待用户处理；助手启动失败、回答读不懂或 5 秒内没有回答时，结束它，下次启动重试。
   - 新旧数据根并存时，新根就是数据根，旧根原样留着、不读。Account 的凭据照样搬：它的两个账户名不来自数据根里的任何文件，搬了用户就不用重新登录。Models、MCP 的账户名按新根里的文件列出，只被旧根里的文件引用的条目留在旧服务名下，和引用它们的数据在一起。
   - 每一步做完或者留给下次启动，崩溃以后从中断处续做。进度记在数据根的 `.metawork-identity.json`，旧数据根的路径记在这里，改名前写进旧根，随目录一起搬走；改名以后记录读不出来时，按 macOS 的目录布局推出旧根，历史照样跟随。
