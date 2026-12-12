@@ -88,7 +88,6 @@ import {
   settleFeedback,
   type FeedbackToken,
   type ShellStatus,
-  type ShellRoute,
   type ShellStatusState,
   type StatusAudience,
 } from "../stores/feedback-state.ts";
@@ -112,10 +111,7 @@ import { ConnectionFailureScreen } from "../features/connection/ConnectionFailur
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
 import { accountFeedback } from "../features/account/account-feedback.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
-import {
-  SettingsPage,
-  type SettingsFocusTarget,
-} from "../features/settings/SettingsPage.tsx";
+import { SettingsPage } from "../features/settings/SettingsPage.tsx";
 import {
   LegacyImportNotice,
   LegacyImportSettingsRow,
@@ -294,6 +290,12 @@ import { WorkspaceRemovalMenu } from "../features/workspaces/WorkspaceRemovalMen
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { PendingScopes } from "../stores/pendingScopes.ts";
+import type {
+  NavigationActions,
+  SettingsFocusTarget,
+  ShellRoute,
+} from "../stores/navigation.ts";
+import { NavigationProvider } from "../stores/react/navigation.ts";
 import {
   readyModelOptions,
   modelOptionId,
@@ -3601,6 +3603,26 @@ function AppContent() {
       settingsRestoreFocus.current = null;
     });
   }
+  // The navigation features may ask for. Its implementation stays here until
+  // the navigation PR moves it to app/navigation.ts; the provided object is
+  // stable and calls the functions of the latest render.
+  const navigation = useRef<NavigationActions | null>(null);
+  navigation.current = {
+    openTask,
+    openNewTaskDraft,
+    openAppPage,
+    openSettings,
+  };
+  const navigationActions = useMemo<NavigationActions>(
+    () => ({
+      openTask: (taskId) => navigation.current?.openTask(taskId),
+      openNewTaskDraft: (projectId) =>
+        navigation.current?.openNewTaskDraft(projectId),
+      openAppPage: (route) => navigation.current?.openAppPage(route),
+      openSettings: (target) => navigation.current?.openSettings(target),
+    }),
+    [],
+  );
   function rememberHandoff(draft: HandoffDraft) {
     draftStore.set(
       { kind: "handoff", operationId: draft.operationId },
@@ -7672,9 +7694,11 @@ function AppContent() {
     </AppShell>
   );
   return (
-    <FileMenuProvider value={fileMenuHandler}>
-      {shell}
-      {feedbackDialog}
-    </FileMenuProvider>
+    <NavigationProvider value={navigationActions}>
+      <FileMenuProvider value={fileMenuHandler}>
+        {shell}
+        {feedbackDialog}
+      </FileMenuProvider>
+    </NavigationProvider>
   );
 }

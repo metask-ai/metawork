@@ -11,7 +11,8 @@
 // and renamed app-state/ to stores/. A rename that forgets this table fails
 // R1 on every file it moved, instead of the rules going quiet.
 // services/react/ is a layer of its own: the only part of services/ that may
-// use React.
+// use React. stores/react/ is the same for stores/: the React binding of the
+// stores, so that stores/ itself stays React-free (R6).
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -81,6 +82,7 @@ export const layers = {
       "contracts",
       "services",
       "services/react",
+      "stores/react",
       "components",
       "i18n",
       "platform",
@@ -92,6 +94,12 @@ export const layers = {
     values: ["stores", "contracts"],
     types: ["i18n"],
     react: false,
+    tsx: false,
+  },
+  // The React binding of the stores: reading a store, and the Contexts of
+  // what the app layer implements for features (navigation). No views.
+  "stores/react": {
+    values: ["stores/react", "stores", "contracts"],
     tsx: false,
   },
   contracts: {
@@ -205,8 +213,12 @@ export function layerOf(path) {
   if (parts.length === 1)
     return codeExtension.test(path) ? { layer: "entry" } : null;
   if (parts[0] === "features") return { layer: "features", feature: parts[1] };
-  if (parts[0] === "services" && parts[1] === "react" && parts.length > 2)
-    return { layer: "services/react" };
+  if (
+    (parts[0] === "services" || parts[0] === "stores") &&
+    parts[1] === "react" &&
+    parts.length > 2
+  )
+    return { layer: `${parts[0]}/react` };
   return { layer: parts[0] };
 }
 

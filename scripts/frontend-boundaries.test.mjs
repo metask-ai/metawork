@@ -287,6 +287,43 @@ const violationSamples = [
         'import { useHostSession } from "../services/react/host.tsx";',
     },
   ],
+  // stores/react/ binds the stores to React: it takes stores/ and
+  // contracts/ only, and nothing below it takes it.
+  [
+    "R5",
+    {
+      "stores/selectors.ts": 'import { useStore } from "./react/use-store.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/react/x.ts":
+        'import type { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/react/x.ts":
+        'import { useHostSession } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/react/x.ts":
+        'import { useNavigationActions } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/x.tsx":
+        'import { useNavigationActions } from "../stores/react/navigation.ts";',
+    },
+  ],
+  ["R4", { "stores/react/x.ts": 'import { y } from "../../features/x/y.ts";' }],
   // R6: the transport and the store stay React-free.
   ["R6", { "services/connection.ts": 'import { useState } from "react";' }],
   [
@@ -308,6 +345,8 @@ const violationSamples = [
   // was: app-state/ is React-free and holds no .tsx.
   ["R6", { "stores/x.ts": 'import { useMemo } from "react";' }],
   ["R6", { "stores/x.tsx": "export const x = 1;" }],
+  // Their React binding holds no views.
+  ["R6", { "stores/react/view.tsx": "export const view = <div />;" }],
   // R7: only a feature's hooks and app/provider.tsx get the Host client.
   [
     "R7",
@@ -630,6 +669,17 @@ test("the boundary check reads real imports, not text", () => {
       "app/navigation.ts":
         'import { useHostConnection } from "../services/react/host.tsx";',
     },
+    // The React binding of the stores, and who takes it.
+    {
+      "stores/react/navigation.ts": [
+        'import { createContext, useContext } from "react";',
+        'import type { NavigationActions } from "../navigation.ts";',
+      ].join("\n"),
+      "features/x/y.tsx":
+        'import { useNavigationActions } from "../../stores/react/navigation.ts";',
+      "app/App.tsx":
+        'import { NavigationProvider } from "../stores/react/navigation.ts";',
+    },
     // services/ and the global declaration entry take the Native SDK types.
     {
       "services/client.ts":
@@ -866,10 +916,10 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
 });
 
 test("Settings is a full content overlay that preserves the App mount", async () => {
-  const [app, shell, status, css] = await Promise.all([
+  const [app, shell, navigation, css] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
     readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "stores", "feedback-state.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "navigation.ts"), "utf8"),
     readFile(resolve(sourceRoot, "index.css"), "utf8"),
   ]);
   assert.match(
@@ -887,7 +937,7 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   assert.match(app, /overlay=\{\s*settingsOpen \?/);
   assert.doesNotMatch(app, /route === "settings" \?\s*\(/);
   assert.doesNotMatch(app, /settingsOpen \? "settings" : route/);
-  assert.doesNotMatch(status, /export type ShellRoute\s*=[^;]*"settings"/);
+  assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);
   assert.match(
     shell,
     /className="commandbar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
