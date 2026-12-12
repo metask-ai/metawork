@@ -157,12 +157,15 @@ const Mover = struct {
     faults: ?*faults_api.Faults,
     report: Report = .{ .result = .done },
 
+    /// The old value; null where there is none, or only the placeholder
+    /// an earlier retirement left, which is no credential and never moves.
     fn readOld(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {
         try faults_api.step(self.faults);
-        return self.reader.read(.{ .service = self.services.old, .account = account }, buffer) catch |err| switch (err) {
-            error.NeedsUser => error.NeedsUser,
-            error.StoreFailed => error.Retry,
-        };
+        const value = self.reader.read(.{ .service = self.services.old, .account = account }, buffer) catch |err| switch (err) {
+            error.NeedsUser => return error.NeedsUser,
+            error.StoreFailed => return error.Retry,
+        } orelse return null;
+        return if (std.mem.eql(u8, value, retired_value)) null else value;
     }
 
     fn readNew(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {

@@ -933,3 +933,54 @@ test "identity migration has nothing to import without a record or where nothing
     const after = try legacy_import.run(credentialsContext(&env, canonical, canonical, canonical), test_services, env.store.store(), .request);
     try testing.expectEqual(legacy_import.Description{}, after);
 }
+
+test "identity migration never moves the placeholder a retired entry holds" {
+    var env: Env = undefined;
+    try env.init(.windows);
+    defer env.deinit();
+    // An earlier run overwrote what it could not delete; the owner then
+    // signed out, so the new service holds nothing.
+    try env.store.put(test_services.account.old, token_account, credentials.retired_value);
+    _ = env.store.remove(test_services.account.old, marker_account);
+    try env.store.put(test_services.mcp.old, mcp_locator, credentials.retired_value);
+    try env.launch(.windows, null);
+    try testing.expect(env.store.value(test_services.account.new, token_account) == null);
+    try testing.expect(env.store.value(test_services.mcp.new, mcp_locator) == null);
+    try testing.expectEqualStrings("live-key", env.store.value(test_services.models.new, live_slot).?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const record = (try env.record(arena.allocator())).?;
+    try testing.expect(record.completed);
+}
+
+test "identity migration imports only what has not moved, so the user is asked only for that" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    // The Models key reached the new service another way meanwhile.
+    try left.env.store.put(test_services.models.new, live_slot, "entered-again");
+    try testing.expectEqual(@as(u32, 1), (try left.run(.request)).items);
+    const Counting = struct {
+        store: *FakeStore,
+        asked: usize = 0,
+        fn reader(self: *@This()) credentials.LegacyReader {
+            return .{ .context = self, .read_fn = read };
+        }
+        fn read(context: *anyopaque, key: credentials.Key, buffer: []u8) credentials.ReadError!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.asked += 1;
+            return self.store.reader().read_fn(self.store, key, buffer);
+        }
+    };
+    var counting: Counting = .{ .store = &left.env.store };
+    try left.importAtLaunch(counting.reader());
+    // Only MCP's secret was read; the Models key the owner holds stands.
+    try testing.expectEqual(@as(usize, 1), counting.asked);
+    try testing.expectEqualStrings("entered-again", left.env.store.value(test_services.models.new, live_slot).?);
+    try testing.expectEqualStrings("mcp-secret", left.env.store.value(test_services.mcp.new, mcp_locator).?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const record = (try left.env.record(arena.allocator())).?;
+    try testing.expectEqual(record_api.Credentials.done, record.models);
+    try testing.expectEqual(record_api.Credentials.done, record.mcp);
+}

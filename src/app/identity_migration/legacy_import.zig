@@ -144,6 +144,11 @@ pub fn importAtLaunch(
                 var moved: usize = 0;
                 var left: usize = 0;
                 for (accounts) |account| {
+                    // What already moved is not read again: reading an old
+                    // entry here asks the user.
+                    var buffer: [native_sdk.platform.max_credential_secret_bytes]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &buffer);
+                    if (try store.get_fn(store.context, .{ .service = owner_services.new, .account = account }, &buffer) != null) continue;
                     const report = try credentials.move(&.{.{ .move = account }}, owner_services, store, reader, .delete_or_overwrite, null);
                     moved += report.moved;
                     if (report.result != .done) left += 1;

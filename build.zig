@@ -793,11 +793,21 @@ pub fn build(b: *std.Build) void {
     // Transition T4: the macOS keychain helper. Its tests run everywhere; its
     // macOS calls compile for both macOS architectures on every platform,
     // and link where the macOS frameworks are (`keychain-helper`).
-    identity_migration_step.dependOn(&b.addRunArtifact(keychain_helper.addTest(b, test_modules.app.resolved_target.?, test_modules.app.optimize.?)).step);
+    const keychain_helper_tests = b.addRunArtifact(keychain_helper.addTest(b, test_modules.app.resolved_target.?, test_modules.app.optimize.?));
+    identity_migration_step.dependOn(&keychain_helper_tests.step);
+    artifacts.tests.step.dependOn(&keychain_helper_tests.step);
+    // On macOS the helper also links, as packaging will link it.
+    if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
+        const linked = keychain_helper.addExecutable(b, test_modules.app.resolved_target.?, test_modules.app.optimize.?);
+        identity_migration_step.dependOn(&linked.step);
+        artifacts.tests.step.dependOn(&linked.step);
+    }
     const keychain_helper_step = b.step("keychain-helper", "Build the macOS helper that reads the retired identity's keychain entries, for both macOS architectures");
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |arch| {
         const macos = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .macos, .os_version_min = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } } });
-        identity_migration_step.dependOn(&keychain_helper.addCompileCheck(b, macos, test_modules.app.optimize.?).step);
+        const check = keychain_helper.addCompileCheck(b, macos, test_modules.app.optimize.?);
+        identity_migration_step.dependOn(&check.step);
+        artifacts.tests.step.dependOn(&check.step);
         keychain_helper_step.dependOn(&b.addInstallArtifact(keychain_helper.addExecutable(b, macos, artifacts.exe.root_module.optimize.?), .{
             .dest_dir = .{ .override = .{ .custom = b.fmt("keychain-helper/{s}-macos", .{@tagName(arch)}) } },
         }).step);
