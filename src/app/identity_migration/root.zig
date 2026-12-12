@@ -77,6 +77,7 @@ const record_api = @import("record.zig");
 const data_root = @import("data_root.zig");
 const credentials = @import("credentials.zig");
 const credentials_macos = @import("credentials_macos.zig");
+const legacy_import = @import("legacy_import.zig");
 const faults_api = @import("faults.zig");
 
 pub const migration: startup.Migration = .{
@@ -258,6 +259,10 @@ fn beforeCredentialsMacos(context: startup.BeforeCredentials, native: *credentia
     }
     beforeCredentialsSteps(context, release_services, native.store(), helper.reader(), .delete_or_overwrite, null) catch |err|
         log.identityMigration(context.sink, .record, .retry, 0, 0, err);
+    // What the helper could not read, when the user asked to import it: the
+    // main program reads it now, and macOS asks the user once per entry.
+    legacy_import.importAtLaunch(context, release_services, native.store(), native.reader()) catch |err|
+        log.identityMigration(context.sink, .record, .retry, 0, 0, err);
 }
 
 pub fn beforeCredentialsSteps(
@@ -343,6 +348,7 @@ test {
     _ = record_api;
     _ = credentials_macos;
     _ = @import("helper_protocol.zig");
+    _ = legacy_import;
     _ = @import("tests.zig");
     // Startup reaches these only on macOS; every target compiles them.
     _ = &beforeDataRootMacos;

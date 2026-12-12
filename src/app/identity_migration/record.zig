@@ -47,6 +47,12 @@ pub const Record = struct {
     mcp: Credentials = .pending,
     /// Nothing is migrated again once set, whatever appears later.
     completed: bool = false,
+    /// The user asked to import, at the next launch, the values left for
+    /// them; the main program then reads each one, which asks the user once
+    /// per entry (legacy_import.zig).
+    import_requested: bool = false,
+    /// The user answered the one-time notice about those values.
+    import_notice_answered: bool = false,
 
     pub fn credentialsSettled(self: Record) bool {
         return self.account != .pending and self.models != .pending and self.mcp != .pending;

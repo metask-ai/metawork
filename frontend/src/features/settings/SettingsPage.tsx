@@ -42,6 +42,7 @@ type SettingsSection =
 type AutomaticWorkspaceRootAction = "choose" | "reset" | "retry";
 type AutomaticWorkspaceRootMutationOutcome = "applied" | "cancelled" | false;
 export function SettingsPage({
+  legacyImport,
   archiveManagement,
   globalInstructions,
   aboutContent,
@@ -77,6 +78,8 @@ export function SettingsPage({
   onOpenRecharge,
   onLogout,
 }: {
+  /** Transition T4: the row offering to import old credentials, if any. */
+  legacyImport?: ReactNode;
   archiveManagement?: ArchivedTasksProps;
   globalInstructions?: GlobalInstructionsActions;
   aboutContent: ReactNode;
@@ -443,6 +446,7 @@ export function SettingsPage({
                       onValueChange={(value) => setLocale(value as Locale)}
                     />
                   </div>
+                  {legacyImport}
                   <div className="settings-row settings-automatic-root-row">
                     <div className="settings-automatic-root-copy">
                       <span className="settings-row-label">

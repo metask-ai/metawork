@@ -277,6 +277,29 @@ pub const SettingsHost = struct {
     import_legacy_fn: *const fn (*anyopaque, SettingsChange) bool,
 };
 
+/// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
+/// credentials the identity migration left for the user. Only a release
+/// build of the release identity on macOS sets a host; without one there is
+/// nothing to import.
+pub const LegacyCredentialsHost = struct {
+    context: *anyopaque,
+    /// Null when the answer could not be read or recorded.
+    run_fn: *const fn (*anyopaque, LegacyCredentialsAction) ?LegacyCredentialsView,
+};
+
+pub const LegacyCredentialsAction = enum { describe, request, dismiss };
+
+pub const LegacyCredentialsView = struct {
+    /// Old values that wait for the user's consent.
+    items: u32 = 0,
+    /// The one-time notice is still to be shown.
+    notice: bool = false,
+    /// The import is arranged for the next launch.
+    requested: bool = false,
+    /// Signing in was left behind and not replaced yet.
+    sign_in: bool = false,
+};
+
 pub const SettingsView = struct {
     /// Null follows the system's languages.
     display_language: ?notification_text.Locale,
@@ -484,6 +507,7 @@ pub const Dispatcher = struct {
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
+    legacy_credentials_host: ?LegacyCredentialsHost = null,
     drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
@@ -572,6 +596,10 @@ pub const Dispatcher = struct {
         self.settings_host = host;
     }
 
+    pub fn setLegacyCredentialsHost(self: *Dispatcher, host: ?LegacyCredentialsHost) void {
+        self.legacy_credentials_host = host;
+    }
+
     pub fn setDraftsHost(self: *Dispatcher, host: ?DraftsHost) void {
         self.drafts_host = host;
     }
@@ -635,6 +663,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.settings_describe, .function = describeSettings },
             .{ .name = commands.settings_update, .function = updateSettings },
             .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },
             .{ .name = commands.drafts_describe, .function = describeDrafts },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
@@ -1344,6 +1373,23 @@ pub const Dispatcher = struct {
         if (change.count() == 0) return error.InvalidBridgePayload;
         const host = self.settings_host orelse return error.InvalidBridgePayload;
         return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    /// Transition T4: describes the old credentials left for the user, or
+    /// records the user's answer about them.
+    fn legacyCredentials(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.LegacyCredentials, invocation.request.payload);
+        defer parsed.deinit();
+        const action = std.meta.stringToEnum(LegacyCredentialsAction, parsed.value.action) orelse return error.InvalidBridgePayload;
+        const view: LegacyCredentialsView = if (self.legacy_credentials_host) |host|
+            host.run_fn(host.context, action) orelse return error.LegacyCredentialsUnavailable
+        else
+            .{};
+        return std.fmt.bufPrint(output, "{{\"items\":{d},\"notice\":{},\"requested\":{},\"signIn\":{}}}", .{ view.items, view.notice, view.requested, view.sign_in });
     }
 
     fn describeDrafts(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -9893,6 +9939,35 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expect(settings_harness.imported.?.display_language == null);
         settings_harness.accept = false;
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        // Transition T4: without a host there is nothing to import; with one,
+        // each action reaches it and its answer comes back as recorded.
+        const describe_legacy = "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"describe\"}}";
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(describe_legacy, source, &response), "{\"items\":0,\"notice\":false,\"requested\":false,\"signIn\":false}") != null);
+        const LegacyCredentialsHarness = struct {
+            last: ?LegacyCredentialsAction = null,
+            fail: bool = false,
+            fn run(context: *anyopaque, action: LegacyCredentialsAction) ?LegacyCredentialsView {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.last = action;
+                if (self.fail) return null;
+                return .{ .items = 2, .notice = action == .describe, .requested = action == .request, .sign_in = true };
+            }
+        };
+        var legacy_harness: LegacyCredentialsHarness = .{};
+        dispatcher.setLegacyCredentialsHost(.{ .context = &legacy_harness, .run_fn = LegacyCredentialsHarness.run });
+        defer dispatcher.setLegacyCredentialsHost(null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(describe_legacy, source, &response), "{\"items\":2,\"notice\":true,\"requested\":false,\"signIn\":true}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"request\"}}", source, &response), "{\"items\":2,\"notice\":false,\"requested\":true,\"signIn\":true}") != null);
+        try std.testing.expectEqual(LegacyCredentialsAction.request, legacy_harness.last.?);
+        legacy_harness.last = null;
+        for ([_][]const u8{
+            "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{}}",
+            "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"import\"}}",
+            "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"describe\",\"items\":3}}",
+        }) |request| try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"items\"") == null);
+        try std.testing.expect(legacy_harness.last == null);
+        legacy_harness.fail = true;
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(describe_legacy, source, &response), "\"items\"") == null);
         // Drafts: describe answers from the host; reads, writes and the
         // legacy import reach it only for the current connection, with a
         // slot naming exactly one id and a value of the slot's own shape.

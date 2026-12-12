@@ -2038,6 +2038,19 @@ export const enUS = {
   "account.api_fallback": "Metask API",
   "account.model_fallback": "Available model",
   "account.unknown_provider": "Unknown provider",
+  "legacy_import.notice_title": "Some saved keys weren't moved",
+  "legacy_import.notice_body":
+    "Model API keys and connector secrets saved by the previous version of MetaWork need your permission to move: {count} in all. Choose Import, then quit and reopen MetaWork. macOS asks once for each one; choose Allow. You can also import them later in Settings, or enter them again.",
+  "legacy_import.sign_in":
+    "Sign in again. Connectors that use sign-in need to be authorized again too.",
+  "legacy_import.import": "Import",
+  "legacy_import.later": "Later",
+  "legacy_import.failed": "The import couldn't be arranged. Try again.",
+  "legacy_import.settings_title": "Import from the previous version",
+  "legacy_import.settings_help":
+    "Model API keys and connector secrets from the previous version that haven't moved: {count}. macOS asks once for each one while they're imported.",
+  "legacy_import.requested":
+    "Quit and reopen MetaWork to import them. macOS asks once for each one.",
   "settings.title": "Settings",
   "settings.back": "Back to main view",
   "settings.sections": "Settings sections",

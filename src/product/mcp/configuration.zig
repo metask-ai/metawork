@@ -4522,6 +4522,29 @@ pub fn readCredentialLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.
     return references.items;
 }
 
+/// The locators of the OAuth grants (access and refresh tokens) the
+/// registry refers to, read like `readCredentialLocators`; null without a
+/// registry. A new authorization replaces them, so moving credentials
+/// elsewhere may leave these to one instead of asking for them.
+pub fn readOAuthGrantLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits) !?[]const []const u8 {
+    const bytes = (try readBounded(arena, io, dir, file_name, max_store_bytes)) orelse return null;
+    var parsed = try decode(arena, bytes, limits);
+    defer parsed.deinit();
+    return try oauthGrantLocators(arena, parsed.value, limits);
+}
+
+fn oauthGrantLocators(arena: std.mem.Allocator, registry: RegistryWire, limits: Limits) std.mem.Allocator.Error![]const []const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    for (registry.servers) |server| if (server.auth.oauth) |oauth| if (oauth.grant) |grant| {
+        if (validCredentialLocator(grant.access_token_ref, limits.max_credential_locator_bytes))
+            try appendUniqueText(arena, &found, try arena.dupe(u8, grant.access_token_ref));
+        if (grant.refresh_token_ref) |locator|
+            if (validCredentialLocator(locator, limits.max_credential_locator_bytes))
+                try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+    };
+    return found.items;
+}
+
 fn readBounded(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, max_bytes: usize) !?[]u8 {
     const file = no_follow_file.open(dir, io, name, .{
         .follow_symlinks = false,
@@ -10600,6 +10623,48 @@ test "membership planner exhausts eligibility membership retention and processed
             try std.testing.expectEqual(.current, manifest.alignmentWithResults(desired, test_limits, &ledger));
         }
     };
+}
+
+test "OAuth grant credential locators are read apart from the other credentials" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try readOAuthGrantLocators(a, std.testing.io, temporary.dir, test_limits) == null);
+    const plain =
+        \\{"schema_version":1,"generation":7,"servers":[{"id":"local-files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"/usr/bin/files-mcp","arguments":[],"environment":[{"name":"FILES_TOKEN","value":{"credential_ref":"files/token"}}]},"tools":["read_file"]}]}
+    ;
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = plain });
+    try std.testing.expectEqual(@as(usize, 0), (try readOAuthGrantLocators(a, std.testing.io, temporary.dir, test_limits)).?.len);
+
+    const server: ServerWire = .{
+        .id = "a",
+        .namespace = "a",
+        .display_name = "A",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1000,
+        .transport = .{ .kind = "streamable_http", .url = "https://mcp.example.test/mcp" },
+        .connection_approval = null,
+        .tools = &.{},
+        .auth = .{ .kind = "oauth", .oauth = .{
+            .status = "ready",
+            .registration = .{ .kind = "dynamic", .issuer = null, .client_id = "client", .token_endpoint_auth_method = "client_secret_post", .client_credential_revision = 1, .client_secret_ref = "a/client" },
+            .consent = null,
+            .grant = .{ .consent_epoch = 1, .token_revision = 1, .access_token_ref = "a/access", .refresh_token_ref = "a/refresh", .expires_at_unix_ms = 101_000 },
+        } },
+    };
+    var without_refresh = server;
+    without_refresh.id = "b";
+    without_refresh.auth.oauth.?.grant.?.access_token_ref = "b/access";
+    without_refresh.auth.oauth.?.grant.?.refresh_token_ref = null;
+    var servers = [_]ServerWire{ server, without_refresh };
+    const grants = try oauthGrantLocators(a, .{ .schema_version = schema_version, .generation = 1, .oauth_operation = null, .servers = &servers }, test_limits);
+    try std.testing.expectEqual(@as(usize, 3), grants.len);
+    try std.testing.expectEqualStrings("a/access", grants[0]);
+    try std.testing.expectEqualStrings("a/refresh", grants[1]);
+    try std.testing.expectEqualStrings("b/access", grants[2]);
 }
 
 test "credential locators are read from the MCP files without the lock and without changing them" {

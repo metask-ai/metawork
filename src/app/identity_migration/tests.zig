@@ -16,6 +16,7 @@ const record_api = @import("record.zig");
 const data_root = @import("data_root.zig");
 const credentials = @import("credentials.zig");
 const credentials_macos = @import("credentials_macos.zig");
+const legacy_import = @import("legacy_import.zig");
 const faults_api = @import("faults.zig");
 
 const testing = std.testing;
@@ -794,4 +795,141 @@ test "identity migration derives the old root only from the release layout" {
     try testing.expectEqualStrings("base" ++ sep ++ "MetaWork Dev", derived);
     try testing.expect(root.legacyRootOf(&buffer, "base" ++ sep ++ "MetaWork Dev") == null);
     try testing.expect(root.legacyRootOf(&buffer, "base" ++ sep ++ "Other" ++ sep ++ "Data") == null);
+}
+
+fn credentialsContext(env: *Env, canonical: []const u8, models_dir: []const u8, mcp_dir: []const u8) startup.BeforeCredentials {
+    return .{
+        .io = io,
+        .allocator = testing.allocator,
+        .files = env.files(),
+        .data_dir = canonical,
+        .models_dir = models_dir,
+        .mcp_dir = mcp_dir,
+        .runtime = undefined,
+        .sink = null,
+    };
+}
+
+/// A launch that left everything for the user (no helper), with the paths
+/// the import needs.
+const LeftForUser = struct {
+    env: Env,
+    canonical: [:0]u8,
+    models_dir: []u8,
+    mcp_dir: []u8,
+
+    fn init(self: *LeftForUser) !void {
+        try self.env.init(.macos);
+        var helper: credentials_macos.HelperReader = .{ .allocator = testing.allocator, .transport = null };
+        self.env.reader_override = helper.reader();
+        self.env.retire = .delete_or_overwrite;
+        try self.env.launch(.macos, null);
+        self.env.reader_override = null;
+        const data_dir = try self.env.dataDir();
+        defer testing.allocator.free(data_dir);
+        self.canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(io, data_dir, testing.allocator);
+        self.models_dir = try std.fs.path.join(testing.allocator, &.{ self.canonical, "account" });
+        self.mcp_dir = try std.fs.path.join(testing.allocator, &.{ self.canonical, "mcp" });
+    }
+
+    fn deinit(self: *LeftForUser) void {
+        testing.allocator.free(self.canonical);
+        testing.allocator.free(self.models_dir);
+        testing.allocator.free(self.mcp_dir);
+        self.env.deinit();
+    }
+
+    fn context(self: *LeftForUser) startup.BeforeCredentials {
+        return credentialsContext(&self.env, self.canonical, self.models_dir, self.mcp_dir);
+    }
+
+    fn run(self: *LeftForUser, action: legacy_import.Action) !legacy_import.Description {
+        return legacy_import.run(self.context(), test_services, self.env.store.store(), action);
+    }
+
+    /// The next launch's import, reading through the main program.
+    fn importAtLaunch(self: *LeftForUser, reader: credentials.LegacyReader) !void {
+        return legacy_import.importAtLaunch(self.context(), test_services, self.env.store.store(), reader);
+    }
+};
+
+test "identity migration offers to import what only the user can release, once" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    // Models' key and MCP's secret wait; Account asks to sign in again.
+    const offered = try left.run(.describe);
+    try testing.expectEqual(@as(u32, 2), offered.items);
+    try testing.expect(offered.notice and offered.sign_in and !offered.requested);
+    // Describing changes nothing; dismissing ends the notice, not the offer.
+    try testing.expect((try left.run(.describe)).notice);
+    const dismissed = try left.run(.dismiss);
+    try testing.expect(!dismissed.notice and dismissed.items == 2 and !dismissed.requested);
+    const requested = try left.run(.request);
+    try testing.expect(requested.requested and !requested.notice);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const record = (try left.env.record(arena.allocator())).?;
+    try testing.expect(record.import_requested and record.import_notice_answered);
+    // A new sign-in ends the request to sign in.
+    try left.env.store.put(test_services.account.new, token_account, "token-two");
+    try testing.expect(!(try left.run(.describe)).sign_in);
+}
+
+test "identity migration imports at the next launch what the user asked for, and leaves the declined" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    _ = try left.run(.request);
+    // The user declines the MCP secret and allows the Models key.
+    const Declining = struct {
+        store: *FakeStore,
+        fn reader(self: *@This()) credentials.LegacyReader {
+            return .{ .context = self, .read_fn = read };
+        }
+        fn read(context: *anyopaque, key: credentials.Key, buffer: []u8) credentials.ReadError!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, key.service, test_services.mcp.old)) return error.StoreFailed;
+            return self.store.reader().read_fn(self.store, key, buffer);
+        }
+    };
+    var declining: Declining = .{ .store = &left.env.store };
+    left.env.store.undeletable_service = test_services.models.old;
+    try left.importAtLaunch(declining.reader());
+    try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.new, live_slot).?);
+    // Not at the path that created it: overwritten instead of deleted.
+    try testing.expectEqualStrings(credentials.retired_value, left.env.store.value(test_services.models.old, live_slot).?);
+    try testing.expect(left.env.store.value(test_services.mcp.new, mcp_locator) == null);
+    try testing.expectEqualStrings("mcp-secret", left.env.store.value(test_services.mcp.old, mcp_locator).?);
+    // Account is never imported: signing in again replaces it.
+    try testing.expectEqualStrings("token-one", left.env.store.value(test_services.account.old, token_account).?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const record = (try left.env.record(arena.allocator())).?;
+    try testing.expectEqual(record_api.Credentials.done, record.models);
+    try testing.expectEqual(record_api.Credentials.user_action, record.mcp);
+    try testing.expectEqual(record_api.Credentials.user_action, record.account);
+    try testing.expect(!record.import_requested);
+    // Asked once: the next launch asks for nothing until the user asks again.
+    const reads = left.env.store.reads;
+    try left.importAtLaunch(declining.reader());
+    try testing.expectEqual(reads, left.env.store.reads);
+    const again = try left.run(.describe);
+    try testing.expectEqual(@as(u32, 1), again.items);
+    try testing.expect(!again.notice and !again.requested);
+}
+
+test "identity migration has nothing to import without a record or where nothing was left" {
+    var env: Env = undefined;
+    try env.init(.windows);
+    defer env.deinit();
+    const data_dir = try env.dataDir();
+    defer testing.allocator.free(data_dir);
+    const before = try legacy_import.run(credentialsContext(&env, data_dir, data_dir, data_dir), test_services, env.store.store(), .request);
+    try testing.expectEqual(legacy_import.Description{}, before);
+    try env.launch(.windows, null);
+    const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(io, data_dir, testing.allocator);
+    defer testing.allocator.free(canonical);
+    const after = try legacy_import.run(credentialsContext(&env, canonical, canonical, canonical), test_services, env.store.store(), .request);
+    try testing.expectEqual(legacy_import.Description{}, after);
 }

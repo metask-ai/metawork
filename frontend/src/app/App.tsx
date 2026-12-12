@@ -117,6 +117,11 @@ import {
   type SettingsFocusTarget,
 } from "../features/settings/SettingsPage.tsx";
 import {
+  LegacyImportNotice,
+  LegacyImportSettingsRow,
+  useLegacyImport,
+} from "../features/legacy-import/LegacyImport.tsx";
+import {
   TaskApprovalRequests,
   type ApprovalObservation,
 } from "../features/approvals/mode-state.ts";
@@ -634,6 +639,8 @@ export default function App() {
   const client = useMemo(() => new BridgeClient(), []);
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
+  // Transition T4: old credentials the identity migration left for the user.
+  const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
   // The Host keeps whether the introduction was handled. Until it answers,
   // the introduction does not open on its own.
   const modelSetupHandled =
@@ -6838,6 +6845,12 @@ export default function App() {
       overlay={
         settingsOpen ? (
           <SettingsPage
+            legacyImport={
+              <LegacyImportSettingsRow
+                control={legacyImport}
+                disabled={bridgeUnavailable}
+              />
+            }
             aboutContent={
               <AboutSettingsContent
                 updates={snapshot.updates}
@@ -7511,6 +7524,16 @@ export default function App() {
         onClose={finishModelSetupIntroduction}
         onLogin={() => runModelSetupAction("login")}
         onConfigure={() => openSettings("models")}
+      />
+      <LegacyImportNotice
+        control={legacyImport}
+        open={
+          route === "workbench" &&
+          !modelSetupOpen &&
+          !settingsOpen &&
+          !searchOpen &&
+          !bridgeUnavailable
+        }
       />
 
       {archiveNotice && (

@@ -741,6 +741,93 @@ test("transition T6 keeps the old preference keys and their import in one module
   );
 });
 
+// Transition T4: the import of old credentials is one feature, used only
+// by the App composition, and only it calls its Bridge command.
+const legacyImportFeature = "features/legacy-import/";
+const legacyImportUsers = ["app/App.tsx"];
+
+function legacyImportViolations(path, source) {
+  const violations = [];
+  if (
+    !path.startsWith(legacyImportFeature) &&
+    !legacyImportUsers.includes(path) &&
+    [...relativeImports(source)].some(
+      (target) =>
+        target.includes("features/legacy-import/") ||
+        target.includes("../legacy-import/"),
+    )
+  )
+    violations.push(`${path} imports ${legacyImportFeature}`);
+  if (
+    !path.startsWith(legacyImportFeature) &&
+    path !== "bridge/client.ts" &&
+    /\.legacyCredentials\(/u.test(source)
+  )
+    violations.push(`${path} calls the T4 command`);
+  if (
+    path !== "bridge/commands.ts" &&
+    path !== "bridge/client.ts" &&
+    /identityLegacyCredentials|metawork\.identity\.legacyCredentials/u.test(
+      source,
+    )
+  )
+    violations.push(`${path} names the T4 command`);
+  return violations;
+}
+
+test("transition T4 keeps the import of old credentials in one feature that only the App uses", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyImportViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  const app = await readFile(resolve(sourceRoot, "app/App.tsx"), "utf8");
+  assert.equal(
+    [...relativeImports(app)].filter((target) =>
+      target.includes("features/legacy-import/"),
+    ).length,
+    1,
+  );
+  for (const [path, source] of [
+    [
+      "features/settings/SettingsPage.tsx",
+      'import { LegacyImportSettingsRow } from "../legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "app/AppShell.tsx",
+      'import { LegacyImportNotice } from "../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "features/models/ModelSetup.tsx",
+      'void client.legacyCredentials("request");',
+    ],
+    ["bridge/drafts.ts", "commands.identityLegacyCredentials"],
+  ])
+    assert.notDeepEqual(
+      legacyImportViolations(path, source),
+      [],
+      `the T4 rule must reject ${source} in ${path}`,
+    );
+  for (const [path, source] of [
+    [
+      "app/App.tsx",
+      'import { useLegacyImport } from "../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "features/legacy-import/LegacyImport.tsx",
+      'void client.legacyCredentials("describe");',
+    ],
+  ])
+    assert.deepEqual(
+      legacyImportViolations(path, source),
+      [],
+      `the T4 rule must accept ${source} in ${path}`,
+    );
+});
+
 const legacyHandoffModule = "app/legacy-handoff-drafts-import.ts";
 const legacyHandoffImporters = ["app/host-drafts.ts"];
 const legacyHandoffPrefixes = [

@@ -335,6 +335,9 @@ pub const FeedbackSubmit = struct {
 };
 
 /// A change to the settings the user decides; absent fields are unchanged.
+/// Transition T4: `describe`, `request` or `dismiss`.
+pub const LegacyCredentials = struct { action: []const u8 };
+
 pub const SettingsChange = struct {
     displayLanguage: ?[]const u8 = null,
     automaticErrorReports: ?bool = null,
