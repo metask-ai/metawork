@@ -130,7 +130,8 @@ function Build-Fixture($Name, $Find, $Replace) {
         '!insertmacro MUI_PAGE_INSTFILES', '!insertmacro MUI_LANGUAGE "English"', '!insertmacro MUI_LANGUAGE "SimpChinese"',
         'Section', '  !insertmacro NATIVE_HOOK_PREINSTALL', 'SectionEnd'
     ) | Set-Content (Join-Path $fixture 'test.nsi') -Encoding utf8
-    & $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$releaseId" (Join-Path $fixture 'test.nsi')
+    # To the host, not the pipeline: this function returns only the path.
+    & $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$releaseId" (Join-Path $fixture 'test.nsi') | Out-Host
     Check ($LASTEXITCODE -eq 0) "Fixture $Name did not compile"
     return Join-Path $fixture 'retire.exe'
 }
