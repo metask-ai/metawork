@@ -4491,6 +4491,57 @@ pub fn encode(output: []u8, registry: RegistryWire, limits: Limits) Error![]cons
     return encoded;
 }
 
+/// Reads the MCP files in `dir` without taking the registry lock,
+/// quarantining or changing anything, for a move of every MCP credential to
+/// another service: every locator the registry refers to and every locator
+/// an unfinished transaction names. Files set aside under `.quarantine/` are
+/// not read, so what only they refer to stays where it is, as evidence. Null
+/// when neither file exists; an error when this version cannot read one of
+/// them, which MCP startup then handles by its own recovery rules.
+/// Everything returned is allocated in `arena`.
+pub fn readCredentialLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits) !?[]const []const u8 {
+    const registry_bytes = try readBounded(arena, io, dir, file_name, max_store_bytes);
+    const transaction_bytes = try readBounded(arena, io, dir, transaction_file_name, max_transaction_bytes);
+    if (registry_bytes == null and transaction_bytes == null) return null;
+    var references: std.ArrayList([]const u8) = .empty;
+    if (registry_bytes) |bytes| {
+        var parsed = try decode(arena, bytes, limits);
+        defer parsed.deinit();
+        var found: std.ArrayList([]const u8) = .empty;
+        try collectCredentialReferences(arena, parsed.value, &found, limits);
+        for (found.items) |locator| try appendUniqueText(arena, &references, try arena.dupe(u8, locator));
+    }
+    if (transaction_bytes) |bytes| {
+        var parsed = try decodeTransaction(arena, bytes, limits);
+        defer parsed.deinit();
+        for ([_][]const []const u8{ parsed.value.candidate_locators, parsed.value.retired_locators }) |locators|
+            for (locators) |locator|
+                if (validCredentialLocator(locator, limits.max_credential_locator_bytes))
+                    try appendUniqueText(arena, &references, try arena.dupe(u8, locator));
+    }
+    return references.items;
+}
+
+fn readBounded(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, max_bytes: usize) !?[]u8 {
+    const file = no_follow_file.open(dir, io, name, .{
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    const metadata = try file.stat(io);
+    if (metadata.kind != .file) return error.ReadFailed;
+    const length = metadata.size;
+    if (length > max_bytes) return error.ReadFailed;
+    const bytes = try allocator.alloc(u8, @intCast(length));
+    errdefer allocator.free(bytes);
+    const read = try file.readPositionalAll(io, bytes, 0);
+    if (read != length) return error.ReadFailed;
+    return bytes;
+}
+
 pub fn decodeTransaction(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -5927,23 +5978,7 @@ pub const FileStore = struct {
         name: []const u8,
         max_bytes: usize,
     ) !?[]u8 {
-        const file = no_follow_file.open(self.dir, self.io, name, .{
-            .follow_symlinks = false,
-            .resolve_beneath = true,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        defer file.close(self.io);
-        const metadata = try file.stat(self.io);
-        if (metadata.kind != .file) return error.ReadFailed;
-        const length = metadata.size;
-        if (length > max_bytes) return error.ReadFailed;
-        const bytes = try allocator.alloc(u8, @intCast(length));
-        errdefer allocator.free(bytes);
-        const read = try file.readPositionalAll(self.io, bytes, 0);
-        if (read != length) return error.ReadFailed;
-        return bytes;
+        return readBounded(allocator, self.io, self.dir, name, max_bytes);
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -10565,4 +10600,38 @@ test "membership planner exhausts eligibility membership retention and processed
             try std.testing.expectEqual(.current, manifest.alignmentWithResults(desired, test_limits, &ledger));
         }
     };
+}
+
+test "credential locators are read from the MCP files without the lock and without changing them" {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try readCredentialLocators(a, std.testing.io, temporary.dir, test_limits) == null);
+
+    const registry =
+        \\{"schema_version":1,"generation":7,"servers":[{"id":"local-files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"/usr/bin/files-mcp","arguments":[{"literal":"--root"}],"environment":[{"name":"FILES_TOKEN","value":{"credential_ref":"files/token"}}]},"tools":["read_file"]},{"id":"remote-search","namespace":"search","display_name":"Search","enabled":true,"negotiation":"compat_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://mcp.example.test/rpc","headers":[{"name":"Authorization","value":{"credential_ref":"search/bearer"}}]},"tools":[]}]}
+    ;
+    const transaction =
+        \\{"schema_version":1,"base_generation":7,"target_generation":8,"candidate_locators":["v1/0123456789abcdef0123456789abcdef"],"retired_locators":["search/bearer"]}
+    ;
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = registry });
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = transaction_file_name, .data = transaction });
+    // A held registry lock does not stop a read-only listing.
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = lock_file_name, .data = "" });
+    try temporary.dir.createDir(std.testing.io, ".quarantine", .default_dir);
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = ".quarantine/registry.json", .data = "{\"servers\":\"v1/quarantined\"}" });
+
+    const locators = (try readCredentialLocators(a, std.testing.io, temporary.dir, test_limits)).?;
+    try std.testing.expectEqual(@as(usize, 3), locators.len);
+    try std.testing.expectEqualStrings("files/token", locators[0]);
+    try std.testing.expectEqualStrings("search/bearer", locators[1]);
+    try std.testing.expectEqualStrings("v1/0123456789abcdef0123456789abcdef", locators[2]);
+
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = "not json" });
+    if (readCredentialLocators(a, std.testing.io, temporary.dir, test_limits)) |_| return error.TestUnexpectedResult else |_| {}
+    const kept = try temporary.dir.readFileAlloc(std.testing.io, file_name, std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("not json", kept);
 }

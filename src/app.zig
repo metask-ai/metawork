@@ -36,6 +36,22 @@ const office_skills = @import("app/office_skills.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const app_single_instance = @import("app/single_instance_coordinator.zig");
+const startup_migration = @import("app/startup_migration.zig");
+
+/// One-time startup migrations, in the order they run at each point of
+/// startup (app/startup_migration.zig). The storage layout migration joins
+/// this list.
+const startup_migrations = startupMigrationsFor(app_identity.artifact_kind, app_identity.switched_to_release_identity);
+
+fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind, comptime switched: bool) []const startup_migration.Migration {
+    // Transition T3 (docs/transition-compatibility.md): only a release build
+    // of the switched identity migrates. Before the switch a release build
+    // compiles and runs its tests, but a local run must not move the data
+    // and credentials of the installed 0.3.x or mark them migrated.
+    return if (kind == .release and switched) &.{
+        @import("app/identity_migration/root.zig").migration,
+    } else &.{};
+}
 const fault = @import("app_fault");
 const execution_host = @import("app_execution_host");
 const execution_mode = @import("app_execution_mode");
@@ -203,6 +219,10 @@ const App = struct {
     vision_decodes: attachment_images.Queue = .{},
     completion_transport: completion_http_transport.Backend,
     account_path: []const u8 = "",
+    /// What `startup_migrations` use once the credential store answers.
+    migration_engine: ?*fs_engine.Engine = null,
+    migration_data_dir: []const u8 = "",
+    migration_mcp_dir: []const u8 = "",
     account_platform_binding: ?account_platform_binding.Adapter = null,
     models_platform_binding: ?models_platform_binding.Adapter = null,
     dispatcher: ?*bridge_api.Dispatcher = null,
@@ -426,6 +446,21 @@ const App = struct {
         return frontend.source(self.env_map, self.frontend_asset_root);
     }
 
+    /// Before any owner reads a credential.
+    fn runCredentialMigrations(self: *@This(), native_runtime: *native_sdk.Runtime) void {
+        const engine = self.migration_engine orelse return;
+        for (startup_migrations) |migration| if (migration.before_credentials) |step| step(.{
+            .io = self.io,
+            .allocator = std.heap.c_allocator,
+            .files = engine.files(@intFromEnum(migration.fs_client)),
+            .data_dir = self.migration_data_dir,
+            .models_dir = self.account_path,
+            .mcp_dir = self.migration_mcp_dir,
+            .runtime = native_runtime,
+            .sink = self.control_configuration.log_sink,
+        });
+    }
+
     fn start(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
         errdefer self.exit_reason = .startup_failed;
@@ -435,6 +470,7 @@ const App = struct {
                 .context = &self.platform,
                 .notify_fn = app_platform.Adapter.notifyMainLoop,
             })) coordinator.queue.dispatch(self, handleInstanceRequest);
+        if (self.platform.services() != null) self.runCredentialMigrations(native_runtime);
         self.mcp_credential_store = .{
             .io = self.io,
             .runtime = native_runtime,
@@ -1666,6 +1702,30 @@ pub fn run(init: std.process.Init) !void {
         if (tool.python) |path| std.heap.c_allocator.free(path);
         std.heap.c_allocator.free(tool.helper);
     };
+    const interactive = app_identity.artifact_kind != .automation and
+        !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
+    app.interactive_launch = interactive;
+    // Application's one fs engine (docs/filesystem.md). Owners receive its
+    // Files port under their client number (src/app/fs_clients.zig). It does
+    // no I/O until a client uses it; a startup migration may, before the
+    // data root exists.
+    var fs_engine_state: fs_engine.Engine = undefined;
+    fs_engine_state.init(init.io);
+    defer if (fs_engine_state.close(.fromNow(init.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) }))) fs_engine_state.deinit();
+    for (startup_migrations) |migration| if (migration.before_data_root) |step| switch (step(.{
+        .io = init.io,
+        .allocator = std.heap.c_allocator,
+        .env_map = init.environ_map,
+        .files = fs_engine_state.files(@intFromEnum(migration.fs_client)),
+    })) {
+        .proceed => {},
+        .stop => |stop| {
+            // Logging is not installed yet; the launch line records why.
+            app_single_instance.stopBeforeArbitration(&launch_report, stop.failure, stop.detail);
+            if (interactive) launch_report.showFailure(systemChinese());
+            return error.StartupMigrationDeferred;
+        },
+    };
     var paths_state: app_paths.Paths = undefined;
     try paths_state.init(
         init.io,
@@ -1683,9 +1743,6 @@ pub fn run(init: std.process.Init) !void {
     });
     defer sensitive_state.deinit(std.heap.c_allocator);
     app.account_path = paths_state.accountDir();
-    const interactive = app_identity.artifact_kind != .automation and
-        !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
-    app.interactive_launch = interactive;
     const switching = app_single_instance.awaitPrevious(init.io, init.gpa, init.minimal.args, paths_state.dataDir()) catch |err| {
         launch_report.stage = .after_exit;
         launch_report.failure = if (err == error.PreviousInstanceStillRunning) .after_exit_timeout else .startup_failed;
@@ -1800,16 +1857,35 @@ pub fn run(init: std.process.Init) !void {
     defer std.heap.c_allocator.free(frontend_asset_root);
     app.frontend_asset_root = frontend_asset_root;
 
-    // Application's one fs engine (docs/filesystem.md). Owners receive its
-    // Files port under their client number (src/app/fs_clients.zig).
-    var fs_engine_state: fs_engine.Engine = undefined;
-    fs_engine_state.init(init.io);
-    defer if (fs_engine_state.close(.fromNow(init.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) }))) fs_engine_state.deinit();
-
     var stores_state: app_stores.Stores = undefined;
     const log_sink = logging.sink();
-    stores_state.init(init.io, std.heap.c_allocator, &paths_state, log_sink);
+    var history_relocation: ?product_control.HistoryRelocation = null;
+    var relocating: ?startup_migration.Migration = null;
+    for (startup_migrations) |migration| if (migration.after_lease) |step| {
+        if (step(.{
+            .io = init.io,
+            .allocator = std.heap.c_allocator,
+            .files = fs_engine_state.files(@intFromEnum(migration.fs_client)),
+            .data_dir = paths_state.dataDir(),
+            .sink = log_sink,
+        })) |relocation| {
+            history_relocation = relocation;
+            relocating = migration;
+        }
+    };
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, history_relocation);
     defer stores_state.deinit();
+    if (relocating) |migration| if (migration.after_history) |step| step(.{
+        .io = init.io,
+        .allocator = std.heap.c_allocator,
+        .files = fs_engine_state.files(@intFromEnum(migration.fs_client)),
+        .data_dir = paths_state.dataDir(),
+        .sink = log_sink,
+        .relocation = if (stores_state.history_relocation == .relocated) .relocated else .failed,
+    });
+    app.migration_engine = &fs_engine_state;
+    app.migration_data_dir = paths_state.dataDir();
+    app.migration_mcp_dir = paths_state.mcpDir();
     const settings_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.settings));
     var settings_state = if (std.Io.Dir.openDirAbsolute(init.io, paths_state.dataDir(), .{ .follow_symlinks = false })) |data_root| opened: {
         defer data_root.close(init.io);
@@ -2060,6 +2136,22 @@ test "Application remains a composition root with explicit platform limits" {
 
 test "Application canonical paths test roots" {
     std.testing.refAllDecls(app_paths);
+}
+
+test "identity migration Application test roots" {
+    // Startup reaches it only in release builds; its tests run in every one.
+    _ = @import("app/identity_migration/root.zig");
+}
+
+test "identity migration runs only in a release build of the switched identity" {
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.release, false).len);
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.development, true).len);
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.automation, true).len);
+    try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release, true).len);
+    // This build's own list follows the same rule; until app.zon switches,
+    // every build's list is empty.
+    try std.testing.expectEqual(app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, startup_migrations.len == 1);
+    if (!app_identity.switched_to_release_identity) try std.testing.expectEqual(@as(usize, 0), startup_migrations.len);
 }
 
 test "Windows window chrome Application test roots" {

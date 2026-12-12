@@ -18,7 +18,7 @@
 
 - **合同成员 `metawork_fs_contract`**（`src/foundation/fs/contract.zig`）定义名字与前缀规则、临时文件名、`Error` 与它的数据投影 `Cause`、全为枚举的失败事实 `Diagnostic`，以及 `Files` 端口。它是纯合同，任何 owner 都可消费。`Staged` 等类型带有句柄字段，句柄始终归调用方；合同模块本身不持有任何状态或句柄。
 - **引擎成员 `metawork_fs_engine`**（`src/foundation/fs/engine.zig`）实现 `Files` 端口。平台代码只在同目录的 `windows.zig`、`macos.zig` 中，其他目标在编译期拒绝。只有 Application 组合它。
-- **Application** 创建唯一的引擎实例，为每个使用方分配客户端编号，并把 `files(client)` 返回的端口注入使用方。引擎在 `src/app.zig` 的启动路径上、各存储打开之前建立，退出时先 `close` 再 `deinit`；它由构建单独组合，没有步骤边界的故障点（`build.zig` 的 `app_fs_engine`）。客户端编号表是 `src/app/fs_clients.zig`，编号不复用；使用方依次是用户设置（`settings`）和 Composer 草稿（`drafts`）。
+- **Application** 创建唯一的引擎实例，为每个使用方分配客户端编号，并把 `files(client)` 返回的端口注入使用方。引擎在 `src/app.zig` 的启动路径上、各存储打开之前建立，退出时先 `close` 再 `deinit`；它由构建单独组合，没有步骤边界的故障点（`build.zig` 的 `app_fs_engine`）。客户端编号表是 `src/app/fs_clients.zig`，编号不复用；使用方依次是用户设置（`settings`）、Composer 草稿（`drafts`）和正式版身份迁移（`identity_migration`，只在正式版构建里使用，见[过渡兼容](transition-compatibility.md#正式版身份迁移)）。
 - **业务 owner** 只经注入的端口调用，自己决定格式、恢复与隔离政策。
 
 ## 3. 名字

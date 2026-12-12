@@ -32,6 +32,7 @@ pub const Event = enum {
     @"app.previous_exit_unclean",
     @"app.fault_capture_unavailable",
     @"app.office_skill_unavailable",
+    @"app.identity_migration",
     @"feedback.upload_finished",
     @"feedback.archive_finished",
     @"account.state_changed",
@@ -606,6 +607,38 @@ pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
         .store = store,
         .@"error" = err,
         .origin = storageFailureOrigin(err),
+    });
+}
+
+pub const IdentityMigrationStep = enum { data_root, record, paths, account, models, mcp };
+pub const IdentityMigrationOutcome = enum {
+    moved,
+    moved_by_another,
+    beside_legacy,
+    done,
+    /// Failed; the next launch tries again.
+    retry,
+    /// Values only the user can release stay where they are.
+    user_action,
+    set_aside,
+    /// The directories could not be examined; startup resolved the data
+    /// root as it always does.
+    skipped,
+};
+
+/// One step of the release identity migration. Counts only, never names.
+pub fn identityMigration(sink: ?Sink, step: IdentityMigrationStep, outcome: IdentityMigrationOutcome, moved: usize, conflicts: usize, err: ?anyerror) void {
+    const level: Level = switch (outcome) {
+        .retry, .set_aside, .skipped => .warn,
+        else => .info,
+    };
+    if (sink) |observer| observer.record(level, .@"app.identity_migration", .{
+        .step = step,
+        .outcome = outcome,
+        .moved = moved,
+        .conflicts = conflicts,
+        .@"error" = err,
+        .origin = if (err) |failure| storageFailureOrigin(failure) else Origin.internal,
     });
 }
 

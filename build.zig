@@ -748,6 +748,11 @@ pub fn build(b: *std.Build) void {
     unswitched_release_check.expect_errors = .{ .contains = "an installed distribution must run as the Bundle ID app.zon gives its installer and signature" };
     identity_step.dependOn(&unswitched_release_check.step);
     artifacts.tests.step.dependOn(&unswitched_release_check.step);
+    const identity_migration_step = b.step("test-identity-migration", "Run the release identity migration and the history data root relocation tests");
+    identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-identity-migration", .root_module = test_modules.app, .filters = &.{ "identity migration", "moved data root", "relocation fails" } })).step);
+    identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-history-relocation", .root_module = test_modules.product_task_persistence, .filters = &.{"history relocation"} })).step);
+    identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-models-credential-accounts", .root_module = test_modules.models_providers, .filters = &.{"credential accounts"} })).step);
+    identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-credential-locators", .root_module = test_modules.product_mcp_configuration, .filters = &.{"credential locators are read"} })).step);
     b.step("test-app-paths", "Verify Application canonical path allocation and artifact isolation")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
@@ -2461,6 +2466,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     models_providers.addImport("no_follow_file", no_follow_file);
+    models_providers.addImport("product_models_ports", models_ports);
     models_providers.addImport(
         "metawork_product_models_contract",
         models_contract,
@@ -3485,6 +3491,7 @@ fn wireAgentCore(
     app.addImport("metawork_account_contract", account_contract);
     app.addImport("metawork_product_models_contract", models_contract);
     app.addImport("product_models_ports", models_ports);
+    app.addImport("product_models_providers", models_providers);
     app.addImport("product_models_metask", models_metask);
     app.addImport("metask_transport", metask_transport);
     app.addImport(
