@@ -10,6 +10,7 @@ import {
   clientMemberCounts,
   layerOf,
   layers,
+  nativeSdkImportExceptions,
   registeredDirectories,
 } from "./test-support/frontend-boundaries.mjs";
 
@@ -64,6 +65,9 @@ test("Renderer modules preserve the approved dependency direction", async () => 
 
   // App composition belongs in app/.
   assert.equal(tree.has("app/App.tsx"), true);
+  // An R12 exception names a file that exists.
+  for (const path of nativeSdkImportExceptions)
+    assert.equal(tree.has(path), true, path);
   // Every registered directory has a row in the layer table.
   for (const directory of registeredDirectories)
     assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
@@ -262,6 +266,24 @@ const violationSamples = [
   ["R11", { "services/format-date.ts": "export const format = () => '';" }],
   ["R11", { "services/utils/retry.ts": "export const retry = () => {};" }],
   ["R11", { "services/README.md": "" }],
+  // R12: only services/ imports the Native SDK package, types included.
+  [
+    "R12",
+    {
+      "features/x/y.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+    },
+  ],
+  [
+    "R12",
+    {
+      "contracts/x.ts":
+        'type J = import("@native-sdk/cli").NativeSdkJson;\nexport {};',
+    },
+  ],
+  ["R12", { "app/App.tsx": 'export { type X } from "@native-sdk/cli/x";' }],
+  ["R12", { "main.tsx": 'import "@native-sdk/cli";' }],
+  ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
 ];
 
 test("each boundary rule rejects its synthetic violation", () => {
@@ -320,6 +342,14 @@ test("the boundary check reads real imports, not text", () => {
       "services/requests/mcp.ts":
         'import { BridgeClient } from "../client.ts";',
       "services/react/HostProvider.ts": 'import { c } from "../client.ts";',
+    },
+    // services/ and the global declaration entry take the Native SDK types.
+    {
+      "services/client.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+      "services/snapshot/snapshot-client.ts":
+        'type J = import("@native-sdk/cli").NativeSdkJson;',
+      "native-sdk.d.ts": 'import "@native-sdk/cli";\n\nexport {};',
     },
     // Assets and stylesheets have no layer; the root entries compose all.
     {

@@ -118,6 +118,15 @@ const composition = new Set(["entry", "app", "features"]);
 const rawChannelLayers = new Set(["services"]);
 
 /**
+ * R12: the Native SDK package, which types window.zero and its payloads.
+ * Only services/ imports it, type-only imports included, so the SDK's types
+ * stay behind the one channel adapter. The root declaration file that brings
+ * window.zero's global type into the program is the one exception.
+ */
+const nativeSdkPackage = "@native-sdk/cli";
+export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
+
+/**
  * R10, the migration ratchet: the most distinct `client.<member>` an app/
  * file may name. Each migration PR lowers its number; an app/ file not listed
  * may name none, so calls cannot move into a new app/ file. Counted on the
@@ -269,6 +278,13 @@ function isReact(specifier) {
   return /^react(?:-dom)?(?:\/|$)/.test(specifier);
 }
 
+function isNativeSdk(specifier) {
+  return (
+    specifier === nativeSdkPackage ||
+    specifier.startsWith(`${nativeSdkPackage}/`)
+  );
+}
+
 /** The rule a disallowed import breaks, by the layers it crosses. */
 function directionRule(from, to) {
   if (from.layer === "features" && to.layer === "features") return "R3";
@@ -352,6 +368,17 @@ export function checkBoundaries(files, options = {}) {
       if (!specifier.startsWith(".")) {
         if (rule.react === false && isReact(specifier))
           report("R6", path, specifier, `${from.layer} must stay React-free`);
+        if (
+          isNativeSdk(specifier) &&
+          from.layer !== "services" &&
+          !nativeSdkImportExceptions.includes(path)
+        )
+          report(
+            "R12",
+            path,
+            specifier,
+            `only services/ imports ${nativeSdkPackage}, types included`,
+          );
         continue;
       }
       const target = posix.normalize(

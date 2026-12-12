@@ -724,6 +724,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | R9 | `window.zero` 只能出现在 `services/`（已有，改路径） | 沿用 |
 | R10 | **迁移期棘轮**：`app/` 下每个文件里不同的 `client.<member>` 数（按语法树数）不得超过表中的上限，表外的 `app/` 文件上限是 0。真实源码树上每个上限必须等于当前值，所以删掉调用的迁移 PR 要同时调低上限。迁完删掉这条，由 R7 接管 | 上限设为 N-1 时，checker 报错 |
 | R11 | **`services/` 只放 Host/SDK 通道**：顶层条目是登记清单——`client.ts`、`requests/`、`react/`、`connection.ts`、`snapshot/`、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`attachment-receive.ts`、`window-chrome.ts`、`renderer-errors.ts`。新增条目要改清单并写明它走哪条 `window.zero` 通道（12-12 新增） | 合成树里多一个 `services/theme.ts` 或 `services/format-date.ts` |
+| R12 | **Native SDK 包只进 `services/`**：`@native-sdk/cli` 只允许 `services/` 导入，类型导入也算；根目录的 `native-sdk.d.ts` 引入 `window.zero` 的全局类型，是唯一的例外（12-12 用户定，PR B 加） | `features/x/y.ts` 里 `import type { NativeSdkJson } from "@native-sdk/cli"` |
 
 **防止 App.tsx 再长大**：
 - 根因是只有 App 能调 Host。所以主规则是 R7：迁完以后，`app/` 除 `provider.tsx` 外根本拿不到 client，新功能想调 Host 只能写在 `features/x/hooks`。
@@ -906,6 +907,8 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 - 按方案放宽：`components/`（含 `ai/`、`ui/`）可以只取 `contracts/` 的类型。`components/ai/` 那条旧的正则用例照旧不许导入 `contracts/`、`services/`，等于原来不许导入 `bridge/`。
 - R9 改成只有 `services/` 能碰 `window.zero`。
 - 新增 R11：`services/` 的顶层条目是一张「条目 → 走哪条通道」的登记表（`registeredServiceEntries`），含方案列的 11 项；`requests/`、`react/` 还不存在，先登记，`react/` 到 PR C 再单独成层，在那之前按 `services/` 的规则（不导入 React）检查。不在表里的文件，代码和非代码都报 R11。
+- 新增 R12（12-12 用户定，单独一个提交）：`@native-sdk/cli` 只允许 `services/` 导入，类型导入和 `import("…")` 类型引用都算；根目录的 `native-sdk.d.ts` 是唯一例外，登记在 `nativeSdkImportExceptions`，真实源码树上断言这个文件存在。样例：features、contracts、app、`main.tsx`、`vite-env.d.ts` 各一个。`services/renderer-errors.ts` 拿 SDK 的报错文本做字符串匹配，不是导入，不归这条管。
+- 同一个提交删掉了没人用的 `__NATIVE_SDK_VERSION__`（`frontend/vite.config.ts` 的 define 和只为它读的根 `package.json`、`frontend/src/vite-env.d.ts` 的声明）；全仓库 grep 已无引用。
 - 合成样例：R1 加旧目录 `bridge/`；R5 加 `contracts/` 导入 `services/`、`app-state/`、`platform/` 的值，`components/` 值导入合同、导入 `services/` 的类型；R6 加 `contracts/view.tsx`；R11 加 `services/theme.ts`、`services/format-date.ts`、`services/utils/retry.ts`、`services/README.md`。正例加 `components/` 只取合同类型。
 
 **和方案数字的差异**（方案基线 `78e677d9`，本 PR 基线 `b7582d0b`）：
