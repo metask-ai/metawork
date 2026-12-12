@@ -152,6 +152,10 @@ pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
 pub const Instructions = struct {
     global: ?InstructionDocument = null,
     project: ?InstructionDocument = null,
+    /// The next Run may meet approval requests nobody answers: it is a
+    /// scheduled occurrence's Run. The profile then says so (Host text, not
+    /// a document), so the model reports what it could not do.
+    unattended: bool = false,
 };
 
 /// Which supplied documents Core accepted. Core refuses a profile as a whole;

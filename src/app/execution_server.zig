@@ -886,6 +886,7 @@ fn answerSession(
         .cancel_prepared_compact => reply(self, method, session.cancelPreparedCompact(request.operation_id)),
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
+        .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
         .pending_ui_observation => unreachable, // answered on the forwarder
         .permission_stop_request => reply(self, method, session.permissionStopRequest()),

@@ -1958,6 +1958,19 @@ pub const Session = struct {
         } });
     }
 
+    /// Ends the named request's wait with no answer, as if this Session had
+    /// no way to ask: the callback returns `UI_UNAVAILABLE`, AgentCore denies
+    /// the step with its own "nobody could be asked" text, and the Run goes
+    /// on. Nothing is encoded and no termination is requested. The caller
+    /// (Product) decides when nobody is going to answer.
+    pub fn releaseUiUnanswered(self: *Session, run_id: u64, request_id: u64) Error!void {
+        self.lock();
+        defer self.unlock();
+        _ = try self.pendingUiRequestLocked(run_id, request_id);
+        self.ui_active = false;
+        self.broadcast();
+    }
+
     fn pendingUiRequestLocked(
         self: *Session,
         run_id: u64,
@@ -4007,10 +4020,12 @@ pub const Session = struct {
             self.unlock();
         }
 
-        // The wait is indefinite by contract: a UI request ends only through
-        // an answer, cancellation, close, or Runtime shutdown — every one of
-        // those paths wakes this loop (wakeUiLocked / respond paths). A
-        // human decision must never be expired by the Host.
+        // The wait has no timeout here: a UI request ends only through an
+        // answer, an unanswered release, cancellation, close, or Runtime
+        // shutdown — every one of those paths wakes this loop (wakeUiLocked /
+        // respond paths). The Agent never expires a human decision on its
+        // own; only Product, which knows whether anyone is there, releases
+        // one unanswered (`releaseUiUnanswered`).
         self.lock();
         while (self.ui_active and self.state == .waiting_ui)
             self.wait();

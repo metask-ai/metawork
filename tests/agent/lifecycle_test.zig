@@ -4643,6 +4643,53 @@ test "Session UI requests allocate above the Product history floor" {
     try closeSession(session, .session_close);
 }
 
+test "an unanswered release ends the wait as unavailable, encodes nothing and lets the Run finish" {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait);
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_sessions = 1,
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const session = try openSession(runtime);
+    const run_id = try submitSession(session, "nobody answers this request");
+    try session.waitForState(.waiting_ui);
+    const request_id = session.pendingUiRequest() orelse return error.TestExpectedPendingUi;
+
+    // Only the pending request of the active Run can be released.
+    try std.testing.expectError(error.StaleUiResponse, session.releaseUiUnanswered(run_id + 1, request_id));
+    try std.testing.expectError(error.StaleUiResponse, session.releaseUiUnanswered(run_id, request_id + 1));
+    try std.testing.expectEqual(@as(?u64, request_id), session.pendingUiRequest());
+
+    try session.releaseUiUnanswered(run_id, request_id);
+    // Released once: the same request is now stale, for an answer too.
+    try std.testing.expectError(error.StaleUiResponse, session.releaseUiUnanswered(run_id, request_id));
+    try std.testing.expectError(error.StaleUiResponse, session.respondPermission(run_id, request_id, .allow_once));
+    fake_core.releaseControlled();
+    try session.waitRun(run_id);
+    var terminal = takeTestTerminal(session, run_id);
+    defer terminal.deinit();
+    // The Run is not stopped: nothing requested a termination.
+    try std.testing.expect(terminal.termination_signal == null);
+    try std.testing.expect(terminal.failure == null);
+    try std.testing.expectEqual(@as(?sdk.StopReason, .end_turn), terminal.stop_reason);
+    try std.testing.expect(session.pendingUiRequest() == null);
+
+    fake_core.lock();
+    const answered_callbacks = fake_core.ui_answered_callbacks;
+    const unavailable_callbacks = fake_core.ui_unavailable_callbacks;
+    const decoded_answers = fake_core.decoded_permission_answers;
+    fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), answered_callbacks);
+    try std.testing.expectEqual(@as(usize, 1), unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), decoded_answers);
+    try closeSession(session, .session_close);
+}
+
 fn openNoninteractivePermissionSession(
     runtime: *lifecycle.Runtime,
 ) !*lifecycle.Session {

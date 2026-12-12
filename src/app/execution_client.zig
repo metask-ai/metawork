@@ -2690,6 +2690,13 @@ fn sessionRespondPermission(context: ?*anyopaque, run_id: u64, request_id: u64, 
     });
 }
 
+fn sessionReleaseUiUnanswered(context: ?*anyopaque, run_id: u64, request_id: u64) Error!void {
+    return sessionCall(remoteOf(context), .release_ui_unanswered, Error, .{
+        .run_id = run_id,
+        .request_id = request_id,
+    });
+}
+
 fn sessionFailUiRequestIdentityContract(context: ?*anyopaque, run_id: u64) Error!void {
     return sessionCall(remoteOf(context), .fail_ui_request_identity_contract, Error, .{ .run_id = run_id });
 }
@@ -2786,6 +2793,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .execute_prepared_compact = sessionExecutePreparedCompact,
     .request_compact_cancellation = sessionRequestCompactCancellation,
     .respond_permission = sessionRespondPermission,
+    .release_ui_unanswered = sessionReleaseUiUnanswered,
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
     .pending_ui_observation = sessionPendingUiObservation,
     .permission_stop_request = sessionPermissionStopRequest,

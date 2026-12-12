@@ -94,6 +94,9 @@ pub const Method = enum(u16) {
     update_mcp_selection = 45,
     /// Sets an idle Session's reasoning effort; null names the default.
     set_reasoning_effort = 46,
+    /// Ends the pending UI request's wait without an answer: AgentCore
+    /// then denies the step as one nobody could ask about.
+    release_ui_unanswered = 47,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -475,6 +478,7 @@ fn MethodRequest(comptime method: Method) type {
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },
         .request_compact_cancellation => struct { operation_id: u64, interruption: control.ExternalInterruption },
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
+        .release_ui_unanswered => struct { run_id: u64, request_id: u64 },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
         .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
@@ -509,6 +513,7 @@ fn MethodResponse(comptime method: Method) type {
         .cancel_prepared_compact,
         .request_compact_cancellation,
         .respond_permission,
+        .release_ui_unanswered,
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,
@@ -870,8 +875,9 @@ test "user instruction documents cross whole, both at their limit, and the answe
     defer arena.deinit();
     const cases = [_]surface.Instructions{
         .{ .global = .{ .path = path, .text = text, .truncated = true }, .project = .{ .path = "D:\\repo\\AGENTS.md", .text = text, .truncated = false } },
-        .{ .project = .{ .path = "D:\\repo\\AGENTS.md", .text = "only the project", .truncated = false } },
+        .{ .project = .{ .path = "D:\\repo\\AGENTS.md", .text = "only the project", .truncated = false }, .unattended = true },
         .{},
+        .{ .unattended = true },
     };
     for (cases) |sent| {
         const bytes = try encodeRequest(.set_instructions, testing.allocator, 5, sent);
@@ -881,6 +887,7 @@ test "user instruction documents cross whole, both at their limit, and the answe
         const received = try decodeRequestHeader(bytes);
         try testing.expectEqual(Method.set_instructions, received.method);
         const value = try decodeRequest(.set_instructions, arena.allocator(), received.body);
+        try testing.expectEqual(sent.unattended, value.unattended);
         for ([_]?surface.InstructionDocument{ sent.global, sent.project }, [_]?surface.InstructionDocument{ value.global, value.project }) |expected, actual| {
             if (expected) |document| {
                 try testing.expectEqualStrings(document.path, actual.?.path);
@@ -939,6 +946,25 @@ test "an MCP selection replacement crosses with its owner, generation and select
         defer testing.allocator.free(refused);
         try testing.expectEqual(cause, (try decodeResponse(.update_mcp_selection, arena.allocator(), refused)).err);
     }
+}
+
+test "an unanswered release names the Run and the request it ends" {
+    const bytes = try encodeRequest(.release_ui_unanswered, testing.allocator, 3, .{ .run_id = 11, .request_id = 4 });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    try testing.expectEqual(Method.release_ui_unanswered, received.method);
+    try testing.expect(received.method.namesSession());
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const value = try decodeRequest(.release_ui_unanswered, arena.allocator(), received.body);
+    try testing.expectEqual(@as(u64, 11), value.run_id);
+    try testing.expectEqual(@as(u64, 4), value.request_id);
+    const stale = try encodeError(testing.allocator, error.StaleUiResponse);
+    defer testing.allocator.free(stale);
+    try testing.expectEqual(
+        @as(error_code.LinkError, error.StaleUiResponse),
+        (try decodeResponse(.release_ui_unanswered, arena.allocator(), stale)).err,
+    );
 }
 
 test "a method number this build does not declare is refused, not guessed" {

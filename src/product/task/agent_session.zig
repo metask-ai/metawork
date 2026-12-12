@@ -323,6 +323,10 @@ pub const Access = struct {
         return self.get().respondPermission(run_id, request_id, choice);
     }
 
+    pub fn releaseUiUnanswered(self: *Access, run_id: u64, request_id: u64) !void {
+        return self.get().releaseUiUnanswered(run_id, request_id);
+    }
+
     pub fn failUiRequestIdentityContract(self: *Access, run_id: u64) !void {
         return self.get().failUiRequestIdentityContract(run_id);
     }

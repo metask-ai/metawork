@@ -288,6 +288,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).respondPermission(run_id, request_id, choice);
         }
     }.call,
+    .release_ui_unanswered = struct {
+        fn call(context: ?*anyopaque, run_id: u64, request_id: u64) surface.Error!void {
+            return sessionOf(context).releaseUiUnanswered(run_id, request_id);
+        }
+    }.call,
     .fail_ui_request_identity_contract = struct {
         fn call(context: ?*anyopaque, run_id: u64) surface.Error!void {
             return sessionOf(context).failUiRequestIdentityContract(run_id);

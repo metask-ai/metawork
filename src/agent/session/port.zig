@@ -313,6 +313,7 @@ pub const SessionPort = struct {
         execute_prepared_compact: *const fn (?*anyopaque, u64) Error!session_control.CompactTerminalResult,
         request_compact_cancellation: *const fn (?*anyopaque, u64, session_control.ExternalInterruption) CompactCancellation!void,
         respond_permission: *const fn (?*anyopaque, u64, u64, sdk.protocol.PermissionChoice) Allocating!void,
+        release_ui_unanswered: *const fn (?*anyopaque, u64, u64) Error!void,
         fail_ui_request_identity_contract: *const fn (?*anyopaque, u64) Error!void,
         pending_ui_observation: *const fn (?*anyopaque) ?PendingUiObservation,
         permission_stop_request: *const fn (?*anyopaque) ?u64,
@@ -497,6 +498,12 @@ pub const SessionPort = struct {
         choice: sdk.protocol.PermissionChoice,
     ) Allocating!void {
         return self.vtable.respond_permission(self.context, run_id, request_id, choice);
+    }
+
+    /// Ends the pending request's wait with no answer; AgentCore then
+    /// denies the step as one nobody could be asked about.
+    pub fn releaseUiUnanswered(self: SessionPort, run_id: u64, request_id: u64) Error!void {
+        return self.vtable.release_ui_unanswered(self.context, run_id, request_id);
     }
 
     pub fn failUiRequestIdentityContract(self: SessionPort, run_id: u64) Error!void {

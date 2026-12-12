@@ -73,6 +73,25 @@ const outputs_text =
     "and checks a Skill asks for stay separate. " ++
     "When several files make up the result, deliver all of them once they are final.";
 
+pub const unattended_approval_id = "host:unattended-approval";
+
+/// Next to the global instructions section (1150) and before the result
+/// guidance (1200): it says what may go unanswered, then how to report it.
+pub const unattended_approval_order: i64 = 1160;
+
+/// Carried only by a Run nobody may be watching (a scheduled occurrence's
+/// Run), never by the base profile: the profile is assembled per Run, so a
+/// Run the user starts in the same Task does not say this. AgentCore's own
+/// denial text already says nobody could be asked; this asks for the final
+/// reply to name each step that was not done.
+pub const unattended_approval_text =
+    "Approval requests in this task may go unanswered: it runs on a schedule, and nobody may be there to approve them. " ++
+    "If a tool call is denied because no one could approve it, do not retry it or work around it. " ++
+    "Finish what you can without it, and in your final reply list each step that was not done and why.";
+
+/// The section `unattended_approval_text` makes; see `prompt.Assembly`.
+pub const unattended_approval_section = edit(wire.PROMPT_OP_ADD, unattended_approval_id, unattended_approval_order, unattended_approval_text);
+
 pub const final_reply_id = "host:final-reply";
 pub const final_reply_order: i64 = 2150;
 
@@ -131,6 +150,17 @@ fn expectWellFormed(op: u32, section: wire.PromptSectionV1, id: []const u8, orde
     // A placeholder would make the whole profile depend on interpolation.
     try std.testing.expect(std.mem.indexOf(u8, text, "{{") == null);
     return text;
+}
+
+test "the unattended approval section is a well-formed ADD between the global instructions and the result guidance" {
+    const text = try expectWellFormed(wire.PROMPT_OP_ADD, unattended_approval_section, unattended_approval_id, unattended_approval_order);
+    try std.testing.expectEqualStrings(unattended_approval_text, text);
+    try std.testing.expect(global_instructions_order < unattended_approval_order and unattended_approval_order < outputs_order);
+    // It is no base section on any platform: only an unattended Run carries it.
+    for ([_]std.Target.Os.Tag{ .windows, .macos, .linux }) |os| {
+        for (sectionsFor(os)) |section|
+            try std.testing.expect(!std.mem.eql(u8, try sdk.borrowedBytes(section.id), unattended_approval_id));
+    }
 }
 
 test "only Windows carries the download constraints, and they stay well-formed ADD sections" {
