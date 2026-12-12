@@ -334,24 +334,28 @@ test("the Task facade exports only registered declarations (G1)", () => {
 test("G5 rejects internal reads through aliases, captures and helpers", () => {
   const directory = `${fixtures}/control`;
   const file = `${directory}/runtime.zig`;
+  const split = `${directory}/writer.zig`;
   const { reads, taskCalls, fields } = guard(
     "control",
     controlScope(file, "task_runtime", {
       mcp: `${directory}/mcp.zig`,
       task_runtime: `${directory}/task.zig`,
     }),
-    [file],
+    [file, split],
   );
-  assert.deepEqual(
-    reportedLines(reads, file),
-    expectedLines(file, "G5"),
-    describe(reads),
-  );
+  for (const source of [file, split]) {
+    assert.deepEqual(
+      reportedLines(reads, source),
+      expectedLines(source, "G5"),
+      describe(reads),
+    );
+  }
   assert.deepEqual(Object.keys(taskCalls).sort(), [
     "modelFacts",
     "sendInput",
     "setApprovalMode",
   ]);
+  assert.equal(taskCalls.modelFacts, 2);
   assert.deepEqual(
     fields.map((field) => field.name),
     ["mcp", "task_runtime", "shutting_down", "revision"],

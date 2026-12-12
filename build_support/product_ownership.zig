@@ -431,6 +431,8 @@ const ControlScope = struct {
 /// Names a file uses for Control's Runtime type and for the Task module.
 const FileNames = struct {
     control_types: std.ArrayList([]const u8) = .empty,
+    /// Names of `@import("runtime.zig")`, the Control module itself.
+    control_modules: std.ArrayList([]const u8) = .empty,
     task_modules: std.ArrayList([]const u8) = .empty,
 
     fn of(gpa: Allocator, file: *const File, scope: *const ControlScope) !FileNames {
@@ -444,7 +446,12 @@ const FileNames = struct {
             const name = tree.tokenSlice(var_decl.ast.mut_token + 1);
             const init = var_decl.ast.init_node.unwrap() orelse continue;
             const text = tree.getNodeSource(init);
+            if (std.mem.eql(u8, text, "@import(\"runtime.zig\")")) try names.control_modules.append(gpa, name);
             if (std.mem.eql(u8, text, "@import(\"runtime.zig\").Runtime")) try names.control_types.append(gpa, name);
+            for (names.control_modules.items) |module| {
+                if (std.mem.startsWith(u8, text, module) and std.mem.eql(u8, text[module.len..], ".Runtime"))
+                    try names.control_types.append(gpa, name);
+            }
             if (std.mem.eql(u8, text, "@import(\"metawork_product_task\")")) try names.task_modules.append(gpa, name);
             for (names.task_modules.items) |module| if (std.mem.eql(u8, text, module)) {
                 try names.task_modules.append(gpa, name);
@@ -467,6 +474,9 @@ const FileNames = struct {
             } else break;
         }
         for (self.control_types.items) |name| if (std.mem.eql(u8, text, name)) return true;
+        for (self.control_modules.items) |module| {
+            if (std.mem.startsWith(u8, text, module) and std.mem.eql(u8, text[module.len..], ".Runtime")) return true;
+        }
         return false;
     }
 
