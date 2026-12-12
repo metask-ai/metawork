@@ -179,14 +179,25 @@ export async function runScheduledTasksVertical({
 
   const denied = await create("Scheduled permission boundary");
   const marker = "schedule-permission-must-not-exist.txt";
+  // One call: `enqueue` puts its replies ahead of any still unserved, so
+  // two calls would serve the closing text first and the Run would never
+  // ask.
   provider.enqueue(
     toolSse("schedule-permission", "schedule-write", "Bash", {
       command: `printf forbidden > ${marker}`,
       purpose: "Write a fixture marker",
     }),
-  );
-  provider.enqueue(
-    textSse("schedule-permission-done", "The marker was not written."),
+    (payload) => {
+      const result = payload.messages
+        .at(-1)
+        .content.find(
+          (part) =>
+            part.type === "tool_result" &&
+            part.tool_use_id === "schedule-write",
+        );
+      assert.equal(result?.is_error, true, "the denied step must not run");
+      return textSse("schedule-permission-done", "The marker was not written.");
+    },
   );
   const deniedRun = await invoke("metawork.scheduledTasks.runNow", {
     scheduledTaskId: denied.id,
@@ -194,14 +205,57 @@ export async function runScheduledTasksVertical({
   });
   // The scheduled run waits on the user instead of stopping: the card says
   // when the step is skipped, nothing has run, and the plan stays ready.
-  const waiting = await wait(async () => {
+  const waitingObservation = async () => {
     const state = await snapshot();
     const item = state.scheduledTasks.find((item) => item.id === denied.id);
     const task = state.tasks.find((item) => item.id === deniedRun.taskId);
+    return { state, item, task };
+  };
+  const waiting = await wait(async () => {
+    const { state, item, task } = await waitingObservation();
     return item.occurrences.at(-1)?.awaitingApproval && task?.pendingUi
       ? { item, task, state }
       : null;
-  }, "scheduled run waiting on its approval");
+  }, "scheduled run waiting on its approval").catch(async (error) => {
+    // What the wait saw last, so a failure says which half never came.
+    const { state, item, task } = await waitingObservation().catch(() => ({}));
+    const root = state?.workspaces.find(
+      (entry) => entry.id === task?.workspaceId,
+    )?.canonicalRoot;
+    const markerWritten = root
+      ? await access(join(root, marker)).then(
+          () => true,
+          () => false,
+        )
+      : null;
+    console.error(
+      "Scheduled vertical: waiting state at timeout",
+      JSON.stringify(
+        {
+          occurrence: item?.occurrences.at(-1) ?? null,
+          health: item?.health ?? null,
+          failureReason: item?.failureReason ?? null,
+          taskFound: task !== undefined,
+          pendingUi: task?.pendingUi ?? null,
+          runs: (task?.runs ?? []).map((run) => ({
+            id: run.id,
+            phase: run.phase,
+            permissionInteraction: run.permissionInteraction,
+            activity: run.activity,
+            terminal: run.terminal,
+            tools: run.tools,
+          })),
+          uiHistory: task?.uiHistory ?? null,
+          markerWritten,
+          approvalMode: task?.approvalMode ?? null,
+          permissionReviewState: task?.permissionReviewState ?? null,
+        },
+        null,
+        2,
+      ),
+    );
+    throw error;
+  });
   assert.equal(waiting.item.health, "ready");
   assert.equal(waiting.item.failureReason, null);
   assert.equal(
@@ -236,9 +290,39 @@ export async function runScheduledTasksVertical({
   console.log(
     "Scheduled vertical: an unattended permission request waited for the user, and the denial ran nothing.",
   );
+  // The harness's provider key lives only as long as the app, and a new key
+  // stops every enabled plan bound to it. Paused plans keep their state, so
+  // the restart checks that state and the occurrence history.
+  const deniedPaused = await invoke("metawork.scheduledTasks.setEnabled", {
+    scheduledTaskId: denied.id,
+    expectedEpoch: (await read(denied.id)).epoch,
+    enabled: false,
+  });
+  assert.equal(deniedPaused.enabled, false);
   await restart();
   assert.equal((await read(schedule.id)).health, "paused");
-  assert.equal((await read(denied.id)).health, "ready");
+  const deniedAfterRestart = await read(denied.id);
+  assert.equal(
+    deniedAfterRestart.health,
+    "paused",
+    `after restart: ${deniedAfterRestart.failureReason}`,
+  );
+  assert.deepEqual(
+    deniedAfterRestart.occurrences.map((item) => ({
+      result: item.result,
+      taskId: item.taskId,
+      taskOutcome: item.taskOutcome,
+      unapprovedSteps: item.unapprovedSteps,
+    })),
+    [
+      {
+        result: "submitted",
+        taskId: deniedRun.taskId,
+        taskOutcome: "completed",
+        unapprovedSteps: false,
+      },
+    ],
+  );
   assert.equal(
     (await read(schedule.id)).occurrences.filter(
       (item) => item.result === "submitted",
@@ -247,11 +331,10 @@ export async function runScheduledTasksVertical({
   );
   observations.push({
     label: "restart",
-    pausedScheduleId: schedule.id,
-    attentionScheduleId: denied.id,
+    pausedScheduleIds: [schedule.id, denied.id],
   });
   console.log(
-    "Scheduled vertical: restart retained paused and attention state without replay.",
+    "Scheduled vertical: restart retained paused plans and their runs without replay.",
   );
   await verifyCustomSource();
   const bytes = await readFile(
