@@ -1,0 +1,1280 @@
+# 前端架构方案：按功能分层，拆分 `app/App.tsx`
+
+> 2026-12-11，基线 main `78e677d9`。MetaTeam #40604。
+> 只是方案，没有改产品代码。`docs/plans/` 是临时文档：落地后，属于合同的部分进 `docs/project-structure.md` 和 `scripts/frontend-boundaries.test.mjs`，本文删除。
+> 文中「依据」写明每条设计出自哪条原则、哪个来源，或者是从我们自己的数据流推出来的取舍。来源的路径和提交号见 §2。
+
+## 已批准版本（12-12，用户批准）
+
+D1–D14 已由用户在 12-12 批准，实施以本表为准。每条一行：最终决定和一句理由。完整理由见 §14，依据见 §2。「12-12 变化」一列标出 12-12 以来改过或复核过的条目，「—」表示 12-11 定下后没动。
+
+| # | 最终决定 | 理由 | 12-12 变化 |
+|---|---|---|---|
+| D1 | 分层 `app → features → stores / services → contracts`，`components/`、`i18n/`、`platform/`、`styles/` 是旁支；功能之间不互相导入，跨功能的事在 app 组合 | 8 个桌面项目都只让一层碰原始通道，Cherry 用 lint 强制同样的四层；按功能分，是因为 App 变大的根因是没有功能拥有自己的命令 | 复核，不变；层名随 D6 改为 `services` |
+| D2 | client 经 Context（`HostProvider`）提供，不用模块单例 | client 的状态绑在一次连接上，整页测试要反复渲染，会话状态要触发渲染；和 6/8 用单例的项目不同，但最像我们的 Spacedrive 也用 Context | 复核，不变 |
+| D3 | 代次分三层：线级留在 `services/`，界面续体交给 `useHostCommand`，Host 的 CAS 参数留在功能 | 四种手写写法已经走样，合同要求旧结果不影响新连接 | 只随 D6 改了路径 |
+| D4 | 共享进行中登记只收 5 个 key（`account`、`account.cancel`、`models.configuration`、`workspace.choose`、`task:<id>`），连接状态走 `useHostSession`，其余归功能 | 只有这五类被别的功能读到 | — |
+| D5 | `app-state/` 改名 `stores/`，单独成层，位于 features 之下、和 `services/` 并列，只依赖 `contracts/`，写入口只给 app | 有单一推送 store 的 3 个桌面项目都放在通信层之外并限定写入方；快照接纳有 13 步跨功能的顺序 | 复核，不变 |
+| D6 | 合同拆到顶层 `contracts/`，fixture 一起搬到 `contracts/__fixtures__/`；其余通信层从 `bridge/` 改名为 `services/`，只放 Host/SDK 通道相关代码（R11）；三件都在 PR B，之后前端不再有 `bridge/` 目录 | 前端这层只是桥一端的客户端，合同拆开后两边靠合同对齐；fixture 是合同样本；`services/` 是 Tauri 项目最常见的叫法；合计约 130 处 import、131 处脚本路径、`build.zig` 21 行，都是前缀替换 | **改**：先改为拆出合同；再由用户定改名为 `services/`；最后用户定 fixture 也搬到 `contracts/__fixtures__/` |
+| D7 | 不引入 TanStack Query、zustand、路由库；自写 `useHostRead`、`useHostCommand`，语义和命名照 TanStack；「版本号 → 重读」的映射集中在一处 | 代次、安全失效立刻清空、等已提交视图、释放 Host 订阅，库都不提供；用库的 5 个桌面项目都改了默认值、包了一层，没有一个有安全代次 | **复核，不变**（§15 对照和候选结构复核）；采纳了集中的版本映射 |
+| D8 | 设置页是 app 层的组合页，各 section 归各自的功能 | 它装着 4 个功能的内容；桌面项目的设置页也都在组合层 | 复核，不变 |
+| D9 | 迁移时显露的代次语义差异，随功能 PR 一起改成丢弃，逐条列出并配测试 | 合同已经规定；单独开 PR，同一段代码要改两次 | — |
+| D10 | 防止 App.tsx 再长大：结构规则 R7，加迁移期的 `client.` 棘轮 R10；不设行数上限，也不设 props 数上限 | 直接针对根因；行数门槛拦不住换个地方再长大 | — |
+| D11 | 任务对话这一簇（输入框、提交、Run、收件箱交接）动手前先单独出一份形状提议 | 这里耦合最深，先定 owner 再搬 | — |
+| D12 | 按 §10.1 的顺序迁移，审批第 2 步合并后开工，一个功能一个 PR | 基础 PR 在前，然后由叶子到中心 | — |
+| D13 | 类型化请求放在 `services/requests/<domain>.ts`，按 Host 命名空间拆开 `client.ts` 的 140 个方法，随功能 PR 逐个搬；功能里的编排层叫 `hooks` | 8 个桌面项目都把类型化请求放在通信层；拆分的 owner 是 Host 命名空间，不是行数 | **新增** |
+| D14 | 不套 `shared/` 外层目录，`components/`、`i18n/`、`platform/`、`styles/` 留在顶层作为旁支 | 8 个项目都没这样做；套一层要改约 370 处 import，边界规则也不会更好写 | **新增** |
+
+
+## 0. 结论
+
+1. **根因属实，但比说明里描述的更具体。** App 是全应用唯一能拿到 `BridgeClient` 的地方（`App.tsx:634`）。还有第二个原因：每个操作都要经过三件只有 App 有的东西：代次（`bridgeGenerationRef`）、刷新已提交视图（`refreshSnapshot`）、命令栏反馈（`beginOperationFeedback`）。所以只给 features 一个 Context 里的 client 不够，三件都要变成共享层能力，功能才搬得走。
+2. **分层：`app → features → stores / services → contracts`，单向依赖；`components/`、`i18n/`、`platform/`、`styles/` 是旁支。** 依据主要来自 8 个 React 加 Electron/Tauri 的桌面项目（§2，12-12 改），Bulletproof、FSD 降为次要依据。功能之间不互相导入，跨功能的事在 `app/` 组合。类型化请求按 Host 命名空间放在 `services/requests/`，功能里的 `hooks` 只做编排。
+3. **「读从 store 取，写归功能」大体成立，要补三处。**
+   - 快照是按范围读的（`ViewScope`）。范围由 app 层根据导航和两个功能的输入拼出来。
+   - 有十来种按需拉取的读取不在快照里，比如收件箱页、Skill 目录、文件预览、目录列表。它们和命令一样，归各自的功能；共用的代次和重读逻辑由共享原语 `useHostRead` 负责（§5.4）。
+   - 写命令之后要「等已提交视图」。这一步由共享的命令 hook 负责。
+4. **代次判断分三层。**
+   - 线级的（连接、快照读取、请求 identity）留在通信层（今天的 `bridge/`，改名后的 `services/`），逻辑不动。
+   - 界面操作的「await 之后丢弃旧代次结果」和「换代时清掉进行中状态」，统一交给一个共享 hook `useHostCommand`。
+   - MCP、Skill 等命令参数里的 `expected*Generation` 是 Host 的业务 CAS 条件，不是断线代次，留在功能里。
+5. **「操作中」默认归功能。** 会挡住别的功能的五类放进共享登记，按 key 观察，形态仿 TanStack Query 的 `useIsMutating`：
+   - `account`
+   - `account.cancel`
+   - `models.configuration`
+   - `workspace.choose`
+   - `task:<id>`
+
+   连接状态归 Host 会话。
+6. **命名。**
+   - 合同从 `bridge/` 拆到顶层 `contracts/`；剩下的通信层改名为 `services/`（12-12 用户定，D6）。fixture 一起搬到 `contracts/__fixtures__/`（12-12 用户定）。三件放在同一个机械改名 PR（PR B），合计约 130 处 import、131 处脚本路径、`build.zig` 21 行、2 份文档、3 行 Zig 注释，之后前端不再有 `bridge/` 目录。`services/` 只放 Host/SDK 通道相关的代码。
+   - `bridge` 这个词只留给 Zig 一侧和 Bridge 这条架构边界：`src/bridge/`、`renderer-bridge-contract.md`，以及类名 `BridgeClient`。
+   - `client.ts` 按 Host 命名空间拆成 `services/requests/<domain>.ts`（D13）；功能里的编排层叫 `hooks`；不套 `shared/` 外层目录（D14）。
+   - `app-state/` 建议改成 `stores/`：迁移后它装的是几个全局 store；而且 `app-` 前缀和「features 不得导入 app」这条规则相冲突。
+7. **边界测试要先修。** 现在把目录改个名，规则就会静默失效。还要补上 features → app 等方向，每条规则配违规样例。防止 App.tsx 再长大，靠结构规则：`app/` 不调 Host 命令；迁移期间再加一个 `client.` 调用数的棘轮。不设行数上限。
+8. **迁移共约 19 个 PR。**
+   - 先做 4 个基础 PR：守卫、改名、Host 会话与快照 store、命令 hook 与反馈 store。
+   - 再从叶子功能做起：定时任务 → MCP → Skill → 账号 → 模型 → 设置 → 审批 → 工作区 → 导航与搜索 → 任务列表 → 任务面板。
+   - 最后是任务对话这一簇：输入框、提交、Run、收件箱交接。这一簇先单独出一份形状提议，再动手。
+   - App.tsx 预计从 7.7k 行降到 1–1.5k 行。开工要等审批第 2 步合并。
+
+## 1. 现状（12-11 在 `78e677d9` 上实测；和说明不一致的地方标「更正」）
+
+| 项 | 实测 | 说明里的说法 |
+|---|---|---|
+| `app/App.tsx` 行数 | 7,719。历史：09-01 2,939（`1dd5a307`），10-15 4,118，11-15 6,233，12-01 7,251 | 一致 |
+| Host 命令 | App 引用了 100 个不同的 `client.*` 成员（grep 出 101 个，其中 `client.ts` 是 import 路径误匹配），去掉 `available`、`attachmentInputMode` 和三个 `on*` 订阅，大约 95 种命令。另外 App 还把 `client` 传进 6 个 hook、1 个组件和 `editCustomModel`（见下面「features 调 client」那一行） | 一致 |
+| hook 数量 | App 函数体内（第 416 行起）：`useState` 57、`useEffect` 35（另有 `useLayoutEffect` 4）、`useRef` 65、`useCallback` 15、`useMemo` 12 | **更正**：说明写的是 30 个 useState、38 个 useRef，实际更多。计数方法是按词边界统计出现次数，不含 import 行 |
+| 根因 | `App.tsx:634` 的 `const client = useMemo(() => new BridgeClient(), [])`，没有 Context | 一致 |
+| features 调 client | **更正**：「没有一处直接调 client」不准确。5 处功能代码通过参数拿到 client 并直接调用：<br>• `useInbox(client…)`，参数类型是 `InboxClient = Pick<BridgeClient,…>`，见 `features/inbox/MessageInbox.tsx:43`<br>• `InboxHandoffProvider`，`Pick<BridgeClient,"handoffSessions"\|"changeHandoff">`<br>• `useSkillScope(client…)`<br>• `useFeedbackReports(client…)`<br>• `features/composer/host-drafts.ts`<br>这是现成的先例：功能声明一个窄端口，由上层注入 | 部分不准 |
+| features 从 `bridge/` 导入 | 按语句计 94 条：85 条只导入类型，8 条导入值，1 处 `import()` 类型引用。8 条值导入是：<br>• 合同常量 `maxPreviewImageBytes`、`processToolKinds` 等<br>• `bindWindowTitlebar`<br>• `runDiagnostics`<br>• `BridgeCommandTimeoutError`，在 `ScheduledTasksPage.tsx:30` | 说明的 42/6 是按行算的，口径不同，结论一致 |
+| `TaskContent` props | 42 个，加一个 `key`（`App.tsx:7347-7466`）。**输入框更重**：`ComposerFooter` 收 70 个 props（5783-6137），`SettingsPage` 33 个，`McpPage` 25 个 | 说明写 44 |
+| features → `app/` | 5 处：<br>• `AboutMetaWorkDialog`、`AboutSettingsContent`、`AccountIdentity` 导入 `app/product-identity.ts`<br>• `FeedbackReports` 导入类型 `HostSettingsControl`（`app/host-settings.ts`）<br>• `ScheduledTasksPage` 导入 `app/new-task-model-selection.ts` | 一致 |
+| features 之间互相导入 | 0 处 | — |
+| `components/` 根目录 | 10 个文件，约 1.4k 行，只依赖 `ui/`、`i18n/`、`platform/`。每个都有 2 处以上的使用方（各功能、app，或根目录里的其他组件） | 一致 |
+| 代次相关 | `App.tsx` 194 行，`bridge/client.ts` 89 行。**但这两个数里混了四种不同的东西**，分类见 §5.1 | 数字一致，含义要拆开 |
+| `app/` 里的其他文件 | 共 19 个（不含 App.tsx），其中 8 个属于具体功能或共享层，去向见 §3.3 | 一致 |
+
+**边界测试的现状**（`scripts/frontend-boundaries.test.mjs:37-96`）：
+- 用正则扫原始文本，注释里的 import 也会被匹配到。
+- 层名是写死的字符串，又没有「未知层」断言。所以只要把 `app-state` 或 `bridge` 改个名，相关规则就会悄悄失效，测试照样通过。
+- 没有检查这几个方向：features → app、`i18n`、`platform`，也不限制 app。
+- 依赖方向的规则没有违规样例。只有 T6 和交接草稿导入两条规则有违规样例（:664-813）。
+
+**测试对前端路径的依赖**：`scripts/*.test.mjs` 共 106 个，其中 75 个引用了 `frontend/src` 下的真实路径。加载方式有四种：
+- **A**：Node 24 原生剥类型，直接 import `.ts`。
+- **B**：Vite `ssrLoadModule`，所有 `.tsx` 都这样加载。
+- **C**：Vite 插件按路径打桩。
+- **D**：读源码文本，再用正则断言。
+
+**直接受迁移影响的是 D 类**：6 个文件里的 13 个用例，在 `App.tsx` 的源码上跑正则，清单见 §10.3。
+- 还有 8 个文件通过 Vite SSR 真的渲染整个 App，是最强的回归网：
+  - `attachment-removal`
+  - `composer-submission`
+  - `feedback-interaction`
+  - `model-setup`
+  - `run-error-report`
+  - `skill-import-interaction`
+  - `task-archive-visibility`
+  - `task-panel`
+
+另有几处路径写死在测试以外：
+- `build.zig` 用 `@embedFile` 嵌入了 21 个 `frontend/src/bridge/__fixtures__/*.fixture`。
+- `scripts/verify-frontend-build.mjs:44` 导入 `bridge/renderer-errors.ts`，每次构建都会跑。
+- `scripts/generate-renderer-wire.mjs:9` 生成 `bridge/generated-wire.ts`。
+
+## 2. 参考来源与取舍
+
+> 12-12 改写。主要依据换成 8 个渲染端用 React、外壳是 Electron 或 Tauri 的桌面项目（2.1–2.3）。Bulletproof、FSD、Redux 风格指南降为次要依据，只保留和桌面项目一致的通用原则（2.5）。用户给的候选目录结构在 2.4 对照。
+> 所有来源都用 `gh api` 只读取得（12-12），没有 clone，也没有执行其中的任何命令。各仓库里写给 AI 代理的 AGENTS.md、CLAUDE.md 只当资料读。没有发现可疑内容。
+
+### 2.1 选了哪些项目
+
+标准：渲染端是 React；外壳是 Electron 或 Tauri；9-12 以后还有推送；渲染端的规模不比我们小。我们的 `frontend/src` 是 122 个 `.tsx` 加 104 个 `.ts`。
+
+| 项目 | 外壳 | 提交 | 最后推送 | 渲染端 `.ts/.tsx`（不含测试） | 结论 |
+|---|---|---|---|---|---|
+| GitHub Desktop `desktop/desktop` | Electron | `55215bf2` | 12-11 | `app/src/ui` 488，另有 `lib` 343、`models` 61 | **选入**。注意它不是瘦客户端：渲染端开了 `nodeIntegration`，关了上下文隔离（`app/src/main-process/app-window.ts:65-72`），git 和数据库都在渲染端 |
+| Signal Desktop | Electron | `9ba3cfac` | 12-10 | `ts/` 1,856 | **选入**。整个应用跑在 preload 的隔离环境里（`app/main.main.ts:729-737`） |
+| Cherry Studio | Electron | `5f4b9c4e` | 12-12 | `src/renderer` 2,337 | **选入**。状态归主进程、渲染端只做缓存，是 Electron 里和我们最像的一个 |
+| Insomnia | Electron | `b0f760f2` | 12-11 | `ui`、`routes`、`basic-components` 共 773 | **选入** |
+| clash-verge-rev | Tauri | `0ab23e89` | 12-11 | `src/` 243 | **选入**。规模偏小，但边界规则最严，防旧回复的做法和我们最接近 |
+| Jan | Tauri | `49a84bde` | 11-23 | `web-app/src` 616 | **选入** |
+| Spacedrive | Tauri | `8d732054` | 12-07 | `packages/interface` 305、`ts-client` 30、`apps/tauri` 14 | **选入**。架构和我们最像：Rust 核心跑在独立进程 `sd-daemon`，前端经代理连接，合同类型由 Rust 生成。**存疑**：`AGENTS.md` 说 Tauri 版是主力，`apps/native/AGENTS.md` 却说发布的是 GPUI 版 |
+| Yaak | Tauri | `1e8ecfd1` | 12-07 | `apps/yaak-client` 406，`packages/ui` 191 | **选入** |
+| Pot | Tauri | `594d32ed` | 07-04，已归档 | — | 排除：已归档。§15 原来引用过它，已改 |
+| Bruno | Electron | `9c3f5242` | 12-11 | 渲染端主要是 `.js` | 排除：渲染端是 JavaScript，没有类型合同可比 |
+| Chatbox | Electron | `1120dbe6` | 12-11 | 463 个 `.tsx` | 排除：和 Cherry Studio 同类（AI 聊天客户端）；`package.json` 里 TanStack Router 和 react-router-dom 并存，zustand、jotai、swr、TanStack Query 四种也同时在，正处在迁移中，看不出定型的结构 |
+| Clash Nyanpasu | Tauri | `0585769d` | 12-11 | 839 个 `.tsx` | 排除：和 clash-verge-rev 同一领域，保留边界规则更完整的那个 |
+
+### 2.2 八个项目的做法（路径都在所列提交上）
+
+**顶层怎么分**
+
+| 项目 | 外壳 | 共享层 | 功能代码 |
+|---|---|---|---|
+| GitHub Desktop | `ui/index.tsx` 建好 store 和 `Dispatcher` 后渲染 `ui/app.tsx` | `ui/lib/`（UI 套件）、`models/`、`lib/`（非界面逻辑和 store） | `ui/` 下扁平的功能目录：`changes/`、`history/`、`branches/` 等。没有路由，按状态选视图 |
+| Signal | `ts/windows/main/`（分阶段 preload）、`ts/background.preload.ts`、`ts/state/roots/createApp.preload.tsx` | `ts/util`、`ts/types`、`ts/hooks`；设计系统是单独的包 `packages/axo` | `ts/state/{ducks,selectors,smart}` 按领域分；`ts/components` 778 个展示组件；导航是一个 Redux slice（`ts/state/ducks/nav.std.ts`） |
+| Cherry Studio | `windows/<name>/`（`entryPoint.tsx`、`XxxApp.tsx`）、`routes/` | `components/`、`hooks/`、`services/`、`utils/`、`data/`、`ipc/`；`packages/ui`、`src/shared` | 目标是 `features/<domain>/`，尚未落地，目前散在 `pages/<domain>` 等处（`docs/dev/references/architecture/renderer.md` §2） |
+| Insomnia | `entry.client.tsx`、`root.tsx`、`routes.ts`（React Router v7 framework 模式） | `basic-components/`（UI 套件）；`common/`（主进程和渲染端共用） | `routes/` 下约 170 个路由模块；`ui/components/` 按功能分子目录 |
+| clash-verge-rev | `main.tsx`、`pages/_layout.tsx`、`pages/_routers.tsx`、`providers/` | `components/base/`、`utils/`、`types/`、`services/`、`store/` | 按技术类型分：`components/<domain>/`、`pages/*.tsx`、`hooks/use-*.ts` |
+| Jan | `main.tsx`、`providers/StartupProvider.tsx`、`routes/__root.tsx` | `components/ui/`、`utils/`、`types/`、`constants/`、`i18n/` | 按技术类型分：`containers/`、`routes/`、`hooks/`、`lib/` |
+| Spacedrive | `apps/tauri/src/App.tsx`（平台外壳）、`packages/interface/src/Shell.tsx`（跨平台外壳） | `packages/ts-client`（客户端、生成的类型、hooks）、`hooks/`、`contexts/` | `routes/<feature>/`，如 `explorer` 自带 `hooks/`、`views/` |
+| Yaak | `main.tsx`、`routes/__root.tsx` | `packages/ui`、`packages/platform`（宿主抽象）、`lib/` | 按技术类型分：`hooks/`（101 个）、`commands/`、`components/` |
+
+**通信层和命令**
+
+| 项目 | 通信层 | 合同 | 怎么拿到 | 命令放哪 |
+|---|---|---|---|---|
+| GitHub Desktop | `lib/ipc-renderer.ts`、`ui/main-process-proxy.ts` | 手写共享类型表 `lib/ipc-shared.ts`（`RequestChannels`） | 模块导入 | 集中：`ui/main-process-proxy.ts` 约 60 个函数；应用级动作集中在 `Dispatcher`（`ui/dispatcher/dispatcher.ts`） |
+| Signal | 全局对象 `window.IPC`（`ts/windows/main/phase0-sandbox.sandbox.ts`）；SQL 走 `ts/sql/Client.dom.ts` 的 `DataReader`/`DataWriter` | 按领域各自定义类型，没有统一注册表 | 全局对象和模块单例 | 大体集中在 `window.IPC` 一个对象上，约 60 个方法 |
+| Cherry Studio | preload 暴露 `window.api`；渲染端门面 `src/renderer/ipc/ipcApi.ts` | `src/shared/ipc/schemas/<domain>.ts`，约 75 个 zod 文件；主进程处理器按领域穷尽检查；渲染端只能 `import type` | 模块单例 `ipcApi` | 合同按领域分；调用 `ipcApi.request('route')` 的地方分散在各处 |
+| Insomnia | preload 暴露全局 `window.main` 等（`src/entry.preload.ts`） | 手写：`src/main/ipc/main.ts`、`electron.ts`、`types/global.d.ts` | 全局对象和模块单例 | 旧做法是路由的 `clientAction`；新做法是按领域的 TanStack mutation hook，放在 `src/ui/hooks/data/use-<domain>.ts` |
+| clash-verge-rev | `services/`：`cmds.ts` 包装生成的 `bindings.ts` | tauri-specta 生成，CI 检查和 Rust 一致（`.github/workflows/contract-parity.yml`） | 模块导入 | 集中在 `services/cmds.ts`；写操作统一经 `services/mutate.ts` |
+| Jan | ServiceHub：`services/<domain>/{types,default,tauri}.ts` | 手写 | 放在 zustand 里（`hooks/useServiceHub.ts`）；非 React 代码用 `getServiceHub()` | 按领域分，但有 10 个文件绕开它直接 `invoke` |
+| Spacedrive | `packages/ts-client`：`SpacedriveClient` 加 `TauriTransport` | specta 生成 `generated/types.ts`，10k 行，292 个操作 | **React Context**：`App.tsx:99` 创建实例，由 `SpacedriveProvider` 提供（`hooks/useClient.tsx`） | 没有手写的命令模块，用通用 hook 加操作名，如 `useLibraryMutation('files.copy')` |
+| Yaak | `packages/platform`：`rpc`、`listen`、窗口、文件等 | ts-rs 生成 `RpcSchema`（114 个命令），每个 crate 另有自己的 bindings | 模块单例 `platform`（`registry.ts:36`），启动时可以换实现 | 合同集中在一个 `RpcRouter`，调用点分散 |
+
+**推送怎么接**
+
+| 项目 | 在哪订阅 | 放进哪里 | 防止旧回复覆盖新状态 | 重载、重连后怎么恢复 |
+|---|---|---|---|---|
+| GitHub Desktop | `ui/index.tsx:367-399`、`lib/stores/app-store.ts:1129-1140`、`ui/app.tsx` | `AppStore` 的私有字段，每帧合并一次通知 | IPC 没有；异步工作在 await 之后重新核对身份（`app-store.ts:2329-2343`） | 渲染端全部重建，`loadInitialState()` 读本地库 |
+| Signal | `ts/background.preload.ts:1385-1430` | 经 `window.reduxActions` 写进 Redux | IPC 没有；搜索等处丢弃不是最新的结果（`ts/state/ducks/search.preload.ts:786-789`） | 从主进程的 SQL 重建，再 `initializeRedux` |
+| Cherry Studio | `useIpcOn`、`ipcApi.on`，分散在组件、hook 和服务里 | AI 流放在 `MessageProjectionService`；数据变化让 SWR 重取 | AI 流有：只接受 revision+1，出现断档就用新的 `subscriptionId` 重新挂上，旧订阅的事件丢弃（`docs/dev/references/ai/execution-overlay.md:85-89`） | 重挂时读取当前基线 |
+| Insomnia | `src/ui/renderer-listeners.ts`、`root.tsx`、`AppDataCacheProvider` | 由推送驱动的 TanStack 客户端 `dbQueryClient` | 没有顺序保护，只有几处局部守卫 | 重载时全部重跑；登出时直接 `window.location.reload()` 清空内存状态（`root.tsx:376-384`） |
+| clash-verge-rev | **只有一处**：`services/bus/use-event-bus.ts`，在 `pages/_layout.tsx` 挂一次 | 用纯 reducer action 写 store；刷新类事件只让 SWR 重取 | **有**：`store/store-reads.ts` 维护 `runRevision`，读取回来时修订号对不上就丢；`src/AGENTS.md` 明文要求旧回复不能覆盖新状态 | 先订阅，再补读一次（`onSubscribed()`）；窗口聚焦时重读；可见时每 30 秒轮询 |
+| Jan | 分散在多个 hook 和组件里 | 各个 zustand store | 没有统一机制，只有几处局部计数器 | 重新初始化 ServiceHub，从 Rust 设置库补回 23 个持久化 store |
+| Spacedrive | `SubscriptionManager` 按过滤条件合并订阅 | TanStack 缓存，用 `setQueryData` 深合并 | 没有修订号；事件丢失时后端发 `Refresh`，前端对全部查询 `invalidateQueries()` | 断连时整棵界面树换成遮罩，重连后重新挂载、重新拉取 |
+| Yaak | 启动时在模块顶层 `listen`（`crates/yaak-models/guest-js/store.ts:18`） | jotai 原子 | 没有修订号；切换工作区时整份快照替换，也没有请求令牌 | 重载后重读当前工作区的整份快照 |
+
+**全局 store 和库**
+
+| 项目 | 全局 store | 谁能写 | 状态库 | 路由 | 数据请求库 |
+|---|---|---|---|---|---|
+| GitHub Desktop | `AppStore`（`lib/stores/app-store.ts`，13k 行） | 只经 `Dispatcher`，注释称它为「the hub for state」（`dispatcher.ts:166-181`）；靠约定 | 无，自写 | 无 | 无 |
+| Signal | Redux，`ts/state/` | 非 React 代码用 `window.reduxActions`，React 只在 smart 容器里写；文件后缀 lint 间接限制 | redux 5 | 无，导航是 Redux slice | 无 |
+| Cherry Studio | 无：状态归主进程 | — | 无 | TanStack Router | SWR |
+| Insomnia | 无（`AGENTS.md:113`：不用 Redux 和 Zustand） | — | 无 | react-router 7 | TanStack Query 5 |
+| clash-verge-rev | 一个：`store/app-store.tsx`（Context 加 reducer） | 只有事件总线和 store 自己的读取（`src/AGENTS.md`）；靠约定 | 无 | react-router 8 | SWR，外面包了一层 |
+| Jan | 多个 zustand store（58 个文件） | 任何地方，包括别的模块直接 `X.setState` | zustand 5 | TanStack Router | 无 |
+| Spacedrive | TanStack 缓存加多个 zustand store | 任何地方 | zustand 5 | react-router-dom 6 | TanStack Query 5 |
+| Yaak | `jotaiStore`（`lib/jotai.ts`） | 任何地方，18 个文件调用了 `jotaiStore.set` | jotai 2 | TanStack Router | TanStack Query 5 |
+
+### 2.3 归纳：桌面项目的普遍做法
+
+1. **只有一层能碰原始通道。** 8 个项目都有这个意图，其中 6 个用机械检查或明文规定来约束：
+   - clash-verge-rev：lint 只许 `services/cmds` 调 `invoke`、只许 `services/bus` 订阅事件，CI 检查不允许用注释关掉（`eslint.config.ts:14-90`、`scripts/check-architecture.mjs`）。
+   - GitHub Desktop：禁止直接导入 `ipcRenderer`（`.eslintrc.yml:163-185`）。
+   - Cherry：渲染端对合同只能 `import type`（`scripts/lint/import-boundaries.mjs:285-288`）。
+   - Signal：按文件后缀限制每个文件能跑在哪个环境。
+   - Jan：用测试禁止扩展里直接 `invoke`。
+   - Yaak：文档规定只有 `packages/platform/src/tauri` 能碰 `@tauri-apps/*`，实际也遵守了。
+2. **类型化请求放在通信层，按后端领域分，或者从合同生成；没有一个项目放进功能目录（8/8）。** 功能侧只做编排：Insomnia 是 `ui/hooks/data/use-<domain>.ts`；clash-verge-rev 是 `hooks/use-*.ts` 加 `services/mutate.ts`；Spacedrive 是通用 hook。
+3. **合同多数是生成的，至少也有一份共享类型表。**
+   - 生成的：clash-verge-rev（specta，CI 校验）、Spacedrive（specta）、Yaak（ts-rs）。
+   - 手写共享表：GitHub Desktop、Cherry（zod，主进程穷尽检查）、Insomnia。
+   - 只有 Cherry 把合同单独放成一个目录（`src/shared/ipc`），并限制渲染端只能取类型。其他项目的合同都放在通信层里面，如 `services/bindings.ts`、`ts-client/generated/`、`lib/ipc-shared.ts`。
+4. **拿到通道的方式，多数是模块单例或全局对象（6/8）。** Jan 放在 store 里。只用 Context 的是 Spacedrive，它也是 8 个里架构最像我们的：核心跑在独立进程，前端经代理连接，有重连。
+5. **推送来的状态有三种放法。**
+   - 有单一 store 的 3 个项目都限定了写入方：clash-verge-rev、GitHub Desktop、Signal。
+   - 没有 store 的 2 个，状态归主进程，渲染端只做缓存：Cherry、Insomnia。
+   - 多个 store、哪里都能写的 3 个，都没有统一的防旧回复机制：Jan、Spacedrive、Yaak。
+
+   store 都放在通信层之外的独立目录（`store/`、`lib/stores/`、`ts/state/`），或者放在客户端包里（Spacedrive 的查询缓存、Yaak 的 models 原子）。
+6. **防止旧回复覆盖新状态。** 显式的修订号只有两个项目：clash-verge-rev（运行状态）和 Cherry（AI 流）。其余靠 await 之后核对身份，或者完全没有。**8 个项目都没有「安全代次」这个概念**，最接近的是 Insomnia 在登出时整页重载。
+7. **目录。** 明确以 `features/<domain>/` 为目标、并用 lint 强制分层的只有 Cherry。它分四层：组合、领域、共享、原语（`renderer.md` §2，`import-boundaries.mjs:784-812`）。其余项目按技术类型分（`components/`、`hooks/`、`pages/`、`routes/`），或者用扁平的功能目录（GitHub Desktop 的 `ui/<feature>`、Spacedrive 的 `routes/<feature>`）。
+8. **库。**
+   - 数据请求库 5/8：TanStack Query 3 个（Insomnia、Spacedrive、Yaak），SWR 2 个（clash-verge-rev、Cherry）。用了的都改过默认值、在外面包了一层：
+     - Insomnia 由推送驱动的那个客户端设为 `staleTime`/`gcTime: Infinity`、`retry: false`、`networkMode: 'always'`（`AGENTS.md:101`），和 §15 里 B 的配置一样；
+     - clash-verge-rev 在 SWR 外面包了一层 TanStack 风格的接口；
+     - Yaak 设为 `retry: false`、`refetchOnMount: false`。
+   - 路由库 6/8。没有路由的两个（GitHub Desktop、Signal）按状态选视图。
+   - 状态库 4/8：zustand 2 个、jotai 1 个、redux 1 个。
+
+### 2.4 候选目标结构对照
+
+用户给了一份示意结构（以 notes 为例）。主链是 `main.tsx → app → features → ipc → contracts`，`shared/ui` 是旁支，供 app 和业务组件复用。它的要点是：
+- `app/nativeEvents.ts` 统一订阅窗口级事件，转成缓存刷新等动作；
+- `features/<x>/hooks.ts` 负责编排查询和写入，`queryKeys.ts` 放缓存键；
+- `ipc/<domain>.ts` 放类型化请求，`ipc/events.ts` 放类型化订阅；
+- `contracts/<domain>.ts` 放跨进程的请求、响应和事件载荷。
+
+**和 8 个项目比：**
+- 主干（外壳 → 功能 → 通信层 → 合同）和 Cherry 的四层一致。
+- 「类型化请求按领域放在 ipc」和 2.3 第 2 条一致。
+- 「合同单独成一层」只有 Cherry 这样做。
+- `nativeEvents.ts` 集中订阅，和 clash-verge-rev 的 `services/bus` 一致。
+- 「hooks 加查询缓存加 queryKeys」是 Insomnia、Spacedrive、Yaak 的做法。
+
+**我们的目录对到这条链上：**
+
+| 候选 | 我们 | 说明 |
+|---|---|---|
+| `main.tsx` | `main.tsx` | 相同 |
+| `app/App.tsx`、`app/providers.tsx` | `app/App.tsx`、`app/provider.tsx`（§3.3） | 相同 |
+| `app/nativeEvents.ts` | `app/provider.tsx` 里的快照接纳中枢（§7），加上快捷键和通知点击（`onShortcut`、`onTaskOpen`）的处理 | 我们的推送不是「事件 → 刷新缓存」，而是「修订号 → 连接拉快照 → 按顺序接纳」，要走 §7 的 13 步。快捷键和通知点击可以放进 `app/native-events.ts`；接纳中枢留在 `provider.tsx` |
+| `features/<x>/hooks.ts` | 原方案的 `features/<x>/api/`（编排 hook） | **改名为 `hooks`**（见下文） |
+| `features/<x>/queryKeys.ts` | 无 | 我们没有查询缓存。按需读取的身份由 `useHostRead` 的 key 表达，写在各功能的 hook 里 |
+| `ipc/client.ts` | `bridge/client.ts` 的核心：传输、超时、连接级状态 | 改为 `services/client.ts`（D6，12-12 用户定） |
+| `ipc/<domain>.ts` | `bridge/client.ts` 里的 140 个公开方法 | 改为 `services/requests/<domain>.ts`，按 Host 命名空间拆（见下文） |
+| `ipc/events.ts` | `bridge/client.ts` 的 `on*` 订阅、`bridge/connection.ts`、`bridge/snapshot/` | 改为 `services/connection.ts`、`services/snapshot/`。连接和快照传输比「事件订阅」重得多：要处理代次、安全代次、修订号合并和读取范围。所以各自成文件 |
+| `contracts/<domain>.ts` | `bridge/` 里的 `contracts.ts`、`decode-contracts.ts`、`generated-wire.ts`、`wire-codec.ts`、`commands.ts`、`drafts.ts`、`feedback.ts`、`settings.ts`、`contract-error.ts`、`metawork-error.ts` | 共约 14.2k 行。`commands.ts` 里是命令名和事件名，Zig 一侧的 `src/bridge/dispatcher.zig` 用的是同一份名字，属于合同，所以放合同这边，不放通信层 |
+| 通信层的其余部分 | `connection.ts`、`snapshot/`、`attachment-receive.ts`、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`window-chrome.ts`、`renderer-errors.ts` | 连同 `client.ts` 共约 4.3k 行 |
+| `shared/ui/` | `components/ui/`、`components/ai/`、`components/` 根目录 | 一一对应 |
+| 放不进链里的 | `app-state/`，改为 `stores/`（见下文）；`i18n/`、`platform/`、`styles/` | 后三个是 shared 的旁支，和 `shared/ui` 同级。要不要套一个 `shared/` 外层目录，见下文 |
+
+**快照 store 放在哪一层**（链上没有 store 层）：
+- 8 个项目里：
+  - 有单一推送 store 的 3 个，都把它放在通信层之外的独立目录：clash-verge-rev 的 `src/store/`、GitHub Desktop 的 `app/src/lib/stores/`、Signal 的 `ts/state/`。写入方限定为事件总线或 `Dispatcher`。
+  - Spacedrive、Yaak 把缓存放进客户端包：查询缓存、models 原子。
+  - Cherry、Insomnia 没有 store。
+- **推荐**：`stores/` 单独成一层，位于 features 之下，和 services 并列：`app → features → stores / services → contracts`。stores 只依赖 contracts（快照类型），不依赖 services 的运行时代码。
+- **理由**（从我们的需要推出）：
+  - 快照接纳有 13 步顺序依赖，其中多数跨功能（§7）。如果照 Spacedrive、Yaak 的做法把 store 放进通信层，这些步骤要么跟着进通信层，通信层就得知道输入框、草稿和审批；要么在 app 里做完再写回通信层，那写入方实际上还是 app。
+  - 单独放在 `stores/`、写入口只给 app，和 clash-verge-rev「只有事件总线能写」、GitHub Desktop「只经 Dispatcher 写」是同一类约束。
+
+**类型化请求放在哪，`client.ts` 要不要拆：**
+- **两种写法差在哪**：候选结构把类型化请求放在 `ipc/<domain>.ts`，hooks 只编排。原方案写的是「命令归功能的 `api/`」，但实际 `api/` 里放的也是编排——`useMcpServerActions` 调用的仍然是 `client.renameMcpServer`。是名字和措辞让人以为请求定义在功能里。
+- **8 个项目全部**把类型化请求放在通信层，按后端领域分或者从合同生成，没有一个放进功能目录。
+- **结论：改。**
+  - 类型化请求留在通信层，按 Host 命名空间拆成 `services/requests/<domain>.ts`。
+  - 功能里的编排层改名为 `features/<x>/hooks.ts`，内容多了就改成 `hooks/` 目录。这和候选结构一致，也和 Insomnia 的 `use-<domain>.ts` 一致。
+- **`client.ts` 要拆**。它有 1,976 行、140 个公开方法。按 `commands.ts` 的命名空间算：
+  - `tasks` 25、`mcp` 18、`models` 13、`skills` 12、`attachments` 11；
+  - `workspaces` 10、`files` 9、`inbox` 8；
+  - `updates`、`scheduledTasks`、`host`、`account` 各 6；
+  - 其余的较小。
+- **拆分理由是 owner，不是行数**：每个命名空间在 Host 一侧有自己的 owner，和合同文档的章节一一对应。
+- **拆法**：
+  - `BridgeClient` 只保留传输、超时和连接级状态（`attachmentConnection`、请求序号、预览池）。
+  - 各领域的请求做成挂在它上面的对象，如 `client.mcp.rename(…)`。功能声明窄端口时写 `Pick<BridgeClient, "mcp">`。
+  - 随各功能的 PR 一个领域一个领域地搬，不单独做一次大拆分。
+
+**D6：合同和 fixture 拆到 `contracts/`，通信层从 `bridge/` 改名为 `services/`（12-12 用户定）。** 下面是写死路径的实测数（12-12，基线 `78e677d9`）：
+
+| 改动 | 前端 import 语句 | 测试和工具脚本里的路径串 | `build.zig` | 文档 | Zig 注释 | 做不做 |
+|---|---|---|---|---|---|---|
+| ① 合同拆到顶层 `contracts/` | 合同文件被导入约 109 次（`contracts.ts` 99、`drafts.ts` 6、`feedback.ts` 3、`settings.ts` 1），另有 `bridge/` 内部的相互导入 | 约 42 处：`decode-contracts.ts` 21、`contracts.ts` 9、`commands.ts` 5、`generated-wire.ts` 3（含 `generate-renderer-wire.mjs:9` 的写入目标）、错误类 3、`feedback.ts` 1 | 0 | `transition-compatibility.md:150,165` 里的 `commands.ts`；`project-structure.md:51` 那一行 | 2 处：`legacy_preferences_import.zig:11`、`legacy_handoff_import.zig:11`（`commands.ts`） | 做，PR B |
+| ② fixture 搬到 `contracts/__fixtures__/` | — | 再加 67 处（28 个脚本） | 21 行 `@embedFile` | — | — | 做，PR B（12-12 用户定） |
+| ③ 通信层其余部分从 `bridge/` 改名为 `services/` | 约 20 次：`client.ts` 11、`window-chrome.ts` 3、`renderer-errors.ts` 2、`connection.ts` 2、`attachment-receive.ts` 2 | 约 22 处，其中 1 处在每次构建都会跑的 `verify-frontend-build.mjs:44` | 0（`build.zig` 里另外 2 处 `src/bridge/` 是 Zig 一侧，不动） | 3 行：`transition-compatibility.md:150,165` 里的 `client.ts`；`project-structure.md:51`（§11 本来就要重写这一行）。上一版写「约 5 处」，复核后是 3 行 | 1 处：`legacy_handoff_import.zig:12`（`client.ts`） | 做，PR B（12-12 用户定） |
+
+三项都是机械替换，用 `git mv` 保留历史，一个 PR 就能做完。①②③ 都放进同一个机械改名 PR（PR B），合计约 130 处 import、131 处脚本路径（64 + 67）、`build.zig` 21 行、2 份文档、3 行 Zig 注释。做完以后 `frontend/src/` 下不再有 `bridge/` 目录。
+- **①有实际收益。**
+  - 今天有 107 个文件从 `bridge/` 导入，绝大多数只要合同类型。拆开以后，边界规则可以按目录写：任何层都能导入 `contracts/`；只有 `services/react` 的 hook 能碰 `services/` 的运行时代码。不用再在通信层里一个文件一个文件地列白名单。
+  - 这和 Cherry 的做法一致：渲染端对合同只能取类型。
+- **③的理由**（12-12 用户定，取代上一版「保留 `bridge/`」的建议）：
+  - Zig 的 `src/bridge/` 才是桥本身，名字贴切；前端这一层只是桥一端的客户端，继续叫 bridge 不准确。
+  - 合同拆到 `contracts/` 以后，两边要对得上的是合同，不再需要通信层和 Zig 同名。上一版反对改名的理由（跨语言同名）因此不成立了。
+  - `ipc` 是 Electron 原语的叫法，我们不用 Electron。`host/` 和 `useHost*` 这些 hook 名重复。
+  - `services/` 在 Tauri 项目里最常见：clash-verge-rev 的 `src/services/`（`cmds.ts`、生成的 `bindings.ts`、`mutate.ts`、`query-client.ts`、`bus/`），Jan 的 `web-app/src/services/<domain>/`（22 个领域）。
+  - 风险：同类项目里 `services/` 容易变成大杂烩，比如 Cherry 的 `services/` 里有 AI 传输等业务服务。我们的渲染端没有这类杂项，但仍然写成规则：`services/` 只放 Host/SDK 通道相关的代码（§3.1），顶层条目是登记清单（§9 R11）。
+- **②也做：fixture 最终路径是 `frontend/src/contracts/__fixtures__/`**（12-12 用户定，取代上一版「留在原处」）。
+  - 22 个样本，其中 21 个由 `build.zig` 用 `@embedFile` 嵌入 Zig 测试，28 个脚本共引用 67 次。它们是合同的线上样本，Zig 和前端两边都读，和合同放在一起。
+  - 改法是把 `frontend/src/bridge/__fixtures__/` 这个前缀整体换成 `frontend/src/contracts/__fixtures__/`：`build.zig` 21 行，28 个脚本 67 处。`git grep` 复核过，仓库里引用 fixture 路径的只有这两处，没有文档引用。
+  - 这样前端不再留一个只装样本的 `bridge/` 目录，R1 的登记表里也就没有 `bridge`。
+- **`bridge` 这个词保留在哪**：只在指 Zig 一侧或指 Bridge 这条架构边界时用，比如 `src/bridge/`、`renderer-bridge-contract.md`、「Renderer Bridge 合同」。
+  - 类名 `BridgeClient`（13 个文件 26 处）、`BridgeCommandTimeoutError`（4 个文件 18 处）不改：它们指的是「Bridge 边界的客户端」和「Bridge 命令超时」，属于指称边界。
+  - 今天 App 里的 `bridgeGenerationRef`、`bridgeReady`、`bridgeUnavailable` 会随迁移消失，由 `useHostSession()` 的字段取代（§4.2）。
+- **文中路径的写法**：带行号、作为现状证据引用的路径，用基线上的真实路径（如 `bridge/client.ts:281`），方便核对；说目标结构时一律写 `services/`、`contracts/`。
+
+**要不要套一个 `shared/` 外层目录：**
+- 候选结构把共享 UI 放在 `shared/ui`。8 个项目里没有一个在渲染端用 `shared/` 包住共享层。Cherry 的 `src/shared` 意思不同，是跨进程合同。
+- UI 套件多数是单独的包（Signal `packages/axo`、Yaak `packages/ui`、Cherry `packages/ui`），或者放在 `components/ui`、`components/base`。
+- 套一层要改约 370 处 import：`components/` 249、`i18n/` 103、`platform/` 17。边界规则按目录写，套不套都一样能写。
+- **建议不套。** `components/`、`i18n/`、`platform/`、`styles/` 留在顶层，图上标为 shared 旁支。
+
+**D7：候选结构用的 TanStack Query，在我们这里成不成立**（按 §15 的标准逐条看）：
+- **前提不同。** 候选结构的读取靠 hooks 加查询缓存，`nativeEvents.ts` 把事件转成缓存刷新。用这种模型的 Insomnia、Spacedrive、Yaak 有一个共同前提：后端推送的是「哪份数据变了」，前端按 key 失效或合并。
+- 我们的主读路径是快照。推送来的只是修订号和安全代次，连接层按当前范围去拉整份快照，还要处理块版本、合并、退避和范围绑定的等待（§4.1，`bridge/connection.ts`）。这条管线 TanStack 替代不了。
+- **两种接法：**
+  - **把快照也放进查询缓存**，比如 key 是 `["snapshot", scope]`，修订号来了就 invalidate：
+    - AppConnection 的块版本和视图缓存（`bridge/snapshot/view-cache.ts`）仍然得保留，查询缓存里就会再存一份同样的快照。这才是 §12 担心的「两个事实源」真正出现的情况。
+    - 13 步有序接纳也没有地方放。
+    - **不成立。**
+  - **只把十来种按需读取放进查询缓存**，由 `nativeEvents.ts` 根据快照里的版本号让对应的 key 失效：
+    - 这就是 §15 里的 B。`nativeEvents.ts` 等于把 B 里每个读取各写一遍的「版本变 → invalidate」集中到了一处，这一点比 §15 的写法好。
+    - 但 §15 第 1、2、11 条的结论不变：key 要带上代次；安全代次变化时要同步 `removeQueries`，这里依赖文档没写的行为；订阅释放还得自写；缓存寿命和 Host 订阅对不上，只能设 `gcTime: 0`。
+- **桌面项目里**，用库的都改了默认值、包了一层（2.3 第 8 条），而且没有一个项目有安全代次。Insomnia 遇到登出这种安全变化，是整页重载。我们的合同不允许这样：要立刻清空正文，同时保留阅读位置、展开状态和自定义模型表单的草稿（`renderer-bridge-contract.md:39`）。
+- **D7 不改：不引入。** 但采纳候选结构的一点：「版本号 → 重读」的映射集中放在一处（`app/native-events.ts`，或者 `useHostRead` 读的一张版本表），不分散在各个读取里。
+
+### 2.5 次要依据：通用原则（只保留和桌面项目一致的）
+
+| 原则 | 来源（路径 @ 提交） | 桌面项目里的对应 | 取舍 |
+|---|---|---|---|
+| 按功能分目录 | Redux 风格指南 `docs/style-guide/style-guide.md` @ `ce8d8362`「Structure Files as Feature Folders」；Bulletproof `docs/project-structure.md` @ `9506629e` | Cherry 以 `features/<domain>/` 为目标；GitHub Desktop、Spacedrive 用功能目录。多数项目按技术类型分，但那是现状，不是谁定下的目标 | 采用（D1）。依据是我们自己的根因：没有哪个功能拥有自己的命令，所以全落进了 App（§0） |
+| 单向依赖，用 lint 或测试强制 | Bulletproof `apps/react-vite/.eslintrc.cjs`（`import/no-restricted-paths`）；FSD `src/content/docs/docs/reference/layers.mdx` @ `7baf7a83` | Cherry 的四层加 lint 区域；Signal 的 `no-restricted-paths`；clash-verge-rev 的 IPC 边界检查 | 采用，写成表驱动的测试（§9） |
+| 功能之间不互相导入，在上层组合 | Bulletproof `app/routes/app/discussions/discussion.tsx` | Cherry 的领域层规定「mutually isolated」，跨领域的事在组合层做 | 采用 |
+| 服务端状态和界面状态按来源分开 | TanStack `docs/framework/react/guides/does-this-replace-client-state.md` @ `fa0f5a98`；RTK Query `docs/rtk-query/overview.md` @ `b0ee55c6` | Cherry、Insomnia：状态归主进程，渲染端只做缓存 | 采用这个分类；用什么工具见 D7、§15 |
+| 目录结构不必一步到位 | React 旧文档 `content/docs/faq-structure.md` @ `075d4170`「Don't overthink it」 | Cherry 的 `features/` 也还没落地，按文档分阶段迁 | 功能目录内部不强制分子目录 |
+| 不用框架的条件 | react.dev `src/content/learn/creating-a-react-app.md` @ `3d9862bc` | 8 个项目没有一个用 Next、Remix 这类框架；Insomnia 用的是 React Router 的 SPA 模式（`ssr: false`） | 一致 |
+
+外壳的官方文档：
+- Electron `docs/tutorial/ipc.md` @ `d68d43e1`:96-107：preload 用 `contextBridge.exposeInMainWorld` 暴露一个全局的 `window.electronAPI`。`context-isolation.md`:9：上下文隔离默认开启。
+- Tauri `src/content/docs/develop/calling-rust.mdx` @ `9e07c39b`:71：前端用 `import { invoke } from '@tauri-apps/api/core'`；推送是 Rust 端 `emit`、前端 `listen`（`calling-frontend.mdx`）。
+- 两者交给渲染端的原始入口，都是无状态的全局函数。我们的对应物 `window.zero` 也是全局的；`BridgeClient` 是它上面带状态的一层，这一层怎么提供见 D2。
+
+## 3. 目标结构（问题 1）
+
+### 3.1 分层与依赖方向
+
+12-12 按 §2 的桌面项目调研和用户给的候选结构改过：合同从 `bridge/` 拆出来单独成层；剩下的通信层改名为 `services/`（D6，用户定）；类型化请求按 Host 命名空间拆进 `services/requests/`；功能里的编排层改叫 `hooks`。
+
+```text
+main.tsx
+app/                    组合层：provider、外壳、页面装配、跨功能协调、原生事件到动作的映射（native-events.ts）
+  ↓ 可导入下面所有层
+features/<x>/           功能：界面、编排 hook（hooks.ts，大了改成 hooks/）、局部状态
+  ↓ 只能导入下面各层，不得导入 app/ 和其他功能
+stores/                 全局 store：Host 快照读模型、导航、命令栏反馈（写入口只给 app）
+services/react/         Host 会话的 React 绑定：Context、会话、useHostCommand、useHostRead、进行中登记
+services/               Host/SDK 通道（window.zero 唯一适配）：client 核心、requests/<domain>、连接、快照传输（不导入 React）
+contracts/              合同：类型、解码、生成的线上格式、命令名和事件名、错误类（纯数据）；__fixtures__/ 放线上样本，Zig 和前端测试共用
+── 旁支（shared，供 app 和功能复用）──
+components/  components/ai/  components/ui/  i18n/  platform/  styles/
+```
+
+主链是 `app → features → stores / services → contracts`，和候选结构的 `app → features → ipc → contracts` 对应：我们多了一层 `stores/`，`ipc` 叫 `services`（理由见 §2.4、D6）。
+
+**`services/` 只放 Host/SDK 通道相关的代码：**
+- 放：`client.ts` 核心（传输、超时、连接级状态）、`requests/<domain>.ts`（按 Host 命名空间的类型化请求）、连接（`connection.ts`）、快照传输（`snapshot/`）、预览资源（`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`）、附件接收（`attachment-receive.ts`）、窗口外框（`window-chrome.ts`）、Renderer 错误报告的传输（`renderer-errors.ts`），以及 `react/` 里这些通道的 React 绑定。
+- 不放：业务编排（归功能的 `hooks`）、主题和样式（`styles/`）、国际化（`i18n/`）、本地能力（`platform/`）、全局状态（`stores/`）、合同（`contracts/`），也不放任何「不经过 `window.zero` 的服务」。
+- 这条由 §9 的 R11 守住：`services/` 的顶层条目是一份登记清单，新增要改清单，审查时看得见。
+
+下层之间的方向：
+- `contracts/` 不导入任何其他层，只允许导入 `platform/` 的类型。
+- `services/`（不含 `services/react/`）只能导入 `contracts/` 和 `platform/` 的类型。
+- `services/react/` 只能导入 `services/`、`contracts/` 和 `react`。
+- `stores/` 只能导入 `contracts/`，不导入 `services/` 的运行时代码。
+- 旁支：`components/*` 不得导入 `services/`、`stores/`，只能取 `contracts/` 的类型；`i18n/` 只能导入 `contracts/` 的类型和 `platform/`。
+- `contracts/__fixtures__/` 只放样本，`frontend/src` 的源代码不得导入它（只有测试脚本和 `build.zig` 读）。
+
+依据：
+- **主要依据是桌面项目**（§2.3）：
+  - 只有一层能碰原始通道，8 个项目都有这个意图；
+  - 类型化请求放在通信层、按后端领域分，8/8；
+  - 合同单独成层，用 lint 限制只能取类型，来自 Cherry；
+  - 推送 store 放在通信层之外、写入方受限，来自 clash-verge-rev、GitHub Desktop、Signal；
+  - 外壳 → 领域 → 共享 → 原语四层，来自 Cherry 的 `renderer.md` §2。
+- 次要依据：Bulletproof 的 lint 区域、FSD 的「严格向下」（§2.5）。
+- 下层之间的顺序是从我们的数据流推出来的：传输层不能知道界面；组件只收 props，不碰 Host 状态。现有规则（`frontend-boundaries.test.mjs:69-96`）已经是这样，这里只是补全。
+- 拆分的理由是 owner 和依赖隔离，不是行数，符合 `AGENTS.md`「模块拆分必须有具体的 owner…不以行数…为理由」：App 是唯一能调 Host 的地方，所以每个功能的命令、进行中状态和错误都落在 App 里，功能离开 App 就没法单独测试。
+
+### 3.2 各目录负责什么、不负责什么
+
+| 目录 | 负责 | 不负责 / 不得 |
+|---|---|---|
+| `app/` | <ul><li>`provider.tsx`：组装 HostProvider、各 store 的写入方、I18n</li><li>`App.tsx`：外壳、页面切换、覆盖层</li><li>跨功能协调：导航动作的实现、视图范围组合、快照接纳中枢里跨功能的部分、收件箱交接</li><li>组合页：设置页由各功能的 section 拼成（§7）</li></ul> | 不调 Host 命令（只有 `provider.tsx` 管连接生命周期）；不持有某一个功能自己的进行中、错误或对话框状态 |
+| `features/<x>/` | <ul><li>该功能的界面</li><li>`hooks.ts`（大了改成 `hooks/`）：编排这个功能的 Host 命令和按需读取，统一经 `useHostCommand`、`useHostRead` 和 `useHostClient`。请求本身定义在 `services/requests/<domain>.ts`，不在功能里</li><li>局部的进行中、错误、对话框、焦点状态</li><li>只有本功能用的派生</li><li>对外的组件、hook 和 slot</li></ul> | 不导入 `app/` 和其他功能；不写快照和导航 store；不直接访问 `window.zero`；`hooks` 以外的文件不拿 client |
+| `components/`（根） | 跨功能共享的产品组件：可以带产品语义（文件菜单、附件缩略图、确认提示），数据和动作都从 props 或回调进来 | 不导入 `services/`、`stores/`、features、app；只有一个使用方的组件放回那个功能 |
+| `components/ui/` | Foundation UI，不带产品语义（`docs/ui-design.md:1395`） | 不变 |
+| `components/ai/` | AI 对话呈现 | 不变（`frontend-boundaries.test.mjs:101` 的规则保留） |
+| `stores/`（原 `app-state/`） | <ul><li>`snapshot`：Host 快照读模型、代次、接收时间，加跨功能共用的 selector</li><li>`navigation`：页面、当前任务、新任务草稿、设置目标、搜索是否打开，以及 `NavigationActions` 接口</li><li>`feedback`：命令栏状态，由 `app/command-bar-status.ts` 移来</li></ul> | 写入接口只给 `app/` 用；不放只有一个功能用的派生（跟着功能走）；不放 `.tsx` |
+| `contracts/`（新，从 `bridge/` 拆出） | 合同：`contracts.ts`、`decode-contracts.ts`、`generated-wire.ts`、`wire-codec.ts`、`commands.ts`（命令名和事件名）、`drafts.ts`、`feedback.ts`、`settings.ts`、`contract-error.ts`、`metawork-error.ts`，共约 14.2k 行 | 只放纯数据和纯函数；不导入其他层（`platform/` 的类型除外）；生成文件仍由 `generate-renderer-wire.mjs` 写入；`__fixtures__/`（由 `bridge/__fixtures__/` 搬来）只放线上样本，源代码不导入 |
+| `services/`（原 `bridge/` 去掉合同后的部分，D6） | Host/SDK 通道，`window.zero` 的唯一适配：`client.ts` 核心（传输、超时、连接级状态）、`requests/<domain>.ts`（按 Host 命名空间拆，随功能 PR 逐个搬出）、连接、快照传输、预览资源、附件接收、窗口外框、Renderer 错误报告的传输 | 只放和 Host/SDK 通道有关的代码，不放业务编排、主题、国际化、本地能力（§3.1）；顶层条目是登记清单（R11）；不导入 React（新规则）、stores、components、i18n、features、app |
+| `services/react/`（新） | <ul><li>`HostProvider`：持有 `BridgeClient` 和 `AppConnection` 的生命周期</li><li>`useHostClient`、`useHostSession`：代次、就绪、`viewSyncFailed`、`refresh`、`retry`</li><li>`useHostCommand`、`useHostRead`、`useHostCommandPending`（§5.3、§5.4、§6）</li></ul> | 不导入 stores、components、i18n；命令栏反馈经 `HostProvider` 注入的端口 `{ begin, settle }` 调用，由 app 接到 `stores/feedback`（12-12 改） |
+| `i18n/` | 文案目录、格式化、locale 运行时 | 不变。目录按 locale 全局放，不按功能拆：文案键由全局测试校验（`i18n.test.mjs:112` 遍历全部 `.tsx`） |
+| `platform/` | Renderer 本地能力：剪贴板、本地偏好、按键 | 不变 |
+| `styles/`、`index.css` | 全局 token 与样式 | 不变 |
+
+依据：
+- `contracts/`、`services/`、`services/react/` 三行对应候选结构的 `contracts/`、`ipc/`，以及桌面项目里的通信层（§2.2「通信层和命令」）。`services/` 这个名字和 clash-verge-rev、Jan 的通信层同名（§2.4 D6）。
+- `stores/` 对应 clash-verge-rev 的 `store/`、GitHub Desktop 的 `lib/stores/`、Signal 的 `ts/state/`（§2.4「快照 store 放在哪一层」）。
+- 「写入只给 app」是从我们的数据流推出来的：快照只能由连接写入，否则 Renderer 会自己造出 Host 事实，违反 `architecture.md` §3.1「不能成为 … owner」。导航由 app 写入，是因为导航动作带有跨功能的副作用（§7）。
+
+### 3.3 `app/` 现有文件的去向
+
+| 文件 | 去向 | 理由 |
+|---|---|---|
+| `App.tsx`、`AppShell.tsx`、`PluginNavigation.tsx`、`RendererErrorBoundary.tsx` | 留下 | 组合层 |
+| `host-settings.ts`、`legacy-preferences-import.ts`、`host-drafts.ts`、`legacy-handoff-drafts-import.ts` | **留下** | 它们是按连接运行一次的 provider 级资源。两份 legacy 文件是登记过的过渡代码（`transition-compatibility.md:149,164`），守卫按路径写死，到期就删。`HostSettingsControl` 也和 `useHostSettings` 一起留在 `host-settings.ts`：它带函数，是一个能力的句柄，不是合同，不进 `contracts/`。功能要用 Host 设置时，自己声明需要的窄端口，由 app 从 `useHostSettings` 的结果适配后传入。PR A 的 `FeedbackReports` 就是这样做的，端口是 `AutomaticErrorReportsSetting` |
+| `command-bar-status.ts` | `stores/feedback.ts` | 每个功能都要往命令栏报状态。这对应 Bulletproof 的通知 store |
+| `connection-status.ts` | 留在 `app/` | `provider.tsx` 用 `connectionStatus` 把连接状态报给命令栏。`connectionFailurePresentation` 被连接失败页和命令栏两处用到，也是 app 层的组合 |
+| `product-identity.ts` | `features/account/` | 3 个使用方都在 account |
+| `new-task-model-selection.ts`、`task-model-selection.ts` | 模型选项的派生移到 `stores/`（selector，因为定时任务和 app 都用）；只给输入框用的部分进 `features/composer/` | 消掉 features → app 的导入 |
+| `edit-custom-model.ts` | `features/models/hooks.ts` | 模型命令的编排 |
+| `task-stop-feedback.ts`、`completion-receipt.ts` | `features/tasks/` | Run 的停止反馈和完成回执 |
+| `attachment-removal.ts` | `features/composer/` | 附件 |
+| `conversation-files.ts` | 留在 `app/` | 它跨了 tasks 和 composer：把 Run 里引用的文件给到输入框，属于跨功能协调 |
+| `document-attention.ts`、`side-panel-interaction.ts` | 留在 `app/` | 窗口级协调 |
+
+### 3.4 `app-state/` 现有文件的去向（按使用方计）
+
+- **留在 `stores/`**：这几个有 2 个以上的使用方。
+  - `store.ts` 拆成 `snapshot` 和 `navigation`：`activeTaskId`、`draftOpen`、`draftProjectId` 这三项是导航状态，按 Bulletproof 的分类不该和 Host 快照混在一起。
+  - `selectors.ts`
+  - `snapshot-value.ts`
+  - `task-visibility.ts`
+  - `model-setup.ts`（app、models、scheduled-tasks、settings）
+  - `account-identity.ts`（account、settings）
+  - `run-input.ts`（composer、tasks，还有测试辅助 `product-view-fixture.mjs`）
+  - `run-file-references.ts`（app、task-panel、tasks）
+  - `workspace-file-links.ts`（app、tasks）
+- **跟着功能走**：
+  - `history.ts`（只有 app 用，实际是 tasks 的历史分页）→ `features/tasks/`。
+  - `pendingScopes.ts` → 并入 `services/react` 的进行中登记。
+
+## 4. 功能怎么拿到 client 和快照（问题 2）
+
+### 4.1 评估「读统一从 store 取，写归各功能」
+
+方向对，但照字面做会出三处问题：
+
+1. **快照是按范围读的，读这件事也有输入。** `AppConnection.setScope` 的范围包括：
+   - `taskId`、`beforeRunId`：当前任务和历史游标；
+   - `management`：当前管理页；
+   - `search*`；
+   - `receipts`：输入框提交的回执。
+
+   这些由 App 在 `App.tsx:2655-2692` 拼好（`renderer-bridge-contract.md` §2）。功能「从 store 读」之前，得先有人把它需要的范围声明出去。
+   - **做法**：范围在 app 层组合（`app/view-scope.ts`）。它读导航 store，再读两个功能对外提供的输入：tasks 的历史游标、composer 的回执。
+   - 依据：这相当于 React Router 的 loader 挂在路由上、在路由层声明（说明里列的来源）。我们没有路由，就把声明放在 app 层。
+2. **有不少读取不在快照里。** 以下都是请求/响应式的读取，已经各自有 hook，按 `(generation, securityEpoch, 目标)` 失效：
+   - 收件箱会话和任务：`readInboxConversation`、`readInboxTask`
+   - Skill 目录：`readSkillScope`
+   - 设置：`describeSettings`
+   - 草稿：`readDraft`
+   - 文件预览：`previewFile`
+   - 目录列表：`listWorkspaceDirectory`
+   - 过程页：`readRunProcess`
+   - 文件改动：`fileChangeDiff`
+   - Skill 详情：`skillDetail`
+   - 全局指令：`readGlobalInstructions`
+   - 附件缩略图
+
+   对应的 hook 有 `useSkillScope`、`useInbox`、`useWorkspaceFileTree`、`useFilePreviewTabs`、`useHostSettings`、`useHostDrafts`。
+   - **做法**：请求本身和命令一样，定义在 `services/requests/<domain>.ts`；编排放在功能的 `hooks` 里。代次、安全代次、合并重读、版本驱动重读和释放 Host 订阅这几件共用的事，由共享原语 `useHostRead` 负责（§5.4，12-12 对照时补）。
+   - 依据：8 个桌面项目都把类型化请求放在通信层，由功能侧编排（§2.3 第 2 条）。这类数据在 TanStack 里属于「服务端状态」；是否引入 TanStack Query，对照见 §15。
+3. **写命令之后要等已提交视图**，就是 `refreshCommittedView`，App 里出现了 20 多处。
+   - **做法**：由共享的 `useHostCommand` 按选项处理。
+   - 依据：等价于 TanStack 的「mutation 之后 invalidate」，也和 clash-verge-rev 的 `services/mutate.ts` 一样，统一做重新校验。
+
+另外，「从 store 读」要**真的给功能一个 store**。现在快照在 `useReducer` 里，经 props 往下传；`latestSnapshotRef` 在 App 里被读了十几处，用来在 await 之后取最新值。
+- **做法**：`stores/snapshot` 做成外部 store。React 里用 `useSyncExternalStore` 加 selector 读，非 React 代码用 `snapshotStore.get()` 读，后者取代 `latestSnapshotRef`。
+- 依据：`useSyncExternalStore` 是 React 为外部 store 提供的官方原语。Redux 的 A 级规则是「Only One Redux Store Per App」：我们是一个快照 store，另加两个纯界面的 store。
+
+### 4.2 形态
+
+```ts
+// services/react/host.tsx（shared）
+type HostSession = {
+  generation: string;          // AppConnection 当前代次；"0" 表示没有连接
+  securityEpoch: string;       // 当前安全代次，连接层本来就持有（12-12 补，§15）
+  ready: boolean;
+  viewSyncFailed: boolean;
+  unavailable: boolean;        // = viewSyncFailed || !ready，即今天的 bridgeUnavailable
+  retrying: boolean;           // 即今天的 connectionBusy
+  refresh(): Promise<void>;    // 等下一次已提交视图，即今天的 refreshSnapshot
+  retry(options?: { replaceConnection?: boolean }): Promise<void>;
+};
+function HostProvider(props: { client?: BridgeClient; onSnapshot: …; onGeneration: …; onSecurityInvalidated: …; children }): JSX.Element;
+function useHostSession(): HostSession;
+function useHostClient(): BridgeClient;   // 只允许 features/*/hooks* 导入（§9）
+
+// stores/snapshot.ts（shared）
+function useSnapshot<T>(select: (s: AppSnapshot) => T, equal?: (a: T, b: T) => boolean): T;
+const snapshotStore: { get(): AppSnapshot | null; subscribe(…): () => void };  // 只读面
+// stores/snapshot-writer.ts：accept / invalidate / reset，只允许 app/ 导入
+
+// features/mcp/hooks.ts
+type McpHost = Pick<BridgeClient, "mcp">;  // 窄端口，沿用 InboxClient 的先例；请求定义在 services/requests/mcp.ts
+```
+
+**client 走 Context，不走模块单例。这和多数桌面项目不同**（12-12 改写）：
+- 8 个项目里，6 个用模块单例或全局对象（GitHub Desktop、Signal、Cherry、Insomnia、clash-verge-rev、Yaak），Jan 放在 zustand 里，只有 Spacedrive 用 Context（§2.2）。Electron 和 Tauri 交给渲染端的原始入口本来就是全局的（`window.electronAPI`、`invoke`）。
+- 我们的原始入口 `window.zero` 也是全局的，这一层不变。Context 管的是它上面带状态的 `BridgeClient`，理由是：
+  - `BridgeClient` 的状态绑在一次连接上：`attachmentConnection`、`viewCache`、预览池、请求序号。别的项目的单例要么无状态（`invoke` 的薄包装），要么状态在整个进程里只有一份；我们换代就要换一份。
+  - 测试在同一个进程里会多次渲染 App（8 个渲染整个 App 的测试套件）。用单例的话，状态会在用例之间串，要另写一条重置路径。
+  - 会话状态（代次、就绪、安全代次）本来就是要触发渲染的状态，总得有一个 provider。
+- 架构最像我们的 Spacedrive（核心在独立进程、前端经代理连接、有重连）也这样做：在 `apps/tauri/src/App.tsx:99` 创建 `SpacedriveClient`，由 `SpacedriveProvider` 提供（`packages/ts-client/src/hooks/useClient.tsx`）。
+
+**窄端口**：功能的 `hooks` 用 `Pick<BridgeClient, …>` 声明自己用到哪些领域的请求。测试可以只给部分假实现，审查时也能一眼看清这个功能碰了哪些 Host 命令。依据：仓库里现成的先例 `InboxClient`。
+
+### 4.3 改造前后（MCP 的一个命令）
+
+改造前，`App.tsx:7210-7213`，外加 `commitMcpMutation`（`App.tsx:4833-4846`）：
+
+```tsx
+onRename={(generation, serverId, displayName) =>
+  commitMcpMutation(() => client.renameMcpServer(generation, serverId, displayName))}
+```
+
+改造后：
+
+```ts
+// features/mcp/hooks.ts
+const refreshWhenChanged = (r: McpMutationResult) =>
+  "desiredGeneration" in r && r.outcome !== "unchanged";   // 保留今天 commitMcpMutation 的刷新条件
+export function useMcpServerActions() {
+  const client: McpHost = useHostClient();
+  const command = useHostCommand({ exclusive: true, refresh: refreshWhenChanged, refreshOnError: true });
+  return {
+    pending: command.pending,      // 取代 McpPage 的 serverActionPending，换代自动清
+    rename: (g: string, id: string, name: string) => command.run(() => client.mcp.rename(g, id, name)),
+    // …其余 16 个，每个一行
+  };
+}
+// McpPage 自己调用 useMcpServerActions()、useSnapshot(selectMcp)、useHostSession().unavailable
+// App.tsx 里只剩：<McpPage pluginNavigation={…} query={pluginQuery} onQuery={setPluginQuery} />
+```
+
+`McpPage` 的 25 个 props 减到 3 个。`expectedDesiredGeneration` 仍然由页面从快照读出来，作为参数传给命令（§5.1 的第 3 类）。
+
+## 5. 代次判断归谁（问题 3）
+
+### 5.1 现状：两处的「generation」其实是四种东西
+
+| 类 | 是什么 | 在哪里，有多少 | 归属 |
+|---|---|---|---|
+| 1. 线级代次 | 连接、读取、通知、请求 identity 属于哪一次连接 | `bridge/connection.ts` 全部；`client.ts` 约 12 处 `attachmentConnection.generation`，加上收件箱、草稿、过程页、附件批次的请求 identity（如 `client.ts:281`、`inboxRequest`、`draftRequest`、`:1809`） | **留在通信层（改名后的 `services/`），逻辑不动。** 合同要求「连接层独占 readiness」「旧异步结果不能影响新连接」（`renderer-bridge-contract.md` §2），这是 transport 的职责 |
+| 2. 界面操作的续体 | await 之前记下代次，回来时代次变了就不碰界面 | App 里 `bridgeGenerationRef` 的比较一共 25 行，分布在约 17 个位置：`endTaskPendingOperation` 2923、`runExecutionCommand` 3143-3151、`submitRun`、`addAttachments`、`cancelRun`、`setArchived`、`deleteTask`、通知跳转等。另有两块相关逻辑：换代时由一个中枢统一清空进行中状态（`resetFeedbackContext` 1054-1080，加上 1890-1906）；诊断只在安全代次没变时才显示（`settleOperationFeedback` 963-965，有 11 个调用方） | **交给共享 hook `useHostCommand`**，见 §5.2 |
+| 3. Host 的 CAS 条件 | `expectedDesiredGeneration`（MCP）、`expectedCatalogGeneration`/`expectedSourceGeneration`（Skill）、自动工作区根目录的 `expectedGeneration`、`workspaceEpoch`、`bindingEpoch` | `client.ts` 45 行；App 21 行，另有 MCP props 回调参数 24 行 | **留在功能里。** 这些是从快照读出来的业务事实，作为命令参数交给 Host 去判，和断线重连无关，也不该叫「代次判断」 |
+| 4. 功能内部的「最新一次请求为准」 | `fileChangesGeneration`/`fileChangeRequestGeneration`（31 行）、`deleteDialogRevision`、通知请求序号、`activeTaskIdRef`、`composerDraftScopeRef`、`attachmentAudience`、`useInbox` 的 `detailSequence` | App 及各功能 | **留在各自的功能里。** `useHostCommand` 可以提供一个 `latest` 选项，但不强制 |
+
+另外还有两类按代次的写法：
+- 第 5 类：用代次做 key 重挂组件，约 10 处，例如 `TaskContent key` 7350、`TaskList key` 6608、`draftScope` 5867。
+- 第 6 类：换代时重置的 effect，约 9 处。
+
+迁移以后，它们都改为读 `useHostSession().generation`，留在各自的功能里。
+
+提交对账（`reconcileSubmissionProjection` 709-933）同时比对代次、安全代次和历史代次，是提交流程自己的逻辑，跟输入框走，用 `snapshotStore.get()` 取代 `latestSnapshotRef`。
+
+### 5.2 为什么第 2 类交给共享 hook，而不是 client，也不是各功能自己写
+
+- **不交给 client**：
+  - client 不是 React 代码，也不持有界面状态。
+  - 第 2 类有两半：丢掉旧续体、换代时清掉进行中状态。后一半 client 做不了：即使一个命令永远不返回，进行中标记也要清掉。
+  - 如果让 client 把旧代次的结果统一变成 reject，每个功能的 `catch` 都得认出这种错误，否则会把它当成失败显示出来。
+- **不让各功能自己写**：这两半必须配套，今天的四种写法已经说明手写会走样：
+  1. `runExecutionCommand`、Skill 刷新：`finally` 里比较代次，再加上中枢重置。
+  2. `workspaceBusy`：`finally` 里无条件清掉（3431、3477）。
+  3. 账号：自己的序号加上反馈 epoch（2999-3003）。
+  4. 任务操作：`PendingScopes` 加 `endTaskPendingOperation` 的代次检查，再加上中枢重置。
+
+  还有一些命令路径**完全没有按代次过滤**：
+  - MCP 的 `commitMcpMutation`（4833）
+  - 定时任务的 `commitScheduleMutation`（4821）
+  - Skill 的 `commitSkillMutation`（4796）
+
+  断线重连后，旧连接上的命令结果仍会回到页面的局部状态。按合同，旧结果不该影响新连接；但这样做对用户有没有可见影响，我没有实测。见待决项 D9。
+- **交给共享 hook**：两半在同一个地方，每个功能接入后自然就对。依据：TanStack 的 mutation 生命周期（`useMutation`、`useIsMutating`），以及 clash-verge-rev 的 `services/mutate.ts` 统一意图入口和 `store-reads.ts` 的修订号。设计要照这些通行的语义来，不照 App 现在的某一种写法来（「共享层从标准设计，不从第一个使用方设计」）。
+
+### 5.3 `useHostCommand` 的合同（形状提议，PR-D 再定细节）
+
+```ts
+type HostCommandOptions<T> = {                   // 每个实例一份
+  exclusive?: boolean;          // 同一个 key（没给 key 就是本实例）正在进行时直接返回 busy，取代今天的 xxxBusyRef 守卫
+  refresh?: boolean | ((result: T) => boolean);  // 成功后等已提交视图
+  refreshOnError?: boolean;     // 失败后也刷新（今天 MCP 和定时任务是这样做的）
+};
+type HostCommandCall<T> = {                      // 每次调用一份（12-12 对照时补）
+  key?: HostCommandKey;         // 进入共享登记（§6），如 `task:${id}`；别的功能可以按 key 观察
+  feedback?: {                  // 命令栏反馈：hook 负责 begin/settle 成对
+    source: string;
+    audience: StatusAudience;
+    settle(outcome: HostCommandOutcome<T>): ShellStatus | null;
+  };
+};
+type HostCommandOutcome<T> =
+  | { kind: "settled"; value: T }
+  | { kind: "failed"; error: unknown; securityEpochChanged: boolean } // 安全代次变了就不显示诊断
+  | { kind: "stale" }          // 代次变了：调用方不得改动界面状态
+  | { kind: "busy" }
+  | { kind: "unavailable" };   // session.unavailable
+function useHostCommand<T>(options?: HostCommandOptions<T>): {
+  run(call: () => Promise<T>, each?: HostCommandCall<T>): Promise<HostCommandOutcome<T>>;
+  pending: boolean;            // 本实例在当前代次里有没有在途调用；换代立即为 false（12-12 对照时补）
+};
+```
+
+不变量：
+1. 只在 `generation` 没变的情况下，结果才会以 `settled` 或 `failed` 返回。
+2. 进行中状态（本实例的 `pending` 和共享登记）按代次记账，新代次开始时一定是空的，因此 `resetFeedbackContext` 里清进行中的那些行可以删掉。
+3. `refresh` 在原代次里等待。如果等待期间换了代，结果是 `stale`。
+4. 不做重试，不吞掉 Host 的拒绝。
+5. 反馈成对：调用前 begin；`settled`、`failed` 时 settle；`stale` 不 settle（换代中枢已清空反馈上下文）；`busy`、`unavailable` 不 begin。反馈经 `HostProvider` 注入的端口调用，app 把它接到 `stores/feedback`，所以 `services/react` 仍不导入 stores（§3.2）。
+
+### 5.4 `useHostRead` 的合同（12-12 对照时补，形状提议）
+
+按需读取共用的部分。语义照 TanStack `useQuery`（key、不读时 key 为 null、重读、错误原样返回），但不带缓存：结果只活在使用它的组件里。理由见 §15。
+
+```ts
+// services/react/use-host-read.ts
+type HostFence = { generation: string; securityEpoch: string };
+type HostReadOptions<T> = {
+  key: string | null;                     // 读取对象的身份；null = 不读
+  read(fence: HostFence): Promise<T>;
+  version?: string;                       // Host 公布的读取版本（如 composerSkillVersion）；变了就重读，不清当前数据
+  release?(fence: HostFence): void;       // key 变、换代、卸载时调用，用上一次读取的 fence；安全代次变化不调用
+};
+type HostReadState<T> = {
+  data: T | null;
+  failure: { error: unknown } | null;
+  pending: boolean;                       // 当前受众还没有结果
+  retry(): void;
+};
+function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
+```
+
+不变量：
+1. 结果绑定受众 `(key, generation, securityEpoch)`。渲染时只返回当前受众的结果，所以换代或安全代次一变，旧结果当帧就不显示。
+2. 同一受众同一时刻最多一次在途读取；读取期间的触发合并成结束后的一次重读。
+3. 不重试；不可读这类正常结果由 `read` 原样返回，只有命令错误进 `failure`。
+
+这就是今天 `useSkillScope` 里那套写法（受众比较、`dirty` 循环、释放订阅）的通用版。
+
+## 6. 「操作中」状态归谁（问题 4）
+
+**默认归功能。** 每个功能用 `useHostCommand` 加局部 `useState` 管自己的进行中、错误和提示，例如：
+- MCP 页的提交中状态；
+- Skill 刷新的 `skillRefreshRequest`；
+- 置顶、改名的反馈；
+- 附件的 `attachmentBusy`。
+
+依据：Redux 的「Evaluate Where Each Piece of State Should Live」，局部值留在组件里。
+
+**会挡住别的功能的，用共享登记**（`services/react` 的 `useHostCommandPending(key)`，形态仿 TanStack 的 `useIsMutating({ mutationKey })`：发起方是 owner，其他功能只能观察）：
+
+| key | 发起方（owner） | 今天的状态 | 被谁读 |
+|---|---|---|---|
+| 连接本身 | `HostProvider` | `bridgeReady`、`viewSyncFailed`、`connectionBusy` | `bridgeUnavailable` 和由它派生的 `appMutationDisabled`、`taskMutationDisabled` 共出现 83 次，几乎每个功能都读。**这不进登记，直接是 `useHostSession()`** |
+| `account` | account | `accountBusy`（558） | 模型设置提示和对话框（6031、7510）、设置页（6932）、充值（7420）、自动打开模型设置（2280） |
+| `account.cancel` | account | `accountCancelBusy`（619） | 模型设置提示（6033）、设置页（6518、6934） |
+| `models.configuration` | models（自定义 Provider、模型目录刷新、重置；今天叫 `runExecutionCommand`） | `executionBusy`（559） | 设置页（6933）、模型设置（2281、6032、7510）、输入框（6048） |
+| `workspace.choose` | workspaces（选目录、加项目） | `workspaceBusy`（560） | 输入框 `canSubmit`（2160）、`actionDisabled`（6054） |
+| `task:<id>` | 多个功能：任务列表（改名、归档、删除）、模型（`selectModelForTask`）、Run（`compactTask`） | `taskPending`、`taskPendingScopes`（610、664） | 任务列表、设置页的归档区、撤销 |
+
+不进登记的：
+- `handoffLocked`：收件箱交接到输入框，由 app 的交接协调层传进输入框（§7）。
+- `approvalRequests`：审批功能对外提供 `taskMutationPending`。
+- `attachmentBusy`、`reasoningEffortPending`：只在功能内部用。
+
+**key 是一份封闭清单**，写在 `services/react` 里，新增要改这份清单，审查时看得见。这样「会挡住别的功能」的状态有一个显式名单，不会再散成十几个 ref。
+
+## 7. 跨功能的协调（问题 5）
+
+对照 App 里真实的交互（行号是 `App.tsx` 的），按放在 app 层的哪个模块分组：
+
+| 模块 | 交互 |
+|---|---|
+| **`app/navigation.ts`**：实现 `stores/navigation` 声明的 `NavigationActions`，以 Context 提供给功能 | 搜索结果 → 打开任务（5116-5131）；通知点击 → 打开任务（2388-2458，要关掉设置、模型设置、搜索，并设置 `pendingTaskSelection`）；定时任务 → 打开任务（7292）；Skill「使用」→ 新任务草稿（7089-7117）；工作区移除菜单 → 新任务（6648）；模型设置 → 设置页或定时任务（2319-2363）；`openSettings(target)` 有 6 个入口（3636）；`openAppPage` 用在插件导航、输入框、收件箱和任务内容里（3631）；快捷键 Cmd+K/N（2756-2785） |
+| **`app/view-scope.ts`** | 拼 `ViewScope`：导航，加上 tasks 的历史游标，加上 composer 的回执（2655-2692） |
+| **`app/provider.tsx`** 里的快照接纳中枢 | `onSnapshot`（2462-2571）同步做了 13 件事，**有顺序依赖**：观察 UI 响应 → 收窄历史 → 清输入历史 → 账号反馈 → 审批观察 → 本地提交 → 对账 → 裁剪历史请求 → 裁剪草稿并释放附件 → 释放会话 → `dispatch` → 待选任务和草稿转移 |
+| **`app/handoff.ts`**：收件箱交接 | 收件箱 → 新任务草稿：`startHandoffDraft` → `showHandoffDraft` → `submitRun` 的交接分支 → `finishDraftCreation`（3707-3795、3892-3984）。牵涉 inbox、composer、models（指定模型）、workspaces（草稿目录） |
+| **组合（slot 和 props）** | MCP 安装卡片在任务视图里（`renderRunSupplement` 1109-1151）；`TaskWorkspace` 的 `composer` 和 `taskContent` slot；任务面板接收 `TaskContent` 的预览、改动、成果回调（7398、7423、7439、7451）；文件菜单「引用」→ 输入框（5214-5276）；重试或编辑 → 输入框草稿（5277-5386）；Skill 和 MCP 共用插件页的搜索词（`onQuery` 同时设 `skillsQuery` 和 `mcpQuery`，7083、7173，改为 `PluginNavigation` 持有 `pluginQuery`）；完成回执需要「有没有模态框、在不在当前页」（1929-1966） |
+| **不需要 app 参与** | 文件拖放 → 输入框（4506-4521）：输入框自己订阅 `client.onFileDrop`，再读导航 store 判断是否在工作台、有没有覆盖层，不用 app 转发 |
+
+每类放法的依据：
+- **导航**：没有路由库的两个桌面项目，导航都是全局状态加一组动作：Signal 用 Redux slice `ts/state/ducks/nav.std.ts`，GitHub Desktop 按 `AppStore` 的状态选视图、经 `Dispatcher` 切换。有路由的项目里，`useNavigate` 也是 app 配置、功能使用的共享设施（Bulletproof 同）。我们没有路由，所以接口放在 shared，实现放在 app。实现必须在 app，因为 `openTask` 会动交接、草稿、焦点这些属于多个功能的状态。
+- **快照接纳中枢**：第一批 PR 留在 app，不拆。某个功能搬走时，再把属于它的那一步改成 `snapshotStore` 的同步订阅（接纳时、渲染前回调），并在代码里写明它依赖的顺序。这一步不能简单换成功能里的 `useEffect`：那样会挪到渲染之后执行，时序变了。这是从现有实现推出来的风险。
+- **组合（slot）**：Cherry 的组合层（`windows/`、`routes/`、顶层 `pages/`）负责跨领域的外壳，领域之间互不导入（`renderer.md` §2）；Bulletproof、FSD 同。
+- **设置页本身是一个组合页**：它装着账号、模型、归档（tasks）、关于（account）、全局指令和自动根目录的 section。目前 `features/settings/` 里还放着模型的 UI（`CustomModelsSettings.tsx`、`model-connection.ts`）。目标是：`SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。桌面项目里设置也都是组合层的页面：Jan 的 `routes/settings/*`、Spacedrive 的 `Settings/`、GitHub Desktop 的 `ui/preferences/`。
+
+## 8. 命名（问题 6）
+
+命名是可以自由选择的事，这里只给建议和一句理由。
+
+| 目录 | 建议 | 理由 |
+|---|---|---|
+| `bridge/` | **拆出合同后，其余改名为 `services/`**（12-12 用户定） | <ul><li>Zig 的 `src/bridge/` 才是桥本身；前端这一层只是桥一端的客户端。合同拆到 `contracts/` 以后，两边要对得上的是合同，通信层不必和 Zig 同名</li><li>不叫 `ipc`：那是 Electron 原语的名字。不叫 `host/`：和 `useHost*` 重名。`services/` 在 Tauri 项目里最常见（clash-verge-rev、Jan）</li><li>同类项目的 `services/` 容易变成大杂烩，所以写成规则：只放 Host/SDK 通道相关的代码，顶层条目登记（§3.1、R11）</li><li>实测约 20 处 import、22 处脚本路径（含 `verify-frontend-build.mjs:44`）、2 份文档 3 行、1 行 Zig 注释（§2.4 表中 ③），和拆合同放在同一个 PR（PR B）</li><li>fixture 一起搬到 `contracts/__fixtures__/`（12-12 用户定）：`build.zig` 21 行、脚本 67 处，之后前端不再有 `bridge/` 目录</li></ul> |
+| `contracts/` | **新增，从 `bridge/` 拆出** | <ul><li>今天 107 个文件从 `bridge/` 导入，绝大多数只要合同类型。拆开以后，边界能按目录写，不用在通信层里逐个文件列白名单</li><li>对应候选结构的 `contracts/`，以及 Cherry 的 `src/shared/ipc`（渲染端只能取类型）</li><li>实测约 109 处 import、42 处脚本路径、2 份文档（§2.4 表中 ①），放进 PR B</li></ul> |
+| `services/requests/` | 新增 | 按 Host 命名空间拆 `client.ts` 的 140 个方法，随各功能 PR 逐个搬出。对应候选结构的 `ipc/<domain>.ts`；8 个桌面项目都把类型化请求放在通信层（§2.3 第 2 条） |
+| `services/react/` | 新增 | 放 Host 会话的 React 绑定。和 transport 放在同一个 owner 下，但单独成一个目录，让 `services/` 其余部分保持不导入 React。对应 Spacedrive 的 `ts-client/hooks`、clash-verge-rev 的 `services/mutate.ts` 和 `services/query-client.ts`：都是通信层自带的 React 接口 |
+| `app-state/` | **改成 `stores/`** | <ul><li>迁移后它装的是三个全局 store。桌面项目里同类目录叫 `store/`（clash-verge-rev）、`stores/`（Jan、Spacedrive）、`lib/stores/`（GitHub Desktop）、`state/`（Signal）</li><li>`app-` 前缀读起来像 `app/` 层的一部分，但规则恰恰是 features 能导入它、不能导入 `app/`，名字和规则相冲突</li><li>它在 12-11 刚从 `workbench/` 改名，后面的迁移会让 features 对它的导入成倍增加，要改最好现在改</li></ul> |
+| `features/<x>/api/` | **改叫 `hooks`**（`hooks.ts`，大了改成 `hooks/`） | 里面放的是编排，不是请求定义。`api` 这个名字让人以为请求定义在功能里。候选结构叫 `hooks.ts`，Insomnia 叫 `ui/hooks/data/use-<domain>.ts` |
+| `components/` 根目录 | 不改，补上定义（§3.2） | 对应候选结构的 `shared/ui` |
+| `features/*`、`app/`、`i18n/`、`platform/`、`styles/` | 不改；**不套 `shared/` 外层目录** | 8 个项目都没有在渲染端用 `shared/` 包住共享层；套一层要改约 370 处 import，边界规则也不会因此更好写（§2.4） |
+
+## 9. 边界规则（问题 7）
+
+把 `frontend-boundaries.test.mjs` 的依赖方向部分改写成**表驱动**：一张「层 → 允许导入的层」表就是唯一的事实源，检查逻辑写成纯函数 `checkBoundaries(files: Map<path, source>) → violation[]`。真实源码树和合成的违规样例用同一个函数检查。现有 T6 和交接草稿两条规则用的就是合成样例，可以沿用这个写法。导入解析改用 `typescript`：`ts.createSourceFile` 加遍历 import、export 声明和 `import()`，这样注释里的 import 不会被误判，也能分出「只导入类型」（R5 要用）。`ts.preProcessFile` 分不出只导入类型，不够用。`typescript` 已经是 frontend 的依赖，经 npm workspaces 提升，脚本可以直接用（先例：`scripts/window-chrome.test.mjs:8`）。
+
+下表是最终形态（PR B 之后的目录名）。PR A 先用今天的目录名落地其中的 R1–R6、R9、R10，对照见 §10.4。PR A 有四处比下表更严，以 §10.4 为准，PR B 改名时照搬：R1 也拦截目标不是字面量的 `import()`；根文件按组合层处理；R6 也禁止 `.tsx`；R9 不放过合同文件。R11 在 PR B 加；R7、R8 在 PR C 加（那时才有 `useHostClient` 和 store 写入口），其中 R7 在迁移期间豁免 R10 上限表里的 `app/` 文件，迁完删掉豁免和 R10。
+
+| # | 规则 | 违规样例（每条至少一个，断言 checker 会报出来） |
+|---|---|---|
+| R1 | `src/` 顶层只能有已登记的条目：`app`、`features`、`components`、`stores`、`services`、`contracts`、`i18n`、`platform`、`styles`、`main.tsx`、`bootstrap.ts`、`index.css`、`*.d.ts`。**修掉「改名后规则静默失效」的问题** | 合成树里多一个 `app-state/`、`bridge/` 或 `lib/` |
+| R2 | `features/*` 不得导入 `app/` | `features/x/A.tsx` 导入 `../../app/host-settings.ts` |
+| R3 | `features/x` 不得导入 `features/y`（已有，补样例） | `features/mcp/A.tsx` 导入 `../skills/B.ts` |
+| R4 | 下层和旁支（`stores/`、`services/**`、`contracts/`、`components/**`、`i18n/`、`platform/`）不得导入 `features/` 和 `app/`（对应 Cherry 的共享区域、Bulletproof 的共享区域） | `stores/s.ts` 导入 `../features/x/y.ts` |
+| R5 | 下层之间的顺序按 §3.1；`contracts/` 不导入任何其他层；`components/**` 只能取 `contracts/` 的类型（仿 Cherry 的 `allowTypeImports`） | `services/client.ts` 导入 `../stores/…`；`contracts/x.ts` 导入 `../services/…`；`components/FileMenu.tsx` 值导入 `../contracts/…` |
+| R6 | `services/`（不含 `services/react/`）不得导入 `react`；`stores/` 不得有 `.tsx` | `services/x.ts` 含 `from "react"` |
+| R7 | **Host 访问点**：`useHostClient` 和 `services/client.ts` 的值导入，只允许出现在 `features/*/hooks.ts`、`features/*/hooks/**` 和 `app/provider.tsx`。`services/react/**` 自己是实现，不受此限 | `features/mcp/McpPage.tsx` 导入 `useHostClient`；`app/App.tsx` 出现 `client.renameMcpServer` |
+| R8 | 快照和导航 store 的写入口（`stores/*-writer.ts`）只允许 `app/` 导入 | `features/x/y.ts` 导入 `../../stores/snapshot-writer.ts` |
+| R9 | `window.zero` 只能出现在 `services/`（已有，改路径） | 沿用 |
+| R10 | **迁移期棘轮**：`app/` 下每个文件里不同的 `client.<member>` 数（按语法树数）不得超过表中的上限，表外的 `app/` 文件上限是 0。真实源码树上每个上限必须等于当前值，所以删掉调用的迁移 PR 要同时调低上限。迁完删掉这条，由 R7 接管 | 上限设为 N-1 时，checker 报错 |
+| R11 | **`services/` 只放 Host/SDK 通道**：顶层条目是登记清单——`client.ts`、`requests/`、`react/`、`connection.ts`、`snapshot/`、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`attachment-receive.ts`、`window-chrome.ts`、`renderer-errors.ts`。新增条目要改清单并写明它走哪条 `window.zero` 通道（12-12 新增） | 合成树里多一个 `services/theme.ts` 或 `services/format-date.ts` |
+
+**防止 App.tsx 再长大**：
+- 根因是只有 App 能调 Host。所以主规则是 R7：迁完以后，`app/` 除 `provider.tsx` 外根本拿不到 client，新功能想调 Host 只能写在 `features/x/hooks`。
+- 迁移期间用 R10 的棘轮，保证只减不增。
+- **不设行数上限**：`AGENTS.md` 明确「不以行数为理由」拆分，行数门槛也拦不住「换个地方再长大」。
+- 另有两条可选的辅助规则，列在待决 D10：
+  - `app/` 不得持有某个功能的 `useState`（难以机械判断，不建议）；
+  - 组件 props 数量上限（不建议）。
+
+## 10. 迁移计划（问题 8）
+
+### 10.1 顺序
+
+前提：审批第 2 步合并以后才开工（它会改 `ApprovalPanel.tsx`、两份 i18n、`contracts.ts`、`decode-contracts.ts`）。每个 PR 从最新的 main 开出，一个 PR 只搬一个功能。表里的行数取自对 App.tsx 的逐段清点，是去掉新增接线以后的估计值。
+
+| PR | 内容 | 为什么排在这里 | App.tsx 预计减少 |
+|---|---|---|---|
+| A | 边界守卫改成表驱动，用今天的目录名落地 R1–R6、R9、R10，每条带合成违规样例；清掉今天 5 处 features → app 导入（`product-identity.ts` 搬到 account；`FeedbackReports` 改收自己声明的窄端口 `AutomaticErrorReportsSetting`，由 App 从 `useHostSettings` 适配后传入，`HostSettingsControl` 不搬；`new-task-model-selection.ts` 搬到 `app-state/`）。不改行为。**实施说明见 §10.4** | 改名之前必须先有 R1，否则改名会让规则静默失效 | 约 0（新增 12 行、删 3 行：2 行 import 路径，其余是端口适配） |
+| B | 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
+| C | `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350 |
+| D | `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300 |
+| 1 | 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60 |
+| 2 | MCP | 17 个命令，都是「提交然后刷新」，内部耦合低。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200 |
+| 3 | Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200 |
+| 4 | 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370 |
+| 5 | 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580 |
+| 6 | 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层） |
+| 7 | 审批 | 必须在审批第 2 步之后。约 115 行 | −115 |
+| 8 | 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250 |
+| 9 | 导航、搜索、通知、快捷键、完成回执 | 把 `NavigationActions` 的实现从 App.tsx 移到 `app/navigation.ts`，`GlobalSearch` 的状态归 search | −350 ~ −450 |
+| 10 | 任务列表 | 改名、归档、删除的对话框；历史恢复提示；登记 key `task:<id>` | −700 ~ −780 |
+| 11 | 任务面板（含工作区文件树） | 预览、改动 diff、成果，第 4 类局部序号随之迁走 | −650 ~ −700 |
+| 12 | **形状提议**（只写文档） | 输入框、提交引擎、Run、收件箱交接四者的边界。清点显示：`submitRun`、`localSubmissions`、对账、`cancelRun` 被输入框和 Run 共用；`ComposerFooter` 有 70 个 props；交接要经过 4 个功能。先定 owner 再搬 | 0 |
+| 13–15 | 收件箱交接 → Run 和任务内容 → 输入框和提交 | 按 PR 12 的结论拆，预计 3 个 PR | −420 / −1,000 / −1,300 |
+
+合计约 −6,200 ~ −6,900 行，另有新增的接线和组合。App.tsx 最后预计在 1k–1.5k 行。剩下的是：provider 组装、外壳的 slot 组装、页面切换、覆盖层、视图范围，以及快照接纳中枢里跨功能的部分。
+
+### 10.2 每个 PR 怎么证明行为不变
+
+1. **搬家 PR 不改行为测试的断言。** 能改的只有 import 路径。断言如果要改，只允许一种情况：§5.2 的代次语义差异（D9），而且要在 PR 正文里逐条列出，每条配一个新测试。
+2. **每个 PR 都跑渲染整个 App 的 8 个套件**（§1）。它们经 Vite SSR 渲染整个 App，搭配假的 `window.zero`，覆盖面最大；再加上该功能自己的套件，以及引用被移动模块的测试（「定向测试要带上使用方」）。
+3. `npm run check`（wire 检查加 `tsc --noEmit`）和改写后的边界测试，包括棘轮。
+4. 审查清单：不改 i18n 文案、CSS、DOM 结构和快照 fixture。用 `git diff --stat` 确认这几类文件没有出现在改动里。
+5. **Node 直接加载的约束**：A 类测试靠 Node 原生剥类型直接 import `.ts`，所以：
+   - 被它们引用的纯逻辑必须留在 `.ts` 文件里；
+   - 只用可擦除的语法，不用 `enum`、`namespace`、参数属性；
+   - import 带 `.ts` 扩展名。
+   - 新的 `features/x/hooks.ts` 可以导入 `react`，Node 能解析。
+6. 不在用户的桌面上跑会弹窗口的验收，遵守既有约定。
+
+### 10.3 对 `scripts/*.test.mjs` 的影响
+
+**源码文本断言（D 类），要在搬走对应代码的那个 PR 里，改成指向新文件，或者换成行为测试**：
+
+| 用例 | 断言的内容 | 在哪个 PR 处理 |
+|---|---|---|
+| `frontend-boundaries:177` | `canCreateTask` 表达式、`!newTaskDraftActive \|\| taskIdentityPending \|\| canCreateTask` | 15 |
+| `frontend-boundaries:216` | `appMutationDisabled = bridgeUnavailable`、`actionDisabled=…workspaceBusy`、`<TaskList…tasks=`、`<ConfirmationNotice…task-persistence-error` | C（第一个断言）、8、10 |
+| `frontend-boundaries:248` | 历史持久化降级时的提示 | 10 |
+| `frontend-boundaries:256` | `setDraftWorkspaceById…kind: "explicit"`、`onSelectTask={(id) => { openTask(id)` | 8、10 |
+| `frontend-boundaries:267` | `composerWorkspaceId`、`selectedTaskSummary` | 15 |
+| `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6 |
+| `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4 |
+| `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4 |
+| `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 5 或 15 |
+| `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management）、9 |
+| `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3 |
+| `task-completion-receipt:71` | `setCompletionAcknowledgementFailure(key)`、`task: newTaskDraftActive ? null : activeTask` | 9 |
+
+其他影响：
+
+**按路径加载被移动模块的测试（A 类和 B 类）**：只改路径。
+- `app-connection`（connection-status）
+- `app-navigation`、`feedback-coordination`、`skills-center`（command-bar-status）
+- `edit-custom-model`、`new-task-model-selection`、`task-model-selection`、`output-edit`（conversation-files）
+- `task-completion-receipt`、`task-stop-feedback`、`attachment-removal`、`host-settings`
+
+**写死路径的地方**：
+- `text-context-menu.test.mjs:23` 按 `/src/app/App.tsx` 打桩，`renderer-errors.test.mjs:34` 按 `/src/main.tsx` 打桩。所以 `main.tsx` 要一直从 `./app/App.tsx` 导入。
+- `architecture-boundaries.test.mjs:816` 写死了 `product-identity.ts`（PR A）。
+- `scheduled-tasks.test.mjs:1317` 写死了 `PluginNavigation.tsx`。
+
+**PR B 改名的影响**：`test-support/product-view-fixture.mjs:4` 和 `probe-product-state.mjs:10` 引用了 `app-state`，`frontend-boundaries` 的层名也要改。
+
+**PR B 拆合同、搬 fixture、改 `services/` 的影响**（§2.4 表中 ①②③）：
+- `scripts/verify-frontend-build.mjs:44` 改为导入 `services/renderer-errors.ts`；`scripts/generate-renderer-wire.mjs:9` 的写入目标改为 `contracts/generated-wire.ts`。
+- 测试和工具脚本里约 131 处路径串（合同和通信层 64 处，fixture 67 处），都是前缀替换。
+- `build.zig` 21 行 `@embedFile`：`frontend/src/bridge/__fixtures__/` 换成 `frontend/src/contracts/__fixtures__/`。另外 2 处 `src/bridge/`（`snapshot_contract.zig`、`renderer_errors.zig`）是 Zig 一侧，不动。改完要跑一次 Zig 构建，确认嵌入路径都找得到。
+- Zig 注释 3 行（`legacy_preferences_import.zig:11`、`legacy_handoff_import.zig:11-12`）里的前端路径要跟着改，`src/bridge/commands.zig` 等 Zig 路径不动。
+
+### 10.4 PR A 实施说明（可以直接交给新会话）
+
+**目标**：把依赖方向的守卫改成表驱动、能发现未登记的顶层目录，再清掉今天 5 处 features → app 导入。这样 PR B 改目录名时，规则不会静默失效。**不改运行时行为，不搬 App.tsx 里的逻辑。**
+
+**前提**：从最新 main 开分支；审批第 2 步已经合并（D12）。下面的数字是基线 `78e677d9` 上的实测，开工时重新量一遍；数字变了以开工时为准。
+
+**一、改写守卫**
+
+- 改 `scripts/frontend-boundaries.test.mjs` 第 37–99 行那个用例（"Renderer modules preserve the approved dependency direction"）。同文件里其他用例不动：AI UI、T6、交接草稿，以及 §10.3 列出的源码文本断言。
+- 新写纯函数 `checkBoundaries(files)`：输入 `Map<相对 frontend/src 的路径, 源码>`，输出违规列表，每条带文件、导入目标和规则号。真实源码树和合成违规样例都用这个函数检查。可以放在测试文件里，也可以放到 `scripts/test-support/frontend-boundaries.mjs`。
+- 导入解析用 `typescript`：用 `ts.createSourceFile` 遍历 import、export 声明、`import()` 调用和 `import("…")` 类型引用，并记下是不是只导入类型（`import type`、`export type`、全部说明符都带 `type`）。
+- 指向 `frontend/src` 以外的导入（`assets/brand/*`）和非 TS 文件（`.css`、图片）不按层检查。
+- 层表先用今天的目录名，PR B 再整体换名。合同文件是今天 `bridge/` 里的 10 个：`contracts.ts`、`decode-contracts.ts`、`generated-wire.ts`、`wire-codec.ts`、`commands.ts`、`drafts.ts`、`feedback.ts`、`settings.ts`、`contract-error.ts`、`metawork-error.ts`。PR A 把它们当作 `bridge/` 里的一个子层，PR B 再把它们搬进 `contracts/`。
+
+| 层（今天的名字） | 可以导入 | 今天的实测 |
+|---|---|---|
+| 根文件 `main.tsx`、`bootstrap.ts`、根目录的 `*.d.ts` | 任何层 | 导入 app、bridge、i18n |
+| `app/` | 任何层 | — |
+| `features/<x>/` | 本功能、`app-state/`、`bridge/`、`components/`、`i18n/`、`platform/`；不得导入 `app/` 和其他功能 | 5 处导入 `app/`，由下面第二部分清掉 |
+| `app-state/` | 只有合同文件；不得导入 React，不得有 `.tsx` | 9 处，全是 `contracts.ts` |
+| `bridge/` 的合同文件 | 只有其他合同文件和 `platform/` 的类型；不得导入 React，不得有 `.tsx` | 符合：`settings.ts` 只从 `platform/` 取 `Locale` 类型 |
+| `bridge/` 的其余文件 | `bridge/` 和 `platform/` 的类型；不得导入 React，不得有 `.tsx` | 符合 |
+| `components/`（含 `ai/`、`ui/`） | `components/`、`i18n/`、`platform/`；不得导入 `bridge/`、`app-state/`、features、app | 符合；`components/ai/` 只能经 `../ui/*` 的现有规则保留 |
+| `i18n/` | `i18n/`、`platform/`；合同文件只能取类型 | 3 处，全是只取类型 |
+| `platform/` | 只有 `platform/` | 符合 |
+| `styles/` | 只有 `styles/` | 符合：今天只有 CSS |
+
+- 规则和合成违规样例。每条至少一个样例，断言 checker 报出对应的规则号：
+  - **R1** 顶层条目登记：`app`、`app-state`、`bridge`、`components`、`features`、`i18n`、`platform`、`styles`、`main.tsx`、`bootstrap.ts`、`index.css`、`*.d.ts`。层表里查不到的层也算违规，不能静默放过。`import()` 的目标不是字面量时也报 R1，因为没法判断它进了哪一层。样例：`lib/x.ts`；`features/x/a.ts` 含 `import(name)`。
+  - **R2** `features/` 不得导入 `app/`。根文件按组合层处理：features 导入根文件也算 R2，下层和旁支导入根文件算 R4。样例：`features/x/A.tsx` 导入 `../../app/host-settings.ts`；`features/x/a.ts` 动态导入 `../../main.tsx`。
+  - **R3** 功能之间不互相导入。样例：`features/mcp/A.tsx` 导入 `../skills/B.ts`。
+  - **R4** `app-state/`、`bridge/`、`components/`、`i18n/`、`platform/` 不得导入 features 和 app。样例：`app-state/s.ts` 导入 `../features/x/y.ts`；`i18n/x.ts` 导入 `../app/App.tsx`。
+  - **R5** 下层之间的顺序按上表。样例：
+    - `bridge/client.ts` 导入 `../app-state/store.ts`；
+    - `bridge/contracts.ts` 导入 `./client.ts`（合同文件导入了非合同文件）；
+    - `app-state/x.ts` 导入 `../bridge/client.ts`；
+    - `components/FileMenu.tsx` 导入 `../bridge/contracts.ts`；
+    - `i18n/x.ts` 值导入 `../bridge/contracts.ts`。
+  - **R6** `bridge/` 不得导入 `react`（新）；`app-state/` 不得导入 `react`、不得有 `.tsx`（已有）。`bridge/`（含合同文件）也不得有 `.tsx`，因为 JSX 会隐式导入 React。样例：`bridge/x.ts` 含 `from "react"`；`app-state/x.tsx`；`bridge/view.tsx`。
+  - **R9** `window.zero` 只能出现在 `bridge/`（已有）。合同文件也不行，它们在 PR B 搬出 `bridge/`。按文本匹配，注释里的也算，和旧规则一样。样例：`features/x/y.ts` 含 `window.zero`；`bridge/contracts.ts` 含 `window.zero`。
+  - **R10** 迁移期棘轮：`app/` 下每个文件里不同的 `client.<member>` 个数不得超过上限表。按语法树数：对象是 `client`（或 `….client`）的成员访问，跨行的调用也算；注释、字符串和 import 路径不算。今天的上限是 `App.tsx` 103、`edit-custom-model.ts` 3、`host-settings.ts` 2、`legacy-handoff-drafts-import.ts` 2、`legacy-preferences-import.ts` 1。`host-drafts.ts` 只把 `client` 传给别人，没有成员访问，不进表。12-11 用正则数出的 101、4、3、3、2、1 有两处偏差：把 import 路径里的 `client.ts` 也算了进去；又漏了 App.tsx 里 3 个跨行写的调用。表外的 `app/` 文件上限是 0，防止把调用挪到 `app/` 的新文件里。真实源码树上每个上限必须等于当前值：删掉调用的 PR 要同时调低上限，删掉文件时去掉它那一项。样例：上限设为 N-1 时报错；`app/new.ts` 出现 `client.foo` 时报错。
+- 旧用例里的每条断言都要在新表里有对应规则，覆盖面不能减少。旧断言是：`App.tsx` 在 `app/` 里、`app-state` 无 React 无 `.tsx`、`bridge` 不导入产品层、`components` 不导入 app/features/bridge/app-state、功能之间不互相导入、`window.zero` 只在 `bridge`。
+- R7、R8、R11 不在 PR A 做：R11 在 PR B 加（那时才有 `services/`）；R7、R8 在 PR C 加（那时才有 `useHostClient` 和 store 写入口），R7 在迁移期间豁免 R10 上限表里的 `app/` 文件。
+
+**二、清掉 5 处 features → app**（只改文件位置和类型，运行时行为不变）
+
+| 移动 | 改动的地方 |
+|---|---|
+| `app/product-identity.ts`（1 行）→ `features/account/product-identity.ts`，用 `git mv` | `features/account/` 下 3 个文件的 import（`AboutMetaWorkDialog.tsx:3`、`AboutSettingsContent.tsx:2`、`AccountIdentity.tsx:3`）；`scripts/architecture-boundaries.test.mjs:816` 的路径 |
+| `FeedbackReports` 对 `HostSettingsControl`（`app/host-settings.ts`）的类型导入 → 改由使用方声明自己要的窄端口，`HostSettingsControl` 不搬，和 `useHostSettings` 一起留在 `app/host-settings.ts`。不搬到 `bridge/settings.ts` 的原因：PR B 后它会落进 `contracts/`，那里只放线上格式的类型和解码；`HostSettingsControl` 带函数，是一个能力的句柄，不是合同 | `features/feedback/FeedbackReports.tsx` 定义端口 `AutomaticErrorReportsSetting`（`enabled: boolean \| null`，`record(enabled): Promise<boolean>`），`useFeedbackReports` 改收这个端口；`App.tsx` 拼装时从 `useHostSettings` 的结果适配出端口传进去，行为不变：Host 回复前是 null，写入走同一个 `update`。App.tsx 因此比原写法多几行适配代码 |
+| `app/new-task-model-selection.ts`（214 行）→ `app-state/new-task-model-selection.ts`，用 `git mv`；PR B 后在 `stores/` | import 改 5 处：`App.tsx:209`、`App.tsx:292`、`app/task-model-selection.ts:1`、`features/scheduled-tasks/ScheduledTasksPage.tsx:13`、`scripts/new-task-model-selection.test.mjs:10`。还要处理一处类型依赖，见下 |
+
+- **`new-task-model-selection.ts` 的类型依赖**：它第 8 行是 `import type { Brand } from "../components/ui/BrandIcon.tsx"`，而 `app-state` 不能导入 `components`（现有规则）。
+  - 做法：在这个文件里定义 `ModelVendor`，取值是 `BuiltinProviderId` 加上 `"qwen" | "claude" | "gemini" | "mimo" | "deepseek" | "glm" | "kimi" | "minimax" | "hunyuan" | "openai" | "custom"`，正好是 `catalogModelVendor` 能返回的值和第 211 行 `builtinProviderId ?? "custom"` 的取值。`vendor` 字段改用这个类型，删掉对 `BrandIcon.tsx` 的导入。
+  - 安全性：`ModelSelector.tsx:90,119` 和 `ScheduledTasksPage.tsx:1218` 把 `vendor` 传给 `BrandIcon`，tsc 会检查 `ModelVendor` 是不是 `Brand` 的子集。这是纯类型改动，运行时不变。
+
+**三、完成标准**
+
+1. 真实源码树对 R1–R6、R9、R10 没有违规；每条规则至少有一个合成违规样例，并断言报出的规则号正确。
+2. `features/` 不再导入 `app/`，R2 就是证明。
+3. 旧用例里的断言都有对应规则（见第一部分最后一条）。
+4. 行为不变：不改 i18n 文案、CSS、DOM 结构和 fixture。`git diff --stat` 里除了 `scripts/frontend-boundaries.test.mjs`、新加的 `scripts/test-support/frontend-boundaries.mjs` 和本文，只出现第二部分表里列的文件。`App.tsx` 新增 12 行、删 3 行：2 行 import 路径，其余是把 `useHostSettings` 的结果适配成 `AutomaticErrorReportsSetting` 端口的代码。`FeedbackReports.tsx` 只改这个端口。
+5. 不提前做 R7、R8、R11，也不改目录名（那是 PR B）。
+
+**四、要跑的检查**
+
+- `npm run check`：wire 检查、`tsc --noEmit`、SDK 检查。
+- `npm run format:check`，至少对改过的文件跑 `prettier --check`。
+- 定向测试：
+  ```powershell
+  node --test scripts/frontend-boundaries.test.mjs scripts/architecture-boundaries.test.mjs scripts/new-task-model-selection.test.mjs scripts/task-model-selection.test.mjs scripts/scheduled-tasks.test.mjs scripts/account-menu.test.mjs scripts/host-settings.test.mjs scripts/feedback-preview.test.mjs
+  ```
+- 渲染整个 App 的 8 个套件（§1），因为 `App.tsx` 的 import 变了：
+  ```powershell
+  node --test scripts/attachment-removal.test.mjs scripts/composer-submission.test.mjs scripts/feedback-interaction.test.mjs scripts/model-setup.test.mjs scripts/run-error-report.test.mjs scripts/skill-import-interaction.test.mjs scripts/task-archive-visibility.test.mjs scripts/task-panel.test.mjs
+  ```
+- 全量 `npm run test:node` 交给 CI。
+
+## 11. 长期文档要改的地方（问题 9）
+
+- **`docs/project-structure.md` §2 Renderer**：
+  - 表格：`app-state/` 那行换成 `stores/`；第 51 行 `frontend/src/bridge/` 那行换成 `frontend/src/services/`，职责写成「Host/SDK 通道：`window.zero` 的唯一适配、按 Host 命名空间的请求、连接、快照传输；只放通道相关代码」；新增 `contracts/`、`services/react/`、`components/`（根，共享产品组件）、`styles/` 四行，`contracts/` 那行注明 `__fixtures__/` 放线上样本；第 29 行 Zig 的 `src/bridge/` 不动；`app/` 的边界改为「组合、provider、跨功能协调；不调 Host 命令」；`features/` 补上「Host 命令和按需读取的编排在 `hooks`」。
+  - 第 59 行那段：补上 features 不得导入 `app/`；只有 `features/*/hooks` 拿 client；store 的写入口只给 app。
+  - 仿照 Native 的 §3，新增一段「Renderer 依赖方向」文本块，和 §3.1 的图一致。
+  - 落地方式：PR A 先写方向和规则，PR B 改目录名，PR C、D 补 `services/react` 和 `stores` 的边界。
+- **`docs/transition-compatibility.md`**：只改第 150、165 行里的两个前端路径：`frontend/src/bridge/commands.ts` → `frontend/src/contracts/commands.ts`，`frontend/src/bridge/client.ts` → `frontend/src/services/client.ts`（PR B）。其余不动：按 §3.3 的建议，`host-settings`、`host-drafts` 和两份 legacy 导入都留在 `app/`，路径和守卫名不变。
+- **`docs/validation.md`**：不动。第 172 行引用的测试文件名不变。
+- **`docs/architecture.md` §3.1、`docs/renderer-bridge-contract.md`**：不动。它们说的 Bridge 是架构边界，不是前端目录，这个词保留。复核过 `docs/`（不含 `docs/plans/`）：指前端目录的路径只有上面两份文档里的 3 行，其余的 `bridge` 都指架构边界或 Zig 一侧，没有文档引用 fixture 路径。Renderer「可以缓存 canonical projection，但不是 owner」的表述和本方案一致；连接、代次语义的合同不变，本方案只是换了实现的位置。
+- 本文落地后删除。规则的事实源是 `frontend-boundaries.test.mjs` 的层表加上 `project-structure.md`。
+
+## 12. 不做的事
+
+- **不引入 TanStack Query**（12-12 按 §15 的对照改写）。
+  - 主读路径是 Host 推送修订号、Renderer 按范围拉整份快照，这条管线（`AppConnection`）必须保留。TanStack 能接手的只有十来种按需读取和命令。
+  - 原来写的「会和快照形成两个事实源」不准确：核对了 Skill 目录、收件箱、设置三种读取，没有一份数据同时存在两处（§15.3 第 10 条）。真正的问题在新鲜度：这些读取何时过期由快照里的版本号决定，TanStack 的缓存和新鲜度机制大多要关掉（`gcTime: 0`、`staleTime: Infinity`、不重试、`networkMode: "always"`、不按焦点重取）。
+  - 我们需要它做的部分——代次、安全失效立刻清空、等已提交视图、释放 Host 订阅、命令栏反馈——它都不提供，仍要自写。它的惯用写法默认绕开代次检查，还得加规则禁止直接用。
+  - 按 11 条标准，共享层 B 比 A 少约 60 行，功能层更多，总量不省；另加约 25 kB gzip 和一个运行时依赖。
+  - 所以只借用它的语义和命名，写成 `useHostRead`、`useHostCommand`、`useHostCommandPending`（§5.3、§5.4）。重新评估的触发条件见 §15.6。
+- **不引入路由库**：没有 URL，页面和覆盖层的焦点语义是我们自定义的。`NavigationActions` 只是一个很薄的「路由」。核对过返回栈、通知深链、按页拆分代码、恢复当前页，今天都没有它能满足而 `NavigationActions` 满足不了的需要（§15.5）。
+- **不引入 zustand**：没有它能满足而自写 `useSyncExternalStore` store 满足不了的需要（§15.4）。理由不是体积，它只有 491 B gzip。真正的原因是：它的 store 把 `setState` 暴露给所有导入方，和「只有 app 写」相冲突；包一层只读外观之后，剩下的就是那几十行。它的 devtools 依赖浏览器扩展，在我们的 WebView 里用不上。
+- **不按功能拆 i18n 目录**，不拆 `decode-contracts.ts`（PR B 后在 `contracts/`，9.2k 行，它是一份合同的解码，owner 是一个），不动 `components/ui`、`components/ai`。
+- 不顺手修迁移中看到的问题，见 §13。
+
+## 13. 看到但不在本方案范围的问题（实施时别顺手改）
+
+- `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。
+- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。
+- `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。
+
+## 14. 决定（12-12 用户已批准）
+
+| # | 决定 | 建议 | 理由 |
+|---|---|---|---|
+| D1 | 采用 §3 的分层：`app → features → stores / services → contracts`，components、i18n、platform、styles 是旁支；功能之间不互相导入；编排在功能的 `hooks`；快照从 store 读，只有 app 能写 | 采用（12-12 按桌面项目复核，不变；通信层的名字随 D6 改为 `services`） | 桌面项目：8 个都只让一层碰原始通道；Cherry 用 lint 强制四层（组合 → 领域 → 共享 → 原语），和这里一致。多数桌面项目按技术类型分目录，我们仍按功能分，理由来自自己的根因：没有功能拥有自己的命令，所以全落进 App。Bulletproof、FSD 降为次要依据（§2.5） |
+| D2 | client 走 Context（`HostProvider`），不用模块单例 | Context（12-12 复核，不变，但写明和多数不同） | 桌面项目 6/8 用模块单例或全局对象，Jan 放 store，只有 Spacedrive 用 Context。我们不同的理由来自自己的需要：<br>• `BridgeClient` 的状态绑在一次连接上（`attachmentConnection`、视图缓存、预览池、请求序号），换代要换新的；<br>• 8 个整页测试在同一进程里多次渲染 App，用单例就得另写一条重置路径；<br>• 会话状态（代次、就绪、安全代次）本来就要触发渲染，总得有 provider。<br>架构最像我们的 Spacedrive（核心在独立进程，前端经代理连接，有重连）也是在 `App.tsx:99` 建实例、用 `SpacedriveProvider` 提供。原始入口 `window.zero` 和 Electron、Tauri 一样是全局的，Context 只管它上面带状态的那层 |
+| D3 | 代次判断分三层：线级留在通信层（`services/`）；界面续体统一交给 `useHostCommand`；CAS 参数留在功能 | 采用 | 现在四种手写写法已经走样，也有路径漏掉了过滤；合同要求「旧结果不影响新连接」 |
+| D4 | 共享进行中登记的 key 清单：`account`、`account.cancel`、`models.configuration`、`workspace.choose`、`task:<id>`；连接状态走 `useHostSession`；其余归功能 | 采用 | 这五类确实被别的功能读到，清单之外默认局部。形态照 TanStack 的 `useIsMutating` |
+| D5 | `app-state/` 改名为 `stores/`，单独成一层，位于 features 之下、和 `services/` 并列，只依赖 `contracts/`；在 PR B 做机械改名 | 改（12-12 复核，不变） | 桌面项目里有单一推送 store 的 3 个，都把它放在通信层之外的独立目录（clash-verge-rev `store/`、GitHub Desktop `lib/stores/`、Signal `ts/state/`），并且限定写入方。候选结构没有 store 层；我们需要它，因为快照接纳有 13 步跨功能的顺序依赖，放进通信层就得让通信层认识功能（§2.4）。`app-` 前缀和依赖规则相冲突 |
+| D6 | 合同从 `bridge/` 拆到顶层 `contracts/`，fixture 一起搬到 `contracts/__fixtures__/`；剩下的通信层从 `bridge/` 改名为 `services/`，只放 Host/SDK 通道相关代码（§3.1、R11）；三件放在同一个机械改名 PR（PR B），之后前端不再有 `bridge/` 目录；新增 `services/react/`、`services/requests/` | **改**（12-12 三次：先改为拆出合同；再由用户定，通信层改名为 `services/`；最后用户定 fixture 也搬）；已批准 | 拆合同：任何层都能导入合同，只有 `services/react` 碰运行时代码，边界能按目录写；Cherry、候选结构都这样分。改名：Zig 的 `src/bridge/` 才是桥本身，前端这层只是桥一端的客户端；合同拆开后两边对齐靠合同，不靠目录同名；不用 Electron 的 `ipc`；`host/` 和 `useHost*` 重名；`services/` 在 Tauri 项目里最常见（clash-verge-rev、Jan）。fixture 是合同样本，和合同放在一起，前端不留只装样本的 `bridge/` 目录。实测合计约 130 处 import、131 处脚本路径、`build.zig` 21 行、2 份文档、3 行 Zig 注释，都是前缀替换。`bridge` 一词只留给 Zig 一侧和这条架构边界（含类名 `BridgeClient`） |
+| D7 | 不引入 TanStack Query、zustand、路由库。store 自己用 `useSyncExternalStore` 写；按需读取和命令用自写原语 `useHostRead`、`useHostCommand`，语义和命名照 TanStack。「版本号 → 重读」的映射集中在一处（采纳候选结构的 `nativeEvents` 思路） | 不引入（§15 对照、§2.4 候选结构复核后不变） | **桌面项目 5/8 用了数据请求库**（TanStack Query 3 个、SWR 2 个），但全部改了默认值、包了一层：Insomnia 推送客户端的配置和 §15 的 B 一样。没有一个项目有安全代次，Insomnia 登出时整页重载，我们的合同不允许这样。候选结构的「hooks + queryKeys + 事件转缓存刷新」在我们这里只有两种接法：把快照也放进缓存，就成了两个事实源；只放按需读取，就是 §15 的 B，结论不变。zustand、路由库没有具体需要（§15.4、§15.5）。重新评估的条件见 §15.6 |
+| D8 | 设置页改为 app 层的组合页，各 section 归各自的功能 | 采用（PR 6；12-12 复核，不变） | 它现在装着 4 个功能的内容，模型的 UI 还放在 `features/settings` 里。桌面项目里设置也都是组合层的页面：Jan 是 `routes/settings/*`，Cherry 在 `pages/`，Spacedrive 是 `Settings/`，GitHub Desktop 是 `ui/preferences/` |
+| D9 | 迁移时显露的代次语义差异（MCP、定时任务、Skill 的结果不按代次过滤），是随功能 PR 一起改成丢弃，还是先保持原样 | 随 PR 改，并在正文里逐条列出、配测试 | 合同已经规定了；单独开 PR 的话，同一段代码要改两次 |
+| D10 | 防止 App.tsx 再长大的方式：结构规则 R7，加迁移期的 `client.` 棘轮 R10 | 采用；不设行数上限，也不加 props 数上限 | 直接针对根因；行数门槛拦不住换个地方再长大，`AGENTS.md` 也不以行数为理由 |
+| D11 | 任务对话这一簇（输入框、提交、Run、收件箱交接）在动手前先单独出一份形状提议（PR 12） | 采用 | 这里耦合最深：`ComposerFooter` 有 70 个 props，提交引擎被两边共用，交接要经过 4 个功能。先定 owner 再搬 |
+| D12 | 迁移顺序按 §10.1，在审批第 2 步合并后开工，一个功能一个 PR | 采用 | 基础 PR 在前（清点显示每个功能组都依赖连接和反馈），然后由叶子到中心 |
+| D13 | 类型化请求放在 `services/requests/<domain>.ts`，按 Host 命名空间（`commands.ts` 的 `metawork.<ns>`）拆开 `client.ts` 的 140 个方法，随各功能 PR 逐个搬；功能里只放编排，目录叫 `hooks` | 采用（12-12 新增） | 8/8 桌面项目把类型化请求放在通信层，候选结构也是 `ipc/<domain>.ts`。拆分的 owner 是 Host 命名空间，和合同文档的章节一一对应，不是行数。原方案「命令归功能的 `api/`」名不副实（里面本来就是编排） |
+| D14 | 不套 `shared/` 外层目录；`components/`、`i18n/`、`platform/`、`styles/` 留在顶层，作为旁支 | 不套（12-12 新增） | 8 个项目都没这样做；要改约 370 处 import，边界规则按目录写，套不套都一样 |
+
+## 15. D7 对照：自写原语（A）还是引入 TanStack Query（B）
+
+> 12-12 补。用户要先看两种做法的对照，再决定要不要引入 TanStack Query 等库。顺序是：15.1 先定判断标准，15.2 写两份样本，15.3 逐条对照，最后给推荐。
+> TanStack 的行为以 v5 官方文档为准（tanstack.com/query/latest，12-12 读：useQuery、useMutation、useIsMutating、useMutationState、QueryClient、QueryCache、MutationCache 的参考页，以及 mutations、invalidations-from-mutations、query-invalidation、query-cancellation、network-mode、important-defaults、testing、placeholder-query-data 几篇指南）。文档没写的行为都标「待测」。
+> 本节没有安装任何依赖，也没有改 `src/`。
+
+### 15.1 判断标准
+
+| # | 标准 | 怎样算做到 |
+|---|---|---|
+| 1 | 换代后丢弃旧结果 | 旧连接上发出的读取和命令，结果不进入任何界面状态，也不弹提示；新代次开始时，进行中标记是空的。「会漏」指有一种正常写法能绕开这个检查 |
+| 2 | 安全代次失效立刻清空正文 | 收到当前 generation 的新安全代次后，旧 Host 正文当帧不再显示，也不留在缓存里；迟到的旧代次结果不能再装回去（`renderer-bridge-contract.md:39`） |
+| 3 | 命令之后等已提交视图 | 命令成功时按条件、失败时按需要，等下一份已提交快照装好，再结束「进行中」并给出结果；等待期间换代，按第 1 条处理（今天的 `refreshCommittedView`） |
+| 4 | 共享进行中登记 | D4 的 5 个 key，发起方以外的功能能按 key 观察；换代时清零；key 是封闭清单 |
+| 5 | 命令栏反馈 begin/settle | 成对：每条结束路径（成功、失败、超时、换代）都会 settle，或由中枢清掉；安全代次变了就不显示诊断（`App.tsx:963-965`） |
+| 6 | 取消、卸载、重复点击 | 卸载后结果不改界面，但共享部分（登记、反馈、刷新）照常收尾；重复点击和今天一样，丢弃第二次；同一范围的重复触发合并处理。Host 命令不能中途中止，Native SDK 的 invoke 没有中止，只有显式的取消命令 |
+| 7 | 可测性 | 在现有设施里能写单元测试和整页测试，不加新设施。现有设施是 node:test、jsdom、Vite SSR、@testing-library/react，加上假的 `window.zero` |
+| 8 | 自维护的共享代码量 | `services/react` 等共享层里我们自己写、自己测的行数（估计） |
+| 9 | 依赖成本 | 打包体积、升级风险、供应链面，以及和「主包只有几 MB」的关系 |
+| 10 | 同一份数据存两处 | 同一个 Host 事实，是否同时存在快照和读取缓存里 |
+| 11 | 版本驱动的重读和 Host 侧订阅 | Host 在快照里公布读取版本（如 `composerSkillVersion`），版本变了要重读，但正在显示的数据不清掉；离开范围时释放 Host 侧订阅，即 `readSkillScope(…, null)`（合同 :590） |
+
+第 10、11 条是说明之外加的：第 10 条是说明里点名要核对的，第 11 条是 Skill 样本本身的需要。
+
+### 15.2 对照样本
+
+#### 今天的行为（两种做法都要保持）
+
+**Skill 目录**：`features/skills/useSkillScope.ts`，137 行，App 在 2037-2056 调用两次。
+- 受众是 `(范围, generation, securityEpoch)`。渲染时只显示受众相同的结果（:126），换代或安全代次一变，旧结果当帧就不显示。
+- 同一受众同一时刻最多一次读取。读取期间又被触发，就在这次结束后再读一次（:89 起的 `dirty` 循环）。
+- 触发重读的有三种：受众变化；Host 版本 `scopeVersion` 变化，这时正在显示的目录不清掉；用户重试。
+- 离开范围、换代或卸载时，用上一次读取的安全代次发 `readSkillScope(…, null)`，释放 Host 侧订阅（:72-80）。安全代次变化不释放，因为合同规定同一范围继续读会更新订阅的代次。
+- 不可读是正常结果，不算错误。只有真正的失败才映射成提示，提示里不显示 Host 错误名。
+
+**`skillDetail`** 更简单。`SkillContent` 挂载时读一次（`SkillsPage.tsx:126-145`），不带代次，也不带安全代次。换代后会不会继续显示旧正文，取决于 SkillsPage 会不会重挂，**未实测**。A、B 迁移时都会把它接进同一套代次机制，下面不单独写。
+
+**MCP 重命名**：
+- 页面从快照读 `desiredGeneration`，作为 CAS 参数（§5.1 第 3 类）。
+- `serverActionsLocked` 挡住重复点击（`McpPage.tsx:698`）。`mutateServer` 设本地 `serverActionPending`，在 `finally` 里清掉，不看代次（:1213-1231）。
+- App 的 `commitMcpMutation`（4833-4846）：结果带 `desiredGeneration` 且不是 `unchanged` 时，等已提交视图；抛错时先刷新一次再抛。**不比较代次**（D9）。
+- MCP 不用命令栏反馈，页内提示由 `mutationNotice` 给出。
+
+#### A：方案的合同（`useHostCommand` + 局部状态 + 共享登记）
+
+> 两边样本都按今天 `client.ts` 的方法名写（如 `client.renameMcpServer`）。D13 落地后会变成 `client.mcp.rename`，路径从 `api/` 改为 `hooks.ts`，不影响对照结论。
+
+为了写成认真的版本，对正文补了四处，都已改到对应位置：
+- `HostSession` 加上 `securityEpoch`（§4.2）；
+- `useHostCommand` 返回本实例的 `pending`，按代次记账（§5.3）；
+- 命令栏反馈改为 `run` 的可选参数，由 hook 负责 begin/settle 成对（§5.3）；
+- 按需读取用共享原语 `useHostRead`（§5.4）。
+
+```ts
+// features/skills/hooks.ts（A）
+type SkillScopeHost = Pick<BridgeClient, "readSkillScope">;
+export function useSkillScope(reader: SkillReader, active: boolean, workspace?: WorkspaceView) {
+  const client: SkillScopeHost = useHostClient();
+  const version = useSnapshot((s) =>
+    reader === "composer" ? s.capabilities.composerSkillVersion : s.capabilities.managementSkillVersion);
+  const target = useMemo(
+    () => skillReadTarget(active, workspace?.id, workspace?.epoch),   // 今天 :52-60 的那段
+    [active, workspace?.id, workspace?.epoch]);
+  const read = useHostRead({
+    key: target && skillTargetKey(target),
+    version,
+    read: (fence) => client.readSkillScope(fence.generation, fence.securityEpoch, reader, target!), // key 非 null 时 target 非 null
+    release: (fence) => void client.readSkillScope(fence.generation, fence.securityEpoch, reader, null).catch(() => {}),
+  });
+  return {
+    view: read.data,
+    error: read.failure && skillReadErrorMessageId(read.failure.error),
+    retry: read.retry,
+    catalog: read.data?.catalog ?? (target && read.pending ? loadingCatalog : unavailableCatalog),
+  };
+}
+```
+
+```ts
+// features/mcp/hooks.ts（A），即 §4.3
+const refreshWhenChanged = (r: McpMutationResult) => r.desiredGeneration !== null && r.outcome !== "unchanged";
+export function useMcpServerActions() {
+  const client: McpHost = useHostClient();
+  const command = useHostCommand({ exclusive: true, refresh: refreshWhenChanged, refreshOnError: true });
+  return {
+    pending: command.pending,
+    rename: (expected: string, serverId: string, name: string) =>
+      command.run(() => client.renameMcpServer(expected, serverId, name)),
+    // 其余 16 个，每个一行
+  };
+}
+
+// features/mcp/McpPage.tsx（A）
+const actions = useMcpServerActions();
+const serverActionsLocked = mutationLocked || actions.pending;
+async function mutateServer(
+  call: (expected: string) => Promise<HostCommandOutcome<McpMutationResult>>,
+  successNotice?: McpMutationSuccessNotice,
+) {
+  const expected = management.desiredGeneration;
+  if (!expected || serverActionsLocked) return;
+  setNotice(null);
+  const outcome = await call(expected);
+  if (outcome.kind === "settled") mutationNotice(outcome.value, successNotice);
+  else if (outcome.kind === "failed") setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
+  // stale、busy、unavailable：不碰界面；pending 由 useHostCommand 按代次清
+}
+// 改名表单：void mutateServer((expected) => actions.rename(expected, selected.id, renameDraft.trim()));
+```
+
+#### B：TanStack Query v5 的惯用写法
+
+代次和安全失效接进 QueryClient 的方式：
+- 每个 Host 读取的 `queryKey` 最后一项是 fence `{ generation, securityEpoch }`。
+- 换代或安全代次变化时，provider 在今天的回调里同步 `removeQueries`。
+- 命令由一层薄包装 `useHostMutation` 负责代次检查和等已提交视图。功能里照惯用写法 `mutate(variables, { onSuccess, onError })`。
+
+```ts
+// services/react/host-query.ts（B，共享）
+export function createHostQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        networkMode: "always",       // 默认 online：系统报离线时查询会暂停（network-mode 指南）。Host 调用不走网络
+        retry: false,                // 默认客户端重试 3 次；Host 的拒绝不能自动重发
+        refetchOnWindowFocus: false, // 默认 true；新鲜度由 Host 版本决定，不由窗口焦点决定
+        staleTime: Infinity,         // 默认 0；只在 key 变、版本变、用户重试时重读
+        gcTime: 0,                   // 默认 5 分钟；没人观察就丢，因为 Host 订阅已释放，缓存不能再当真
+      },                             // refetchOnReconnect 在 networkMode always 下默认就是 false（文档）
+      mutations: { networkMode: "always" },  // mutation 默认不重试（文档），只改网络模式
+    },
+  });
+}
+export type HostFence = { generation: string; securityEpoch: string };
+export const hostKey = <const P extends readonly unknown[]>(fence: HostFence, ...parts: P) => [...parts, fence] as const;
+export const notCurrent = (fence: HostFence) => (query: Query) => {
+  const last = query.queryKey.at(-1) as Partial<HostFence> | undefined;
+  return last?.generation !== fence.generation || last?.securityEpoch !== fence.securityEpoch;
+};
+// app/provider.tsx：今天的 onGeneration、onSecurityInvalidated 回调里各加一行
+queryClient.removeQueries({ predicate: notCurrent(currentFence) });
+
+// services/react/host-mutation.ts（B，共享）
+export function useHostMutation<V, T>(options: {
+  mutationKey?: HostMutationKey;           // D4 的封闭清单，加上功能自己的前缀如 ["mcp", …]
+  mutationFn: (variables: V) => Promise<T>;
+  refresh?: boolean | ((result: T) => boolean);
+  refreshOnError?: boolean;
+}) {
+  const session = useHostSessionRef();     // await 之后读最新值
+  const { generation } = useHostSession();
+  const mutation = useMutation({
+    mutationKey: options.mutationKey,
+    meta: { generation },                  // 登记按代次过滤用
+    mutationFn: async (variables: V) => {
+      const started = session.current.generation;
+      try {
+        const result = await options.mutationFn(variables);
+        if (wants(options.refresh, result)) await session.current.refresh().catch(() => {});
+        throwIfStale(started);             // 代次变了就抛 StaleHostResult
+        return result;
+      } catch (error) {
+        if (error instanceof StaleHostResult) throw error;
+        if (options.refreshOnError) await session.current.refresh().catch(() => {});
+        throwIfStale(started);
+        throw error;
+      }
+    },
+  });
+  // 换代时清掉本实例的 isPending。reset 之后，旧调用的逐次回调还会不会触发，文档没写：待测
+  useEffect(() => mutation.reset(), [generation]);
+  return {
+    ...mutation,
+    // 逐次回调再包一层代次检查：在 reset 生效之前到达的旧结果也要挡住，StaleHostResult 不交给功能
+    mutate: (variables: V, callbacks?: MutateOptions<T, Error, V>) =>
+      session.current.unavailable ? undefined : mutation.mutate(variables, fenced(callbacks, generation)),
+  };
+}
+export function useHostPending(key: HostMutationKey) {
+  const { generation } = useHostSession();
+  return useIsMutating({ mutationKey: key, predicate: (m) => m.meta?.generation === generation }) > 0;
+}
+```
+
+```ts
+// features/skills/hooks.ts（B）
+const skillScopeKey = (reader: SkillReader) => ["skills", "scope", reader] as const;
+export function useSkillScope(reader: SkillReader, active: boolean, workspace?: WorkspaceView) {
+  const client: SkillScopeHost = useHostClient();
+  const queryClient = useQueryClient();
+  const fence = useHostFence();
+  const version = useSnapshot(/* 同 A */);
+  const target = useMemo(/* 同 A */);
+  const readEpoch = useRef(fence.securityEpoch);
+  const query = useQuery({
+    queryKey: hostKey(fence, ...skillScopeKey(reader), target),
+    queryFn: () => {
+      readEpoch.current = fence.securityEpoch;
+      return client.readSkillScope(fence.generation, fence.securityEpoch, reader, target!);
+    },
+    enabled: target !== null,
+  });
+  // Host 版本变了：重读，保留当前数据。版本不能直接放进 key，原因见 15.3 第 11 条
+  const seen = useRef(version);
+  useEffect(() => {
+    if (seen.current === version) return;
+    seen.current = version;
+    void queryClient.invalidateQueries({ queryKey: skillScopeKey(reader) });  // cancelRefetch 默认 true
+  }, [queryClient, reader, version]);
+  // 释放 Host 侧订阅：TanStack 没有对应概念，照今天的写法
+  useEffect(() => {
+    if (!target) return;
+    return () => void client.readSkillScope(fence.generation, readEpoch.current, reader, null).catch(() => {});
+  }, [client, fence.generation, reader, target]);
+  return {
+    view: query.data ?? null,
+    error: query.error && skillReadErrorMessageId(query.error),
+    retry: () => void query.refetch(),
+    catalog: query.data?.catalog ?? (target && query.isPending ? loadingCatalog : unavailableCatalog),
+  };
+}
+```
+
+```ts
+// features/mcp/hooks.ts（B）：惯用写法是一个命令一个 hook
+export const mcpServerKey = ["mcp", "server"] as const;
+export function useRenameMcpServer() {
+  const client: McpHost = useHostClient();
+  return useHostMutation({
+    mutationKey: mcpServerKey,
+    mutationFn: (v: { expected: string; serverId: string; name: string }) =>
+      client.renameMcpServer(v.expected, v.serverId, v.name),
+    refresh: refreshWhenChanged,
+    refreshOnError: true,
+  });
+}
+// 其余 16 个同样各一个 hook
+
+// features/mcp/McpPage.tsx（B）
+const rename = useRenameMcpServer();
+const serverActionsLocked = mutationLocked || useHostPending(mcpServerKey);
+// 改名表单：
+rename.mutate(
+  { expected, serverId: selected.id, name: renameDraft.trim() },
+  {
+    onSuccess: (result) => mutationNotice(result, successNotice),
+    onError: () => setNotice({ tone: "attention", text: t("mcp.mutation.failed") }),
+  },
+);
+```
+
+### 15.3 逐条对照
+
+| # | A 怎么做 | B 怎么做 | 结果 |
+|---|---|---|---|
+| 1 换代丢弃 | 读取：`useHostRead` 渲染时按受众过滤。命令：`run` 在 await 和刷新之后比较代次，返回 `stale`；`pending` 按代次记账。功能代码里不写比较 | 读取：key 末项是 fence，换代时 provider 同步 `removeQueries`。命令：`useHostMutation` 在 mutationFn 里比较代次，`reset()` 清掉本实例的 `isPending`，逐次回调再包一层检查。登记用 `meta.generation` 过滤 | **两边都能做到，都要靠「必须走共享原语」这条规则。** A 的绕开写法是在 `hooks` 里直接 `await client.x.y()`，不经 `useHostCommand`。B 的绕开写法正是文档里的惯用写法：直接 `useQuery({ queryKey: ["skills", id] })`，key 里没有 fence；直接 `useMutation`，hook 级的 `onSuccess` 对每次调用都触发（文档），旧代次的结果也照样处理。所以 B 也要加一条边界规则：功能不得直接用 `useQuery`/`useMutation`，只能用 `services/react` 的包装 |
+| 2 安全代次清空正文 | 受众里有 securityEpoch，旧结果当帧不显示，下一次 effect 清掉；迟到的结果因为受众不符被丢弃 | key 里有 fence，当帧切到新 key，状态是 pending、没有数据；`onSecurityInvalidated` 里同步 `removeQueries` 清掉缓存 | 两边都能做到。**B 依赖两处文档没写的行为**：一是查询被 remove 之后，它在途的请求返回时会不会再写回缓存；二是正挂着的观察者，在它的查询被删掉以后怎么表现。两处都**待测**。`cancelQueries` 只有在 queryFn 用了 `signal` 时才真正取消（文档），而 Host 调用不能中止 |
+| 3 等已提交视图 | `refresh`、`refreshOnError` 选项，在原代次里等 `session.refresh()` | 快照不是 TanStack 的查询，`invalidateQueries` 管不到它。所以要在 mutationFn 里等 `session.refresh()`；也可以在 `onSuccess` 里返回这个 promise，文档说明 mutation 会一直 pending 到它完成。写的是和 A 同一段逻辑 | 一样。TanStack 的「mutation 之后 invalidate」只对按需读取有用，而这些读取何时过期，今天已经由快照里的版本号驱动（第 11 条）。已核对的 Skill、收件箱、设置都是这样，设置是命令回复直接带回新值。所以这个惯用法在我们这里几乎用不上 |
+| 4 共享登记 | `useHostCommandPending(key)`；按代次记账；key 是 `services/react` 里的封闭 union。约 45 行 | `useIsMutating({ mutationKey, predicate })` 是文档 API，任何组件都能用；按 `meta.generation` 过滤，就能做到换代清零；封闭清单用 TS 类型表达。约 20 行 | 两边都能做到，**B 现成，少写约 25 行**。旧调用会一直留在 MutationCache 里，直到 Host 回复或超时，但不影响计数 |
+| 5 命令栏反馈 | `run` 的 `feedback` 参数：调用前 begin，拿到结果后 settle；`stale` 不 settle；`failed.securityEpochChanged` 时不带诊断。约 30 行 | `MutationCache` 的全局 `onMutate`/`onSettled` 读 `mutation.meta.feedback`，全局回调返回的 promise 会被等待（文档）。meta 的类型要另外声明；stale 靠 `StaleHostResult` 识别。约 35 行 | 一样。两边都让反馈不受组件卸载影响：B 用全局回调，A 靠 hook 内部的 promise，卸载后照样跑完 |
+| 6 取消、卸载、重复点击 | 卸载：`run` 照样跑完共享部分，局部 setState 在卸载后不起作用。读取在卸载时直接丢弃结果，并释放订阅。重复点击：`exclusive` 返回 `busy`，或者页面读 `pending`。重复触发：合并成一次重读，同一时刻最多一次在途 | 卸载：文档写明，逐次回调在卸载后不触发，hook 级回调照常触发。读取默认不取消，结果照样进缓存（文档）；在 `gcTime: 0` 下这份结果什么时候被删，**待测**。重复点击：看 `isPending` 或 `useHostPending`。v5 的 `scope: { id }` 是**排队**，不是丢弃（文档），和今天的行为不同，所以不用。重复触发：`invalidateQueries` 默认 `cancelRefetch: true`，先「取消」再发新的；但 Host 调用不能中止，所以 Host 上会同时有两次读取，以后发的那次为准。改成 `cancelRefetch: false` 的话，已有读取在跑时就不再重读，可能漏掉版本变化，所以不能用 | 两边都能保持今天的行为。B 去掉了「同一范围最多一次在途读取」，正确性不受影响；对 Host 负载有没有影响，**待测**。两边都没有中途取消：TanStack 的 mutation 也没有取消 API |
+| 7 可测性 | 测试给 `HostProvider` 传一个假 client；整页测试今天已经在用假 `window.zero`。`useHostRead`、`useHostCommand` 要自己写单元测试，覆盖换代、安全代次、合并、释放、刷新，估计 250–300 行 | 每个渲染测试要包一层新的 `QueryClientProvider`；文档建议每个测试新建 client、关掉重试。8 个整页测试经 App 的 provider 自动带上，不用改。包装层要自己测，约 150 行；上面那几个「待测」的行为，还要各补一个探针测试。TanStack 的状态更新会不会让现有断言要多等一拍（`waitFor`），**待测** | 两边都能在现有设施里测。A 要测的自写代码更多；B 要多验证库在我们这些约束下的行为 |
+| 8 共享代码量（估计，未写出来实测） | `useHostRead` 约 80 行，`useHostCommand`（含 pending、exclusive、refresh、反馈）约 120 行，登记约 45 行。**合计约 245 行** | QueryClient 配置约 20 行，fence key 和删除约 30 行，`useHostMutation` 约 80 行，`useHostPending` 约 20 行，反馈接入约 35 行。**合计约 185 行** | 共享层 B 少约 60 行，但功能层 B 更多。凡是带版本或订阅的读取，每个都要自己补两个 effect，约 15 行。「一个命令一个 hook」的惯用写法，每个命令约 8 行，MCP 17 个命令约 140 行；A 是每个命令 1 行。**总量上 B 不省** |
+| 9 依赖成本 | 无 | `@tanstack/react-query` 5.108.7 本身 13.5 kB（min+gzip），依赖 `@tanstack/query-core` 11.7 kB，合计约 25 kB gzip、88 kB minified（bundlephobia，12-12）。这是 tree-shaking 之前的数，在我们的 Vite 构建里实际增加多少，**待测**。大版本：4.0.0 发布于 2022-07-18，5.0.0 发布于 2023-10-17（npm registry），v4→v5 是一次破坏性升级。到 12-12 没有 6.x 的任何预发布版 | 相对「主包几 MB」，这个体积很小，不构成否决理由，但照规则列出。它会多一个运行时依赖面，要钉死版本 |
+| 10 同一份数据存两处 | — | — | **核对了三种读取，没有一份数据同时存在两处**：<br>• Skill 目录：快照的 management 块只有持久化健康、启用策略健康和导入操作，目录本身只在 readScope 的结果里（合同 :588-590）。<br>• 收件箱：快照有会话行和每行的 revision，消息页只在按需读取里。<br>• 设置：`describeSettings` 返回的语言、错误报告、引导标记，快照里没有。<br>其余 8 种读取没有逐个核对。所以 §12 原来「会和快照形成两个事实源」的说法不准确，已改。真正的问题在新鲜度：这些读取何时过期由快照里的版本号决定，TanStack 自己的新鲜度机制（`staleTime`、聚焦重取、重连重取、mutation 后 invalidate）要么关掉，要么改接到版本号上 |
+| 11 版本重读和 Host 订阅 | `useHostRead` 的 `version`、`release` 两个选项，各 1 行 | 版本不能直接放进 key：每次版本变化查询都会回到 pending，界面会闪一下 loading。用 `placeholderData: keepPreviousData` 也不行，安全代次变化时它会把旧正文留在屏上，违反第 2 条。可行的做法有两种：一是像上面那样用 effect 调 `invalidateQueries`；二是把版本放进 key，再用 `placeholderData` 的函数形式，只在 fence 相同时保留上一份数据（函数能不能拿到上一个 query，v5 签名**待核实**）。订阅释放在 TanStack 里没有对应概念，照今天的写法写一个 effect。缓存寿命和 Host 订阅寿命对不上，只能设 `gcTime: 0` | A 里这是原语的一部分。B 要在每个读取里补写，而且等于放弃了 TanStack 的缓存 |
+
+**B 在这 11 条之外的真实长处**，结论里要算进去：
+- 并发和竞态处理经过大量用户检验；A 的约 245 行要靠我们自己的测试。今天四种手写写法已经走样（§5.2），说明手写确实容易出错。
+- devtools 是一个页面内组件，不依赖浏览器扩展，在 WebView 里能用。它是否默认只打进开发构建，**待核实**。
+- 用的是通行的术语和文档，新人和代理都更容易上手。
+- 以后要用的功能是现成的：分页拼接（`useInfiniteQuery`）、预取、`select`。
+
+**同类项目**（12-12 用 `gh api` 只读取得 package.json；完整的 8 个项目调研见 §2，这里只留最初的 3 个）：
+- clash-verge-rev @ `0ab23e89`：swr 2.5.1、react-router 8.4、ahooks。但它在 SWR 外面包了一层自己的 `queryKey`/`queryFn` 外观（`src/services/query-client.ts`），命令入口也是自己写的 `src/services/mutate.ts`（64 行，负责按 id 串行、重新校验 key、出提示）。也就是说，读取用库，命令自写，这正是 B 在我们这里会变成的样子。
+- Jan web-app @ `49a84bde`：zustand 5.0.3 和 TanStack Router 1.121，没有用 TanStack Query。
+- Pot @ `594d32ed`：jotai 2.10 和 react-router-dom 6.27。**它在 2026-07 已归档**，§2 的调研没有选它。
+- 这些项目的状态多半由前端自己持有、自己持久化（Jan、Pot），或者是前端去拉后端（clash-verge-rev），都没有我们这种「Host 推送带安全代次的版本号」的模型。选什么库跟着状态归谁走。我们的状态全归 Host，前端 store 只有一个写入方，所以这些库能帮上的就少。
+
+### 15.4 zustand
+
+今天和方案落地后，有没有哪个具体需要是 zustand 能满足、而自写的 `useSyncExternalStore` store 满足不了的：
+- **selector 的相等判断**：自写的 `useSnapshot(select, equal?)` 可以带自定义相等函数。这里有一个已知的坑：getSnapshot 必须返回缓存的值，否则会无限重渲染，写的时候要有测试覆盖。zustand v5 默认用 `Object.is`，浅比较靠 `useShallow`。能力上没有差别。
+- **devtools**：zustand 的 `devtools` 中间件接的是 Redux DevTools 浏览器扩展。要在我们的 WebView 里用，需要 Host 开启扩展加载；我没有找到这样的代码（**待核实**）。实际上用不上。
+- **在 React 外订阅**：方案里的 `snapshotStore.get()/subscribe()` 已经提供。快照接纳中枢需要「接纳时、渲染前」的同步订阅（§7），自写 store 能直接做到。
+- **只有 app 能写**：zustand 的 store 会把 `setState` 暴露给每一个导入方，和 §4.2「写入口只给 app」相冲突。为了守住这条，要再包一层只读外观，包完之后，zustand 剩下的就是那几十行 `useSyncExternalStore`。
+- 体积不是问题，zustand 5.1.0 只有 491 B gzip（bundlephobia）。
+
+桌面项目（§2.3 第 5 条）：用 zustand 的 2 个（Jan、Spacedrive）都是多个 store、哪里都能写，也都没有统一的防旧回复机制；有单一 store 并限定写入方的 3 个都没用 zustand（clash-verge-rev 用 Context 加 reducer，GitHub Desktop 自写，Signal 用 Redux）。我们要的正是后一种。
+
+**结论：没有这样的需要。**以后如果要换 zustand 作为实现细节，也不改对外接口。
+
+### 15.5 路由库
+
+今天的页面状态是一个 5 选 1 的 `route`（`App.tsx:430`），加上设置覆盖层和当前任务 id。「返回」只有关闭设置这一层（`onBack={closeSettings}`）。
+- **返回栈**：今天没有多级返回的需求，也没有前进/后退键的产品要求。没有。
+- **从通知深链**：通知点击的来源是 Host 的 `onTaskOpen` 事件，不是 URL。路由库得先把事件转成 URL，再由 URL 转成状态，比 `NavigationActions.openTask` 多绕一步。没有。
+- **按页面拆分代码**：用 `React.lazy` 就能做，不需要路由库。
+- **恢复当前页**：状态在 Host，WebView 重载后从快照恢复，不靠 URL。没有。
+- 体积：react-router 8.5.4 是 65.5 kB gzip，@tanstack/react-router 1.171 是 31 kB gzip，两者另有依赖（bundlephobia）。
+
+桌面项目里 6/8 用了路由库，用的项目都有按地址区分的多页面：Insomnia 的约 170 个路由模块把组织、项目、请求 id 写在路由参数里；Cherry 每个标签页一个 MemoryRouter，各自有返回历史。没用路由的 GitHub Desktop、Signal 和我们一样，按状态选视图（§7）。
+
+**结论：今天和方案落地后，都没有路由库能满足、而 `NavigationActions` 满足不了的具体需要。**如果以后产品要多级返回历史（比如任务之间「返回上一个」），或者要可分享、可恢复的深链 URL（如 `metawork://task/<id>`），再评估。
+
+### 15.6 结论和推荐
+
+逐条结果汇总：
+- 第 1、2、3、5、6、10 条：两边都能做到，B 的写法不比 A 省。第 2、6 条里，B 还依赖几处文档没写明的行为。
+- 第 4 条：B 现成，少写约 25 行。
+- 第 11 条：A 更直接；B 要在每个读取里补写，并放弃缓存。
+- 第 7 条：两边都能测，要测的东西不同。
+- 第 8 条：共享层 B 少约 60 行（A 约 245，B 约 185），功能层 B 更多，总量不省。
+- 第 9 条：B 多约 25 kB gzip 和一个运行时依赖，体积可以接受。
+
+B 最大的长处是成熟度和 devtools。代价是：要改掉 6 项默认值（查询的 `networkMode`、`retry`、`refetchOnWindowFocus`、`staleTime`、`gcTime`，以及 mutation 的 `networkMode`）；要依赖两三处文档没写明的行为；惯用写法默认会漏代次，所以还得加规则禁止直接用。我们需要它做的那部分——代次、安全失效、等已提交视图、订阅释放、命令栏反馈——它都不提供，仍要自己写。
+
+**推荐：不引入 TanStack Query，也不引入 zustand 和路由库。不做部分引入**：B 能单独带来的只有 `useIsMutating`，为约 25 行代码引入 25 kB 不值。
+
+**附带的做法**：A 的原语照 TanStack 的语义和命名来写（key、不读时 key 为 null、pending、retry、按 key 观察进行中）。这样将来如果改用 B，改动集中在 `services/react` 内部和各功能 `hooks` 里的调用点，分层不用动。
+
+出现下面任一情况，就重新评估引入 TanStack Query：
+1. 出现需要跨挂载缓存或分页拼接的读取，比如收件箱历史改成无限加载，或者需要预取；
+2. 按需读取多到 `useHostRead` 覆盖不了，功能开始各写各的；
+3. 迁移期间 `useHostRead`、`useHostCommand` 出了两次以上并发类缺陷。
+
+**待测清单**（决定 B 时才需要测；选 A 就不用测）：
+- 被 remove 的查询，在途请求返回后会不会写回缓存；
+- 挂着的观察者，在其查询被删以后的表现；
+- `gcTime: 0` 下，卸载后才返回的结果在缓存里停留多久；
+- `reset()` 之后，旧调用的逐次回调还触不触发；
+- `placeholderData` 函数形式能不能拿到上一个 query；
+- 在 Vite 构建里实际增加的体积；
+- 现有整页测试需不需要多等一拍；
+- Host 上同一范围两次并发读取对负载的影响；
+- devtools 是否默认只进开发构建。

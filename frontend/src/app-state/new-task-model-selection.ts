@@ -1,11 +1,30 @@
 import type {
+  BuiltinProviderId,
   ModelMetadata,
   ModelRef,
   ModelsView,
   NewTaskModelSelectionIntent,
   ReasoningEffortChoice,
 } from "../bridge/contracts.ts";
-import type { Brand } from "../components/ui/BrandIcon.tsx";
+
+/**
+ * The vendor mark of a model option: an official model's catalog family, or
+ * the builtin provider of a custom source. Every value is one BrandIcon can
+ * draw; the typecheck holds it to that where the options reach BrandIcon.
+ */
+export type ModelVendor =
+  | BuiltinProviderId
+  | "qwen"
+  | "claude"
+  | "gemini"
+  | "mimo"
+  | "deepseek"
+  | "glm"
+  | "kimi"
+  | "minimax"
+  | "hunyuan"
+  | "openai"
+  | "custom";
 
 export type NewTaskModelOption = {
   selectionId: string;
@@ -14,7 +33,7 @@ export type NewTaskModelOption = {
   catalogGeneration: string;
   displayName: string;
   menuLabel?: string;
-  vendor: Brand;
+  vendor: ModelVendor;
   group?: "custom";
   metadata: ModelMetadata | null;
   /** Host's effort choice for a Metask model; null for any other. */
@@ -32,7 +51,7 @@ export type NewTaskModelSelectionState = {
 };
 
 /** Presentation only, for the official catalog; never infer a custom source's vendor. */
-function catalogModelVendor(modelId: string): Brand {
+function catalogModelVendor(modelId: string): ModelVendor {
   const family = modelId.toLowerCase().split("-", 1)[0];
   if (/^qwen(?:\d+(?:\.\d+)*)?$/.test(family)) return "qwen";
 

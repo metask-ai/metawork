@@ -7,7 +7,7 @@ import {
   modelOptionId,
   readyModelOptions,
   newTaskModelSelectionState,
-} from "../frontend/src/app/new-task-model-selection.ts";
+} from "../frontend/src/app-state/new-task-model-selection.ts";
 
 const appSource = readFileSync(
   new URL("../frontend/src/app/App.tsx", import.meta.url),
