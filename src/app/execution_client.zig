@@ -2490,7 +2490,6 @@ fn sessionCaptureRestoreInputs(context: ?*anyopaque) Allocating!port.SessionRest
         .skill = skill,
         .permission_mode = captured.permission_mode,
         .shell_policy = captured.shell_policy,
-        .permission_interaction = captured.permission_interaction,
     };
 }
 
@@ -2708,13 +2707,6 @@ fn sessionPendingUiObservation(context: ?*anyopaque) ?port.SessionPort.PendingUi
     return reply.answer.ok;
 }
 
-fn sessionPermissionStopRequest(context: ?*anyopaque) ?u64 {
-    const remote = remoteOf(context);
-    var reply = call(remote.generation, .permission_stop_request, remote.handle, .{}) orelse return null;
-    defer reply.deinit();
-    return reply.answer.ok;
-}
-
 fn sessionCopyPendingUiRequest(context: ?*anyopaque, allocator: std.mem.Allocator) Allocating!surface.PendingUiRequest {
     const remote = remoteOf(context);
     var reply = call(remote.generation, .copy_pending_ui_request, remote.handle, .{}) orelse return error.DependencyUnreachable;
@@ -2796,7 +2788,6 @@ const session_vtable: port.SessionPort.VTable = .{
     .release_ui_unanswered = sessionReleaseUiUnanswered,
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
     .pending_ui_observation = sessionPendingUiObservation,
-    .permission_stop_request = sessionPermissionStopRequest,
     .copy_pending_ui_request = sessionCopyPendingUiRequest,
     .export_checkpoint = sessionExportCheckpoint,
 };

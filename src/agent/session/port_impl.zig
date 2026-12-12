@@ -83,7 +83,6 @@ fn restoreInputsPort(runtime: *root.Runtime, value: root.SessionRestoreInputs) p
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
-        .permission_interaction = value.permission_interaction,
     };
 }
 
@@ -92,7 +91,6 @@ fn restoreInputsOwned(value: *const port.SessionRestoreInputs) root.SessionResto
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
-        .permission_interaction = value.permission_interaction,
     };
 }
 
@@ -301,11 +299,6 @@ const session_vtable: port.SessionPort.VTable = .{
     .pending_ui_observation = struct {
         fn call(context: ?*anyopaque) ?port.SessionPort.PendingUiObservation {
             return sessionOf(context).pendingUiObservation();
-        }
-    }.call,
-    .permission_stop_request = struct {
-        fn call(context: ?*anyopaque) ?u64 {
-            return sessionOf(context).permissionStopRequest();
         }
     }.call,
     .copy_pending_ui_request = struct {

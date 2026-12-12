@@ -49,7 +49,6 @@ pub const SessionRestoreInputs = struct {
     skill: ?*SkillRestoreInputs,
     permission_mode: session_control.PermissionMode,
     shell_policy: session_control.ShellPolicy,
-    permission_interaction: surface.PermissionInteraction,
 
     /// Releases every part. The value is consumed.
     pub fn release(self: *SessionRestoreInputs) Error!void {
@@ -316,7 +315,6 @@ pub const SessionPort = struct {
         release_ui_unanswered: *const fn (?*anyopaque, u64, u64) Error!void,
         fail_ui_request_identity_contract: *const fn (?*anyopaque, u64) Error!void,
         pending_ui_observation: *const fn (?*anyopaque) ?PendingUiObservation,
-        permission_stop_request: *const fn (?*anyopaque) ?u64,
         copy_pending_ui_request: *const fn (?*anyopaque, std.mem.Allocator) Allocating!surface.PendingUiRequest,
         export_checkpoint: *const fn (?*anyopaque, checkpoint.Limits, checkpoint.Sink, u64, u64, []const u8) Error!checkpoint.Outcome,
     };
@@ -512,10 +510,6 @@ pub const SessionPort = struct {
 
     pub fn pendingUiObservation(self: SessionPort) ?PendingUiObservation {
         return self.vtable.pending_ui_observation(self.context);
-    }
-
-    pub fn permissionStopRequest(self: SessionPort) ?u64 {
-        return self.vtable.permission_stop_request(self.context);
     }
 
     pub fn copyPendingUiRequest(self: SessionPort, allocator: std.mem.Allocator) Allocating!surface.PendingUiRequest {

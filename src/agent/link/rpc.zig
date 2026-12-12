@@ -69,7 +69,7 @@ pub const Method = enum(u16) {
     respond_permission = 23,
     fail_ui_request_identity_contract = 24,
     pending_ui_observation = 25,
-    permission_stop_request = 26,
+    // 26 named permission_stop_request until revision 13; never reuse.
     copy_pending_ui_request = 27,
     export_checkpoint = 28,
     run_execute = 29,
@@ -257,7 +257,6 @@ pub const RestoreInputs = struct {
     skill: ?[]const []const u8,
     permission_mode: control.PermissionMode,
     shell_policy: control.ShellPolicy,
-    permission_interaction: surface.PermissionInteraction,
 };
 
 /// A skill catalog query without its source lifetime: the UI half keeps that
@@ -452,7 +451,6 @@ fn MethodRequest(comptime method: Method) type {
         .conversation_bounds,
         .prepare_compact,
         .pending_ui_observation,
-        .permission_stop_request,
         .copy_pending_ui_request,
         => Empty,
         .request_run_termination => struct { session_id: u64, run_id: u64, signal: control.TerminationSignal },
@@ -527,7 +525,6 @@ fn MethodResponse(comptime method: Method) type {
         .begin_run => BeginRun,
         .execute_prepared_compact => shapes.CompactTerminalResult,
         .pending_ui_observation => ?port.SessionPort.PendingUiObservation,
-        .permission_stop_request => ?u64,
         .copy_pending_ui_request => shapes.PendingUiRequest,
         .export_checkpoint => ExportResponse,
         .run_execute => shapes.TerminalResult,
@@ -695,7 +692,6 @@ pub fn openOptionsToWire(
         .model_binding = value.model_binding,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
-        .permission_interaction = value.permission_interaction,
         .workspace = value.workspace,
         .canonical_user_home = value.canonical_user_home,
         .workspace_epoch = value.workspace_epoch,
@@ -740,7 +736,6 @@ pub fn openOptionsFromWire(
             .model_binding = value.model_binding,
             .permission_mode = value.permission_mode,
             .shell_policy = value.shell_policy,
-            .permission_interaction = value.permission_interaction,
             .workspace = value.workspace,
             .canonical_user_home = value.canonical_user_home,
             .workspace_epoch = value.workspace_epoch,

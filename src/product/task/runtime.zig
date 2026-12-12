@@ -1757,8 +1757,8 @@ pub const Runtime = struct {
                 .approval_revision = if (mutate) change.revision else task.durable.approval_revision,
                 .last_run_id = task_policy.lastConversationRunId(task) orelse 0,
                 .last_compact_id = task_policy.lastConversationCompactId(task),
-                .expected_mode = agentSessionPermission(task.durable.permission_profile, task.durable.permission_interaction).mode,
-                .target_mode = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode,
+                .expected_mode = agentSessionPermission(task.durable.permission_profile).mode,
+                .target_mode = agentSessionPermission(change.target.profile()).mode,
                 .mutate = mutate,
             } },
         };
@@ -2035,7 +2035,7 @@ pub const Runtime = struct {
             if (run.agent_handoff.load(.acquire) != .running or task.runtime.cancel_requested) return .wait;
             var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
             defer lease.deinit();
-            const target = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode;
+            const target = agentSessionPermission(change.target.profile()).mode;
             switch (lease.updatePermissionMode(target)) {
                 .accepted => |pending_id| {
                     if (pending_id) |id| run.prior_policy_request_id = id;
@@ -2664,10 +2664,7 @@ pub const Runtime = struct {
             "{d}",
             .{input.workspace_epoch},
         ) catch unreachable;
-        const permission = agentSessionPermission(
-            input.permission_profile,
-            input.permission_interaction,
-        );
+        const permission = agentSessionPermission(input.permission_profile);
         // Read, not taken. A Session now carries the Task it belongs to, so
         // the identity has to exist before the Session does -- but *taking*
         // it here would burn an id whenever opening the Session fails, and
@@ -2698,7 +2695,6 @@ pub const Runtime = struct {
             },
             .permission_mode = permission.mode,
             .shell_policy = permission.shell,
-            .permission_interaction = permission.interaction,
             .workspace = .{
                 .canonical_root = input.workspace_root,
                 .trust = switch (input.workspace_trust) {
@@ -8728,10 +8724,7 @@ pub const Runtime = struct {
                 self.allocator.destroy(job);
             }
         };
-        const permission = agentSessionPermission(
-            task.durable.permission_profile,
-            task.durable.permission_interaction,
-        );
+        const permission = agentSessionPermission(task.durable.permission_profile);
         job.* = .{
             .allocator = self.allocator,
             .runtime = input.agent_runtime,
@@ -8763,7 +8756,6 @@ pub const Runtime = struct {
                 .protocol = restored_execution.target.protocol,
                 .permission_mode = permission.mode,
                 .shell_policy = permission.shell,
-                .permission_interaction = permission.interaction,
             },
         };
         job.continuation_source_id = input.continuation_source_id;
@@ -8818,7 +8810,6 @@ pub const Runtime = struct {
             if (capabilities) |value| {
                 job.attempt.permission_mode = value.original.permission_mode;
                 job.attempt.shell_policy = value.original.shell_policy;
-                job.attempt.permission_interaction = value.original.permission_interaction;
             }
         }
         task.runtime.active_operation = .{ .restore = .{ .id = attempt_id } };
@@ -11610,27 +11601,20 @@ fn taskExecutionInput(
 const AgentSessionPermission = struct {
     mode: agent.PermissionMode,
     shell: agent.ShellPolicy,
-    interaction: agent.PermissionInteraction,
 };
 
 /// The sole Product compiler from an admitted MetaWork profile to AgentCore
 /// execution configuration. Fresh create and checkpoint restore both consume
 /// this function; callers must not reconstruct the mapping independently.
-fn agentSessionPermission(
-    profile: task_state.PermissionProfile,
-    interaction: task_state.PermissionInteraction,
-) AgentSessionPermission {
-    _ = interaction;
+/// A scheduled Task's Session is no different: which Run nobody may be
+/// watching is a Run's fact, and Product bounds that Run's waits itself.
+fn agentSessionPermission(profile: task_state.PermissionProfile) AgentSessionPermission {
     return .{
         .mode = switch (profile) {
             .approval_required => .accept_edits,
             .full_access => .full_access,
         },
         .shell = .unrestricted,
-        // Every Session waits for an answer and carries the routed rules. A
-        // scheduled Task's Session too: which Run nobody may be watching is
-        // a Run's fact, and Product bounds that Run's waits itself.
-        .interaction = .interactive,
     };
 }
 
@@ -16379,7 +16363,6 @@ test "restore filters that could not be borrowed are not unchanged filters" {
             .skill = inputs,
             .permission_mode = .default,
             .shell_policy = .unrestricted,
-            .permission_interaction = .interactive,
         },
         .skill = inputs,
         .mcp = null,

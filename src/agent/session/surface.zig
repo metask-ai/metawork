@@ -121,11 +121,6 @@ pub const RewindOutcome = union(enum) {
     },
 };
 
-pub const PermissionInteraction = enum {
-    interactive,
-    noninteractive,
-};
-
 /// The most text one user instruction document contributes, in UTF-8 bytes.
 /// The caller reads and truncates at a code point boundary; the Agent only
 /// checks the result.
@@ -301,7 +296,6 @@ pub const SessionOpenOptions = struct {
     model_binding: ModelBinding,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
-    permission_interaction: PermissionInteraction = .interactive,
     workspace: WorkspaceInput,
     canonical_user_home: []const u8 = "",
     workspace_epoch: []const u8 = "",

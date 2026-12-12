@@ -334,10 +334,6 @@ pub fn classifyAgentTerminal(
         .cause = .dependency_contract_failure,
     };
     if (result.failure == .dependency_contract) return contract_failure;
-    if (result.termination_signal) |signal| switch (signal) {
-        .permission_required => return decisionForSignal(signal),
-        else => {},
-    };
     const effective_signal = effectiveTerminationSignal(result);
     if (result.failure == .abi_status) return .{
         .phase = .failed,
@@ -782,11 +778,6 @@ pub fn decisionForSignal(signal: ?agent.TerminationSignal) TerminalDecision {
                 .cause = causeForSignal(value),
             },
         },
-        .permission_required => .{
-            .phase = .stopped,
-            .outcome = .stopped,
-            .cause = .permission_required,
-        },
         .callback_failure,
         .event_pump_failure,
         .event_consumer_notification_failure,
@@ -803,7 +794,6 @@ pub fn causeForSignal(signal: agent.TerminationSignal) task_state.RunCause {
             .session_close => .session_close,
             .app_shutdown => .app_shutdown,
         },
-        .permission_required => .permission_required,
         .callback_failure => |failure| switch (failure) {
             .event => .event_pipeline_failure,
             .ui => .ui_pipeline_failure,
@@ -1284,17 +1274,6 @@ test "Agent terminal facts map into Product Task outcomes" {
     );
     terminal.environment_fault = null;
 
-    terminal.termination_signal = .permission_required;
-    try std.testing.expectEqual(
-        TerminalDecision{
-            .phase = .stopped,
-            .outcome = .stopped,
-            .cause = .permission_required,
-        },
-        classifyAgentTerminal(&terminal),
-    );
-    terminal.termination_signal = null;
-
     terminal.abi_status = .callback_failed;
     terminal.raw_status_code = @intFromEnum(agent.Status.callback_failed);
     terminal.stop_reason = null;
@@ -1310,15 +1289,6 @@ test "Agent terminal facts map into Product Task outcomes" {
     terminal.first_host_failure = .{ .event_pump_failure = .capacity };
     try std.testing.expectEqual(
         TerminalDecision{ .phase = .failed, .outcome = .failed, .cause = .queue_capacity_failure },
-        classifyAgentTerminal(&terminal),
-    );
-    terminal.termination_signal = .permission_required;
-    try std.testing.expectEqual(
-        TerminalDecision{
-            .phase = .stopped,
-            .outcome = .stopped,
-            .cause = .permission_required,
-        },
         classifyAgentTerminal(&terminal),
     );
     terminal.termination_signal = null;
@@ -1362,16 +1332,6 @@ test "Agent terminal facts map into Product Task outcomes" {
     terminal.termination_signal = .{ .interrupted = .user_cancel };
     try std.testing.expectEqual(
         TerminalDecision{ .phase = .cancelled, .outcome = .cancelled, .cause = .user_cancel },
-        classifyAgentTerminal(&terminal),
-    );
-
-    terminal.termination_signal = .permission_required;
-    try std.testing.expectEqual(
-        TerminalDecision{
-            .phase = .stopped,
-            .outcome = .stopped,
-            .cause = .permission_required,
-        },
         classifyAgentTerminal(&terminal),
     );
 
