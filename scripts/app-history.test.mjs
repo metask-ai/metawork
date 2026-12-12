@@ -5,11 +5,8 @@ import {
   historyProgress,
   earlierHistoryGoal,
   narrowHistoryGoals,
-} from "../frontend/src/app-state/history.ts";
-import {
-  initialAppState,
-  appReducer,
-} from "../frontend/src/app-state/store.ts";
+} from "../frontend/src/stores/history.ts";
+import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 const wire = JSON.parse(
   readFileSync(

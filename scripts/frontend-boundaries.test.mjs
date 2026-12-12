@@ -91,7 +91,9 @@ test("Renderer modules preserve the approved dependency direction", async () => 
 const violationSamples = [
   // R1: only registered top-level entries; no import may leave the table.
   ["R1", { "lib/x.ts": "export const x = 1;" }],
-  ["R1", { "app-state2/store.ts": "export const x = 1;" }],
+  ["R1", { "stores2/store.ts": "export const x = 1;" }],
+  // The old store directory: its files live in stores/.
+  ["R1", { "app-state/store.ts": "export const x = 1;" }],
   // The old transport directory: its files live in contracts/ and services/.
   ["R1", { "bridge/client.ts": "export const x = 1;" }],
   ["R1", { "features/x/a.ts": 'import { c } from "../../bridge/client.ts";' }],
@@ -129,7 +131,7 @@ const violationSamples = [
   ["R3", { "features/mcp/A.tsx": 'import { B } from "../skills/B.ts";' }],
   ["R3", { "features/mcp/a.ts": 'type S = import("../skills/B.ts").Skill;' }],
   // R4: lower layers and side branches never import features or app/.
-  ["R4", { "app-state/s.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "stores/s.ts": 'import { y } from "../features/x/y.ts";' }],
   ["R4", { "i18n/x.ts": 'import App from "../app/App.tsx";' }],
   // was: bridge/ (now services/ and contracts/) imports no product layer.
   ["R4", { "services/client.ts": 'import { y } from "../features/x/y.ts";' }],
@@ -144,7 +146,7 @@ const violationSamples = [
   // R5: the order among lower layers.
   [
     "R5",
-    { "services/client.ts": 'import { store } from "../app-state/store.ts";' },
+    { "services/client.ts": 'import { store } from "../stores/store.ts";' },
   ],
   // contracts/ imports no other layer, only platform/ types.
   [
@@ -168,14 +170,11 @@ const violationSamples = [
         'import { readLocalPreference } from "../platform/x.ts";',
     },
   ],
-  [
-    "R5",
-    { "contracts/x.ts": 'import { store } from "../app-state/store.ts";' },
-  ],
+  ["R5", { "contracts/x.ts": 'import { store } from "../stores/store.ts";' }],
   [
     "R5",
     {
-      "app-state/x.ts":
+      "stores/x.ts":
         'import type { BridgeClient } from "../services/client.ts";',
     },
   ],
@@ -203,9 +202,9 @@ const violationSamples = [
   ],
   [
     "R5",
-    { "app-state/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
+    { "stores/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
   ],
-  ["R5", { "app-state/x.ts": 'export * from "../i18n/context.ts";' }],
+  ["R5", { "stores/x.ts": 'export * from "../i18n/context.ts";' }],
   // was: components import neither bridge/ nor app-state/. They may now take
   // contract types, but no contract value and nothing from services/.
   [
@@ -226,7 +225,7 @@ const violationSamples = [
     "R5",
     {
       "components/ai/x.tsx":
-        'import { selectors } from "../../app-state/selectors.ts";',
+        'import { selectors } from "../../stores/selectors.ts";',
     },
   ],
   // i18n may take contract types only.
@@ -255,8 +254,8 @@ const violationSamples = [
   ],
   ["R6", { "contracts/view.tsx": "export const view = <div />;" }],
   // was: app-state/ is React-free and holds no .tsx.
-  ["R6", { "app-state/x.ts": 'import { useMemo } from "react";' }],
-  ["R6", { "app-state/x.tsx": "export const x = 1;" }],
+  ["R6", { "stores/x.ts": 'import { useMemo } from "react";' }],
+  ["R6", { "stores/x.tsx": "export const x = 1;" }],
   // R9, was: window.zero only in bridge/ (now services/).
   ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
   ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
@@ -309,7 +308,7 @@ test("the boundary check reads real imports, not text", () => {
         'import { c } from "./nested/c.ts";',
         'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
         'import { emptyView } from "../../contracts/contracts.ts";',
-        'import { store } from "../../app-state/store.ts";',
+        'import { store } from "../../stores/store.ts";',
         'import { Button } from "../../components/ui/button.tsx";',
         'import { useI18n } from "../../i18n/context.ts";',
         'import { readLocalPreference } from "../../platform/local-preferences.ts";',
@@ -330,9 +329,9 @@ test("the boundary check reads real imports, not text", () => {
       "services/client.ts":
         'import type { P } from "../platform/local-preferences.ts";',
     },
-    // app-state takes contract values; services/ takes contract values.
+    // stores/ takes contract values; services/ takes contract values.
     {
-      "app-state/store.ts":
+      "stores/store.ts":
         'import { emptyView } from "../contracts/contracts.ts";',
       "contracts/contracts.ts": 'import { commands } from "./commands.ts";',
       "services/client.ts":
@@ -417,7 +416,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
 
     assert.doesNotMatch(
       source,
-      /from\s+["']\.\.\/(?:features|contracts|services|app-state|app)\//,
+      /from\s+["']\.\.\/(?:features|contracts|services|stores|app)\//,
       `${path} must not import product or transport owners`,
     );
     assert.doesNotMatch(
@@ -510,7 +509,7 @@ test("Account states never replace or reinterpret the App", async () => {
 test("Task persistence failure remains diagnostic without blocking mutations", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const store = await readFile(
-    resolve(sourceRoot, "app-state", "store.ts"),
+    resolve(sourceRoot, "stores", "store.ts"),
     "utf8",
   );
   const taskList = await readFile(
@@ -561,8 +560,8 @@ test("draft Workspace selection stays local until Task creation", async () => {
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
   const [app, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "app-state", "store.ts"), "utf8"),
-    readFile(resolve(sourceRoot, "app-state", "selectors.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "store.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "selectors.ts"), "utf8"),
   ]);
   assert.doesNotMatch(app, /navigationWorkspaceId|activeWorkspaceId/);
   assert.doesNotMatch(store, /activeWorkspaceId/);

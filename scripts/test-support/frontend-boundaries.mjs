@@ -7,9 +7,9 @@
 //
 // Layer names are the directory names. The approved plan
 // (docs/plans/frontend-architecture.md §9) gave the contracts their own
-// directory, contracts/, and renamed the rest of the old bridge/ to
-// services/. app-state/ keeps its name for now. A rename that forgets this
-// table fails R1 on every file it moved, instead of the rules going quiet.
+// directory, contracts/, renamed the rest of the old bridge/ to services/,
+// and renamed app-state/ to stores/. A rename that forgets this table fails
+// R1 on every file it moved, instead of the rules going quiet.
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -19,13 +19,13 @@ import ts from "typescript";
  */
 export const registeredDirectories = [
   "app",
-  "app-state",
   "components",
   "contracts",
   "features",
   "i18n",
   "platform",
   "services",
+  "stores",
   "styles",
 ];
 export const registeredRootFiles = ["main.tsx", "bootstrap.ts", "index.css"];
@@ -75,7 +75,7 @@ export const layers = {
   features: {
     values: [
       "feature",
-      "app-state",
+      "stores",
       "contracts",
       "services",
       "components",
@@ -83,8 +83,8 @@ export const layers = {
       "platform",
     ],
   },
-  "app-state": {
-    values: ["app-state", "contracts"],
+  stores: {
+    values: ["stores", "contracts"],
     react: false,
     tsx: false,
   },

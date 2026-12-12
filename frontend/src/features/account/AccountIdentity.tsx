@@ -12,7 +12,7 @@ import { useI18n } from "../../i18n/context.ts";
 import {
   accountIdentityLabel,
   accountUnconfirmed,
-} from "../../app-state/account-identity.ts";
+} from "../../stores/account-identity.ts";
 import { AboutMetaWorkDialog } from "./AboutMetaWorkDialog.tsx";
 import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
 import { type UpdateControls, useUpdateActions } from "./update-actions.ts";

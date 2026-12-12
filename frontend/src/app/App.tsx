@@ -33,7 +33,7 @@ import {
   earlierHistoryGoal,
   narrowHistoryGoals,
   type HistoryGoal,
-} from "../app-state/history.ts";
+} from "../stores/history.ts";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import {
@@ -154,7 +154,7 @@ import { WorkspaceDirectoryFact } from "../features/workspaces/WorkspaceDirector
 import { ScheduledTasksPage } from "../features/scheduled-tasks/ScheduledTasksPage.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
-import { findRunFileReference } from "../app-state/run-file-references.ts";
+import { findRunFileReference } from "../stores/run-file-references.ts";
 import { TaskPanel } from "../features/task-panel/TaskPanel.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
@@ -211,7 +211,7 @@ import {
 import {
   modelDisplayLabel,
   newTaskModelSelectionState,
-} from "../app-state/new-task-model-selection.ts";
+} from "../stores/new-task-model-selection.ts";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -283,18 +283,15 @@ import {
   pendingInputContinuation,
   taskDisplayState,
   type SearchResult,
-} from "../app-state/selectors.ts";
+} from "../stores/selectors.ts";
 import { WorkspaceRemovalMenu } from "../features/workspaces/WorkspaceRemovalMenu.tsx";
-import { initialAppState, appReducer } from "../app-state/store.ts";
-import {
-  navigableTasks,
-  selectableTask,
-} from "../app-state/task-visibility.ts";
-import { PendingScopes } from "../app-state/pendingScopes.ts";
+import { initialAppState, appReducer } from "../stores/store.ts";
+import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
+import { PendingScopes } from "../stores/pendingScopes.ts";
 import {
   readyModelOptions,
   modelOptionId,
-} from "../app-state/new-task-model-selection.ts";
+} from "../stores/new-task-model-selection.ts";
 import {
   taskModelCandidates,
   taskModelSelectionPolicy,
@@ -306,7 +303,7 @@ import {
   modelSetupNotice,
   supportsCustomProviders,
   type ModelSetupAction,
-} from "../app-state/model-setup.ts";
+} from "../stores/model-setup.ts";
 import {
   ModelSetupDialog,
   ModelSetupNotice,
