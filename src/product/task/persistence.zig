@@ -7405,6 +7405,52 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     try validateTask(tasks[0], testLimits());
 }
 
+// Which terminal values of a Run history accepts. Task's acceptance must only
+// ever store what passes here: these rows are the bound it is held to.
+test "terminal values history accepts are pinned (S2 table)" {
+    const Row = struct {
+        name: []const u8,
+        cause: []const u8 = "environment_unavailable",
+        fault: ?EnvironmentFaultWire = null,
+        diagnostic: []const u8 = "",
+        valid: bool,
+    };
+    const limits = testLimits();
+    const over_limit = "x" ** (agent.EnvironmentFault.text_bytes + 1);
+    const at_limit = "x" ** agent.EnvironmentFault.text_bytes;
+    const long_diagnostic = try std.testing.allocator.alloc(u8, limits.max_terminal_diagnostic_bytes + 1);
+    defer std.testing.allocator.free(long_diagnostic);
+    @memset(long_diagnostic, 'd');
+    for ([_]Row{
+        .{ .name = "fault", .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" }, .valid = true },
+        .{ .name = "fault at the text bound", .fault = .{ .tool = at_limit, .code = at_limit }, .valid = true },
+        .{ .name = "fault without a code", .fault = .{ .tool = "Bash", .code = "" }, .valid = true },
+        .{ .name = "fault without a tool", .fault = .{ .tool = "", .code = "working_dir_unavailable" }, .valid = false },
+        .{ .name = "fault tool over the bound", .fault = .{ .tool = over_limit, .code = "x" }, .valid = false },
+        .{ .name = "fault code over the bound", .fault = .{ .tool = "Bash", .code = over_limit }, .valid = false },
+        .{ .name = "fault tool that is not UTF-8", .fault = .{ .tool = "Ba\xffsh", .code = "x" }, .valid = false },
+        .{ .name = "fault of another cause", .cause = "tool_failure", .fault = .{ .tool = "Bash", .code = "x" }, .valid = false },
+        .{ .name = "breaker cause without a fault", .valid = true },
+        .{ .name = "diagnostic", .diagnostic = "plain", .valid = true },
+        .{ .name = "diagnostic ending in part of a character", .diagnostic = "abc\xc3", .valid = false },
+        .{ .name = "diagnostic holding a byte that is not UTF-8", .diagnostic = "abc\xffdef", .valid = false },
+        .{ .name = "diagnostic over its bound", .diagnostic = long_diagnostic, .valid = false },
+    }) |row| {
+        errdefer std.debug.print("history terminal row {s}\n", .{row.name});
+        var runs = [_]RunWire{reviewTestRun()};
+        runs[0].phase = "failed";
+        runs[0].outcome = "failed";
+        runs[0].cause = row.cause;
+        runs[0].environment_fault = row.fault;
+        runs[0].diagnostic = row.diagnostic;
+        var tasks = [_]TaskWire{reviewTestTask()};
+        tasks[0].runs = &runs;
+        tasks[0].completion_seen_run_id = null;
+        tasks[0].next_run_generation = runs[0].generation;
+        if (row.valid) try validateTask(tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(tasks[0], limits));
+    }
+}
+
 test "restored history allocates actual contents without Run execution and preserves wire facts under OOM" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, restoreHistoryAllocationCase, .{false});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, restoreHistoryAllocationCase, .{true});

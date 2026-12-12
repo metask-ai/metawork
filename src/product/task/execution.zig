@@ -981,6 +981,63 @@ pub fn cancelPreparedCompactOrPanic(access: *agent_session.Access, operation_id:
     );
 }
 
+// What Task stores when it accepts a Run's terminal, for boundary values that
+// reach acceptance directly. The Agent bounds what AgentCore sends before it
+// gets here; these rows are what acceptance itself does with what it is
+// given. A row that changes is an intended behavior change listed in its PR.
+const terminal_acceptance = struct {
+    const Fault = struct { tool: []const u8, code: []const u8 };
+    const Row = struct {
+        name: []const u8,
+        cause: state.RunCause,
+        fault: ?Fault = null,
+        diagnostic: []const u8 = "",
+        /// What Task keeps.
+        kept_fault: ?Fault = null,
+        kept_diagnostic: []const u8 = "",
+        kept_truncated: bool = false,
+    };
+    const rows = [_]Row{
+        .{ .name = "fault", .cause = .environment_unavailable, .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" }, .kept_fault = .{ .tool = "Bash", .code = "working_dir_unavailable" } },
+        .{ .name = "fault without a code", .cause = .environment_unavailable, .fault = .{ .tool = "Bash", .code = "" }, .kept_fault = .{ .tool = "Bash", .code = "" } },
+        .{ .name = "fault without a tool", .cause = .environment_unavailable, .fault = .{ .tool = "", .code = "working_dir_unavailable" }, .kept_fault = .{ .tool = "", .code = "working_dir_unavailable" } },
+        .{ .name = "fault of another cause", .cause = .tool_failure, .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" } },
+        .{ .name = "diagnostic", .cause = .provider_failure, .diagnostic = "plain", .kept_diagnostic = "plain" },
+        .{ .name = "diagnostic ending in part of a character", .cause = .provider_failure, .diagnostic = "abc\xc3", .kept_diagnostic = "abc\xc3" },
+        .{ .name = "diagnostic holding a byte that is not UTF-8", .cause = .provider_failure, .diagnostic = "abc\xffdef", .kept_diagnostic = "abc\xffdef" },
+    };
+};
+
+test "terminal values Task keeps when it accepts a Run's terminal are pinned (S2 table)" {
+    for (terminal_acceptance.rows) |row| {
+        errdefer std.debug.print("terminal acceptance row {s}\n", .{row.name});
+        var storage: [64]u8 = undefined;
+        var record: state.RunRecord = .{
+            .id = 7,
+            .generation = 1,
+            .execution_generation = 1,
+            .execution_protocol = .anthropic_messages,
+            .execution_model = "fixture",
+            .permission_profile = .approval_required,
+            .permission_interaction = .interactive,
+            .input = .{ .text = .{ .value = &.{} } },
+            .commentary_ends = &.{},
+            .tools = &.{},
+            .terminal_diagnostic = &storage,
+        };
+        const fault: ?agent.EnvironmentFault = if (row.fault) |value| .init(value.tool, value.code, 3, 3) else null;
+        try std.testing.expect(commitRunTerminal(.{ .project_fn = projectSanitized }, &record, .failed, .failed, row.cause, .reusable, row.diagnostic, false, false, null, fault, false));
+        const terminal = state.terminalPayload(&record).?;
+        if (row.kept_fault) |expected| {
+            const kept = terminal.environment_fault orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(expected.tool, kept.toolName());
+            try std.testing.expectEqualStrings(expected.code, kept.codeName());
+        } else try std.testing.expect(terminal.environment_fault == null);
+        try std.testing.expectEqualStrings(row.kept_diagnostic, record.terminal_diagnostic[0..terminal.diagnostic_len]);
+        try std.testing.expectEqual(row.kept_truncated, terminal.diagnostic_truncated);
+    }
+}
+
 test "callback diagnostic enrichment preserves terminal decisions and bounded credential redaction" {
     for ([_]bool{ false, true }) |observed| {
         for ([_]usize{ 1, 512 }) |capacity| {
