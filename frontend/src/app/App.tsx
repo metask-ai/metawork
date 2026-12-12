@@ -239,6 +239,10 @@ import {
   useHostConnection,
   useHostSession,
 } from "../services/react/host.tsx";
+import {
+  useHostCommand,
+  useHostCommandPending,
+} from "../services/react/host-command.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -567,7 +571,14 @@ function AppContent() {
     lastObservation: null as string | null,
   });
   const [accountBusy, setAccountBusy] = useState(false);
-  const [executionBusy, setExecutionBusy] = useState(false);
+  // The model configuration commands: custom providers, the catalog
+  // refresh, the defaults. One at a time, under the shared key other
+  // features watch; useHostCommand owns their generation checks.
+  const executionCommand = useHostCommand<{
+    accepted: boolean;
+    errorCode: string;
+  }>({ exclusive: true, refresh: true, refreshOnError: true });
+  const executionBusy = useHostCommandPending("models.configuration");
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
     useState<ApprovalMode | null>(null);
@@ -684,7 +695,6 @@ function AppContent() {
   const taskPendingScopes = useRef(new PendingScopes());
   const cancelPendingTasks = useRef(new PendingScopes());
   const accountBusyRef = useRef<object | null>(null);
-  const executionBusyRef = useRef(false);
   const accountCancelBusyRef = useRef<object | null>(null);
   const workspaceBusyRef = useRef(false);
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
@@ -1035,8 +1045,6 @@ function AppContent() {
     setCancelPending({});
     resetAccountFeedback();
     updateFeedbackState(resetFeedback);
-    executionBusyRef.current = false;
-    setExecutionBusy(false);
     skillRefreshPending.current = false;
     setSkillRefreshRequest({ busy: false, error: null });
   }
@@ -3029,25 +3037,10 @@ function AppContent() {
       errorCode: string;
     }>,
   ) {
-    if (bridgeUnavailable || executionBusyRef.current) return false;
-    executionBusyRef.current = true;
-    setExecutionBusy(true);
-    const generation = bridgeGenerationRef.current;
-    try {
-      const result = await invoke();
-      if (generation !== bridgeGenerationRef.current) return false;
-      await refreshCommittedView();
-      return generation === bridgeGenerationRef.current && result.accepted;
-    } catch {
-      if (generation === bridgeGenerationRef.current)
-        await refreshCommittedView();
-      return false;
-    } finally {
-      if (generation === bridgeGenerationRef.current) {
-        executionBusyRef.current = false;
-        setExecutionBusy(false);
-      }
-    }
+    const outcome = await executionCommand.run(invoke, {
+      key: "models.configuration",
+    });
+    return outcome.kind === "settled" && outcome.value.accepted;
   }
   async function mutateAutomaticWorkspaceRoot(
     invoke: () => Promise<{
