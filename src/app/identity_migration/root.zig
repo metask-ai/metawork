@@ -342,6 +342,7 @@ fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
 test {
     _ = record_api;
     _ = credentials_macos;
+    _ = @import("helper_protocol.zig");
     _ = @import("tests.zig");
     // Startup reaches these only on macOS; every target compiles them.
     _ = &beforeDataRootMacos;

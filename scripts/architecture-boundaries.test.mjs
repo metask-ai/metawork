@@ -5117,7 +5117,13 @@ test("transition T3 is reached only from one row of Application's startup migrat
     /return if \(kind == \.release and switched\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
   );
 
-  assert.doesNotMatch(read("build.zig"), /identity_migration\//u);
+  // build.zig reaches the directory only through the T4 helper's build entry.
+  assert.deepEqual(
+    [...read("build.zig").matchAll(/identity_migration\/[^"\s)]*/gu)].map(
+      ([reference]) => reference,
+    ),
+    ["identity_migration/keychain_helper/build.zig"],
+  );
   for (const [file, source] of [
     [
       "src/app/paths.zig",
@@ -5137,6 +5143,110 @@ test("transition T3 is reached only from one row of Application's startup migrat
     identityMigrationImportViolations(
       "src/app/identity_migration/root.zig",
       'const legacy = @import("legacy.zig");',
+    ),
+    [],
+  );
+});
+
+/**
+ * Transition T4, the macOS keychain helper (src/app/identity_migration/
+ * keychain_helper/): signed as the retired identity, it is a key to that
+ * identity's keychain entries. Only build.zig reaches it, through its build
+ * entry, and it only reads, one entry at a time, never asking the user.
+ */
+const keychainHelper = `${identityMigration}keychain_helper/`;
+// Keychain calls that write, delete, list or export, or that let the user be
+// asked; the helper may use none of them.
+const keychainHelperForbiddenCalls =
+  /\b(?:SecItemAdd|SecItemUpdate|SecItemDelete|SecItemExport|SecKeychainAdd\w*|SecKeychainItem(?:Delete|Modify\w*|Create\w*|Export)|SecKeychainSearch\w*|SecKeychainFind\w*|kSecMatchLimitAll|SecKeychainSetUserInteractionAllowed\s*\(\s*(?:1|true))\b/gu;
+
+function keychainHelperImportViolations(file, source) {
+  if (file.startsWith(keychainHelper)) return [];
+  return /@import\("[^"]*keychain_helper\//u.test(source) ? [file] : [];
+}
+
+function keychainHelperCallViolations(file, source) {
+  if (!file.startsWith(keychainHelper)) return [];
+  return [
+    ...zigWithoutTests(source).matchAll(keychainHelperForbiddenCalls),
+  ].map(([call]) => `${file}: ${call}`);
+}
+
+test("transition T4's keychain helper is built only from build.zig and only reads", () => {
+  const helperFiles = zigFiles(keychainHelper);
+  assert.deepEqual(
+    helperFiles.map((file) => file.slice(keychainHelper.length)).sort(),
+    ["build.zig", "macos.zig", "main.zig", "serve.zig"],
+  );
+  for (const file of zigFiles("src/")) {
+    const source = read(file);
+    assert.deepEqual(keychainHelperImportViolations(file, source), [], file);
+    assert.deepEqual(keychainHelperCallViolations(file, source), [], file);
+  }
+  assert.match(
+    read("build.zig"),
+    /const keychain_helper = @import\("src\/app\/identity_migration\/keychain_helper\/build\.zig"\);/u,
+  );
+  const macos = zigWithoutTests(read(`${keychainHelper}macos.zig`));
+  assert.match(macos, /SecKeychainSetUserInteractionAllowed\(0\)/u);
+  assert.equal(
+    [...macos.matchAll(/(?<!fn )\bSecItemCopyMatching\(/gu)].length,
+    1,
+  );
+  const main = zigWithoutTests(read(`${keychainHelper}main.zig`));
+  assert.match(
+    main,
+    /try macos\.disallowInteraction\(\);\s*const caller_is_owner = macos\.callerIsOwner\(\);[\s\S]*serve\.serve\([^;]*caller_is_owner\);/u,
+  );
+
+  for (const [file, source] of [
+    [
+      "src/app/identity_migration/credentials_macos.zig",
+      'const serve = @import("keychain_helper/serve.zig");',
+    ],
+    [
+      "src/app.zig",
+      'const helper = @import("app/identity_migration/keychain_helper/main.zig");',
+    ],
+  ])
+    assert.deepEqual(
+      keychainHelperImportViolations(file, source),
+      [file],
+      `the T4 import rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    keychainHelperImportViolations(
+      `${keychainHelper}main.zig`,
+      'const serve = @import("serve.zig");',
+    ),
+    [],
+  );
+  for (const source of [
+    "extern fn SecItemDelete(query: CFDictionaryRef) OSStatus;",
+    "const status = SecItemUpdate(query, attributes);",
+    "const values = .{ kSecMatchLimitAll };",
+    "_ = SecKeychainSetUserInteractionAllowed(1);",
+    "_ = SecKeychainFindGenericPassword(null, 0, null, 0, null, null, null, null);",
+  ])
+    assert.notDeepEqual(
+      keychainHelperCallViolations(`${keychainHelper}macos.zig`, source),
+      [],
+      `the T4 read-only rule must reject ${source}`,
+    );
+  for (const source of [
+    "const status = SecItemCopyMatching(query, &result);",
+    "if (SecKeychainSetUserInteractionAllowed(0) != success) return error.KeychainUnavailable;",
+    'test "x" {\n    _ = SecItemDelete;\n}\n',
+  ])
+    assert.deepEqual(
+      keychainHelperCallViolations(`${keychainHelper}macos.zig`, source),
+      [],
+      `the T4 read-only rule must accept ${source}`,
+    );
+  assert.deepEqual(
+    keychainHelperCallViolations(
+      "src/app/identity_migration/credentials.zig",
+      "_ = SecItemDelete;",
     ),
     [],
   );
