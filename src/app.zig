@@ -80,6 +80,11 @@ const feedback_http = @import("app/feedback_http_transport.zig");
 const app_settings = @import("app/settings.zig");
 const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
 const fs_clients = @import("app/fs_clients.zig");
+/// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
+/// credentials the identity migration left for the user. Only a release
+/// build of the release identity on macOS can have any.
+const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
+const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release and app_identity.switched_to_release_identity;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
@@ -679,6 +684,8 @@ const App = struct {
             .update_fn = updateSettings,
             .import_legacy_fn = importLegacySettings,
         });
+        if (comptime legacy_credentials_enabled)
+            self.dispatcher.?.setLegacyCredentialsHost(.{ .context = self, .run_fn = runLegacyCredentials });
         self.startDrafts(control_storage);
 
         if (app_identity.artifact_kind != .automation) {
@@ -961,6 +968,26 @@ const App = struct {
         store.commit(candidate) catch return false;
         return true;
     }
+    /// Main thread: reads the platform credential store.
+    fn runLegacyCredentials(context: *anyopaque, action: bridge_api.LegacyCredentialsAction) ?bridge_api.LegacyCredentialsView {
+        const self: *App = @ptrCast(@alignCast(context));
+        const engine = self.migration_engine orelse return null;
+        const runtime = self.platform.native_runtime orelse return null;
+        const described = legacy_credentials.runNative(.{
+            .io = self.io,
+            .allocator = std.heap.c_allocator,
+            .files = engine.files(@intFromEnum(fs_clients.Client.identity_migration)),
+            .data_dir = self.migration_data_dir,
+            .models_dir = self.account_path,
+            .mcp_dir = self.migration_mcp_dir,
+            .runtime = runtime,
+            .sink = self.control_configuration.log_sink,
+        }, switch (action) {
+            inline else => |tag| @field(legacy_credentials.Action, @tagName(tag)),
+        }) catch return null;
+        return .{ .items = described.items, .notice = described.notice, .requested = described.requested, .sign_in = described.sign_in };
+    }
+
     fn importLegacySettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
         const self: *App = @ptrCast(@alignCast(context));
         const store = self.settings orelse return false;
@@ -2166,6 +2193,12 @@ test "Application canonical paths test roots" {
 test "identity migration Application test roots" {
     // Startup reaches it only in release builds; its tests run in every one.
     _ = @import("app/identity_migration/root.zig");
+}
+
+test "identity migration offers its import only in a release build of the switched identity on macOS" {
+    try std.testing.expectEqual(builtin.os.tag == .macos and app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, legacy_credentials_enabled);
+    // The host compiles on every target, though only that build installs it.
+    _ = &App.runLegacyCredentials;
 }
 
 test "identity migration runs only in a release build of the switched identity" {

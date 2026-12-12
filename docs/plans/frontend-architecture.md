@@ -899,6 +899,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 - 10 个合同文件和 `__fixtures__/`（23 个样本）从 `frontend/src/bridge/` 搬到 `frontend/src/contracts/`。
 - 其余 9 个文件（`client.ts`、`connection.ts`、`snapshot/` 两个、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`attachment-receive.ts`、`window-chrome.ts`、`renderer-errors.ts`）改名到 `frontend/src/services/`。前端不再有 `bridge/` 目录。
 - `feedbackStageBytes`、`utf8Parts` 从 `contracts/feedback.ts` 移进 `services/client.ts`，放在唯一的使用方 `stageFeedback` 旁边，不新开顶层条目；D13 拆 `client.ts` 时随反馈请求一起去 `services/requests/`。
+- 合入 main `aa6bfe25` 时，R3 在 `bridge/` 下新加的 `legacy-credentials.ts` 放进 `contracts/`：里面只有线上类型 `LegacyCredentials`、`LegacyCredentialsAction` 和纯解码 `decodeLegacyCredentials`，只导入 `wire-codec.ts`；发请求的 `legacyCredentials` 在 `services/client.ts`。合同文件因此是 11 个。
 - **没做 `app-state/` → `stores/`**：本 PR 的说明只要求 D6。R1 登记表里因此还是 `app-state`，层表的注释写明它暂不改名。
 
 **守卫**（`scripts/test-support/frontend-boundaries.mjs`）：

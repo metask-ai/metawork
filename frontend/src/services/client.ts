@@ -7,6 +7,11 @@ import type {
   SkillImportEffect,
 } from "../contracts/contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
+import {
+  decodeLegacyCredentials,
+  type LegacyCredentials,
+  type LegacyCredentialsAction,
+} from "../contracts/legacy-credentials.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
 import { object } from "../contracts/wire-codec.ts";
 import {
@@ -631,6 +636,18 @@ export class BridgeClient {
   ): Promise<SettingsResult> {
     return decodeSettingsResult(
       await this.invoke(commands.settingsImportLegacy, { ...values }),
+    );
+  }
+  /**
+   * Transition T4: the old credentials the identity migration left for the
+   * user. `request` arranges their import at the next launch, `dismiss`
+   * answers the one-time notice; both reply with the description.
+   */
+  async legacyCredentials(
+    action: LegacyCredentialsAction,
+  ): Promise<LegacyCredentials> {
+    return decodeLegacyCredentials(
+      await this.invoke(commands.identityLegacyCredentials, { action }),
     );
   }
   /** Which drafts the Host keeps for this history, and every handoff record. */

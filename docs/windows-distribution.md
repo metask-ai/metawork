@@ -11,7 +11,7 @@ zig-out/package/metawork-<version>-windows-x64.exe
 zig-out/package/metawork-<version>-windows-arm64.exe
 ```
 
-安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名，「切换到安装版」按同一个 id 读取卸载项里的安装位置。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
+安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名，「切换到安装版」按同一个 id 读取卸载项里的安装位置。Native SDK 不提供卸载项发布者的配置（缺口 G2），安装钩子在安装完成时写入 `Publisher`，值为 `Hangzhou Yuan Renwu Technology Co., Ltd.`。它和代码签名证书上的组织名逐字一致，用户在「应用」列表里看到的发布者才和 UAC、SmartScreen、文件属性里显示的对得上；换证书时，`packaging/windows/migration.nsh` 的 `MW_PUBLISHER` 要同步改。注册表路径 `HKCU\Software\Metask` 是品牌名，不是发布者，不随证书变。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
 
 交互式安装和卸载检测到 MetaWork 正在运行时，会先征求用户确认。点击“确定”后，向导请求应用正常退出，并显示等待提示。宽限期结束后，向导会强制结束安装目录中仍在运行的应用进程。正在执行的任务会停止。点击“取消”会退出向导，应用继续运行。如果自动关闭失败，可从系统托盘退出 MetaWork 后点击“重试”。静默模式（`/S`）检测到应用运行时以退出码 2 结束。
 
@@ -39,9 +39,24 @@ npm run package:windows -- arm64 --signing none
 
 迁移先保护旧版 WebView2 profile，再运行 Inno 卸载程序并等待整个进程树。旧 profile 仅在新位置不存在时复制，经校验后同卷改名发布。原 `bin\metawork.exe.WebView2` 永久留作备份，升级和卸载均保留它及其父目录；只有用户确认新版本数据完整后才可自行删除。应用任务、账号和日志沿用当前账户原有位置。
 
-只有检测到 Inno 安装才调用系统 Windows PowerShell。启动、进程检测或卸载等待失败会中止迁移。仅 Shell COM 不可用时，安装器记录原因，由 Inno 卸载器清理旧入口，并跳过快捷方式恢复。如果 Inno 卸载器也缺失，迁移会在清理旧 Host 和卸载登记前中止，保留旧快捷方式。恢复 Shell COM 或原版 Inno 卸载器后，重新运行新版安装包即可重试。安装器拒绝原因及迁移日志位于 `%LOCALAPPDATA%\com.metask.metawork.dev` 的 installer.log 和 migration.log。重试所需的清理阶段、原目录、目标目录、桌面项和匹配的固定项名称存于 `HKCU\Software\Metask\MetaWork\InnoMigration`，恢复完成和 NSIS 卸载时清除。任务栏固定沿用原 lnk，Win10 开始屏幕旧磁贴可能需要重新固定。重新运行旧 Inno 安装器会写回旧卸载项、快捷方式和协议；此降级不受支持。
+只有检测到 Inno 安装才调用系统 Windows PowerShell。启动、进程检测或卸载等待失败会中止迁移。仅 Shell COM 不可用时，安装器记录原因，由 Inno 卸载器清理旧入口，并跳过快捷方式恢复。如果 Inno 卸载器也缺失，迁移会在清理旧 Host 和卸载登记前中止，保留旧快捷方式。恢复 Shell COM 或原版 Inno 卸载器后，重新运行新版安装包即可重试。安装器拒绝原因及迁移日志位于 `%LOCALAPPDATA%\<安装器的 app_id>` 的 installer.log 和 migration.log。重试所需的清理阶段、原目录、目标目录、桌面项和匹配的固定项名称存于 `HKCU\Software\Metask\MetaWork\InnoMigration`，恢复完成和 NSIS 卸载时清除。任务栏固定沿用原 lnk，Win10 开始屏幕旧磁贴可能需要重新固定。重新运行旧 Inno 安装器会写回旧卸载项、快捷方式和协议；此降级不受支持。
 
 这项迁移的登记与删除条件见[过渡兼容](transition-compatibility.md#inno-安装迁移)。
+
+## 0.3.x 用户（开发身份的安装）
+
+0.3.5 起、正式版身份切换以前的 NSIS 安装包以 `com.metask.metawork.dev` 安装。从切换到正式版身份 `com.metask.metawork` 的版本起，安装器先退役这样的安装，再装进它原来的目录，只留下一个 MetaWork；切换以前的安装包不做这一步。
+
+交互安装时，目录页预选旧安装的目录。离开欢迎页时，向导说明将先移除旧版程序、数据和设置都会保留；旧版正在运行时先征求关闭。确认后，向导运行旧版的卸载程序，核对旧卸载项和协议注册都已不在，再把旧的 WebView2 profile 和窗口状态复制到新 id 的目录（原件保留），然后照常安装，最后以新身份重建桌面快捷方式、改写任务栏上的固定项。旧卸载程序只在签名有效、证书组织名与卸载项发布者一致、正式版没有已装在别处、也没有进行中的 Inno 迁移时才运行，否则由向导按旧镜像的清单自行清理，共用的协议和开始菜单项只在仍指向旧目录时才删。卸载项登记的目录里认不出旧版的镜像时（例如目录被删或换成了别的应用），向导只删旧版的登记，不碰这个目录里的文件。在退役之后、安装之前取消，旧程序已经移除、数据还在，重新运行安装包即可。
+
+静默部署（`/S`）在 Native SDK 的目录检查之前没有可用的钩子（缺口 G1），装进旧版所在的目录会以退出码 1 结束，旧安装原样不动。静默部署任选一种：
+
+1. 先运行旧版的卸载程序：`"<旧目录>\uninstall.exe" /S`，再运行新版安装包。数据保留，但新版不会复制旧的 WebView2 profile 和窗口状态（界面语言等已由 Host 保存的设置不受影响），也不恢复桌面快捷方式和任务栏固定项。
+2. 用 `/D=<另一个目录>` 安装，由安装器自己退役旧版，安装位置随之改变，入口都会恢复。
+
+旧版运行中返回 2，其他退役失败返回 1，任何失败都不会在旧安装还在时继续安装。日志位于 `%LOCALAPPDATA%\com.metask.metawork` 的 installer.log 和 identity-retire.log；中途停下时，续做所需的旧目录、桌面项和固定项名称存于 `HKCU\Software\Metask\MetaWork\IdentityMigration`，完成后清除。
+
+这项退役的登记与删除条件见[过渡兼容](transition-compatibility.md#正式版身份安装器退役旧安装)。
 
 ## 构建和升级 SDK 时的复核项
 

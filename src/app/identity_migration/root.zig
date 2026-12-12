@@ -33,10 +33,11 @@
 //! 3. Task history loads and, in the same commit, moves the paths it
 //!    recorded and records the move (Product Control); the record notes it.
 //! 4. Once the credential store answers, before any owner reads a
-//!    credential: each owner's credentials move from the old services to
-//!    the release ones (credentials.zig). On macOS old values are read only
-//!    through the helper signed as the retired identity
-//!    (credentials_macos.zig); without it they are left for the user.
+//!    credential: on Windows each owner's credentials move from the old
+//!    services to the release ones (credentials.zig). On macOS reading an
+//!    old keychain entry asks the user, so none is read: the old entries
+//!    that exist are left for the user, by owner and by entry, and the user
+//!    imports them when they agree to (legacy_import.zig).
 //!
 //! Every step either finishes or leaves its work for the next launch, and
 //! each one can tell from the disk and the credential store what is left;
@@ -77,6 +78,7 @@ const record_api = @import("record.zig");
 const data_root = @import("data_root.zig");
 const credentials = @import("credentials.zig");
 const credentials_macos = @import("credentials_macos.zig");
+const legacy_import = @import("legacy_import.zig");
 const faults_api = @import("faults.zig");
 
 pub const migration: startup.Migration = .{
@@ -241,31 +243,36 @@ pub fn afterHistorySteps(context: startup.AfterHistory, faults: ?*faults_api.Fau
 fn beforeCredentials(context: startup.BeforeCredentials) void {
     var native: credentials.NativeStore = .{ .runtime = context.runtime };
     if (builtin.os.tag == .macos) return beforeCredentialsMacos(context, &native);
-    beforeCredentialsSteps(context, release_services, native.store(), native.reader(), .delete, null) catch |err|
+    beforeCredentialsSteps(context, release_services, native.store(), .{ .move = .{ .reader = native.reader(), .retire = .delete } }, null) catch |err|
         log.identityMigration(context.sink, .record, .retry, 0, 0, err);
 }
 
-/// Old values only through the helper; the main program writes the new
-/// entries and retires the old ones.
+/// No old value is read without the user: the old entries are noted and
+/// left; each launch then retires what no longer waits, and imports what
+/// the user asked for, reading through the store, which asks once per entry.
 fn beforeCredentialsMacos(context: startup.BeforeCredentials, native: *credentials.NativeStore) void {
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var process: credentials_macos.ProcessTransport = .{ .io = context.io, .path = "" };
-    defer process.deinit();
-    var helper: credentials_macos.HelperReader = .{ .allocator = context.allocator, .transport = null };
-    if (credentials_macos.helperPath(context.io, &path_buffer)) |path| {
-        process.path = path;
-        helper.transport = process.transport();
-    }
-    beforeCredentialsSteps(context, release_services, native.store(), helper.reader(), .delete_or_overwrite, null) catch |err|
+    var presence: credentials_macos.Presence = .{};
+    beforeCredentialsSteps(context, release_services, native.store(), .{ .leave = presence.presence() }, null) catch |err|
+        log.identityMigration(context.sink, .record, .retry, 0, 0, err);
+    legacy_import.settle(context, release_services, native.store(), presence.presence()) catch |err|
+        log.identityMigration(context.sink, .record, .retry, 0, 0, err);
+    legacy_import.importAtLaunch(context, release_services, native.store(), native.reader(), presence.presence()) catch |err|
         log.identityMigration(context.sink, .record, .retry, 0, 0, err);
 }
+
+/// How old credentials are treated.
+pub const How = union(enum) {
+    /// Windows: the store answers for every service of the user.
+    move: struct { reader: credentials.LegacyReader, retire: credentials.Retire },
+    /// macOS: nothing old is read; what exists waits for the user.
+    leave: credentials.Presence,
+};
 
 pub fn beforeCredentialsSteps(
     context: startup.BeforeCredentials,
     services: Services,
     store: credentials.Store,
-    reader: credentials.LegacyReader,
-    retire: credentials.Retire,
+    how: How,
     faults: ?*faults_api.Faults,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(context.allocator);
@@ -281,17 +288,21 @@ pub fn beforeCredentialsSteps(
             const owner_services: credentials.Services = @field(services, @tagName(owner));
             const step: log.IdentityMigrationStep = owner;
             if (ownerOps(a, context, owner)) |ops| {
-                const report = try credentials.move(ops, owner_services, store, reader, retire, faults);
-                state.* = switch (report.result) {
-                    .done => .done,
-                    .user_action => .user_action,
-                    .retry => .pending,
-                };
-                log.identityMigration(context.sink, step, switch (report.result) {
-                    .done => .done,
-                    .user_action => .user_action,
-                    .retry => .retry,
-                }, report.moved, report.conflicts, null);
+                switch (how) {
+                    .move => |moving| {
+                        const report = try credentials.move(ops, owner_services, store, moving.reader, moving.retire, null, faults);
+                        state.* = if (report.result == .done) .done else .pending;
+                        log.identityMigration(context.sink, step, if (report.result == .done) .done else .retry, report.moved, report.conflicts, null);
+                    },
+                    .leave => |presence| {
+                        const left = try credentials.leave(a, ops, owner_services, store, presence, faults);
+                        if (left.result == .done) {
+                            @field(record.waiting, @tagName(owner)) = left.waiting;
+                            state.* = if (left.waiting.len == 0) .done else .user_action;
+                        }
+                        log.identityMigration(context.sink, step, if (left.result == .retry) .retry else if (left.waiting.len == 0) .done else .user_action, 0, 0, null);
+                    },
+                }
                 if (state.* != .pending) try record_api.write(context.allocator, context.io, context.files, dir, record, faults);
             } else |err| {
                 // The owner's own recovery rules take the file from here.
@@ -342,6 +353,7 @@ fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
 test {
     _ = record_api;
     _ = credentials_macos;
+    _ = legacy_import;
     _ = @import("tests.zig");
     // Startup reaches these only on macOS; every target compiles them.
     _ = &beforeDataRootMacos;

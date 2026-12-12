@@ -4,6 +4,7 @@ import type {
   ModelsView,
   AppSnapshot,
 } from "../../contracts/contracts.ts";
+import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -42,6 +43,7 @@ type SettingsSection =
 type AutomaticWorkspaceRootAction = "choose" | "reset" | "retry";
 type AutomaticWorkspaceRootMutationOutcome = "applied" | "cancelled" | false;
 export function SettingsPage({
+  legacyImport,
   archiveManagement,
   globalInstructions,
   aboutContent,
@@ -52,6 +54,7 @@ export function SettingsPage({
   accountDiagnostics,
   models,
   modelContext,
+  webLink,
   automaticWorkspaceRoot,
   customProviderCapabilities,
   focusTarget,
@@ -77,6 +80,8 @@ export function SettingsPage({
   onOpenRecharge,
   onLogout,
 }: {
+  /** Transition T4: the row offering to import old credentials, if any. */
+  legacyImport?: ReactNode;
   archiveManagement?: ArchivedTasksProps;
   globalInstructions?: GlobalInstructionsActions;
   aboutContent: ReactNode;
@@ -90,6 +95,8 @@ export function SettingsPage({
   accountDiagnostics?: ReactNode;
   models: ModelsView;
   modelContext: string;
+  /** Opens a provider's web pages in the system browser. */
+  webLink: MarkdownWebLink;
   automaticWorkspaceRoot: AppSnapshot["automaticWorkspaceRoot"];
   customProviderCapabilities: {
     management: boolean;
@@ -443,6 +450,7 @@ export function SettingsPage({
                       onValueChange={(value) => setLocale(value as Locale)}
                     />
                   </div>
+                  {legacyImport}
                   <div className="settings-row settings-automatic-root-row">
                     <div className="settings-automatic-root-copy">
                       <span className="settings-row-label">
@@ -776,6 +784,7 @@ export function SettingsPage({
                   key={modelContext}
                   models={models}
                   disabled={disabled || executionDisabled}
+                  webLink={webLink}
                   onCreateCustomProvider={onCreateCustomProvider}
                   onCreateBuiltinProvider={onCreateBuiltinProvider}
                   onSaveCustomModel={onSaveCustomModel}

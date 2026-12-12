@@ -550,6 +550,21 @@ pub fn loadPreserving(allocator: std.mem.Allocator, temporary: std.mem.Allocator
     return result;
 }
 
+/// Where the data root moved as a whole, oldest move first
+/// (`data_root_relocations`). Only `Repository.relocate` writes these rows,
+/// each checked before it is written, so a row that is not a relocation is
+/// corrupt history.
+pub fn loadRelocations(allocator: std.mem.Allocator, database: sql.Database) ![]const wire.relocation.Relocation {
+    const rows = try query(allocator, database, "SELECT old_root,new_root FROM data_root_relocations ORDER BY sequence", &.{});
+    const relocations = try allocator.alloc(wire.relocation.Relocation, rows.values.items.len);
+    for (relocations, 0..) |*relocation, index| {
+        const row = rows.row(index);
+        relocation.* = .{ .old_root = try row.b("old_root"), .new_root = try row.b("new_root") };
+        if (!relocation.valid()) return error.Invalid;
+    }
+    return relocations;
+}
+
 /// The Product history owner holds its writer/admission gate throughout load.
 /// Rows are candidates until full Product validation succeeds.
 fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database: sql.Database, limits: wire.Limits) !wire.StateWire {

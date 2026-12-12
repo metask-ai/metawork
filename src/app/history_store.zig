@@ -252,11 +252,13 @@ pub const Store = struct {
                 try self.repository.?.seed(loaded.value, loaded.preserved);
             }
         }
+        // Read after the relocation above, so a move recorded now is in it.
+        const relocations = try product.loadHistoryRelocations(arena.allocator(), self.database.?.capability());
         if (self.database.?.capability().maintain(.confirm) != .ok) return error.ReadFailed;
         try self.syncPublished();
         self.restore_failed = false;
         self.requires_reopen = false;
-        return .{ .arena = arena, .value = loaded.value, .preserved = loaded.preserved, .degraded = self.import_degraded };
+        return .{ .arena = arena, .value = loaded.value, .preserved = loaded.preserved, .degraded = self.import_degraded, .relocations = relocations };
     }
 
     fn relocate(
@@ -1972,6 +1974,20 @@ test "SQLite history follows a moved data root once and records the move in the 
         // The second launch finds nothing to move and records nothing twice.
         try std.testing.expectEqual(@as(usize, 1), recorded.count);
         try std.testing.expectEqualStrings(relocation_old_root, recorded.roots[0]);
+        // Handed over with history, for readers of the paths it cannot move.
+        try std.testing.expectEqual(@as(usize, 1), restored.relocations.len);
+        try std.testing.expectEqualStrings(relocation_old_root, restored.relocations[0].old_root);
+        try std.testing.expectEqualStrings(relocation_new_root, restored.relocations[0].new_root);
+    }
+    {
+        // Later launches have nothing to move and still hand the move over.
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        var restored = (try store.load(a, 1)).?;
+        defer restored.deinit();
+        try std.testing.expectEqual(Store.RelocationOutcome.none, store.relocation_outcome);
+        try std.testing.expectEqual(@as(usize, 1), restored.relocations.len);
+        try std.testing.expectEqualStrings(relocation_new_root, restored.relocations[0].new_root);
     }
 }
 
@@ -1998,6 +2014,7 @@ test "SQLite history hands over its paths unchanged when the relocation fails, a
         var recorded = try queryRoots(&store, "SELECT old_root FROM data_root_relocations");
         defer recorded.deinit();
         try std.testing.expectEqual(@as(usize, 0), recorded.count);
+        try std.testing.expectEqual(@as(usize, 0), restored.relocations.len);
     }
     {
         var store = try Store.init(std.testing.io, a, root);
@@ -2008,4 +2025,34 @@ test "SQLite history hands over its paths unchanged when the relocation fails, a
         try std.testing.expectEqual(Store.RelocationOutcome.relocated, store.relocation_outcome);
         try std.testing.expectEqualStrings(relocation_new_root ++ "/workspaces/0123456789abcdef", restored.value.workspaces[0].canonical_root);
     }
+}
+
+test "SQLite history refuses a recorded data root move that is not one" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        try seedRelocationHistory(&store);
+    }
+    {
+        var store = try Store.init(std.testing.io, a, root);
+        defer store.deinit();
+        var restored = (try store.load(a, 1)).?;
+        restored.deinit();
+        // Only Product Control's relocation writes this table, and never a
+        // relative root.
+        try std.testing.expectEqual(sql.MutationOutcome.committed, store.database.?.capability().mutate(&.{
+            .{ .statement = .{
+                .sql = "INSERT INTO data_root_relocations(old_root,new_root) VALUES(?1,?2)",
+                .params = &.{ .{ .blob = "Old Data" }, .{ .blob = relocation_new_root } },
+            } },
+        }));
+    }
+    var store = try Store.init(std.testing.io, a, root);
+    defer store.deinit();
+    try std.testing.expectError(error.Invalid, store.load(a, 1));
 }

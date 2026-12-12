@@ -4964,11 +4964,22 @@ test("transition T6 is imported only by the Application composition", () => {
  */
 const identityMigration = "src/app/identity_migration/";
 const legacyIdentityModule = `${identityMigration}legacy.zig`;
+/**
+ * Transition T2, the installer's retirement of the 0.3.x installation
+ * (packaging/windows/identity-retire.nsh): its module and its CI scenario
+ * spell the retired identity too, and nothing else in packaging or scripts
+ * does. Its PowerShell worker receives the identity from the module.
+ */
+const identityRetireModule = "packaging/windows/identity-retire.nsh";
+const identityRetireWorker = "packaging/windows/identity-retire.ps1";
+const identityRetireScenario = "scripts/ci/windows-identity-retire.ps1";
+const legacyIdentityModules = new Set([
+  legacyIdentityModule,
+  identityRetireModule,
+  identityRetireScenario,
+]);
 const legacyIdentityTemporary = new Map([
   ["app.zon", "the release identity switch"],
-  ["packaging/windows/migration.nsh", "the installer's retirement of 0.3.x"],
-  ["packaging/windows/migration.ps1", "the installer's retirement of 0.3.x"],
-  ["scripts/ci/windows-migration.ps1", "the installer's retirement of 0.3.x"],
 ]);
 // The retired Bundle ID with what is made from it, but not the automation
 // identity derived from today's development one, and the retired macOS data
@@ -5016,7 +5027,7 @@ function zigLiteralText(source) {
 }
 
 function legacyIdentityViolations(file, source) {
-  if (file === legacyIdentityModule || legacyIdentityTemporary.has(file))
+  if (legacyIdentityModules.has(file) || legacyIdentityTemporary.has(file))
     return [];
   const text = file.endsWith(".zig") ? zigLiteralText(source) : source;
   return [...text.matchAll(legacyIdentityValue())].map(
@@ -5062,6 +5073,16 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     ["src/app/paths.zig", "const id =\n    \\\\com.metask.metawork.dev\n;"],
     ["src/app/paths.zig", 'const id = "com.metask.metawork" ++ ".dev";'],
     ["src/app/paths.zig", 'const name = "MetaWork" ++ " " ++ "Dev";'],
+    [
+      "packaging/windows/migration.nsh",
+      '!define MW_SDK "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.metask.metawork.dev"',
+    ],
+    [
+      "packaging/windows/migration.ps1",
+      "$application = Join-Path $env:LOCALAPPDATA 'com.metask.metawork.dev'",
+    ],
+    [identityRetireWorker, "$legacyKey = 'Uninstall\\com.metask.metawork.dev'"],
+    ["scripts/ci/windows-migration.ps1", "$id = 'com.metask.metawork.dev'"],
   ])
     assert.notDeepEqual(
       legacyIdentityViolations(file, source),
@@ -5082,6 +5103,8 @@ test("transition T3 spells the retired identity only in its legacy module", () =
       "//! `Application Support/MetaWork Dev` moves",
     ],
     [legacyIdentityModule, 'pub const bundle_id = "com.metask.metawork.dev";'],
+    [identityRetireModule, '!define MW_LEGACY_ID "com.metask.metawork.dev"'],
+    [identityRetireScenario, "$legacyId = 'com.metask.metawork.dev'"],
     ["scripts/dev.mjs", 'const name = "MetaWork Devices";'],
     ["app.zon", '.id = "com.metask.metawork.dev",'],
     // A join through a name is out of the rule's reach (zigLiteralText).
@@ -5142,6 +5165,218 @@ test("transition T3 is reached only from one row of Application's startup migrat
     ),
     [],
   );
+});
+
+/**
+ * Transition T2's reach: only the installer hooks include its module, at one
+ * place; its functions are called from the four places the Native SDK leaves
+ * before and after its own folder check (GUIINIT, the welcome page's leave,
+ * PREINSTALL, POSTINSTALL); only the module names its worker; and one CI step
+ * runs its scenario.
+ */
+const identityRetireCalls = new Map([
+  [
+    "packaging/windows/migration.nsh",
+    [
+      "MetaWorkRetireSelectDirectory",
+      "MetaWorkRetirePreinstall",
+      "MetaWorkRetirePostinstall",
+    ],
+  ],
+  ["packaging/windows/close-running.nsh", ["MetaWorkRetireWelcomeLeave"]],
+]);
+
+function identityRetireViolations(file, source) {
+  if (file === identityRetireModule || file === identityRetireScenario)
+    return [];
+  const violations = [];
+  const includes = [
+    ...source.matchAll(/^\s*!include\b[^\n]*identity-retire\.nsh/gmu),
+  ].length;
+  if (includes !== (file === "packaging/windows/migration.nsh" ? 1 : 0))
+    violations.push(`${file}: includes identity-retire.nsh ${includes} times`);
+  // The scenario's own name, windows-identity-retire.ps1, is not the worker.
+  if (
+    file !== identityRetireWorker &&
+    /(?<![\w-])identity-retire\.ps1/u.test(source)
+  )
+    violations.push(`${file}: names the worker`);
+  const expected = identityRetireCalls.get(file) ?? [];
+  const calls = [...source.matchAll(/\bCall\s+(MetaWorkRetire\w*)/gu)].map(
+    ([, name]) => name,
+  );
+  if (calls.join() !== expected.join())
+    violations.push(`${file}: calls ${calls.join(", ") || "nothing"}`);
+  return violations;
+}
+
+test("transition T2 is reached only from the installer hooks' four places", () => {
+  const files = [
+    ...filesWithExtensions("packaging/", [""]),
+    ...filesWithExtensions("scripts/", [""]).filter(
+      (file) => !file.endsWith(".test.mjs"),
+    ),
+  ];
+  for (const file of files)
+    assert.deepEqual(identityRetireViolations(file, read(file)), [], file);
+  for (const file of [identityRetireModule, identityRetireWorker])
+    assert.ok(existsSync(new URL(file, root)), file);
+  const workflows = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+  ];
+  assert.deepEqual(
+    workflows.map(
+      (file) =>
+        [
+          ...read(file).matchAll(
+            /run: \.\/scripts\/ci\/windows-identity-retire\.ps1/gu,
+          ),
+        ].length,
+    ),
+    [1, 0],
+    "one CI step runs the T2 scenario",
+  );
+  for (const [file, source] of [
+    [
+      "packaging/windows/close-running.nsh",
+      '!include /CHARSET=UTF8 "${__FILEDIR__}\\identity-retire.nsh"\nCall MetaWorkRetireWelcomeLeave',
+    ],
+    [
+      "packaging/windows/close-running.nsh",
+      "Function MetaWorkCloseSdkApp\n  Call MetaWorkRetireWelcomeLeave\n  Call MetaWorkRetirePreinstall\nFunctionEnd",
+    ],
+    ["packaging/windows/migration.nsh", "Call MetaWorkRetirePreinstall"],
+    [
+      "packaging/windows/migration.ps1",
+      '& "$PSScriptRoot\\identity-retire.ps1" -AppId $AppId',
+    ],
+    [
+      "scripts/package-windows.mjs",
+      'const hooks = "identity-retire.nsh";\n!include identity-retire.nsh',
+    ],
+  ])
+    assert.notDeepEqual(
+      identityRetireViolations(file, source),
+      [],
+      `the T2 rule must reject ${JSON.stringify(source)} in ${file}`,
+    );
+  assert.deepEqual(
+    identityRetireViolations(
+      "packaging/windows/close-running.nsh",
+      '!if "${P}" == ""\n  Call MetaWorkRetireWelcomeLeave\n!endif',
+    ),
+    [],
+  );
+});
+
+/**
+ * Transition T4, importing what the identity migration left for the user
+ * (src/app/identity_migration/legacy_import.zig): Application's composition
+ * imports it once and installs its Bridge host only in a release build of
+ * the release identity on macOS; its command is one entry of the command
+ * table and one handler.
+ */
+const legacyCredentialsImport = `${identityMigration}legacy_import.zig`;
+const legacyCredentialsCommand = "metawork.identity.legacyCredentials";
+
+function legacyCredentialsViolations(file, source) {
+  const code = file.endsWith(".zig") ? zigWithoutTests(source) : source;
+  const violations = [];
+  // Zig is checked in its string literals, so comments may name it.
+  const literals = file.endsWith(".zig") ? zigLiteralText(source) : source;
+  if (
+    file !== "src/bridge/commands.zig" &&
+    file !== "app.zon" &&
+    literals.includes(legacyCredentialsCommand)
+  )
+    violations.push(`${file} spells ${legacyCredentialsCommand}`);
+  if (
+    file !== "src/bridge/dispatcher.zig" &&
+    file !== "src/bridge/commands.zig" &&
+    /\bidentity_legacy_credentials\b/u.test(code)
+  )
+    violations.push(`${file} reaches the T4 command`);
+  if (
+    file !== "src/app.zig" &&
+    !file.startsWith(identityMigration) &&
+    /@import\("[^"]*legacy_import\.zig"\)/u.test(code)
+  )
+    violations.push(`${file} imports ${legacyCredentialsImport}`);
+  return violations;
+}
+
+test("transition T4's import of what was left for the user has one command and one host", () => {
+  for (const file of [...zigFiles("src/"), "app.zon"])
+    assert.deepEqual(legacyCredentialsViolations(file, read(file)), [], file);
+  const app = zigWithoutTests(read("src/app.zig"));
+  assert.equal(
+    [...app.matchAll(/@import\("[^"]*legacy_import\.zig"\)/gu)].length,
+    1,
+  );
+  assert.match(
+    app,
+    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release and app_identity\.switched_to_release_identity;/u,
+  );
+  assert.match(
+    app,
+    /if \(comptime legacy_credentials_enabled\)\s*self\.dispatcher\.\?\.setLegacyCredentialsHost\(/u,
+  );
+  assert.equal([...app.matchAll(/setLegacyCredentialsHost\(/gu)].length, 1);
+  const commands = read("src/bridge/commands.zig");
+  assert.equal(
+    [...commands.matchAll(/"metawork\.identity\.legacyCredentials"/gu)].length,
+    1,
+  );
+  const dispatcher = zigWithoutTests(read("src/bridge/dispatcher.zig"));
+  assert.equal(
+    [...dispatcher.matchAll(/commands\.identity_legacy_credentials\b/gu)]
+      .length,
+    1,
+  );
+  assert.equal(
+    [...read("app.zon").matchAll(/"metawork\.identity\.legacyCredentials"/gu)]
+      .length,
+    1,
+  );
+  for (const [file, source] of [
+    [
+      "src/app/settings.zig",
+      'const legacy = @import("identity_migration/legacy_import.zig");',
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      'const name = "metawork.identity.legacyCredentials";',
+    ],
+    [
+      "src/app/drafts_coordinator.zig",
+      "_ = bridge_commands.identity_legacy_credentials;",
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyCredentialsViolations(file, source),
+      [],
+      `the T4 import rule must reject ${source} in ${file}`,
+    );
+  for (const [file, source] of [
+    [
+      "src/app.zig",
+      'const legacy_credentials = @import("app/identity_migration/legacy_import.zig");',
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      ".{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },",
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      'test "x" {\n    _ = "metawork.identity.legacyCredentials";\n}\n',
+    ],
+  ])
+    assert.deepEqual(
+      legacyCredentialsViolations(file, source),
+      [],
+      `the T4 import rule must accept ${source} in ${file}`,
+    );
 });
 
 /**

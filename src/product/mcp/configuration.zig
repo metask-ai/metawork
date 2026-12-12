@@ -4522,6 +4522,43 @@ pub fn readCredentialLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.
     return references.items;
 }
 
+/// The locators of the secrets the user entered into a connection: its
+/// transport's arguments, environment, headers and sensitive endpoint, and
+/// those an installation asked for. Read like `readCredentialLocators`;
+/// null without a registry. Everything else the files refer to belongs to
+/// an OAuth authorization (the client secret, the tokens, private resource
+/// endpoints), which authorizing again replaces, or to an unfinished change
+/// in the transaction file, which this store's own recovery settles; moving
+/// credentials elsewhere may leave those instead of asking for them.
+pub fn readEnteredSecretLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits) !?[]const []const u8 {
+    const bytes = (try readBounded(arena, io, dir, file_name, max_store_bytes)) orelse return null;
+    var parsed = try decode(arena, bytes, limits);
+    defer parsed.deinit();
+    return try enteredSecretLocators(arena, parsed.value, limits);
+}
+
+fn enteredSecretLocators(arena: std.mem.Allocator, registry: RegistryWire, limits: Limits) std.mem.Allocator.Error![]const []const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    const max = limits.max_credential_locator_bytes;
+    for (registry.servers) |server| {
+        if (server.installation) |operation| {
+            for (operation.request_refs) |locator|
+                if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+            for (operation.credentials) |slot| if (slot.credential_ref) |locator|
+                if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+        }
+        if (server.transport.sensitive_endpoint) |endpoint| for (endpoint.credential_refs) |locator|
+            if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+        for (server.transport.arguments) |value| if (value.credential_ref) |locator|
+            if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+        for (server.transport.environment) |entry| if (entry.credential_ref) |locator|
+            if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+        for (server.transport.headers) |entry| if (entry.credential_ref) |locator|
+            if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
+    }
+    return found.items;
+}
+
 fn readBounded(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, max_bytes: usize) !?[]u8 {
     const file = no_follow_file.open(dir, io, name, .{
         .follow_symlinks = false,
@@ -10600,6 +10637,46 @@ test "membership planner exhausts eligibility membership retention and processed
             try std.testing.expectEqual(.current, manifest.alignmentWithResults(desired, test_limits, &ledger));
         }
     };
+}
+
+test "entered secret credential locators are read apart from OAuth authorizations" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try readEnteredSecretLocators(a, std.testing.io, temporary.dir, test_limits) == null);
+    const plain =
+        \\{"schema_version":1,"generation":7,"servers":[{"id":"local-files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"/usr/bin/files-mcp","arguments":[],"environment":[{"name":"FILES_TOKEN","value":{"credential_ref":"files/token"}}]},"tools":["read_file"]}]}
+    ;
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = plain });
+    const read = (try readEnteredSecretLocators(a, std.testing.io, temporary.dir, test_limits)).?;
+    try std.testing.expectEqual(@as(usize, 1), read.len);
+    try std.testing.expectEqualStrings("files/token", read[0]);
+
+    var headers = [_]SecretSlotWire{.{ .name = "X-Key", .credential_ref = "a/header" }};
+    const server: ServerWire = .{
+        .id = "a",
+        .namespace = "a",
+        .display_name = "A",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1000,
+        .transport = .{ .kind = "streamable_http", .url = "https://mcp.example.test/mcp", .headers = &headers },
+        .connection_approval = null,
+        .tools = &.{},
+        .auth = .{ .kind = "oauth", .oauth = .{
+            .status = "ready",
+            .registration = .{ .kind = "pre_registered", .issuer = null, .client_id = "client", .token_endpoint_auth_method = "client_secret_post", .client_credential_revision = 1, .client_secret_ref = "a/client" },
+            .consent = null,
+            .grant = .{ .consent_epoch = 1, .token_revision = 1, .access_token_ref = "a/access", .refresh_token_ref = "a/refresh", .expires_at_unix_ms = 101_000 },
+        } },
+    };
+    var servers = [_]ServerWire{server};
+    const entered = try enteredSecretLocators(a, .{ .schema_version = schema_version, .generation = 1, .oauth_operation = null, .servers = &servers }, test_limits);
+    // The header the user entered; nothing of the OAuth authorization.
+    try std.testing.expectEqual(@as(usize, 1), entered.len);
+    try std.testing.expectEqualStrings("a/header", entered[0]);
 }
 
 test "credential locators are read from the MCP files without the lock and without changing them" {

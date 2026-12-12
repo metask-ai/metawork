@@ -7,13 +7,15 @@ function Run-Setup($Exe, $Arguments, $Expected = 0) {
     $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
     Write-Host "$Exe $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
     if ($process.ExitCode -ne $Expected) {
-        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\installer.log" -Encoding Unicode -Tail 6 -ErrorAction SilentlyContinue | Write-Host
-        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
+        Get-Content "$env:LOCALAPPDATA\$id\installer.log" -Encoding Unicode -Tail 6 -ErrorAction SilentlyContinue | Write-Host
+        Get-Content "$env:LOCALAPPDATA\$id\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
     }
     Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
 }
 
-$id = 'com.metask.metawork.dev'
+# The installer's app_id, as the Native SDK and the hooks read it from app.zon.
+$id = [regex]::Match((Get-Content app.zon -Raw), '\.id = "([^"]+)"').Groups[1].Value
+Check ($id -match '^com\.metask\.metawork') "Cannot read the app_id from app.zon: $id"
 $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $inno = "$uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
 $sdk = "$uninstall\$id"
@@ -109,6 +111,31 @@ function Check-Old($Root) {
     Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\bin\metawork.exe" "%1"')) 'Lost legacy activation'
     Check-Data
 }
+# Waits until nothing runs from $Root and no WebView2 process has one of
+# $Profiles open: a killed Host's browser process exits a moment after it,
+# with its files still mapped. Names what it waits for; fails after the
+# limit rather than deleting under a running process.
+function Wait-ProfilesReleased($Root, [string[]]$Profiles, $Seconds = 30) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    $reported = @{}
+    while ($true) {
+        $holders = @(Get-CimInstance Win32_Process | Where-Object {
+            $process = $_
+            ($process.ExecutablePath -and $process.ExecutablePath.StartsWith("$Root\", 'OrdinalIgnoreCase')) -or
+            ($process.Name -eq 'msedgewebview2.exe' -and $process.CommandLine -and
+                @($Profiles | Where-Object { $process.CommandLine.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count)
+        })
+        if (-not $holders.Count) { return }
+        foreach ($holder in $holders) {
+            if (-not $reported[$holder.ProcessId]) {
+                $reported[$holder.ProcessId] = $true
+                Write-Host "Waiting for $($holder.Name) $($holder.ProcessId) (parent $($holder.ParentProcessId)) to release the profile"
+            }
+        }
+        Check ((Get-Date) -lt $deadline) "Still running after $Seconds s: $(($holders | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ')"
+        Start-Sleep -Milliseconds 250
+    }
+}
 curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
     (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
@@ -170,10 +197,11 @@ try {
 } finally {
     if (-not $hostProcess.HasExited) { $hostProcess.Kill($true); $hostProcess.WaitForExit() }
 }
+$profile = "$root\bin\metawork.exe.WebView2"
+Wait-ProfilesReleased $root @($newProfile, $profile)
 $dataInventory = Read-DataInventory
 # A first launch may already have created the new profile on this disposable VM.
 if (Test-Path $newProfile) { Remove-Item -LiteralPath $newProfile -Recurse -Force }
-$profile = "$root\bin\metawork.exe.WebView2"
 New-Item -ItemType Directory "$profile\Default" -Force | Out-Null
 Set-Content "$profile\Default\preferences" 'old-ui-marker'
 $lock = [IO.File]::Open("$profile\Default\preferences",'Open','ReadWrite','None')
@@ -214,15 +242,15 @@ Uninstall-New $root
 Write-Host 'Compiler contract, unavailable PowerShell and degraded COM'
 $fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP\migration-preflight"
 Copy-Item scripts/ci/windows-migration-hooks.nsi "$fixture\test.nsi"
-Copy-Item packaging/windows/migration.ps1, packaging/windows/close-running.nsh $fixture.FullName
+Copy-Item packaging/windows/*.nsh, packaging/windows/*.ps1 $fixture.FullName
 $hooks = Get-Content packaging/windows/migration.nsh -Raw
 # Change only the fixture copy. Production accepts no failure-injection switches.
 $hooks.Replace('powershell.exe"', 'missing-for-test.exe"') | Set-Content "$fixture\migration.nsh" -Encoding utf8
 foreach ($guard in @('EARLY','LATE')) {
-    & $env:METAWORK_MAKENSIS /V1 "/D$guard" "$fixture\test.nsi"
+    & $env:METAWORK_MAKENSIS /V1 "/D$guard" "/DMW_APP_ID=$id" "$fixture\test.nsi"
     Check ($LASTEXITCODE -ne 0) "Hook silently accepted $guard include"
 }
-& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+& $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$id" "$fixture\test.nsi"
 Check ($LASTEXITCODE -eq 0) 'Preflight fixture did not compile'
 Run-Setup "$fixture\preflight.exe" "/S /D=$root"
 Run-Setup $new "/S /D=$root"
@@ -237,7 +265,7 @@ $script = Get-Content packaging/windows/migration.ps1 -Raw
 foreach ($operation in @('Get-CimInstance Win32_Process -ErrorAction Stop','Start-Process -FilePath $uninstaller -ArgumentList ''/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'' -Wait -PassThru','New-Object -ComObject WScript.Shell')) {
     Check ($script.Contains($operation)) "Missing injection point $operation"
     $script.Replace($operation, '& { throw "Injected failure" }') | Set-Content "$fixture\migration.ps1" -Encoding utf8
-    & $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+    & $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$id" "$fixture\test.nsi"
     Check ($LASTEXITCODE -eq 0) 'Could not compile degraded migration fixture'
     if ($operation.StartsWith('New-Object')) {
         Run-Setup "$fixture\preflight.exe" "/S /D=$root"
@@ -273,7 +301,7 @@ New-Pin $root
 $call = '    Clear-LegacyRegistration $root $links'
 Check ($script.Contains($call)) 'Missing cleanup injection point'
 $script.Replace($call, '    throw "Injected interruption after Inno"') | Set-Content "$fixture\migration.ps1" -Encoding utf8
-& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+& $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$id" "$fixture\test.nsi"
 Check ($LASTEXITCODE -eq 0) 'Could not compile recovery fixture'
 Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
 Check (-not (Test-Path -LiteralPath $inno)) 'Expected Inno to have finished'

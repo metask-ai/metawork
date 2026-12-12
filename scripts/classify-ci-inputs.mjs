@@ -35,6 +35,7 @@ const packagingInputs = new Set([
 const windowsInputs = new Set([
   "scripts/ci/windows-migration.ps1",
   "scripts/ci/windows-migration-hooks.nsi",
+  "scripts/ci/windows-identity-retire.ps1",
   "scripts/ci/install-nsis.ps1",
   "scripts/package-windows.mjs",
   "scripts/sign-windows-file.mjs",
