@@ -111,6 +111,31 @@ function Check-Old($Root) {
     Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\bin\metawork.exe" "%1"')) 'Lost legacy activation'
     Check-Data
 }
+# Waits until nothing runs from $Root and no WebView2 process has one of
+# $Profiles open: a killed Host's browser process exits a moment after it,
+# with its files still mapped. Names what it waits for; fails after the
+# limit rather than deleting under a running process.
+function Wait-ProfilesReleased($Root, [string[]]$Profiles, $Seconds = 30) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    $reported = @{}
+    while ($true) {
+        $holders = @(Get-CimInstance Win32_Process | Where-Object {
+            $process = $_
+            ($process.ExecutablePath -and $process.ExecutablePath.StartsWith("$Root\", 'OrdinalIgnoreCase')) -or
+            ($process.Name -eq 'msedgewebview2.exe' -and $process.CommandLine -and
+                @($Profiles | Where-Object { $process.CommandLine.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count)
+        })
+        if (-not $holders.Count) { return }
+        foreach ($holder in $holders) {
+            if (-not $reported[$holder.ProcessId]) {
+                $reported[$holder.ProcessId] = $true
+                Write-Host "Waiting for $($holder.Name) $($holder.ProcessId) (parent $($holder.ParentProcessId)) to release the profile"
+            }
+        }
+        Check ((Get-Date) -lt $deadline) "Still running after $Seconds s: $(($holders | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ')"
+        Start-Sleep -Milliseconds 250
+    }
+}
 curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
     (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
@@ -172,10 +197,11 @@ try {
 } finally {
     if (-not $hostProcess.HasExited) { $hostProcess.Kill($true); $hostProcess.WaitForExit() }
 }
+$profile = "$root\bin\metawork.exe.WebView2"
+Wait-ProfilesReleased $root @($newProfile, $profile)
 $dataInventory = Read-DataInventory
 # A first launch may already have created the new profile on this disposable VM.
 if (Test-Path $newProfile) { Remove-Item -LiteralPath $newProfile -Recurse -Force }
-$profile = "$root\bin\metawork.exe.WebView2"
 New-Item -ItemType Directory "$profile\Default" -Force | Out-Null
 Set-Content "$profile\Default\preferences" 'old-ui-marker'
 $lock = [IO.File]::Open("$profile\Default\preferences",'Open','ReadWrite','None')

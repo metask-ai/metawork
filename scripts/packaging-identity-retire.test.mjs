@@ -1,13 +1,14 @@
 // Transition T2 (packaging/windows/identity-retire.nsh): the checks the
-// retirement worker makes before it removes anything. Only the pure and
-// file-system functions are loaded, against a temporary folder; the registry
-// helpers are replaced by recorders, so nothing here writes the registry,
-// runs an installer or starts a process. Remove with T2.
+// retirement worker makes before it removes anything. The worker's prologue
+// and functions are loaded without its entry point, against a temporary
+// folder; the registry helpers are replaced by recorders, so nothing here
+// writes the registry, runs an installer or starts a process. Remove with T2.
 //
 // Every case runs in Windows PowerShell started the way an installer started
-// from PowerShell 7 starts it: with 7's module path ahead of its own. A
-// stand-in for 7's Microsoft.PowerShell.Utility manifest comes first, and the
-// real one when this machine has PowerShell 7.
+// from PowerShell 7 starts it, with 7's module path inherited: 7's own
+// modules where this machine has PowerShell 7 (the hosted runners do), else
+// stand-ins with the shape of 7's Utility and Security manifests. The worker's
+// prologue runs first, as in the installer, and must make that harmless.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -26,48 +27,26 @@ import { fileURLToPath } from "node:url";
 const worker = fileURLToPath(
   new URL("../packaging/windows/identity-retire.ps1", import.meta.url),
 );
-const functions = [
-  "Test-Identity",
-  "Assert-PlainPath",
-  "Resolve-InstallRoot",
-  "Test-PlainName",
-  "Test-ClassesKey",
-  "Read-ImageConfig",
-  "Test-ForeignImage",
-  "Read-InstallConfig",
-  "Test-CommandUnderRoot",
-  "Test-OwnedShortcut",
-  "Remove-OwnedShortcut",
-  "Copy-PlainTree",
-  "Copy-PlainFile",
-  "Remove-PlainTree",
-  "Remove-EmptyDirectory",
-  "Publish-Copy",
-  "Clear-RetireLeftovers",
-  "Test-SignerOrganization",
-  "Remove-LegacyRegistration",
-  "Get-ProcessList",
-  "Get-FileSha256",
-];
 // Hosted runners give %TEMP% an 8.3 short name, which the worker refuses as
 // a root on purpose; their own temporary folder is spelled in full.
 const scratchBase = process.env.RUNNER_TEMP || tmpdir();
 const publisher = "Hangzhou Yuan Renwu Technology Co., Ltd.";
 
-// PowerShell 7's manifest for its Utility module exports every Utility
-// command, Get-FileHash included, as a cmdlet of its assembly. Windows
-// PowerShell loads its own assembly through that manifest, and that assembly
-// has no Get-FileHash: 5.1 defines it in script. The stand-in has 7's shape,
-// with the names 5.1's own manifest lists. Built once, on Windows only.
 let fromPowerShell7;
-let powerShell7Modules;
+let standIns;
 // File-level: a hook registered while a test runs belongs to that test.
 after(() => {
-  if (powerShell7Modules)
-    rmSync(powerShell7Modules, { recursive: true, force: true });
+  if (standIns) rmSync(standIns, { recursive: true, force: true });
 });
-function powerShell7Environment() {
-  if (fromPowerShell7) return fromPowerShell7;
+
+// 7's Utility manifest exports every Utility command, Get-FileHash
+// included, as a cmdlet of its assembly; Windows PowerShell loads its own
+// assembly through it, which has no Get-FileHash (5.1 defines it in script).
+// 7's Security manifest brings type data that 5.1 already has built in, so
+// Windows PowerShell cannot load it at all. The stand-ins copy those shapes
+// (PowerShell/PowerShell src/Modules/Windows), with the command names 5.1's
+// own Utility manifest lists.
+function writeStandIns() {
   const windowsUtility = readFileSync(
     path.join(
       process.env.SystemRoot,
@@ -96,26 +75,57 @@ function powerShell7Environment() {
     commands.includes("Get-FileHash") && commands.includes("Invoke-Expression"),
   );
   const modules = mkdtempSync(path.join(scratchBase, "metawork-ps7-"));
-  powerShell7Modules = modules;
-  mkdirSync(path.join(modules, "Microsoft.PowerShell.Utility"));
-  writeFileSync(
-    path.join(
-      modules,
-      "Microsoft.PowerShell.Utility",
-      "Microsoft.PowerShell.Utility.psd1",
+  standIns = modules;
+  const write = (name, file, lines) => {
+    mkdirSync(path.join(modules, name), { recursive: true });
+    writeFileSync(path.join(modules, name, file), lines.join("\r\n"));
+  };
+  write("Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Utility.psd1", [
+    "@{",
+    "GUID = '1DA87E53-152B-403E-98DC-74D7B4D63D59'",
+    "ModuleVersion = '7.0.0.0'",
+    "CompatiblePSEditions = @('Core')",
+    "PowerShellVersion = '3.0'",
+    `CmdletsToExport = @(${commands.map((name) => `'${name}'`).join(", ")})`,
+    "FunctionsToExport = @()",
+    "NestedModules = 'Microsoft.PowerShell.Commands.Utility.dll'",
+    "}",
+  ]);
+  write("Microsoft.PowerShell.Security", "Microsoft.PowerShell.Security.psd1", [
+    "@{",
+    "GUID = 'A94C8C7E-9810-47C0-B8AF-65089C13A35A'",
+    "ModuleVersion = '7.0.0.0'",
+    "CompatiblePSEditions = @('Core')",
+    "PowerShellVersion = '3.0'",
+    "FunctionsToExport = @()",
+    "CmdletsToExport = 'Get-Acl', 'Set-Acl', 'Get-PfxCertificate', 'Get-Credential', 'Get-ExecutionPolicy', 'Set-ExecutionPolicy', 'Get-AuthenticodeSignature', 'Set-AuthenticodeSignature', 'ConvertFrom-SecureString', 'ConvertTo-SecureString', 'Get-CmsMessage', 'Unprotect-CmsMessage', 'Protect-CmsMessage', 'New-FileCatalog', 'Test-FileCatalog'",
+    "NestedModules = 'Microsoft.PowerShell.Security.dll'",
+    "RequiredAssemblies = 'Microsoft.PowerShell.Security.dll'",
+    "TypesToProcess = 'Security.types.ps1xml'",
+    "}",
+  ]);
+  write("Microsoft.PowerShell.Security", "Security.types.ps1xml", [
+    '<?xml version="1.0" encoding="utf-8" ?>',
+    "<Types><Type><Name>System.Security.AccessControl.ObjectSecurity</Name><Members>",
+    ...[
+      "Path",
+      "Owner",
+      "Group",
+      "Access",
+      "Sddl",
+      "AccessToString",
+      "AuditToString",
+    ].map(
+      (name) =>
+        `<ScriptProperty><Name>${name}</Name><GetScriptBlock>$null</GetScriptBlock></ScriptProperty>`,
     ),
-    [
-      "@{",
-      "GUID = '1DA87E53-152B-403E-98DC-74D7B4D63D59'",
-      "ModuleVersion = '7.0.0.0'",
-      "CompatiblePSEditions = @('Core')",
-      "PowerShellVersion = '3.0'",
-      `CmdletsToExport = @(${commands.map((name) => `'${name}'`).join(", ")})`,
-      "FunctionsToExport = @()",
-      "NestedModules = 'Microsoft.PowerShell.Commands.Utility.dll'",
-      "}",
-    ].join("\r\n"),
-  );
+    "</Members></Type></Types>",
+  ]);
+  return modules;
+}
+
+function powerShell7Environment() {
+  if (fromPowerShell7) return fromPowerShell7;
   const installed = path.join(
     process.env.ProgramFiles ?? "C:\\Program Files",
     "PowerShell",
@@ -131,7 +141,10 @@ function powerShell7Environment() {
         ([name]) => name.toLowerCase() !== "psmodulepath",
       ),
     ),
-    PSModulePath: [modules, existsSync(installed) ? installed : null, inherited]
+    PSModulePath: [
+      existsSync(installed) ? installed : writeStandIns(),
+      inherited,
+    ]
       .filter(Boolean)
       .join(";"),
   };
@@ -166,37 +179,29 @@ function runPowerShell(script) {
 
 const quoted = (value) => `'${value.replaceAll("'", "''")}'`;
 
-// Loads the named functions from the worker without running its entry point.
+// The worker's prologue (its top-level statements but the entry point) and
+// then its functions, without its entry point. Dot-sourced: the prologue
+// resets the module path before anything here loads a module, as in the
+// installer. Parameters take the values the installer passes.
 function load(scratch) {
   return `
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    # As an installer started from PowerShell 7 starts Windows PowerShell: 7's
-    # Utility module in place of its own. Imported here and autoloading
-    # turned off, so no process can load 5.1's Utility behind the test's back
-    # (a module analysis cache an earlier process filled can). Every case
-    # first proves Get-FileHash is gone, as it was on the hosted runner.
-    Import-Module (Join-Path ($env:PSModulePath -split ';')[0] 'Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1')
-    Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Security
-    $PSModuleAutoLoadingPreference = 'None'
-    $simulated = $false
-    try { Get-FileHash -LiteralPath $env:ComSpec | Out-Null } catch [System.Management.Automation.CommandNotFoundException] { $simulated = $true }
-    if (-not $simulated) { throw 'Get-FileHash still works; nothing is simulated' }
-    Add-Type -AssemblyName System.Management
+    $AppId = 'com.metask.metawork'
+    $LegacyId = 'com.metask.metawork.dev'
+    $Publisher = ${quoted(publisher)}
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile(${quoted(worker)}, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw ($errors | Out-String) }
-    foreach ($name in @(${functions.map(quoted).join(", ")})) {
-      $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
-      if (-not $definition) { throw "Missing $name" }
-      Invoke-Expression $definition.Extent.Text
+    $statements = $ast.EndBlock.Statements
+    $prologue = @($statements | Where-Object {
+      $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] -and
+      $_.Extent.Text -notmatch '^if \\(\\$MyInvocation\\.InvocationName'
+    } | ForEach-Object { $_.Extent.Text }) -join "\`n"
+    . ([scriptblock]::Create($prologue))
+    foreach ($definition in @($statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] })) {
+      . ([scriptblock]::Create($definition.Extent.Text))
     }
-    $reparsePoint = 0x400
-    $LegacyId = 'com.metask.metawork.dev'
-    $Publisher = ${quoted(publisher)}
-    $uninstallRoot = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
-    $tempPrefix = '.identity-retire-'
-    $imageFolders = @('app.next', 'app.prev', 'app')
     $script:logged = @()
     function Write-RetireLog($Message) { $script:logged += $Message }
     # Never the registry: recorders and tripwires.
@@ -246,9 +251,22 @@ function scratchFolder(t) {
 const windowsOnly = { skip: process.platform !== "win32" };
 
 test(
-  "the retirement worker needs no command a PowerShell 7 module path takes away",
+  "the worker's prologue makes an inherited PowerShell 7 module path harmless",
   windowsOnly,
   (t) => {
+    // Without the prologue, the two failures the hosted runner showed.
+    const control = runPowerShell(`
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    try { Get-FileHash -LiteralPath $env:ComSpec | Out-Null; throw 'Get-FileHash works: nothing is simulated' }
+    catch [System.Management.Automation.CommandNotFoundException] { }
+    $failed = $false
+    try { Get-AuthenticodeSignature -LiteralPath $env:ComSpec | Out-Null } catch { $failed = $true }
+    if (-not $failed) { throw 'Get-AuthenticodeSignature works: nothing is simulated' }
+    Write-Output 'retire-control-failed'
+  `);
+    assert.match(control, /retire-control-failed/);
+
     const scratch = mkdtempSync(path.join(scratchBase, "metawork-retire-"));
     t.after(() => rmSync(scratch, { recursive: true, force: true }));
     const output = runPowerShell(`${load(scratch)}
@@ -259,19 +277,24 @@ test(
         throw "The worker calls $name"
       }
     }
-    # Its entry point resets the module path before it runs any command.
-    $statements = @($ast.EndBlock.Statements | Where-Object { $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] })
-    $reset = [array]::FindIndex([object[]]$statements, [Predicate[object]]{ param($s) $s.Extent.Text -match '^\\$env:PSModulePath = ' })
-    $command = [array]::FindIndex([object[]]$statements, [Predicate[object]]{ param($s) $s.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
+    # Its prologue resets the module path before it runs any command.
+    $topLevel = @($statements | Where-Object { $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] })
+    $reset = [array]::FindIndex([object[]]$topLevel, [Predicate[object]]{ param($s) $s.Extent.Text -match '^\\$env:PSModulePath = ' })
+    $command = [array]::FindIndex([object[]]$topLevel, [Predicate[object]]{ param($s) $s.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
     if ($reset -lt 0 -or $reset -gt $command) { throw "The module path is reset at statement $reset, after the first command at $command" }
+    # After it, Windows PowerShell's own modules: Security loads, and the
+    # signer check answers for a file Microsoft signed.
+    if ((Get-AuthenticodeSignature -LiteralPath $env:ComSpec).Status -ne 'Valid') { throw 'cmd.exe is not validly signed' }
+    if (Test-TrustedUninstaller $env:ComSpec) { throw 'Trusted a file the publisher did not sign' }
     $file = Join-Path $scratch 'hash.txt'
     [IO.File]::WriteAllText($file, 'abc')
     if ((Get-FileSha256 $file) -cne 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD') { throw 'Wrong SHA-256' }
+    if ((Get-FileHash -LiteralPath $file).Hash -cne (Get-FileSha256 $file)) { throw 'Windows PowerShell disagrees on SHA-256' }
     # Read-only: the process list, as the running check reads it.
     $self = @(Get-ProcessList "ProcessId = $PID")
     if ($self.Count -ne 1 -or -not $self[0].ExecutablePath.StartsWith($PSHOME, 'OrdinalIgnoreCase')) { throw 'Could not read this process' }
     if (@(Get-ProcessList).Count -lt 2) { throw 'Could not list processes' }
-    Invoke-Expression ($ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-RunningUnder' }, $true)).Extent.Text
+    . ([scriptblock]::Create(($statements | Where-Object { $_.Name -eq 'Test-RunningUnder' }).Extent.Text))
     if (-not (Test-RunningUnder $PSHOME.TrimEnd('\\'))) { throw 'Missed this process' }
     if (Test-RunningUnder 'C:\\MetaWork retire test\\Nowhere') { throw 'Found a process in an empty folder' }
     Write-Output 'retire-modules-passed'
@@ -311,6 +334,11 @@ test(
     }
     foreach ($key in @('Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'Software\\Classes', 'Software\\Classes\\', 'Software\\Classes\\..\\Microsoft', 'Software\\Classes\\a\\\\b', 'Software\\Classes\\a\\', 'Software\\Classes\\a/b', 'software\\classes\\x\\..', $null)) {
       if (Test-ClassesKey $key) { throw "Accepted key [$key]" }
+    }
+    $profile = 'C:\\Users\\Me\\AppData\\Local\\com.metask.metawork.dev\\WebView2'
+    if (-not (Test-CommandLineNames ('msedgewebview2.exe --user-data-dir="' + $profile.ToUpperInvariant() + '\\EBWebView"') $profile)) { throw 'Missed a profile in a command line' }
+    foreach ($line in @('msedgewebview2.exe --user-data-dir="C:\\Other\\WebView2"', '', $null, 7)) {
+      if (Test-CommandLineNames $line $profile) { throw "Matched [$line]" }
     }
     $root = 'C:\\Old MetaWork'
     if (-not (Test-CommandUnderRoot '"C:\\Old MetaWork\\metawork.exe" "%1"' $root)) { throw 'Own command refused' }

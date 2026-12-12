@@ -171,9 +171,16 @@ function Test-RunningUnder($Root) {
     return $false
 }
 
+# Whether a command line names a path, ignoring case. The comparison is
+# passed as the enum: Windows PowerShell binds IndexOf(string, 'Ordinal...')
+# to IndexOf(string, int) and throws.
+function Test-CommandLineNames($CommandLine, $Path) {
+    return $CommandLine -is [string] -and $CommandLine.IndexOf($Path, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
 function Test-ProfileInUse($Profile) {
     foreach ($process in Get-ProcessList "Name = 'msedgewebview2.exe'") {
-        if ($process.CommandLine -and $process.CommandLine.IndexOf($Profile, 'OrdinalIgnoreCase') -ge 0) { return $true }
+        if (Test-CommandLineNames $process.CommandLine $Profile) { return $true }
     }
     return $false
 }
