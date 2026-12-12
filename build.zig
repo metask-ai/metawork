@@ -1908,16 +1908,6 @@ fn wireAgentCore(
     });
     if (target.result.os.tag == .macos)
         app_single_instance_compat.linkFramework("CoreFoundation", .{});
-    const output_browser_handoff = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/output_browser_handoff.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    if (target.result.os.tag == .macos) {
-        output_browser_handoff.linkFramework("CoreFoundation", .{});
-        output_browser_handoff.linkFramework("CoreServices", .{});
-    }
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -3543,7 +3533,6 @@ fn wireAgentCore(
     app.addImport("account_credential_store", account_credential_store);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
-    app.addImport("metawork_output_browser_handoff", output_browser_handoff);
     app.addImport(
         "metawork_app_single_instance_compat",
         app_single_instance_compat,
