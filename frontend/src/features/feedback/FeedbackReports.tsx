@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { HostSettingsControl } from "../../app/host-settings.ts";
 import type { BridgeClient } from "../../bridge/client.ts";
 import type { RunView, TaskSummary, TaskView } from "../../bridge/contracts.ts";
 import {
@@ -26,6 +25,17 @@ import {
   writeLocalPreference,
 } from "../../platform/local-preferences.ts";
 import { buildTranscript } from "./transcript.ts";
+
+/**
+ * The one setting feedback depends on: whether Run errors go out without
+ * asking. The Host keeps it; App hands it in from the Host settings.
+ */
+export type AutomaticErrorReportsSetting = {
+  /** The user's choice as the Host keeps it; null until the Host answers. */
+  enabled: boolean | null;
+  /** Records a new choice; false when the Host could not record it. */
+  record: (enabled: boolean) => Promise<boolean>;
+};
 
 export type FeedbackControls = {
   open: (request: FeedbackRequest) => void;
@@ -80,15 +90,15 @@ export function useFeedbackReports(
   client: BridgeClient,
   connected: boolean,
   tasks: TaskSummary[],
-  hostSettings: HostSettingsControl,
+  automaticErrorReports: AutomaticErrorReportsSetting,
 ) {
   const { t } = useI18n();
   const [request, setRequest] = useState<FeedbackRequest | null>(null);
   // The user's choice, as the Host keeps it; unknown until it answers, and
   // nothing goes out automatically before then. The Host refuses what the
   // setting does not allow as well.
-  const automatic = hostSettings.settings?.automaticErrorReports ?? null;
-  const updateSettings = hostSettings.update;
+  const automatic = automaticErrorReports.enabled;
+  const recordAutomatic = automaticErrorReports.record;
   // Whether this build sends automatic reports; unknown until the Host
   // says. A development build sends none.
   const [hostAutomatic, setHostAutomatic] = useState<boolean | null>(null);
@@ -158,10 +168,10 @@ export function useFeedbackReports(
       reportRunError,
       automaticErrorReports: automatic === true,
       setAutomaticErrorReports: (enabled) => {
-        void updateSettings({ automaticErrorReports: enabled }).catch(() => {});
+        void recordAutomatic(enabled).catch(() => {});
       },
     }),
-    [automatic, reportRunError, tasks, updateSettings],
+    [automatic, recordAutomatic, reportRunError, tasks],
   );
 
   const dialog = request && (

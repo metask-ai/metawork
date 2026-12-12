@@ -813,7 +813,9 @@ test("release version has one manifest owner and exact package mirrors", () => {
   assert.equal(lock.packages.frontend.version, appVersion);
 
   const viteConfig = read("frontend/vite.config.ts");
-  const rendererIdentity = read("frontend/src/app/product-identity.ts");
+  const rendererIdentity = read(
+    "frontend/src/features/account/product-identity.ts",
+  );
   assert.match(
     viteConfig,
     /readNativePackageManifest\(repositoryRoot\)\.metadata/,

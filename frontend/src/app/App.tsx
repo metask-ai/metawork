@@ -206,7 +206,7 @@ import {
 import {
   modelDisplayLabel,
   newTaskModelSelectionState,
-} from "./new-task-model-selection.ts";
+} from "../app-state/new-task-model-selection.ts";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -289,7 +289,7 @@ import { PendingScopes } from "../app-state/pendingScopes.ts";
 import {
   readyModelOptions,
   modelOptionId,
-} from "./new-task-model-selection.ts";
+} from "../app-state/new-task-model-selection.ts";
 import {
   taskModelCandidates,
   taskModelSelectionPolicy,
@@ -1098,11 +1098,20 @@ export default function App() {
     updateFeedbackState(clearSecurityFeedback);
   }
   const snapshot = appState.snapshot;
+  const updateHostSettings = hostSettings.update;
+  const recordAutomaticErrorReports = useCallback(
+    (enabled: boolean) =>
+      updateHostSettings({ automaticErrorReports: enabled }),
+    [updateHostSettings],
+  );
   const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
     client,
     bridgeReady,
     snapshot.taskIndex,
-    hostSettings,
+    {
+      enabled: hostSettings.settings?.automaticErrorReports ?? null,
+      record: recordAutomaticErrorReports,
+    },
   );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;

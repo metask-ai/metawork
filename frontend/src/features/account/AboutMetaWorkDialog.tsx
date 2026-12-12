@@ -1,6 +1,6 @@
 import { UpdateButtons } from "./UpdateButtons.tsx";
 import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
-import { productVersion } from "../../app/product-identity.ts";
+import { productVersion } from "./product-identity.ts";
 import type { UpdateView } from "../../bridge/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
