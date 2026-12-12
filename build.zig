@@ -605,6 +605,12 @@ pub fn build(b: *std.Build) void {
                 .filters = &.{"workspace byte boundary audit"},
             });
             b.step("workspace-boundary-audit", "Verify the production workspace snapshot limit").dependOn(&b.addRunArtifact(audit).step);
+            const ownership = b.addTest(.{
+                .name = "product-ownership",
+                .root_module = spec.root_module,
+                .filters = &.{"Product ownership"},
+            });
+            b.step("test-product-ownership", "Run the Product ownership type guards (G1, G6, G7) and characterization tables").dependOn(&b.addRunArtifact(ownership).step);
         }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);

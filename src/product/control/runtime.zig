@@ -192,6 +192,174 @@ pub fn sendInputRejection(err: anyerror) task_runtime.SendInputReason {
     };
 }
 
+/// How a queued message's Run admission error ends: the four errors below wait
+/// for a later pass, every other one fails the message.
+fn queuedRunDisposition(err: anyerror) task_runtime.Runtime.WaitingInputEffects.RunAdmission {
+    return switch (err) {
+        error.TaskBusy => .{ .retry = .task_busy },
+        error.CatalogLoading => .{ .retry = .catalog_loading },
+        error.RestoreBusy => .{ .retry = .session_recovering },
+        error.TaskPersistenceOutcomeUnknown => .{ .retry = .history_blocked },
+        else => .{ .rejected = .{ .reason = sendInputRejection(err), .cause = err } },
+    };
+}
+
+/// What a restore refusal becomes when the user, or a queued message on the
+/// user's behalf, asked for the restore.
+fn userRestoreRefusal(err: Error) Error {
+    return switch (err) {
+        error.McpRestoreBusy => error.RecoveryUnavailable,
+        else => err,
+    };
+}
+
+/// What a restore refusal becomes for an approval change.
+fn approvalRestoreOutcome(err: anyerror, pending_close: ?u64) task_runtime.ApprovalRecoveryOutcome {
+    return switch (err) {
+        error.SessionReleasing => if (pending_close) |blocking_id|
+            .{ .waiting = .{ .session_close = blocking_id } }
+        else
+            .failed,
+        error.McpRestoreBusy => .{ .waiting = .mcp_apply },
+        else => .failed,
+    };
+}
+
+/// Whether a continuation waits out a Skill or MCP preparation error instead
+/// of cancelling with `sendInputRejection`.
+fn continuationPreparationWaits(err: anyerror) bool {
+    return switch (err) {
+        error.CatalogLoading, error.TaskBusy => true,
+        else => false,
+    };
+}
+
+// Today's dispositions, pinned before PR 2a moves them into Task's `dispose`
+// (docs/plans/product-owner-architecture.md §4.2, S0). A row that changes is
+// an intended behavior change and is listed in that PR.
+const input_admission_dispositions = struct {
+    const Run = task_runtime.Runtime.WaitingInputEffects.RunAdmission;
+    const Reason = task_runtime.SendInputReason;
+    const Row = struct {
+        err: Error,
+        /// A queued message's Run admission.
+        queued_run: union(enum) { retry: @FieldType(Run, "retry"), fail: Reason },
+        /// A queued message's or a continuation's failure reason, and what
+        /// Bridge reports, for the same error.
+        reason: Reason,
+        /// A continuation's Skill or MCP preparation waits instead of
+        /// cancelling.
+        continuation_waits: bool = false,
+    };
+    const rows = [_]Row{
+        .{ .err = error.RunChanged, .queued_run = .{ .fail = .run_changed }, .reason = .run_changed },
+        .{ .err = error.RunNotReady, .queued_run = .{ .fail = .run_not_ready }, .reason = .run_not_ready },
+        .{ .err = error.InvalidInput, .queued_run = .{ .fail = .invalid_input }, .reason = .invalid_input },
+        .{ .err = error.RunStopping, .queued_run = .{ .fail = .run_stopping }, .reason = .run_stopping },
+        .{ .err = error.UnsupportedInput, .queued_run = .{ .fail = .unsupported_input }, .reason = .unsupported_input },
+        .{ .err = error.BindingEpochMismatch, .queued_run = .{ .fail = .binding_changed }, .reason = .binding_changed },
+        .{ .err = error.ExecutionUnavailable, .queued_run = .{ .fail = .binding_unavailable }, .reason = .binding_unavailable },
+        .{ .err = error.ExecutionGenerationMismatch, .queued_run = .{ .fail = .binding_unavailable }, .reason = .binding_unavailable },
+        .{ .err = error.UnknownTask, .queued_run = .{ .fail = .task_unavailable }, .reason = .task_unavailable },
+        .{ .err = error.TaskClosing, .queued_run = .{ .fail = .task_unavailable }, .reason = .task_unavailable },
+        .{ .err = error.TaskBusy, .queued_run = .{ .retry = .task_busy }, .reason = .task_busy, .continuation_waits = true },
+        .{ .err = error.SessionReleasing, .queued_run = .{ .fail = .session_releasing }, .reason = .session_releasing },
+        .{ .err = error.SessionCapacity, .queued_run = .{ .fail = .session_capacity }, .reason = .session_capacity },
+        .{ .err = error.SessionReleaseFailed, .queued_run = .{ .fail = .session_close_failed }, .reason = .session_close_failed },
+        .{ .err = error.UnknownWorkspace, .queued_run = .{ .fail = .workspace_unavailable }, .reason = .workspace_unavailable },
+        .{ .err = error.WorkspaceUnavailable, .queued_run = .{ .fail = .workspace_unavailable }, .reason = .workspace_unavailable },
+        .{ .err = error.WorkspaceIdentityUntrusted, .queued_run = .{ .fail = .workspace_unavailable }, .reason = .workspace_unavailable },
+        .{ .err = error.WorkspaceEpochMismatch, .queued_run = .{ .fail = .workspace_changed }, .reason = .workspace_changed },
+        .{ .err = error.WorkspaceRemovalInProgress, .queued_run = .{ .fail = .workspace_removing }, .reason = .workspace_removing },
+        .{ .err = error.CatalogLoading, .queued_run = .{ .retry = .catalog_loading }, .reason = .catalog_loading, .continuation_waits = true },
+        .{ .err = error.CatalogUnavailable, .queued_run = .{ .fail = .catalog_unavailable }, .reason = .catalog_unavailable },
+        .{ .err = error.StaleCatalog, .queued_run = .{ .fail = .stale_catalog }, .reason = .stale_catalog },
+        .{ .err = error.SkillNotFound, .queued_run = .{ .fail = .skill_not_found }, .reason = .skill_not_found },
+        .{ .err = error.SkillUnavailable, .queued_run = .{ .fail = .skill_unavailable }, .reason = .skill_unavailable },
+        .{ .err = error.InvalidSkillArguments, .queued_run = .{ .fail = .invalid_skill_arguments }, .reason = .invalid_skill_arguments },
+        .{ .err = error.RunInputTooLarge, .queued_run = .{ .fail = .combined_input_too_large }, .reason = .combined_input_too_large },
+        .{ .err = error.MissingInstruction, .queued_run = .{ .fail = .missing_instruction }, .reason = .missing_instruction },
+        .{ .err = error.RewindCompacted, .queued_run = .{ .fail = .rewind_compacted }, .reason = .rewind_compacted },
+        .{ .err = error.RewindPositionRejected, .queued_run = .{ .fail = .rewind_position_rejected }, .reason = .rewind_position_rejected },
+        .{ .err = error.RewindFailed, .queued_run = .{ .fail = .rewind_failed }, .reason = .rewind_failed },
+        .{ .err = error.RunCapacity, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
+        .{ .err = error.RunGenerationExhausted, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
+        .{ .err = error.QueueFull, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
+        .{ .err = error.ProjectionCapacity, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
+        .{ .err = error.OutOfMemory, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
+        .{ .err = error.ExecutorShuttingDown, .queued_run = .{ .fail = .shutting_down }, .reason = .shutting_down },
+        // No reason of their own: D3 and the restore refusals below fail as
+        // `admission_failed`.
+        .{ .err = error.RestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
+        .{ .err = error.TaskPersistenceOutcomeUnknown, .queued_run = .{ .retry = .history_blocked }, .reason = .admission_failed },
+        .{ .err = error.McpRestoreBusy, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
+        .{ .err = error.RecoveryUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
+        .{ .err = error.TaskPersistenceUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
+        .{ .err = error.TaskPersistenceFailed, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
+    };
+};
+
+test "Product ownership: input admission dispositions are pinned (S0 table a)" {
+    for (input_admission_dispositions.rows) |row| {
+        errdefer std.debug.print("input admission row {s}\n", .{@errorName(row.err)});
+        try std.testing.expectEqual(row.reason, sendInputRejection(row.err));
+        switch (queuedRunDisposition(row.err)) {
+            .admitted => return error.TestUnexpectedResult,
+            .retry => |reason| try std.testing.expectEqual(row.queued_run.retry, reason),
+            .rejected => |failure| {
+                try std.testing.expectEqual(row.queued_run.fail, failure.reason);
+                try std.testing.expectEqual(@as(?anyerror, row.err), failure.cause);
+                try std.testing.expectEqual(@as(?u64, null), failure.blocking_task_id);
+            },
+        }
+        try std.testing.expectEqual(row.continuation_waits, continuationPreparationWaits(row.err));
+    }
+}
+
+// The same pinning for restore refusals by caller: a queued message, an
+// approval change and the user's explicit restore. A continuation's rebind
+// cancels with `sendInputRejection` of the refusal itself.
+const restore_dispositions = struct {
+    const Outcome = task_runtime.ApprovalRecoveryOutcome;
+    const Row = struct {
+        err: Error,
+        /// What a queued message fails with.
+        queued: task_runtime.SendInputReason,
+        /// An approval change, when a Session close is pending (Task 7) and
+        /// when none is.
+        approval_closing: Outcome,
+        approval: Outcome = .failed,
+        /// What the user's restore command returns.
+        user: Error,
+    };
+    const rows = [_]Row{
+        .{ .err = error.SessionReleasing, .queued = .session_releasing, .approval_closing = .{ .waiting = .{ .session_close = 7 } }, .user = error.SessionReleasing },
+        .{ .err = error.SessionCapacity, .queued = .session_capacity, .approval_closing = .failed, .user = error.SessionCapacity },
+        .{ .err = error.SessionReleaseFailed, .queued = .session_close_failed, .approval_closing = .failed, .user = error.SessionReleaseFailed },
+        .{ .err = error.McpRestoreBusy, .queued = .admission_failed, .approval_closing = .{ .waiting = .mcp_apply }, .approval = .{ .waiting = .mcp_apply }, .user = error.RecoveryUnavailable },
+        .{ .err = error.RecoveryUnavailable, .queued = .admission_failed, .approval_closing = .failed, .user = error.RecoveryUnavailable },
+        .{ .err = error.TaskPersistenceOutcomeUnknown, .queued = .admission_failed, .approval_closing = .failed, .user = error.TaskPersistenceOutcomeUnknown },
+        .{ .err = error.TaskBusy, .queued = .task_busy, .approval_closing = .failed, .user = error.TaskBusy },
+        .{ .err = error.BindingEpochMismatch, .queued = .binding_changed, .approval_closing = .failed, .user = error.BindingEpochMismatch },
+        .{ .err = error.ExecutionUnavailable, .queued = .binding_unavailable, .approval_closing = .failed, .user = error.ExecutionUnavailable },
+        .{ .err = error.WorkspaceUnavailable, .queued = .workspace_unavailable, .approval_closing = .failed, .user = error.WorkspaceUnavailable },
+        .{ .err = error.WorkspaceEpochMismatch, .queued = .workspace_changed, .approval_closing = .failed, .user = error.WorkspaceEpochMismatch },
+        .{ .err = error.UnknownTask, .queued = .task_unavailable, .approval_closing = .failed, .user = error.UnknownTask },
+        .{ .err = error.ExecutorShuttingDown, .queued = .shutting_down, .approval_closing = .failed, .user = error.ExecutorShuttingDown },
+        .{ .err = error.OutOfMemory, .queued = .capacity_reached, .approval_closing = .failed, .user = error.OutOfMemory },
+    };
+};
+
+test "Product ownership: restore refusal dispositions by caller are pinned (S0 table b)" {
+    for (restore_dispositions.rows) |row| {
+        errdefer std.debug.print("restore row {s}\n", .{@errorName(row.err)});
+        try std.testing.expectEqual(row.user, userRestoreRefusal(row.err));
+        try std.testing.expectEqual(row.queued, sendInputRejection(userRestoreRefusal(row.err)));
+        try std.testing.expectEqualDeep(row.approval_closing, approvalRestoreOutcome(row.err, 7));
+        try std.testing.expectEqualDeep(row.approval, approvalRestoreOutcome(row.err, null));
+    }
+}
+
 pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {
     return .{
         .max_workspaces = @max(workspace_slots, std.math.maxInt(u32)),
@@ -5340,10 +5508,7 @@ pub const Runtime = struct {
 
     fn admitUserTaskConversationRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64) Error!u64 {
         try self.checkTaskConversationRestore(task_id);
-        return self.admitTaskConversationRestore(task_id, expected_binding_epoch, null) catch |err| switch (err) {
-            error.McpRestoreBusy => error.RecoveryUnavailable,
-            else => err,
-        };
+        return self.admitTaskConversationRestore(task_id, expected_binding_epoch, null) catch |err| userRestoreRefusal(err);
     }
 
     fn admitTaskConversationRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, approval_revision: ?u64) Error!u64 {
@@ -5455,14 +5620,8 @@ pub const Runtime = struct {
 
     fn startApprovalRecovery(context: *anyopaque, task_id: u64, binding_epoch: u64, revision: u64) task_runtime.ApprovalRecoveryOutcome {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        _ = self.admitTaskConversationRestore(task_id, binding_epoch, revision) catch |err| return switch (err) {
-            error.SessionReleasing => if (self.task_runtime.pendingSessionCloseTask()) |blocking_id|
-                .{ .waiting = .{ .session_close = blocking_id } }
-            else
-                .failed,
-            error.McpRestoreBusy => .{ .waiting = .mcp_apply },
-            else => .failed,
-        };
+        _ = self.admitTaskConversationRestore(task_id, binding_epoch, revision) catch |err|
+            return approvalRestoreOutcome(err, if (err == error.SessionReleasing) self.task_runtime.pendingSessionCloseTask() else null);
         return .started;
     }
 
@@ -7175,16 +7334,11 @@ pub const Runtime = struct {
 
     fn admitWaitingInput(context: *anyopaque, task_id: u64, binding_epoch: u64, index: usize) task_runtime.Runtime.WaitingInputEffects.RunAdmission {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        const id = self.admitTaskRunInternal(task_id, binding_epoch, .{ .queued = index }, null) catch |err| return switch (err) {
-            error.TaskBusy => .{ .retry = .task_busy },
-            error.CatalogLoading => .{ .retry = .catalog_loading },
-            error.RestoreBusy => .{ .retry = .session_recovering },
-            error.TaskPersistenceOutcomeUnknown => .{ .retry = .history_blocked },
-            else => .{ .rejected = .{
-                .reason = sendInputRejection(err),
-                .cause = err,
-                .blocking_task_id = if (err == error.SessionReleaseFailed) self.sessionReleaseFailureTaskId() else null,
-            } },
+        const id = self.admitTaskRunInternal(task_id, binding_epoch, .{ .queued = index }, null) catch |err| {
+            var admission = queuedRunDisposition(err);
+            if (admission == .rejected and err == error.SessionReleaseFailed)
+                admission.rejected.blocking_task_id = self.sessionReleaseFailureTaskId();
+            return admission;
         };
         return .{ .admitted = id };
     }
@@ -7216,23 +7370,19 @@ pub const Runtime = struct {
                 }
                 // Keep the continuation's owned payload until fresh Skill
                 // preparation finishes; catalog waits are not failed Runs.
-                self.prepareTaskSkills(task_id, batch.binding_epoch) catch |err| switch (err) {
-                    error.CatalogLoading, error.TaskBusy => return false,
-                    else => {
-                        _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
-                        self.bumpRevision();
-                        return true;
-                    },
+                self.prepareTaskSkills(task_id, batch.binding_epoch) catch |err| {
+                    if (continuationPreparationWaits(err)) return false;
+                    _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
+                    self.bumpRevision();
+                    return true;
                 };
                 // The same for MCP: a removal waiting out a refresh is not a
                 // failed Run. Admission then finds the membership current.
-                self.prepareTaskMcp(task_id, batch.binding_epoch) catch |err| switch (err) {
-                    error.CatalogLoading, error.TaskBusy => return false,
-                    else => {
-                        _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
-                        self.bumpRevision();
-                        return true;
-                    },
+                self.prepareTaskMcp(task_id, batch.binding_epoch) catch |err| {
+                    if (continuationPreparationWaits(err)) return false;
+                    _ = self.task_runtime.cancelInputContinuation(task_id, batch.source_id, sendInputRejection(err));
+                    self.bumpRevision();
+                    return true;
                 };
             },
         }
@@ -28411,6 +28561,7 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
 test {
     _ = file_action;
     _ = @import("file_readers.zig");
+    _ = @import("ownership.zig");
 }
 
 test "Save As keeps waiting for its decision through waits that end early" {
