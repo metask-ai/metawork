@@ -636,7 +636,10 @@ function AppContent() {
     retry: retryViewSynchronization,
   } = useHostSession();
   const hostConnection = useHostConnection();
-  const bridgeGenerationRef = useRef("0");
+  // The generation now, owned by the Host session, for the continuations
+  // here that still compare it after an await; useHostCommand takes them
+  // over as their features move.
+  const bridgeGenerationRef = hostConnection.generation;
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
@@ -2570,7 +2573,6 @@ function AppContent() {
         taskReadingMemory.reading.clear();
         taskReadingMemory.processDisclosure.clear();
         taskReadingMemory.toolDisclosure.clear();
-        bridgeGenerationRef.current = generation;
         approvalRequestsRef.current.reset(generation);
         snapshotWriter.clear();
         setApprovalRequests({});
