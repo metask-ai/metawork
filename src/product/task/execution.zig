@@ -620,17 +620,16 @@ pub fn commitRunTerminal(
     environment_fault: ?agent.EnvironmentFault,
     event_delivery_lost: bool,
 ) bool {
-    std.debug.assert(state.isTerminalPhase(phase));
-    std.debug.assert(terminal_rules.phaseOutcomeLegal(phase, outcome));
     if (run.terminal_publication.cmpxchgStrong(.open, .publishing, .acq_rel, .acquire) == null) {
         // A terminal commits no-fail and write-once: what history would
         // refuse is brought within its bounds here, never refused.
+        const ended = terminal_rules.legalPhaseOutcome(phase, outcome);
         const projected = projector.project(run.terminal_diagnostic, diagnostic, &run.initialRedactionSecrets());
         const diagnostic_len = terminal_rules.legalTextLength(run.terminal_diagnostic[0..projected.len], run.terminal_diagnostic.len);
         run.terminal_payload = .{
             .exclude_on_product_terminal = exclude_on_product_terminal,
-            .phase = phase,
-            .outcome = outcome,
+            .phase = ended.phase,
+            .outcome = ended.outcome,
             .cause = cause,
             .session_disposition_at_completion = session_disposition,
             .diagnostic_len = diagnostic_len,
@@ -805,8 +804,10 @@ pub fn commitCompactProductTerminal(
     source_diagnostic_truncated: bool,
     exclude_on_product_terminal: bool,
 ) bool {
-    std.debug.assert(state.isTerminalCompactPhase(phase));
     if (compact.terminal_publication.cmpxchgStrong(.open, .publishing, .acq_rel, .acquire) == null) {
+        // As for a Run: a phase that does not end a compact is mended to
+        // `failed`, never stored as it came.
+        const ended: state.CompactPhase = if (state.isTerminalCompactPhase(phase)) phase else .failed;
         const projected = projector.project(
             compact.terminal_diagnostic,
             diagnostic,
@@ -815,7 +816,7 @@ pub fn commitCompactProductTerminal(
         const diagnostic_len = terminal_rules.legalTextLength(compact.terminal_diagnostic[0..projected.len], compact.terminal_diagnostic.len);
         compact.terminal_payload = .{
             .exclude_on_product_terminal = exclude_on_product_terminal,
-            .phase = phase,
+            .phase = ended,
             .cause = cause,
             .before_context_tokens = before_context_tokens,
             .after_context_tokens = after_context_tokens,
@@ -1000,10 +1001,14 @@ const terminal_acceptance = struct {
     const Fault = struct { tool: []const u8, code: []const u8 };
     const Row = struct {
         name: []const u8,
+        phase: state.RunPhase = .failed,
+        outcome: state.RunOutcome = .failed,
         cause: state.RunCause,
         fault: ?Fault = null,
         diagnostic: []const u8 = "",
         /// What Task keeps.
+        kept_phase: state.RunPhase = .failed,
+        kept_outcome: state.RunOutcome = .failed,
         kept_fault: ?Fault = null,
         kept_diagnostic: []const u8 = "",
         kept_truncated: bool = false,
@@ -1016,6 +1021,8 @@ const terminal_acceptance = struct {
         .{ .name = "diagnostic", .cause = .provider_failure, .diagnostic = "plain", .kept_diagnostic = "plain" },
         .{ .name = "diagnostic ending in part of a character", .cause = .provider_failure, .diagnostic = "abc\xc3", .kept_diagnostic = "abc", .kept_truncated = true },
         .{ .name = "diagnostic holding a byte that is not UTF-8", .cause = .provider_failure, .diagnostic = "abc\xffdef", .kept_diagnostic = "abc", .kept_truncated = true },
+        .{ .name = "completed outcome beside a failed phase", .phase = .failed, .outcome = .completed, .cause = .provider_failure },
+        .{ .name = "phase that does not end a Run", .phase = .running, .outcome = .stopped, .cause = .provider_failure, .kept_phase = .stopped, .kept_outcome = .stopped },
     };
 };
 
@@ -1037,8 +1044,11 @@ test "terminal values Task keeps when it accepts a Run's terminal are pinned (S2
             .terminal_diagnostic = &storage,
         };
         const fault: ?agent.EnvironmentFault = if (row.fault) |value| .init(value.tool, value.code, 3, 3) else null;
-        try std.testing.expect(commitRunTerminal(.{ .project_fn = projectSanitized }, &record, .failed, .failed, row.cause, .reusable, row.diagnostic, false, false, null, fault, false));
+        try std.testing.expect(commitRunTerminal(.{ .project_fn = projectSanitized }, &record, row.phase, row.outcome, row.cause, .reusable, row.diagnostic, false, false, null, fault, false));
         const terminal = state.terminalPayload(&record).?;
+        try std.testing.expectEqual(row.kept_phase, terminal.phase);
+        try std.testing.expectEqual(row.kept_outcome, terminal.outcome);
+        try std.testing.expect(terminal_rules.phaseOutcomeLegal(terminal.phase, terminal.outcome));
         if (row.kept_fault) |expected| {
             const kept = terminal.environment_fault orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(expected.tool, kept.toolName());

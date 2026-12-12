@@ -29,6 +29,30 @@ pub fn phaseOutcomeLegal(phase: state.RunPhase, outcome: state.RunOutcome) bool 
     };
 }
 
+pub const PhaseOutcome = struct { phase: state.RunPhase, outcome: state.RunOutcome };
+
+/// A phase and an outcome brought to a pair that may end a Run. A terminal
+/// commits no-fail, so a pair its caller got wrong is mended, never refused,
+/// and two halves that disagree never add up to success: an outcome other
+/// than `completed` names the phase; a `completed` outcome beside another
+/// phase takes that phase's own outcome, or `failed` when the phase does not
+/// end a Run.
+pub fn legalPhaseOutcome(phase: state.RunPhase, outcome: state.RunOutcome) PhaseOutcome {
+    if (phaseOutcomeLegal(phase, outcome)) return .{ .phase = phase, .outcome = outcome };
+    return switch (outcome) {
+        .completed => switch (phase) {
+            .stopped => .{ .phase = .stopped, .outcome = .stopped },
+            .cancelled => .{ .phase = .cancelled, .outcome = .cancelled },
+            .interrupted => .{ .phase = .interrupted, .outcome = .interrupted },
+            .completed, .failed, .queued, .running, .waiting_ui, .stopping => .{ .phase = .failed, .outcome = .failed },
+        },
+        .stopped => .{ .phase = .stopped, .outcome = .stopped },
+        .cancelled => .{ .phase = .cancelled, .outcome = .cancelled },
+        .interrupted => .{ .phase = .interrupted, .outcome = .interrupted },
+        .failed, .dependency_contract_failure => .{ .phase = .failed, .outcome = outcome },
+    };
+}
+
 /// Whether a Run that ended for this cause may keep an environment fault:
 /// only the environment breaker's cause names one.
 pub fn faultBelongsTo(cause: ?state.RunCause) bool {
@@ -86,16 +110,25 @@ pub fn modelErrorLegal(detail: *const agent.ModelError) bool {
 }
 
 /// A projected model error brought within its bounds: each text cut back to
-/// its longest legal prefix. None when the message is empty then, because an
-/// observation without a message says nothing to show.
+/// its longest legal prefix, and marked cut by the Host as a diagnostic is.
+/// None when the message is empty then, because an observation without a
+/// message says nothing to show.
 pub fn keptModelError(value: state.RunModelError) ?state.RunModelError {
     var result = value;
     const detail = &result.detail;
-    detail.message.len = legalTextLength(detail.message.bytes[0..detail.message.len], detail.message.bytes.len);
+    var cut = false;
+    const message_len = legalTextLength(detail.message.bytes[0..detail.message.len], detail.message.bytes.len);
+    cut = cut or message_len != detail.message.len;
+    detail.message.len = message_len;
     inline for (.{ "code", "type", "request_id" }) |field| {
-        if (@field(detail, field)) |*text| text.len = legalTextLength(text.bytes[0..text.len], text.bytes.len);
+        if (@field(detail, field)) |*text| {
+            const len = legalTextLength(text.bytes[0..text.len], text.bytes.len);
+            cut = cut or len != text.len;
+            text.len = len;
+        }
     }
     if (!modelErrorLegal(detail)) return null;
+    result.host_truncated = result.host_truncated or cut;
     return result;
 }
 
@@ -105,6 +138,25 @@ test "a phase and an outcome end a Run together only as a pair" {
     try std.testing.expect(phaseOutcomeLegal(.stopped, .stopped));
     try std.testing.expect(!phaseOutcomeLegal(.completed, .failed));
     try std.testing.expect(!phaseOutcomeLegal(.running, .completed));
+}
+
+test "a pair that cannot end a Run is mended, never to success" {
+    const Case = struct { state.RunPhase, state.RunOutcome, state.RunPhase, state.RunOutcome };
+    for ([_]Case{
+        .{ .failed, .dependency_contract_failure, .failed, .dependency_contract_failure },
+        .{ .completed, .failed, .failed, .failed },
+        .{ .failed, .completed, .failed, .failed },
+        .{ .stopped, .completed, .stopped, .stopped },
+        .{ .running, .completed, .failed, .failed },
+        .{ .completed, .cancelled, .cancelled, .cancelled },
+        .{ .waiting_ui, .interrupted, .interrupted, .interrupted },
+        .{ .stopped, .dependency_contract_failure, .failed, .dependency_contract_failure },
+    }) |case| {
+        const mended = legalPhaseOutcome(case[0], case[1]);
+        try std.testing.expectEqual(case[2], mended.phase);
+        try std.testing.expectEqual(case[3], mended.outcome);
+        try std.testing.expect(phaseOutcomeLegal(mended.phase, mended.outcome));
+    }
 }
 
 test "an environment fault is kept only with its cause and a tool, within bounds" {
@@ -144,11 +196,12 @@ test "a model error keeps whole characters and needs a message" {
         .attempts = 1,
         .truncated = false,
     }) };
-    try std.testing.expect(keptModelError(value) != null);
+    try std.testing.expect(!keptModelError(value).?.host_truncated);
     // A projection that cut the last character in two.
     value.detail.message.len -= 1;
     const kept = keptModelError(value).?;
     try std.testing.expectEqualStrings("refused ", kept.detail.view().message);
+    try std.testing.expect(kept.host_truncated);
     value.detail.message.len = 0;
     try std.testing.expect(keptModelError(value) == null);
 }
