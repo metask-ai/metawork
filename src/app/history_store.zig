@@ -430,6 +430,7 @@ pub const Store = struct {
             return .failed;
         };
         candidate.token = token;
+        candidate.rows = prepared.total_rows;
         const outcome = self.repository.?.commit(&prepared);
         if (prepared.failure_cause) |err| candidate.failure_origin = log.storageFailureOrigin(err);
         if (outcome == .outcome_unknown or (outcome == .committed and !self.sanitizePending())) {
