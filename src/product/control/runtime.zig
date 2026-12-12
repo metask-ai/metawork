@@ -11546,6 +11546,7 @@ test "Office component state lives in Control and is logged as it changes" {
         .origin = "environment",
         .version = "3.13.15+20260901",
         .component = "office-python",
+        .target = office_component.target,
     });
     const answer = management.request_fn(management.context, 20, control.office_python.snapshot().revision, .repair);
     try std.testing.expect(answer.accepted);
@@ -11554,7 +11555,13 @@ test "Office component state lives in Control and is logged as it changes" {
     try std.testing.expectEqual(office_component.Phase.downloading, control.office_python.snapshot().phase);
     management.report_fn(management.context, 520, job, .{ .finished = .ready });
     try std.testing.expectEqual(office_component.Phase.ready, control.office_python.snapshot().phase);
-    try records.expect(2, .@"component.state_changed", .info, .{ .stage = "ready", .elapsed_ms = @as(i64, 500) });
+    try records.expect(2, .@"component.state_changed", .info, .{
+        .stage = "ready",
+        .elapsed_ms = @as(i64, 500),
+        .version = "3.13.15+20260901",
+        .component = "office-python",
+        .target = office_component.target,
+    });
     control.beginShutdown();
     try std.testing.expect(!management.request_fn(management.context, 600, control.office_python.snapshot().revision, .reinstall).accepted);
     try std.testing.expectEqual(@as(?office_component.Command, null), management.recover_fn(management.context, description));
