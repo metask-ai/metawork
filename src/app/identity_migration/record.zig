@@ -1,0 +1,142 @@
+//! The identity migration's own record, `<data>/.metawork-identity.json`
+//! (schema 1): where the data root came from and how far each step got.
+//! Written whole and atomically through the Foundation fs port; only release
+//! builds read or write it. Every step can also tell from the disk and the
+//! credential store whether it is done, so the record mostly saves repeated
+//! checks; the old root's path is the one fact only it keeps, because the
+//! old root no longer exists once it moved. It is written into the old root
+//! before the move and travels with it.
+const std = @import("std");
+const fs = @import("metawork_fs_contract");
+const legacy = @import("legacy.zig");
+const faults_api = @import("faults.zig");
+
+pub const file_name = ".metawork-identity.json";
+/// Where an unreadable record is set aside, so it is kept but never read.
+pub const unreadable_name = ".metawork-identity.unreadable";
+pub const schema: u32 = 1;
+pub const max_file_bytes = 8192;
+const prefix = fs.Prefix.init("identity");
+
+pub const Paths = enum {
+    /// The data root never moved: nothing to rewrite.
+    not_needed,
+    /// The root moved; history has not followed yet.
+    pending,
+    done,
+};
+
+pub const Credentials = enum {
+    pending,
+    done,
+    /// Values the migration could not read without asking the user (macOS
+    /// entries the helper cannot read). They stay under the old service.
+    user_action,
+};
+
+pub const Record = struct {
+    schema: u32 = schema,
+    /// The identity the data and credentials came from.
+    source: []const u8 = legacy.bundle_id,
+    /// The canonical path the data root had before it moved; null where the
+    /// data root did not move.
+    old_root: ?[]const u8 = null,
+    paths: Paths = .not_needed,
+    account: Credentials = .pending,
+    models: Credentials = .pending,
+    mcp: Credentials = .pending,
+    /// Nothing is migrated again once set, whatever appears later.
+    completed: bool = false,
+
+    pub fn credentialsSettled(self: Record) bool {
+        return self.account != .pending and self.models != .pending and self.mcp != .pending;
+    }
+
+    /// Complete once every step reached its end.
+    pub fn settle(self: *Record) void {
+        if (self.paths != .pending and self.credentialsSettled()) self.completed = true;
+    }
+};
+
+pub const ReadError = error{ OutOfMemory, Unreadable } || fs.Error;
+
+/// The record in `dir`, null when there is none. Allocated in `arena`.
+pub fn read(arena: std.mem.Allocator, io: std.Io, files: fs.Files, dir: std.Io.Dir) ReadError!?Record {
+    const file = files.openFile(io, dir, file_name, .{}, null) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    var buffer: [max_file_bytes + 1]u8 = undefined;
+    const count = blk: {
+        defer file.close(io);
+        break :blk file.readPositionalAll(io, &buffer, 0) catch return error.Failed;
+    };
+    if (count > max_file_bytes) return error.Unreadable;
+    return decode(arena, buffer[0..count]) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Unreadable,
+    };
+}
+
+/// Sets an unreadable record aside; the migration then starts afresh.
+pub fn setAside(io: std.Io, files: fs.Files, dir: std.Io.Dir, faults: ?*faults_api.Faults) !void {
+    try faults_api.step(faults);
+    try files.move(io, dir, file_name, dir, unreadable_name, .replace, null);
+}
+
+pub fn write(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, dir: std.Io.Dir, record: Record, faults: ?*faults_api.Faults) !void {
+    const bytes = try std.json.Stringify.valueAlloc(allocator, record, .{});
+    defer allocator.free(bytes);
+    try faults_api.step(faults);
+    try files.replace(io, dir, file_name, prefix, bytes, null);
+}
+
+/// Removes staged writes a crash left behind.
+pub fn sweep(io: std.Io, files: fs.Files, dir: std.Io.Dir) void {
+    _ = files.sweep(io, dir, prefix);
+}
+
+fn decode(arena: std.mem.Allocator, bytes: []const u8) !Record {
+    const record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = false, .allocate = .alloc_always });
+    if (record.schema != schema) return error.UnsupportedSchema;
+    if (record.old_root) |root| if (root.len == 0 or !std.fs.path.isAbsolute(root)) return error.InvalidRoot;
+    if ((record.old_root == null) != (record.paths == .not_needed)) return error.InvalidPaths;
+    return record;
+}
+
+const testing = std.testing;
+
+test "identity migration record round trips and refuses what it does not know" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record: Record = .{ .old_root = "/Users/someone/Library/Application Support/MetaWork Dev", .paths = .pending, .account = .done, .mcp = .user_action };
+    const bytes = try std.json.Stringify.valueAlloc(a, record, .{});
+    const back = try decode(a, bytes);
+    try testing.expectEqualStrings(record.old_root.?, back.old_root.?);
+    try testing.expectEqual(Paths.pending, back.paths);
+    try testing.expectEqual(Credentials.user_action, back.mcp);
+    try testing.expectEqualStrings(legacy.bundle_id, back.source);
+
+    for ([_][]const u8{
+        "{\"schema\":2,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":true}",
+        "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":true,\"extra\":1}",
+        "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
+        "{\"schema\":1,\"source\":\"x\",\"old_root\":\"relative/root\",\"paths\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
+        "not json",
+    }) |text| {
+        if (decode(a, text)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
+test "identity migration record settles only when every step reached its end" {
+    var record: Record = .{ .old_root = "/old", .paths = .pending };
+    record.account = .done;
+    record.models = .user_action;
+    record.mcp = .done;
+    record.settle();
+    try testing.expect(!record.completed);
+    record.paths = .done;
+    record.settle();
+    try testing.expect(record.completed);
+}

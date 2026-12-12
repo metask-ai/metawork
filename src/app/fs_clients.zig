@@ -8,6 +8,7 @@ const fs_engine = @import("metawork_fs_engine");
 pub const Client = enum(fs_engine.Client) {
     settings = 0,
     drafts = 1,
+    identity_migration = 2,
 };
 
 comptime {
