@@ -149,6 +149,7 @@ pub const HistoryRepository = history_impl.repository.Repository;
 pub const PreparedHistoryCommit = history_impl.repository.Prepared;
 pub const history_migrations = history_impl.migrations;
 pub const loadHistory = history_impl.codec.loadPreserving;
+pub const loadHistoryRelocations = history_impl.codec.loadRelocations;
 pub const redactHistory = history_impl.repository.redact;
 pub const HistoryRelocation = history_impl.codec.wire.relocation.Relocation;
 pub const HistoryRelocated = history_impl.codec.wire.relocation.Relocated;
