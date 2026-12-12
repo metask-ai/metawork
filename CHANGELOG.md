@@ -13,6 +13,7 @@
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。
 - Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
 - Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
+- macOS 图标预检移到 `scripts/macos-icon-preflight.mjs`，不再登记为 Native SDK 兼容能力：从 0.3.5 起图标就由 Native SDK 编译，剩下的源结构和 actool build 检查是 MetaWork 自己的打包检查。高层架构补登记 `system_ui_language`（系统首选界面语言的读取），并把收件箱打开文件列为 `external_link_handoff` 的消费者。
 - Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
 
 ## [0.3.7] - 2026-12-10
