@@ -24,8 +24,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-# Installers launched from pwsh can inherit its incompatible module search path.
+# A process started from PowerShell 7 hands down 7's module path, where 7's
+# Microsoft.PowerShell.Utility shadows this one's and loses the commands
+# Windows PowerShell defines in script, Get-FileHash among them. The
+# installer starts this script without it; this is the second line of
+# defence. The functions below also avoid module-defined commands where .NET
+# does the same: hashes and the process list.
 $env:PSModulePath = "$PSHOME\Modules"
+Add-Type -AssemblyName System.Management
 # FILE_ATTRIBUTE_REPARSE_POINT, also readable under constrained language.
 $reparsePoint = 0x400
 $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -124,10 +130,38 @@ function Read-InstallConfig($Root) {
     return $config
 }
 
+# Win32_Process through .NET rather than the CimCmdlets module.
+function Get-ProcessList([string]$Condition) {
+    $query = 'SELECT ProcessId, Name, ExecutablePath, CommandLine, SessionId FROM Win32_Process'
+    if ($Condition) { $query += " WHERE $Condition" }
+    $searcher = New-Object System.Management.ManagementObjectSearcher $query
+    try {
+        return @($searcher.Get())
+    } finally {
+        $searcher.Dispose()
+    }
+}
+
+# SHA-256 through .NET rather than Get-FileHash, which Windows PowerShell
+# defines in script (see PSModulePath above).
+function Get-FileSha256($Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        } finally {
+            $sha256.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Test-RunningUnder($Root) {
     $prefix = $Root + '\'
-    $session = (Get-Process -Id $PID).SessionId
-    foreach ($process in Get-CimInstance Win32_Process -ErrorAction Stop) {
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    foreach ($process in Get-ProcessList) {
         if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, 'OrdinalIgnoreCase')) { return $true }
         # Another user's processes are not readable, and cannot run from this user's folder.
         if ($process.Name -eq 'metawork.exe' -and -not $process.ExecutablePath -and $process.SessionId -eq $session) {
@@ -138,7 +172,7 @@ function Test-RunningUnder($Root) {
 }
 
 function Test-ProfileInUse($Profile) {
-    foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction Stop) {
+    foreach ($process in Get-ProcessList "Name = 'msedgewebview2.exe'") {
         if ($process.CommandLine -and $process.CommandLine.IndexOf($Profile, 'OrdinalIgnoreCase') -ge 0) { return $true }
     }
     return $false
@@ -193,7 +227,7 @@ function Copy-PlainTree($Source, $Destination) {
 
 function Copy-PlainFile($Source, $Destination) {
     Copy-Item -LiteralPath $Source -Destination $Destination -Force
-    if ((Get-FileHash -LiteralPath $Source).Hash -ne (Get-FileHash -LiteralPath $Destination).Hash) {
+    if ((Get-FileSha256 $Source) -ne (Get-FileSha256 $Destination)) {
         throw "Copy failed verification: $Source"
     }
 }

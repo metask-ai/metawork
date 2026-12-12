@@ -1,14 +1,26 @@
 // Transition T2 (packaging/windows/identity-retire.nsh): the checks the
 // retirement worker makes before it removes anything. Only the pure and
 // file-system functions are loaded, against a temporary folder; the registry
-// helpers are replaced by recorders, so nothing here reads or writes the
-// registry, runs an installer or starts a process. Remove with T2.
+// helpers are replaced by recorders, so nothing here writes the registry,
+// runs an installer or starts a process. Remove with T2.
+//
+// Every case runs in Windows PowerShell started the way an installer started
+// from PowerShell 7 starts it: with 7's module path ahead of its own. A
+// stand-in for 7's Microsoft.PowerShell.Utility manifest comes first, and the
+// real one when this machine has PowerShell 7.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const worker = fileURLToPath(
@@ -34,11 +46,97 @@ const functions = [
   "Clear-RetireLeftovers",
   "Test-SignerOrganization",
   "Remove-LegacyRegistration",
+  "Get-ProcessList",
+  "Get-FileSha256",
 ];
 // Hosted runners give %TEMP% an 8.3 short name, which the worker refuses as
 // a root on purpose; their own temporary folder is spelled in full.
 const scratchBase = process.env.RUNNER_TEMP || tmpdir();
 const publisher = "Hangzhou Yuan Renwu Technology Co., Ltd.";
+
+// PowerShell 7's manifest for its Utility module exports every Utility
+// command, Get-FileHash included, as a cmdlet of its assembly. Windows
+// PowerShell loads its own assembly through that manifest, and that assembly
+// has no Get-FileHash: 5.1 defines it in script. The stand-in has 7's shape,
+// with the names 5.1's own manifest lists. Built once, on Windows only.
+let fromPowerShell7;
+let powerShell7Modules;
+// File-level: a hook registered while a test runs belongs to that test.
+after(() => {
+  if (powerShell7Modules)
+    rmSync(powerShell7Modules, { recursive: true, force: true });
+});
+function powerShell7Environment() {
+  if (fromPowerShell7) return fromPowerShell7;
+  const windowsUtility = readFileSync(
+    path.join(
+      process.env.SystemRoot,
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "Modules",
+      "Microsoft.PowerShell.Utility",
+      "Microsoft.PowerShell.Utility.psd1",
+    ),
+    "latin1",
+  );
+  const listed = (field) =>
+    [
+      ...(
+        windowsUtility.match(
+          new RegExp(`${field}\\s*=(.*?)\\r?\\n(?=\\S)`, "s"),
+        )?.[1] ?? ""
+      ).matchAll(/"([\w-]+)"/g),
+    ].map(([, name]) => name);
+  const commands = [
+    ...listed("CmdletsToExport"),
+    ...listed("FunctionsToExport"),
+  ];
+  assert.ok(
+    commands.includes("Get-FileHash") && commands.includes("Invoke-Expression"),
+  );
+  const modules = mkdtempSync(path.join(scratchBase, "metawork-ps7-"));
+  powerShell7Modules = modules;
+  mkdirSync(path.join(modules, "Microsoft.PowerShell.Utility"));
+  writeFileSync(
+    path.join(
+      modules,
+      "Microsoft.PowerShell.Utility",
+      "Microsoft.PowerShell.Utility.psd1",
+    ),
+    [
+      "@{",
+      "GUID = '1DA87E53-152B-403E-98DC-74D7B4D63D59'",
+      "ModuleVersion = '7.0.0.0'",
+      "CompatiblePSEditions = @('Core')",
+      "PowerShellVersion = '3.0'",
+      `CmdletsToExport = @(${commands.map((name) => `'${name}'`).join(", ")})`,
+      "FunctionsToExport = @()",
+      "NestedModules = 'Microsoft.PowerShell.Commands.Utility.dll'",
+      "}",
+    ].join("\r\n"),
+  );
+  const installed = path.join(
+    process.env.ProgramFiles ?? "C:\\Program Files",
+    "PowerShell",
+    "7",
+    "Modules",
+  );
+  const inherited = Object.entries(process.env).find(
+    ([name]) => name.toLowerCase() === "psmodulepath",
+  )?.[1];
+  fromPowerShell7 = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([name]) => name.toLowerCase() !== "psmodulepath",
+      ),
+    ),
+    PSModulePath: [modules, existsSync(installed) ? installed : null, inherited]
+      .filter(Boolean)
+      .join(";"),
+  };
+  return fromPowerShell7;
+}
 
 function runPowerShell(script) {
   return execFileSync(
@@ -57,7 +155,12 @@ function runPowerShell(script) {
     ],
     // A backstop against a child that never exits, not a bound on how fast
     // Windows PowerShell starts.
-    { encoding: "utf8", timeout: 60_000, windowsHide: true },
+    {
+      encoding: "utf8",
+      env: powerShell7Environment(),
+      timeout: 60_000,
+      windowsHide: true,
+    },
   );
 }
 
@@ -68,6 +171,18 @@ function load(scratch) {
   return `
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
+    # As an installer started from PowerShell 7 starts Windows PowerShell: 7's
+    # Utility module in place of its own. Imported here and autoloading
+    # turned off, so no process can load 5.1's Utility behind the test's back
+    # (a module analysis cache an earlier process filled can). Every case
+    # first proves Get-FileHash is gone, as it was on the hosted runner.
+    Import-Module (Join-Path ($env:PSModulePath -split ';')[0] 'Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1')
+    Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Security
+    $PSModuleAutoLoadingPreference = 'None'
+    $simulated = $false
+    try { Get-FileHash -LiteralPath $env:ComSpec | Out-Null } catch [System.Management.Automation.CommandNotFoundException] { $simulated = $true }
+    if (-not $simulated) { throw 'Get-FileHash still works; nothing is simulated' }
+    Add-Type -AssemblyName System.Management
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile(${quoted(worker)}, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw ($errors | Out-String) }
@@ -106,7 +221,7 @@ function load(scratch) {
     }
     function Read-Inventory($Folder) {
       (Get-ChildItem -LiteralPath $Folder -Recurse -Force | Sort-Object FullName | ForEach-Object {
-        $_.FullName.Substring($Folder.Length) + ' ' + $(if ($_.PSIsContainer) { 'dir' } else { (Get-FileHash -LiteralPath $_.FullName).Hash })
+        $_.FullName.Substring($Folder.Length) + ' ' + $(if ($_.PSIsContainer) { 'dir' } else { Get-FileSha256 $_.FullName })
       }) -join "\`n"
     }
   `;
@@ -129,6 +244,41 @@ function scratchFolder(t) {
 }
 
 const windowsOnly = { skip: process.platform !== "win32" };
+
+test(
+  "the retirement worker needs no command a PowerShell 7 module path takes away",
+  windowsOnly,
+  (t) => {
+    const scratch = mkdtempSync(path.join(scratchBase, "metawork-retire-"));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const output = runPowerShell(`${load(scratch)}
+    # The worker calls no command Windows PowerShell defines in a script
+    # module, or that needs CimCmdlets.
+    foreach ($name in @('Get-FileHash', 'Get-CimInstance', 'Get-WmiObject', 'New-TemporaryFile', 'New-Guid', 'Format-Hex')) {
+      if ($ast.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $name }, $true)) {
+        throw "The worker calls $name"
+      }
+    }
+    # Its entry point resets the module path before it runs any command.
+    $statements = @($ast.EndBlock.Statements | Where-Object { $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] })
+    $reset = [array]::FindIndex([object[]]$statements, [Predicate[object]]{ param($s) $s.Extent.Text -match '^\\$env:PSModulePath = ' })
+    $command = [array]::FindIndex([object[]]$statements, [Predicate[object]]{ param($s) $s.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
+    if ($reset -lt 0 -or $reset -gt $command) { throw "The module path is reset at statement $reset, after the first command at $command" }
+    $file = Join-Path $scratch 'hash.txt'
+    [IO.File]::WriteAllText($file, 'abc')
+    if ((Get-FileSha256 $file) -cne 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD') { throw 'Wrong SHA-256' }
+    # Read-only: the process list, as the running check reads it.
+    $self = @(Get-ProcessList "ProcessId = $PID")
+    if ($self.Count -ne 1 -or -not $self[0].ExecutablePath.StartsWith($PSHOME, 'OrdinalIgnoreCase')) { throw 'Could not read this process' }
+    if (@(Get-ProcessList).Count -lt 2) { throw 'Could not list processes' }
+    Invoke-Expression ($ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-RunningUnder' }, $true)).Extent.Text
+    if (-not (Test-RunningUnder $PSHOME.TrimEnd('\\'))) { throw 'Missed this process' }
+    if (Test-RunningUnder 'C:\\MetaWork retire test\\Nowhere') { throw 'Found a process in an empty folder' }
+    Write-Output 'retire-modules-passed'
+  `);
+    assert.match(output, /retire-modules-passed/);
+  },
+);
 
 test(
   "the retirement worker accepts only plain identities, roots, names, Classes keys and commands",

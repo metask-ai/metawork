@@ -104,6 +104,60 @@ test("Windows application icon is embedded and assigned to installed shortcuts",
   assert.match(resource, /^IDI_METAWORK ICON "app-icon\.ico"$/mu);
 });
 
+test("installer hooks start Windows PowerShell without an inherited module path", () => {
+  // An installer started from PowerShell 7 inherits 7's PSModulePath, whose
+  // Utility module shadows Windows PowerShell's and loses Get-FileHash.
+  const hooks = ["migration.nsh", "identity-retire.nsh"].map((name) => [
+    name,
+    readFileSync(
+      new URL(`../packaging/windows/${name}`, import.meta.url),
+      "utf8",
+    ),
+  ]);
+  let launches = 0;
+  for (const [name, source] of hooks)
+    for (const line of source.split(/\r?\n/u)) {
+      if (!/WindowsPowerShell\\v1\.0\\powershell\.exe/u.test(line)) continue;
+      launches += 1;
+      assert.match(
+        line.trim(),
+        /^!insertmacro MW_EXEC_WINDOWS_POWERSHELL '/u,
+        `${name} starts Windows PowerShell without MW_EXEC_WINDOWS_POWERSHELL`,
+      );
+    }
+  assert.equal(launches, 2, "the Inno migration and the identity retirement");
+  const macro = hooks[0][1].match(
+    /^!macro MW_EXEC_WINDOWS_POWERSHELL COMMAND\r?\n([\s\S]*?)^!macroend$/mu,
+  )?.[1];
+  assert.ok(macro, "migration.nsh defines MW_EXEC_WINDOWS_POWERSHELL");
+  const steps = [
+    /GetEnvironmentVariableW\(w "PSModulePath", p R8, i 32768\) i\.R9/u,
+    /SetEnvironmentVariableW\(w "PSModulePath", p 0\)/u,
+    /nsExec::Exec '\$\{COMMAND\}'/u,
+    /\$\{If\} \$R9 != 0\s+System::Call 'kernel32::SetEnvironmentVariableW\(w "PSModulePath", p R8\)'/u,
+    /System::Free \$R8/u,
+  ].map((step) => macro.search(step));
+  assert.ok(
+    steps.every(
+      (at, index) => at >= 0 && (index === 0 || at > steps[index - 1]),
+    ),
+    `the macro saves, clears, runs, restores and frees in that order: ${steps}`,
+  );
+  // The scripts reset the module path themselves before any command too.
+  for (const script of ["migration.ps1", "identity-retire.ps1"]) {
+    const source = readFileSync(
+      new URL(`../packaging/windows/${script}`, import.meta.url),
+      "utf8",
+    );
+    const reset = source.indexOf('$env:PSModulePath = "$PSHOME\\Modules"');
+    assert.ok(reset > 0, `${script} resets PSModulePath`);
+    assert.ok(
+      reset < source.search(/^function /mu),
+      `${script} resets PSModulePath before it defines anything`,
+    );
+  }
+});
+
 test("Windows packaging stages the canonical tray icon at its runtime path", () => {
   const root = mkdtempSync(path.join(tmpdir(), "metawork-windows-tray-icon-"));
   try {

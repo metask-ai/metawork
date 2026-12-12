@@ -110,6 +110,25 @@ FunctionEnd
 !insertmacro MW_LOG_FUNCTION ""
 !insertmacro MW_LOG_FUNCTION "un."
 
+; Runs COMMAND, a Windows PowerShell command line, with nsExec. An installer
+; started from PowerShell 7 inherits 7's PSModulePath, whose Utility module
+; shadows Windows PowerShell's and loses Get-FileHash, so the child starts
+; without the variable and Windows PowerShell builds its own. The
+; installer's value is copied aside through a raw buffer, at any length, and
+; put back for what the installer starts later, such as the app on the
+; finish page. nsExec's result stays on the stack. Uses $R8 and $R9.
+!macro MW_EXEC_WINDOWS_POWERSHELL COMMAND
+  System::Alloc 65536
+  Pop $R8
+  System::Call 'kernel32::GetEnvironmentVariableW(w "PSModulePath", p R8, i 32768) i.R9'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PSModulePath", p 0)'
+  nsExec::Exec '${COMMAND}'
+  ${If} $R9 != 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "PSModulePath", p R8)'
+  ${EndIf}
+  System::Free $R8
+!macroend
+
 !include /CHARSET=UTF8 "${__FILEDIR__}\close-running.nsh"
 ; Shares MetaWorkLog, the close functions, MWPowerShell, MWRunning and
 ; MetaWorkMigrationFailed with the Inno migration below.
@@ -168,7 +187,7 @@ FunctionEnd
       Delete "$PLUGINSDIR\migration.started"
       Delete "$PLUGINSDIR\migration.ready"
       ; Inno-era payloads ran as the identity identity-retire.nsh retires.
-      nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\migration.ps1" -Target "$INSTDIR" -AppId "${MW_APP_ID}" -InnoAppId "${MW_LEGACY_ID}"'
+      !insertmacro MW_EXEC_WINDOWS_POWERSHELL '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\migration.ps1" -Target "$INSTDIR" -AppId "${MW_APP_ID}" -InnoAppId "${MW_LEGACY_ID}"'
       Pop $0
       ${If} $0 == "error"
       ${OrIfNot} ${FileExists} "$PLUGINSDIR\migration.started"

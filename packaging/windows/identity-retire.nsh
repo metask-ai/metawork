@@ -148,7 +148,7 @@ Function MetaWorkRetireRun
   ${IfNot} ${Silent}
     Banner::show /set 76 "MetaWork" "$(MWRetiring)"
   ${EndIf}
-  nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\identity-retire.ps1" -AppId "${MW_APP_ID}" -LegacyId "${MW_LEGACY_ID}" -Publisher "${MW_PUBLISHER}"'
+  !insertmacro MW_EXEC_WINDOWS_POWERSHELL '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\identity-retire.ps1" -AppId "${MW_APP_ID}" -LegacyId "${MW_LEGACY_ID}" -Publisher "${MW_PUBLISHER}"'
   Pop $0
   ${IfNot} ${Silent}
     Banner::destroy
