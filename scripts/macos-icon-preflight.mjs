@@ -1,3 +1,6 @@
+// MetaWork's own check before macOS packaging. Native SDK compiles the Icon
+// Composer source; this keeps that source the flat canonical app icon and
+// the compiler an actool build whose output has been reviewed.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
