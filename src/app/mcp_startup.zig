@@ -4,6 +4,8 @@ const native_sdk = @import("native_sdk");
 const agent = @import("metawork_agent");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_platform = @import("metawork_mcp_platform");
+const fs = @import("metawork_fs_contract");
+const fs_engine = @import("metawork_fs_engine");
 
 const runtime_limits: agent.McpRuntimeLimits = .{};
 
@@ -363,6 +365,19 @@ fn managementHealthAfterPreparation(
     };
 }
 
+/// The real quarantine move over one engine shared by the tests here; it
+/// takes no lock and holds nothing to release.
+var test_engine: fs_engine.Engine = undefined;
+var test_files: ?fs.Files = null;
+
+fn testQuarantineMove() mcp_configuration.QuarantineMove {
+    if (test_files == null) {
+        test_engine.init(std.testing.io);
+        test_files = test_engine.files(0);
+    }
+    return mcp_platform.quarantineMove(&test_files.?);
+}
+
 test "MCP startup keeps registry limits within AgentCore authority bounds" {
     try std.testing.expectEqual(@as(usize, 64), configuration_limits.max_servers);
     try std.testing.expectEqual(@as(usize, 1024), configuration_limits.max_tools_per_server);
@@ -423,7 +438,7 @@ test "MCP startup classifies registry and journal together without deleting quar
         defer tmp.cleanup();
         const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
         defer lock.close(std.testing.io);
-        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = mcp_platform.quarantineMove() };
+        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
         if (case.registry) |bytes| {
             if (bytes.len == 0) {
                 const file = try tmp.dir.createFile(std.testing.io, mcp_configuration.file_name, .{});
@@ -539,7 +554,7 @@ test "MCP startup does not turn read failure into empty configuration" {
     const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
     try tmp.dir.createDir(std.testing.io, mcp_configuration.file_name, .default_dir);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = mcp_platform.quarantineMove() };
+    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
     var restored = try prepare(&store, null, null);
     defer restored.preparation.deinit();
     try std.testing.expectEqual(mcp_configuration.PreparationState{ .unavailable = .read_failed }, restored.preparation.state);
@@ -553,7 +568,7 @@ test "MCP startup keeps the supported schema one migration policy" {
     defer tmp.cleanup();
     const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = mcp_platform.quarantineMove() };
+    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
     try store.commit("{\"schema_version\":1,\"generation\":7,\"servers\":[]}");
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
@@ -574,9 +589,9 @@ test "MCP startup keeps quarantine write failure and unknown outcome unavailable
         var base: std.Io = undefined;
         var unknown: bool = false;
         var fail_sync: bool = false;
-        fn move(io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
+        fn move(_: ?*anyopaque, io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
             if (request == .journal and !unknown) return error.WriteFailed;
-            try mcp_platform.quarantineMove().move(io, old, new, request);
+            try testQuarantineMove().move(io, old, new, request);
             if (request == .journal) fail_sync = true;
         }
         fn sync(raw: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
@@ -592,7 +607,7 @@ test "MCP startup keeps quarantine write failure and unknown outcome unavailable
         defer tmp.cleanup();
         const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
         defer lock.close(std.testing.io);
-        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = mcp_platform.quarantineMove() };
+        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
         try store.commit("broken registry");
         try store.commitTransaction("broken journal");
         const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
@@ -611,7 +626,7 @@ test "MCP startup keeps quarantine write failure and unknown outcome unavailable
         try std.testing.expectEqual(if (unknown) mcp_configuration.StoreHealth.outcome_unknown else .recovery_required, failed.management_health);
         try std.testing.expectEqual(if (unknown) mcp_configuration.RecoveryDiagnostic.quarantine_outcome_unknown else .quarantine_failed, failed.preparation.recovery_diagnostic);
         store.io = std.testing.io;
-        store.quarantine_move = mcp_platform.quarantineMove();
+        store.quarantine_move = testQuarantineMove();
         var records: log.testing.Records = .{};
         var recovered = try prepare(&store, &credentials, records.sink());
         defer recovered.preparation.deinit();

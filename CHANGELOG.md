@@ -13,6 +13,7 @@
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。
 - Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
 - Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
+- 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的 `office_resource_publish.macos` 和 `mcp_quarantine.macos`：排他改名缺的是 std 的能力，不是 Native SDK 的。两个平台现在走同一条路径，Windows 由 `renamePreserve` 换成不替换、写穿的改名，macOS 改名前后都按 `F_FULLFSYNC` 落盘。MCP 隔离的 Product 端口 `QuarantineMove` 增加 `context`。
 - Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
 
 ## [0.3.7] - 2026-12-10

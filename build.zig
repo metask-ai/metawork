@@ -223,18 +223,12 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
-    const office_publish_tests = b.addTest(.{
-        .name = "metawork-office-resource-publish",
-        .root_module = existingImport(test_modules.app, "metawork_office_resource_publish_compat"),
-    });
-    artifacts.tests.step.dependOn(&b.addRunArtifact(office_publish_tests).step);
     const office_app_tests = b.addTest(.{
         .name = "metawork-office-resources",
         .root_module = test_modules.app,
         .filters = &.{"full Office resources"},
     });
     const office_resources_step = b.step("test-office-resources", "Verify Office resource publication and complete Skill entries");
-    office_resources_step.dependOn(&b.addRunArtifact(office_publish_tests).step);
     office_resources_step.dependOn(&b.addRunArtifact(office_app_tests).step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
@@ -1577,6 +1571,8 @@ fn addMcpConfigurationTests(
     quarantine_cases.addImport("no_follow_file", existingImport(modules.product_mcp_configuration, "no_follow_file"));
     quarantine_cases.addImport("mcp_configuration", modules.product_mcp_configuration);
     quarantine_cases.addImport("mcp_platform", modules.mcp_platform);
+    quarantine_cases.addImport("metawork_fs_contract", existingImport(modules.app, "metawork_fs_contract"));
+    quarantine_cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     const quarantine_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-quarantine", .root_module = quarantine_cases }));
     step.dependOn(&quarantine_run.step);
     return &quarantine_run.step;
@@ -1922,12 +1918,6 @@ fn wireAgentCore(
         output_browser_handoff.linkFramework("CoreFoundation", .{});
         output_browser_handoff.linkFramework("CoreServices", .{});
     }
-    const office_resource_publish_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/office_resource_publish.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -3393,13 +3383,6 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     mcp_platform.addImport("metawork_mcp_process_compat", mcp_process_compat);
-    const mcp_quarantine_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/mcp_quarantine.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    mcp_platform.addImport("metawork_mcp_quarantine_compat", mcp_quarantine_compat);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
@@ -3481,6 +3464,8 @@ fn wireAgentCore(
     app_fs_engine.addOptions("metawork_fs_options", app_fs_options);
     app.addImport("metawork_fs_contract", app_fs_contract);
     app.addImport("metawork_fs_engine", app_fs_engine);
+    // MCP quarantine moves go through the Files port Application injects.
+    mcp_platform.addImport("metawork_fs_contract", app_fs_contract);
     // Product Control's drafts store (docs/product-architecture.md). It
     // reaches the disk only through the Files port Application injects.
     const product_drafts = b.createModule(.{
@@ -3558,7 +3543,6 @@ fn wireAgentCore(
     app.addImport("account_credential_store", account_credential_store);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
-    app.addImport("metawork_office_resource_publish_compat", office_resource_publish_compat);
     app.addImport("metawork_output_browser_handoff", output_browser_handoff);
     app.addImport(
         "metawork_app_single_instance_compat",
