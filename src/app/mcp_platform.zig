@@ -12,7 +12,7 @@ const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_oauth = @import("metawork_mcp_oauth");
 const app_identity = @import("metawork_app_identity");
 const process_compat = @import("metawork_mcp_process_compat");
-const quarantine_compat = @import("metawork_mcp_quarantine_compat");
+const fs = @import("metawork_fs_contract");
 const catalog_budget = @import("mcp_catalog_budget.zig");
 const process_observation = @import("mcp_process_observation.zig");
 const connection_observation = @import("mcp_connection_observation.zig");
@@ -34,19 +34,18 @@ const stdio_io_buffer_bytes: usize = 4096;
 const max_stdio_argv_count: usize = 129;
 const max_stdio_argv_bytes: usize = 64 * 1024;
 
-pub fn quarantineMove() mcp_configuration.QuarantineMove {
-    return .{ .move_fn = moveQuarantine };
+/// Each quarantine move is one exclusive rename through `files`, which must
+/// outlive the store it is given to: a taken target keeps both sides, and
+/// nothing is copied or replaced.
+pub fn quarantineMove(files: *const fs.Files) mcp_configuration.QuarantineMove {
+    return .{ .context = @ptrCast(@constCast(files)), .move_fn = moveQuarantine };
 }
 
-fn moveQuarantine(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
+fn moveQuarantine(context: ?*anyopaque, io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
+    const files: *const fs.Files = @ptrCast(@alignCast(context orelse return error.WriteFailed));
     var storage: [25]u8 = undefined;
-    const source_name = request.sourceName();
-    const target_name = request.targetName(&storage);
-    if (builtin.os.tag == .macos) {
-        quarantine_compat.move(io, source, source_name, target, target_name) catch return error.WriteFailed;
-    } else {
-        source.renamePreserve(source_name, target, target_name, io) catch return error.WriteFailed;
-    }
+    io.checkCancel() catch return error.WriteFailed;
+    files.move(io, source, request.sourceName(), target, request.targetName(&storage), .exclusive, null) catch return error.WriteFailed;
 }
 
 pub const CredentialStore = struct {

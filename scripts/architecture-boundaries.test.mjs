@@ -4154,9 +4154,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     ),
     ["src/app/logging.zig"],
   );
-  const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
-  const mcpQuarantine = "src/native_sdk_compat/mcp_quarantine.zig";
   assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
     "AssignProcessToJobObject",
     "CreateJobObjectW",
@@ -4173,31 +4171,34 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  assert.deepEqual(externSymbols(read(officePublish), ["c"]), ["renameatx_np"]);
-  assert.deepEqual(externSymbols(read(mcpQuarantine), ["c"]), ["renameatx_np"]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_mcp_quarantine_compat")'),
-    ),
-    ["src/app/mcp_platform.zig"],
-  );
+  // Office resource publication and MCP quarantine are exclusive renames
+  // through Application's Foundation fs engine, not compatibility seams.
+  for (const path of [
+    "src/native_sdk_compat/office_resource_publish.zig",
+    "src/native_sdk_compat/mcp_quarantine.zig",
+  ])
+    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
+    assert.doesNotMatch(
+      read(file),
+      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+      file,
+    );
   assert.doesNotMatch(
-    read(mcpQuarantine),
-    /@import\("(?:native_sdk|metawork_product_mcp)"\)|\.rename\(|\.hardLink\(|\.copyFile\(/,
+    read("src/product/mcp/configuration.zig"),
+    /renameatx_np|renamePreserve\(/,
+  );
+  assert.match(
+    read("src/app/office_skills.zig"),
+    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
+  );
+  assert.match(
+    read("src/app/mcp_platform.zig"),
+    /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
   );
   assert.match(
     read("src/app/stores.zig"),
-    /store\.quarantine_move = mcp_platform\.quarantineMove\(\)/,
-  );
-  assert.doesNotMatch(
-    read("src/product/mcp/configuration.zig"),
-    /renameatx_np|renamePreserve\(|metawork_mcp_quarantine_compat/,
-  );
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_office_resource_publish_compat")'),
-    ),
-    ["src/app/office_skills.zig"],
+    /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
   );
 
   assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);

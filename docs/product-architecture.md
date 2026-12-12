@@ -306,7 +306,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 普通 Office 读取由 Product 冻结本轮授权的附件原件和 Workspace 文件范围，Application 在 worker 上有界读取 OOXML 部件。创作依赖和 Skill 状态不影响读取。
 
-Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本；发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
+Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本：先在同目录的临时 stage 里写好并核验，再经 Foundation fs 的排他移动（客户端 `office_resources`）一次改名为版本目录；名字已被别的进程占用时打开赢家完整核验，丢弃自己的 stage。发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
 
 XLSX 检查脚本经所属 Skill 的固定私有 Python 入口执行，只读取受控工作副本，不编辑候选或安装依赖。检查说明是有界、不可执行的声明；检查器区分断言不满足、说明错误、必要检查未支持与执行异常，选择器缺失、歧义或空跑不能形成通过。报告绑定实际受检候选的大小与 SHA-256，声明已执行的方法、范围及未执行项；无业务说明只报告基础检查，公式字符串和存储样式不等于重算或视觉验收。报告独占创建于新路径，属于可能含文档内容的普通 Workspace 文件，不写入日志、Snapshot，也不默认交付；它不是 Host authority。候选修改后必须复验；XLSX 工作流将检查身份与真实 DeliverFile 回执比较，不匹配时保留实际交付事实并明确检查不覆盖交付字节，不自动删除或重复交付。DOCX/PPTX 使用各自格式的检查流程，不由共有执行说明追加 XLSX 检查门槛。
 
@@ -392,7 +392,7 @@ MCP 启动遇到可读取但无法按已支持格式解码的配置时，保留�
 
 credential journal 的恢复资格必须同时来自可信 canonical registry 和 journal：generation 必须对应 base 或 target，candidate 与 retired locator 的当前引用关系也必须分别符合该阶段。任何 credential 删除前先完成整组关联检查；不从无法解码、未知格式或读取失败的 registry 推导删除资格，OOM 也不得被重分类为损坏。
 
-损坏记录的隔离必须由持久 pending intent 绑定待处理文件的 exact bytes，先核验 registry 与 journal 的整组物理状态，再移动文件。registry 不可信时先隔离关联 journal，再保存原 registry，确认这些步骤后才建立当前空 registry；只损坏或不匹配的 journal 可以独立隔离并保留可信 registry。重启只完成 pending intent，不读取已完成隔离记录来重建 Desired 或产生凭据 effect；文件内容已变、状态冲突或持久化未确认时保持 recovery required/outcome unknown。每次恢复必须重新确认已移动文件的持久化屏障。
+损坏记录的隔离必须由持久 pending intent 绑定待处理文件的 exact bytes，先核验 registry 与 journal 的整组物理状态，再移动文件。每次移动由 Application 经 Foundation fs 的排他移动（客户端 `mcp_quarantine`）执行：同卷原子、不覆盖已有目标，调用前检查取消；任何失败都按写失败交回 Product，移动后同步失败同样如此，由 Product 的 pending intent 在重启时收敛。registry 不可信时先隔离关联 journal，再保存原 registry，确认这些步骤后才建立当前空 registry；只损坏或不匹配的 journal 可以独立隔离并保留可信 registry。重启只完成 pending intent，不读取已完成隔离记录来重建 Desired 或产生凭据 effect；文件内容已变、状态冲突或持久化未确认时保持 recovery required/outcome unknown。每次恢复必须重新确认已移动文件的持久化屏障。
 
 Application 启动时只创建一次 canonical empty Agent Runtime；恢复出的 Desired 必须在 Product Control 与 coordinator 就绪后沿与后续 mutation 相同的 apply 路径安装。empty create 后 apply 是正常启动协议，不是失败 fallback 或第二条 Runtime path。Agent Runtime create 失败终止启动；外部 MCP child、network、handshake 或 catalog failure 只能使相关 MCP authority unavailable，不能关闭普通 Text Task admission。
 
