@@ -199,6 +199,11 @@ FunctionEnd
 
 Function ${P}MetaWorkCloseSdkApp
   ${IfNot} ${Silent}
+    !if "${P}" == ""
+      ; Leaving the welcome page, before the directory page checks the folder.
+      ; It explains itself first, then closes the old installation if it runs.
+      Call MetaWorkRetireWelcomeLeave
+    !endif
     StrCpy $MWProcessPrefix "$INSTDIR\app\"
     Call ${P}MetaWorkCheckRunning
     Call ${P}MetaWorkCloseRunning

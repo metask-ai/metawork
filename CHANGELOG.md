@@ -12,6 +12,8 @@
 - `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。
 - Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
+- Windows 卸载项写入发布者 `Metask`（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
+- Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
 
 ## [0.3.7] - 2026-12-10
 

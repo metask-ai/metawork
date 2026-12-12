@@ -7,13 +7,15 @@ function Run-Setup($Exe, $Arguments, $Expected = 0) {
     $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
     Write-Host "$Exe $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
     if ($process.ExitCode -ne $Expected) {
-        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\installer.log" -Encoding Unicode -Tail 6 -ErrorAction SilentlyContinue | Write-Host
-        Get-Content "$env:LOCALAPPDATA\com.metask.metawork.dev\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
+        Get-Content "$env:LOCALAPPDATA\$id\installer.log" -Encoding Unicode -Tail 6 -ErrorAction SilentlyContinue | Write-Host
+        Get-Content "$env:LOCALAPPDATA\$id\migration.log" -Tail 12 -ErrorAction SilentlyContinue | Write-Host
     }
     Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
 }
 
-$id = 'com.metask.metawork.dev'
+# The installer's app_id, as the Native SDK and the hooks read it from app.zon.
+$id = [regex]::Match((Get-Content app.zon -Raw), '\.id = "([^"]+)"').Groups[1].Value
+Check ($id -match '^com\.metask\.metawork') "Cannot read the app_id from app.zon: $id"
 $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $inno = "$uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
 $sdk = "$uninstall\$id"
@@ -214,15 +216,15 @@ Uninstall-New $root
 Write-Host 'Compiler contract, unavailable PowerShell and degraded COM'
 $fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP\migration-preflight"
 Copy-Item scripts/ci/windows-migration-hooks.nsi "$fixture\test.nsi"
-Copy-Item packaging/windows/migration.ps1, packaging/windows/close-running.nsh $fixture.FullName
+Copy-Item packaging/windows/*.nsh, packaging/windows/*.ps1 $fixture.FullName
 $hooks = Get-Content packaging/windows/migration.nsh -Raw
 # Change only the fixture copy. Production accepts no failure-injection switches.
 $hooks.Replace('powershell.exe"', 'missing-for-test.exe"') | Set-Content "$fixture\migration.nsh" -Encoding utf8
 foreach ($guard in @('EARLY','LATE')) {
-    & $env:METAWORK_MAKENSIS /V1 "/D$guard" "$fixture\test.nsi"
+    & $env:METAWORK_MAKENSIS /V1 "/D$guard" "/DMW_APP_ID=$id" "$fixture\test.nsi"
     Check ($LASTEXITCODE -ne 0) "Hook silently accepted $guard include"
 }
-& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+& $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$id" "$fixture\test.nsi"
 Check ($LASTEXITCODE -eq 0) 'Preflight fixture did not compile'
 Run-Setup "$fixture\preflight.exe" "/S /D=$root"
 Run-Setup $new "/S /D=$root"
@@ -237,7 +239,7 @@ $script = Get-Content packaging/windows/migration.ps1 -Raw
 foreach ($operation in @('Get-CimInstance Win32_Process -ErrorAction Stop','Start-Process -FilePath $uninstaller -ArgumentList ''/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'' -Wait -PassThru','New-Object -ComObject WScript.Shell')) {
     Check ($script.Contains($operation)) "Missing injection point $operation"
     $script.Replace($operation, '& { throw "Injected failure" }') | Set-Content "$fixture\migration.ps1" -Encoding utf8
-    & $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+    & $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$id" "$fixture\test.nsi"
     Check ($LASTEXITCODE -eq 0) 'Could not compile degraded migration fixture'
     if ($operation.StartsWith('New-Object')) {
         Run-Setup "$fixture\preflight.exe" "/S /D=$root"
@@ -273,7 +275,7 @@ New-Pin $root
 $call = '    Clear-LegacyRegistration $root $links'
 Check ($script.Contains($call)) 'Missing cleanup injection point'
 $script.Replace($call, '    throw "Injected interruption after Inno"') | Set-Content "$fixture\migration.ps1" -Encoding utf8
-& $env:METAWORK_MAKENSIS /V2 "$fixture\test.nsi"
+& $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$id" "$fixture\test.nsi"
 Check ($LASTEXITCODE -eq 0) 'Could not compile recovery fixture'
 Run-Setup "$fixture\preflight.exe" "/S /D=$root" 1
 Check (-not (Test-Path -LiteralPath $inno)) 'Expected Inno to have finished'

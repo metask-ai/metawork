@@ -1,0 +1,354 @@
+# Use only on the clean, disposable VM. These scenarios install and uninstall real packages.
+#
+# Transition T2 (packaging/windows/identity-retire.nsh): upgrading an NSIS
+# installation of the retired identity, com.metask.metawork.dev, with a
+# release-identity installer. Remove with T2.
+#
+# The packaging step built one installer from app.zon; this script builds the
+# other identity's from the same staged image, by naming it in app.zon for
+# the Native SDK and the hooks alike, and restores app.zon at once. Both are
+# unsigned, so the old installation's own uninstaller is refused and the
+# hooks remove it themselves; one scenario injects a trusted signature into a
+# fixture copy to cover the path that runs the old uninstaller. Production
+# accepts no failure-injection switches. Interactive installs (the welcome
+# page's retirement and GUIINIT's folder) need a desktop and stay on the
+# hardware checklist.
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a hosted Windows runner' }
+if (-not $env:METAWORK_MAKENSIS) { throw 'Requires the pinned NSIS compiler (scripts/ci/install-nsis.ps1)' }
+function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
+
+$legacyId = 'com.metask.metawork.dev'
+$releaseId = 'com.metask.metawork'
+$manifest = (Resolve-Path 'app.zon').Path
+$manifestBytes = [IO.File]::ReadAllBytes($manifest)
+$manifestText = [Text.Encoding]::UTF8.GetString($manifestBytes)
+$packageId = [regex]::Match($manifestText, '\.id = "([^"]+)"').Groups[1].Value
+Check ($packageId -in @($legacyId, $releaseId)) "Unexpected app.zon id: $packageId"
+
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$legacyKey = "$uninstall\$legacyId"
+$releaseKey = "$uninstall\$releaseId"
+$innoKey = "$uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
+$recoveryKey = 'HKCU:\Software\Metask\MetaWork\IdentityMigration'
+$innoRecoveryKey = 'HKCU:\Software\Metask\MetaWork\InnoMigration'
+$scheme = 'HKCU:\Software\Classes\metawork'
+$legacyToast = "HKCU:\Software\Classes\AppUserModelId\$legacyId"
+$releaseToast = "HKCU:\Software\Classes\AppUserModelId\$releaseId"
+$legacyData = Join-Path $env:LOCALAPPDATA $legacyId
+$releaseData = Join-Path $env:LOCALAPPDATA $releaseId
+$defaultRoot = Join-Path $env:LOCALAPPDATA 'Programs\MetaWork'
+$work = Join-Path $env:RUNNER_TEMP 'identity-retire'
+$otherRoot = Join-Path $work 'Old MetaWork'
+$newRoot = Join-Path $work 'New MetaWork'
+$programs = [Environment]::GetFolderPath('Programs')
+$start = Join-Path $programs 'MetaWork\MetaWork.lnk'
+$desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'MetaWork.lnk'
+$taskbar = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+$pin = Join-Path $taskbar 'Identity retire test.lnk'
+$otherPin = Join-Path $taskbar 'Identity retire unrelated.lnk'
+$data = Join-Path $env:LOCALAPPDATA 'MetaWork\Data'
+$links = New-Object -ComObject WScript.Shell
+$shell = New-Object -ComObject Shell.Application
+
+foreach ($path in @($legacyKey, $releaseKey, $innoKey, $recoveryKey, $innoRecoveryKey, $scheme, $start, $desktop, $pin, $otherPin, $work)) {
+    Check (-not (Test-Path -LiteralPath $path)) "Expected clean runner: $path"
+}
+New-Item -ItemType Directory $work, $taskbar -Force | Out-Null
+# The packaging and migration steps before this one may have left the Native
+# SDK's per-id folders; keep them aside and put them back at the end.
+$preserved = Join-Path $work 'preserved'
+New-Item -ItemType Directory $preserved | Out-Null
+foreach ($dir in @($legacyData, $releaseData)) {
+    if (Test-Path -LiteralPath $dir) { Move-Item -LiteralPath $dir -Destination (Join-Path $preserved (Split-Path $dir -Leaf)) }
+}
+$createdData = -not (Test-Path -LiteralPath $data)
+New-Item -ItemType Directory $data -Force | Out-Null
+Set-Content "$data\identity-retire-marker" 'original-user-data'
+function Read-DataInventory {
+    (Get-ChildItem -LiteralPath $data -Recurse -Force -File | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($data.Length) + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash
+    }) -join "`n"
+}
+$dataInventory = Read-DataInventory
+function Check-Data { Check ((Read-DataInventory) -ceq $dataInventory) 'User data changed' }
+
+function Run-Setup($Exe, $Arguments, $Expected = 0) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait
+    Write-Host "$Exe $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
+    if ($process.ExitCode -ne $Expected) {
+        foreach ($dir in @($releaseData, $legacyData)) {
+            Get-Content "$dir\installer.log" -Encoding Unicode -Tail 8 -ErrorAction SilentlyContinue | Write-Host
+            Get-Content "$dir\identity-retire.log" -Tail 16 -ErrorAction SilentlyContinue | Write-Host
+        }
+    }
+    Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
+}
+
+# The other identity's installer, from the image the packaging step staged.
+function Build-Installer($Id) {
+    $stage = Join-Path $work "stage-$Id"
+    Copy-Item -LiteralPath (Resolve-Path 'zig-out/package/windows-runtime-x64').Path -Destination $stage -Recurse
+    $variant = $manifestText.Replace(".id = `"$packageId`"", ".id = `"$Id`"")
+    Check ($variant -ne $manifestText) 'Could not name the other identity in app.zon'
+    try {
+        [IO.File]::WriteAllText($manifest, $variant)
+        # The CLI reports on stderr; its exit code decides.
+        $ErrorActionPreference = 'Continue'
+        $output = & node node_modules/@native-sdk/cli/bin/native.js package --target windows --installer `
+            --manifest $manifest --no-sign --output $stage `
+            --binary (Resolve-Path 'zig-out/package/windows-release-build-x64/bin/metawork.exe').Path `
+            --optimize ReleaseSafe --assets frontend/dist --makensis $env:METAWORK_MAKENSIS 2>&1 | Out-String
+        $built = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = 'Stop'
+        [IO.File]::WriteAllBytes($manifest, $manifestBytes)
+    }
+    Write-Host $output
+    Check ($built -eq 0) "Could not build the $Id installer"
+    $setup = @(Get-ChildItem -LiteralPath $work -Filter '*-setup.exe')
+    Check ($setup.Count -eq 1) "Expected one $Id installer"
+    $path = Join-Path $work "$Id.exe"
+    Move-Item -LiteralPath $setup[0].FullName -Destination $path
+    Check ((Get-Content (Join-Path $stage 'native-install.json') -Raw | ConvertFrom-Json).bundle_id -eq $Id) "Wrong $Id image"
+    return $path
+}
+
+# A fixture installer that runs only PREINSTALL, with one change to the worker.
+function Build-Fixture($Name, $Find, $Replace) {
+    $fixture = Join-Path $work "fixture-$Name"
+    New-Item -ItemType Directory $fixture | Out-Null
+    Copy-Item packaging/windows/*.nsh, packaging/windows/*.ps1 $fixture
+    $worker = Get-Content packaging/windows/identity-retire.ps1 -Raw
+    Check (([regex]::Matches($worker, [regex]::Escape($Find))).Count -eq 1) "Missing injection point: $Find"
+    $worker.Replace($Find, $Replace) | Set-Content (Join-Path $fixture 'identity-retire.ps1') -Encoding ascii
+    @(
+        'Unicode true', "Name `"Identity retirement $Name`"", 'OutFile "retire.exe"', 'RequestExecutionLevel user',
+        '!include LogicLib.nsh', '!include MUI2.nsh', '!include migration.nsh', 'Var NativeCommandLineDir',
+        'Function .onInit', '  StrCpy $NativeCommandLineDir $INSTDIR', '  SetRegView 64', 'FunctionEnd',
+        '!insertmacro MUI_PAGE_INSTFILES', '!insertmacro MUI_LANGUAGE "English"', '!insertmacro MUI_LANGUAGE "SimpChinese"',
+        'Section', '  !insertmacro NATIVE_HOOK_PREINSTALL', 'SectionEnd'
+    ) | Set-Content (Join-Path $fixture 'test.nsi') -Encoding utf8
+    & $env:METAWORK_MAKENSIS /V2 "/DMW_APP_ID=$releaseId" (Join-Path $fixture 'test.nsi')
+    Check ($LASTEXITCODE -eq 0) "Fixture $Name did not compile"
+    return Join-Path $fixture 'retire.exe'
+}
+
+function Write-Link($Path, $Target) {
+    $shortcut = $links.CreateShortcut($Path)
+    $shortcut.TargetPath = $Target
+    $shortcut.Save()
+}
+
+function Check-Link($Path, $Root, $Id) {
+    Check (Test-Path -LiteralPath $Path) "Missing shortcut: $Path"
+    Check ($links.CreateShortcut($Path).TargetPath -eq "$Root\metawork.exe") "Wrong shortcut target: $Path"
+    $item = $shell.Namespace((Split-Path $Path)).ParseName((Split-Path $Path -Leaf))
+    Check ($item.ExtendedProperty('System.AppUserModel.ID') -eq $Id) "Wrong shortcut AUMID: $Path"
+}
+
+# An installation of the retired identity as 0.3.x users have it: a desktop
+# shortcut from the finish page, a pinned taskbar shortcut, a notification
+# registration, and the WebView2 profile and window state under its id.
+function Install-Old($Root) {
+    Run-Setup $old $(if ($Root -eq $defaultRoot) { '/S' } else { "/S /D=$Root" })
+    $entry = Get-ItemProperty -LiteralPath $legacyKey
+    Check ($entry.InstallLocation -eq $Root) 'Wrong legacy InstallLocation'
+    Check ($entry.Publisher -eq 'Metask') 'Legacy uninstall entry has no Publisher'
+    Run-Setup "$Root\metawork.exe" "--installer-helper shortcut `"$Root`" `"$desktop`""
+    Set-ItemProperty -LiteralPath $legacyKey -Name NativeSdkDesktopShortcut -Value $desktop
+    New-Item $legacyToast -Force | Out-Null
+    Write-Link $pin "$Root\metawork.exe"
+    Write-Link $otherPin "$env:WINDIR\System32\notepad.exe"
+    $script:otherPinHash = (Get-FileHash -LiteralPath $otherPin).Hash
+    New-Item -ItemType Directory "$legacyData\WebView2\EBWebView\Default", "$legacyData\State" -Force | Out-Null
+    Set-Content "$legacyData\WebView2\EBWebView\Default\Preferences" 'old-ui-marker'
+    Set-Content "$legacyData\State\windows.zon" '.{ .identity_retire_marker = true }'
+    Check-Link $desktop $Root $legacyId
+    Check-Link $start $Root $legacyId
+}
+
+function Check-Old($Root) {
+    Check ((Get-ItemProperty -LiteralPath $legacyKey).InstallLocation -eq $Root) 'Lost the old registration'
+    Check ((Get-Content "$Root\app\native-install.json" -Raw | ConvertFrom-Json).bundle_id -eq $legacyId) 'Old image changed'
+    Check (Test-Path -LiteralPath "$Root\uninstall.exe") 'Old uninstaller removed'
+    Check-Link $start $Root $legacyId
+    Check-Link $desktop $Root $legacyId
+    Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\metawork.exe" "%1"')) 'Lost the old activation'
+    Check (Test-Path -LiteralPath $legacyToast) 'Lost the old notification registration'
+    Check (-not (Test-Path -LiteralPath $releaseKey)) 'Installed despite the old installation'
+    Check (-not (Test-Path -LiteralPath $recoveryKey)) 'Recovery record written before the checks passed'
+    Check-Data
+}
+
+function Check-Retired($Root, $OldRoot, $WithDesktop = $true, $WithProfile = $true) {
+    foreach ($path in @($legacyKey, $legacyToast, $recoveryKey, "$OldRoot\app", "$OldRoot\metawork.exe", "$OldRoot\uninstall.exe")) {
+        Check (-not (Test-Path -LiteralPath $path)) "Retired installation left $path"
+    }
+    if ($OldRoot -ne $Root) { Check (-not (Test-Path -LiteralPath $OldRoot)) "Old folder remains: $OldRoot" }
+    $entry = Get-ItemProperty -LiteralPath $releaseKey
+    Check ($entry.InstallLocation -eq $Root) 'Wrong InstallLocation'
+    Check ($entry.Publisher -eq 'Metask') 'Missing Publisher'
+    $apps = @(Get-ChildItem -LiteralPath $uninstall | Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'MetaWork' })
+    Check ($apps.Count -eq 1) "Expected one MetaWork in Apps, found $($apps.Count)"
+    Check-Link $start $Root $releaseId
+    Check ((Test-Path -LiteralPath $desktop) -eq $WithDesktop) 'Wrong desktop shortcut'
+    if ($WithDesktop) {
+        Check-Link $desktop $Root $releaseId
+        Check ($entry.NativeSdkDesktopShortcut -eq $desktop) 'Desktop shortcut not recorded for the uninstaller'
+    }
+    Check-Link $pin $Root $releaseId
+    Check ((Get-FileHash -LiteralPath $otherPin).Hash -eq $otherPinHash) 'Unrelated pinned shortcut changed'
+    Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\metawork.exe" "%1"')) 'Wrong activation command'
+    Check ((Get-Content "$legacyData\WebView2\EBWebView\Default\Preferences") -eq 'old-ui-marker') 'Old profile changed'
+    if ($WithProfile) {
+        Check ((Get-Content "$releaseData\WebView2\EBWebView\Default\Preferences") -eq 'old-ui-marker') 'Profile not copied'
+        Check ((Get-Content "$releaseData\State\windows.zon") -eq '.{ .identity_retire_marker = true }') 'Window state not copied'
+    }
+    Check-Data
+}
+
+function Uninstall-New($Root) {
+    New-Item $releaseToast -Force | Out-Null
+    Run-Setup "$Root\uninstall.exe" '/S'
+    foreach ($item in @($releaseKey, $scheme, $releaseToast, $start, $desktop, "$Root\app", "$Root\metawork.exe")) {
+        Check (-not (Test-Path -LiteralPath $item)) "Uninstall left $item"
+    }
+    Check-Data
+    # Each scenario starts from an old installation's own state.
+    Remove-Item -LiteralPath $pin, $otherPin -Force
+    foreach ($dir in @($legacyData, $releaseData)) { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+}
+
+# A long-running process at $Path: cmd.exe under that name, with its message
+# resources beside it, so its image path and command line are what we choose.
+function Start-StandIn($Path, $Arguments) {
+    New-Item -ItemType Directory (Split-Path $Path) -Force | Out-Null
+    Copy-Item "$env:WINDIR\System32\cmd.exe" $Path -Force
+    foreach ($mui in @(Get-ChildItem "$env:WINDIR\System32\*\cmd.exe.mui" -ErrorAction SilentlyContinue)) {
+        $culture = Join-Path (Split-Path $Path) $mui.Directory.Name
+        New-Item -ItemType Directory $culture -Force | Out-Null
+        Copy-Item $mui.FullName (Join-Path $culture ((Split-Path $Path -Leaf) + '.mui')) -Force
+    }
+    $process = Start-Process $Path -ArgumentList "/d /c ping -n 120 127.0.0.1 >nul & rem $Arguments" -WindowStyle Hidden -PassThru
+    Start-Sleep -Seconds 1
+    Check (-not $process.HasExited) "The stand-in $Path did not start"
+    $script:fakes += $process
+    return $process
+}
+
+function Select-RetireLog($Pattern) {
+    Check (Select-String -LiteralPath "$releaseData\identity-retire.log" -SimpleMatch $Pattern) "Missing log line: $Pattern"
+}
+
+$fakes = @()
+try {
+    if ($packageId -eq $legacyId) {
+        $old = (Resolve-Path 'zig-out/package/metawork-*-windows-x64.exe').Path
+        $new = Build-Installer $releaseId
+    } else {
+        $new = (Resolve-Path 'zig-out/package/metawork-*-windows-x64.exe').Path
+        $old = Build-Installer $legacyId
+    }
+    Check ([IO.File]::ReadAllText($manifest) -ceq $manifestText) 'app.zon was not restored'
+
+    Write-Host 'G1: a silent upgrade into the old folder stops at the Native SDK folder check'
+    Install-Old $defaultRoot
+    Run-Setup $new '/S' 1
+    Check-Old $defaultRoot
+
+    Write-Host 'A running old installation stops a silent upgrade elsewhere with 2'
+    $probe = Start-StandIn "$defaultRoot\app\identity-retire-probe\metawork.exe" ''
+    Run-Setup $new "/S /D=$newRoot" 2
+    Check-Old $defaultRoot
+    $probe.Kill(); $probe.WaitForExit()
+    Remove-Item -LiteralPath "$defaultRoot\app\identity-retire-probe" -Recurse -Force
+
+    Write-Host 'Unsigned old installation in the default folder: removed by the hooks, entries restored'
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $defaultRoot
+    Select-RetireLog 'removing the registered installation directly'
+    Write-Host 'Running the same installer again changes nothing'
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $defaultRoot
+    Uninstall-New $newRoot
+
+    Write-Host 'Trusted old uninstaller: run in place, then the shortcuts follow the new installation'
+    Install-Old $otherRoot
+    $trusted = Build-Fixture 'trusted' '$signature.Status -ne ''Valid''' '$false'
+    Run-Setup $trusted "/S /D=$newRoot"
+    Select-RetireLog 'Legacy uninstaller exited 0.'
+    foreach ($path in @($legacyKey, $otherRoot, $start, $desktop)) { Check (-not (Test-Path -LiteralPath $path)) "Old uninstaller left $path" }
+    $saved = Get-ItemProperty -LiteralPath $recoveryKey
+    Check ($saved.Phase -eq 'shortcuts' -and $saved.DesktopLink -eq 'MetaWork.lnk' -and $saved.LegacyRoot -eq $otherRoot) 'Wrong recovery record'
+    Check ((Get-ItemProperty -LiteralPath "$recoveryKey\Pins").'Identity retire test.lnk' -eq 1) 'Pin not recorded'
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $otherRoot
+    Uninstall-New $newRoot
+
+    Write-Host 'A retirement interrupted after the old registration was removed resumes'
+    Install-Old $otherRoot
+    $interrupted = Build-Fixture 'interrupted' '        Remove-Item -LiteralPath $legacyKey -Recurse -Force' "        Remove-Item -LiteralPath `$legacyKey -Recurse -Force; throw 'Injected interruption'"
+    Run-Setup $interrupted "/S /D=$newRoot" 1
+    Check (-not (Test-Path -LiteralPath $legacyKey)) 'Interruption came too early'
+    Check (Test-Path -LiteralPath "$otherRoot\app\native-install.json") 'Interruption came too late'
+    Check ((Get-ItemProperty -LiteralPath $recoveryKey).Phase -eq 'cleaning') 'Missing the resumable phase'
+    Check (-not (Test-Path -LiteralPath $releaseKey)) 'Installed after a failed retirement'
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $otherRoot
+    Uninstall-New $newRoot
+
+    Write-Host 'A profile still held by WebView2 is waited for briefly, then left'
+    Install-Old $otherRoot
+    $webview = Start-StandIn (Join-Path $work 'webview\msedgewebview2.exe') "--user-data-dir=`"$legacyData\WebView2`""
+    Check (@(Get-CimInstance Win32_Process -Filter "ProcessId = $($webview.Id)").CommandLine -like "*$legacyData\WebView2*") 'The stand-in WebView2 command line lacks the profile'
+    Run-Setup $new "/S /D=$newRoot"
+    Select-RetireLog 'still in use'
+    Check (-not (Test-Path -LiteralPath "$releaseData\WebView2")) 'A profile in use was copied'
+    Check-Retired $newRoot $otherRoot $true $false
+    Stop-Process -Id $webview.Id -Force
+    Uninstall-New $newRoot
+
+    Write-Host 'A registration whose folder the user deleted'
+    Install-Old $otherRoot
+    Remove-Item -LiteralPath $otherRoot -Recurse -Force
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $otherRoot
+    Uninstall-New $newRoot
+
+    Write-Host 'A registered folder that holds another app is never touched'
+    Install-Old $otherRoot
+    $config = "$otherRoot\app\native-install.json"
+    $original = [IO.File]::ReadAllText($config)
+    [IO.File]::WriteAllText($config, $original.Replace("`"$legacyId`"", '"com.example.other"'))
+    Run-Setup $new "/S /D=$newRoot" 1
+    Check ((Get-ItemProperty -LiteralPath $legacyKey).InstallLocation -eq $otherRoot) 'Lost the registration'
+    Check (Test-Path -LiteralPath "$otherRoot\metawork.exe") 'Touched the folder'
+    Check (-not (Test-Path -LiteralPath $releaseKey)) 'Installed beside the registration'
+    Check (-not (Test-Path -LiteralPath $recoveryKey)) 'Recovery record written before the checks passed'
+    [IO.File]::WriteAllText($config, $original)
+    Run-Setup "$otherRoot\uninstall.exe" '/S'
+    Check (-not (Test-Path -LiteralPath $legacyKey)) 'Could not remove the old installation'
+    Check-Data
+} finally {
+    foreach ($fake in $fakes) { if (-not $fake.HasExited) { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue } }
+    [IO.File]::WriteAllBytes($manifest, $manifestBytes)
+    foreach ($key in @($releaseKey, $legacyKey)) {
+        $location = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).InstallLocation
+        if ($location -and (Test-Path -LiteralPath "$location\uninstall.exe")) {
+            Start-Process -FilePath "$location\uninstall.exe" -ArgumentList '/S' -Wait
+        }
+        if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
+    }
+    foreach ($path in @($recoveryKey, $legacyToast, $releaseToast, $pin, $otherPin, $desktop, $legacyData, $releaseData, $otherRoot, $newRoot)) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    Remove-Item -LiteralPath "$data\identity-retire-marker" -Force -ErrorAction SilentlyContinue
+    if ($createdData) { Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($dir in @($legacyData, $releaseData)) {
+        $kept = Join-Path $preserved (Split-Path $dir -Leaf)
+        if (Test-Path -LiteralPath $kept) { Move-Item -LiteralPath $kept -Destination $dir }
+    }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}

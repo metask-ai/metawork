@@ -5,10 +5,23 @@
   !error "MetaWork GUIINIT must precede MUI_LANGUAGE"
 !endif
 !include FileFunc.nsh
+; The installer's app_id, which names its uninstall entry and its folder under
+; LocalAppData: the Native SDK takes it from app.zon's .id, and so do these
+; hooks. A test fixture outside the repository defines it with /D.
+!ifndef MW_APP_ID
+  !searchparse /file "${__FILEDIR__}\..\..\app.zon" `.id = "` MW_APP_ID `"`
+!endif
+!if "${MW_APP_ID}" == ""
+  !error "Cannot read the app_id from app.zon"
+!endif
 !define MW_SCRIPT "${__FILEDIR__}\migration.ps1"
 !define MW_INNO "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
-!define MW_SDK "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.metask.metawork.dev"
+!define MW_SDK "Software\Microsoft\Windows\CurrentVersion\Uninstall\${MW_APP_ID}"
 !define MW_RECOVERY "Software\Metask\MetaWork\InnoMigration"
+; Native SDK gap G2: its uninstall entry has a Publisher only from a value its
+; manifest cannot give, so POSTINSTALL writes it. The same vendor name as our
+; HKCU\Software\Metask keys.
+!define MW_PUBLISHER "Metask"
 !define MUI_CUSTOMFUNCTION_GUIINIT MetaWorkSelectDirectory
 
 Var MWOldRoot
@@ -20,8 +33,8 @@ LangString MWDirectory 1033 "Legacy installation found in a different directory.
 LangString MWDirectory 2052 "检测到旧版安装在其他目录。请用 /D=路径 指定目标后重试。"
 LangString MWPowerShell 1033 "Windows PowerShell could not start the migration script. Allow the system PowerShell to run it, then retry. Your legacy installation is intact."
 LangString MWPowerShell 2052 "系统 Windows PowerShell 未能运行迁移脚本。请确认系统策略允许后重试。旧版安装已保留。"
-LangString MWFailed 1033 "Migration could not finish. Check Windows PowerShell availability and the migration log in LocalAppData\com.metask.metawork.dev."
-LangString MWFailed 2052 "迁移未完成。请检查系统 Windows PowerShell 和 LocalAppData\com.metask.metawork.dev 中的迁移日志。"
+LangString MWFailed 1033 "Migration could not finish. Check Windows PowerShell availability and the migration log in LocalAppData\${MW_APP_ID}."
+LangString MWFailed 2052 "迁移未完成。请检查系统 Windows PowerShell 和 LocalAppData\${MW_APP_ID} 中的迁移日志。"
 
 Function MetaWorkFindLegacy
   ReadRegStr $MWOldRoot HKCU "${MW_INNO}" "Inno Setup: App Path"
@@ -61,6 +74,10 @@ Function MetaWorkSelectDirectory
   ${AndIf} ${FileExists} "$0\app\native-install.json"
     Return
   ${EndIf}
+  Call MetaWorkRetireSelectDirectory
+  ${If} $INSTDIR != "$LOCALAPPDATA\Programs\MetaWork"
+    Return
+  ${EndIf}
   ${If} $MWRecoveryTarget != ""
     StrCpy $INSTDIR "$MWRecoveryTarget"
   ${ElseIf} $MWOldRoot != ""
@@ -73,8 +90,8 @@ FunctionEnd
 Function ${P}MetaWorkLog
   Exch $0
   Push $1
-  CreateDirectory "$LOCALAPPDATA\com.metask.metawork.dev"
-  FileOpen $1 "$LOCALAPPDATA\com.metask.metawork.dev\installer.log" a
+  CreateDirectory "$LOCALAPPDATA\${MW_APP_ID}"
+  FileOpen $1 "$LOCALAPPDATA\${MW_APP_ID}\installer.log" a
   FileSeek $1 0 END
   FileWriteUTF16LE $1 "$0$\r$\n"
   FileClose $1
@@ -86,6 +103,9 @@ FunctionEnd
 !insertmacro MW_LOG_FUNCTION "un."
 
 !include /CHARSET=UTF8 "${__FILEDIR__}\close-running.nsh"
+; Shares MetaWorkLog, the close functions, MWPowerShell, MWRunning and
+; MetaWorkMigrationFailed with the Inno migration below.
+!include /CHARSET=UTF8 "${__FILEDIR__}\identity-retire.nsh"
 
 Function MetaWorkMigrationFailed
   Push "$(MWFailed)"
@@ -136,7 +156,8 @@ FunctionEnd
       mw_retry:
       Delete "$PLUGINSDIR\migration.started"
       Delete "$PLUGINSDIR\migration.ready"
-      nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\migration.ps1" -Target "$INSTDIR"'
+      ; Inno-era payloads ran as the identity identity-retire.nsh retires.
+      nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\migration.ps1" -Target "$INSTDIR" -AppId "${MW_APP_ID}" -InnoAppId "${MW_LEGACY_ID}"'
       Pop $0
       ${If} $0 == "error"
       ${OrIfNot} ${FileExists} "$PLUGINSDIR\migration.started"
@@ -171,6 +192,7 @@ FunctionEnd
       ${EndIf}
     ${EndIf}
   ${EndIf}
+  Call MetaWorkRetirePreinstall
 !macroend
 
 Function MetaWorkRestoreShortcut
@@ -184,6 +206,7 @@ Function MetaWorkRestoreShortcut
 FunctionEnd
 
 !macro NATIVE_HOOK_POSTINSTALL
+  WriteRegStr SHCTX "${MW_SDK}" "Publisher" "${MW_PUBLISHER}"
   ${If} $MWMigrating == 1
     ReadRegDWORD $1 HKCU "${MW_RECOVERY}" "Desktop"
     ${If} $1 == 1
@@ -209,6 +232,7 @@ FunctionEnd
     ${EndIf}
     DeleteRegKey HKCU "${MW_RECOVERY}"
   ${EndIf}
+  Call MetaWorkRetirePostinstall
 !macroend
 
 !macro NATIVE_HOOK_POSTUNINSTALL
