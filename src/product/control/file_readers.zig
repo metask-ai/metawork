@@ -1,3 +1,32 @@
+//! The files a Run's ViewImage and ReadOffice may open: originals of the
+//! attachments this Task registered, and files below its Workspace root,
+//! opened without following links.
+//!
+//! Long-term compatibility rule T5, registered as 读取工具认旧路径 in
+//! docs/transition-compatibility.md. When the data root moved as a whole,
+//! history moved the paths it keeps, but the conversation and AgentCore's
+//! checkpoints keep the old ones, and a model reads them back from there. A
+//! path at or below a recorded old root is read as the same path below the
+//! new root. Bounds:
+//!
+//! - Old roots come only from the moves history recorded
+//!   (`data_root_relocations`, which Product Control writes in the commit
+//!   that moves history's own paths), never from code: this rule knows no
+//!   identity and no layout.
+//! - A path moves only when it is an old root itself or lies below it,
+//!   compared the way every root here is compared; a path that merely shares
+//!   a prefix, or that already lies below that move's new root, does not.
+//!   Moves apply oldest first, so a later move carries an earlier one's
+//!   paths on.
+//! - The moved path then meets the same checks as any other: an attachment
+//!   only when it is an original this Task registered, a Workspace file only
+//!   below this Task's own Workspace root, which history moved with the data
+//!   root, so an old automatic Workspace path reaches only its own Task.
+//! - The old location is never opened, so nothing becomes readable that is
+//!   not readable at the new one.
+//!
+//! No removal condition: the old paths stay in a Task's conversation for as
+//! long as the Task does.
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
@@ -18,6 +47,47 @@ pub const Effects = struct {
     open_file: Open,
 };
 
+/// A move of the whole data root, as history recorded it (T5).
+pub const Relocation = struct {
+    old_root: []const u8,
+    new_root: []const u8,
+};
+
+/// The moves history recorded, oldest first, owned by Control.
+pub const Relocations = struct {
+    items: []const Relocation = &.{},
+
+    /// Replaces the moves with copies of `recorded`, whose items have the
+    /// fields of `Relocation`.
+    pub fn adopt(self: *Relocations, allocator: Allocator, recorded: anytype) Allocator.Error!void {
+        const items = try allocator.alloc(Relocation, recorded.len);
+        var filled: usize = 0;
+        errdefer {
+            for (items[0..filled]) |item| free(allocator, item);
+            allocator.free(items);
+        }
+        for (recorded) |move| {
+            const old_root = try allocator.dupe(u8, move.old_root);
+            errdefer allocator.free(old_root);
+            items[filled] = .{ .old_root = old_root, .new_root = try allocator.dupe(u8, move.new_root) };
+            filled += 1;
+        }
+        self.deinit(allocator);
+        self.items = items;
+    }
+
+    pub fn deinit(self: *Relocations, allocator: Allocator) void {
+        for (self.items) |item| free(allocator, item);
+        allocator.free(self.items);
+        self.* = .{};
+    }
+
+    fn free(allocator: Allocator, item: Relocation) void {
+        allocator.free(item.old_root);
+        allocator.free(item.new_root);
+    }
+};
+
 const Files = struct {
     office_reader: OfficeReader,
     open_file: Open,
@@ -26,6 +96,10 @@ const Files = struct {
     workspace: []const u8,
     store: ?[]const u8,
     originals: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The data root's recorded moves, in the readers' separators.
+    relocations: []const Relocation = &.{},
+    /// How much longer a path can grow through `relocations`.
+    relocation_growth: usize = 0,
     limit: usize,
     decoder: attachment.ImagePreparation,
     credential: ?*Preparation.Credential,
@@ -48,6 +122,23 @@ const Files = struct {
         }
     }
 
+    /// Copies the recorded moves, in the separators paths have here.
+    fn adoptRelocations(self: *Files, recorded: []const Relocation) Allocator.Error!void {
+        const a = self.arena.allocator();
+        const items = try a.alloc(Relocation, recorded.len);
+        for (items, recorded) |*item, move| {
+            item.* = .{ .old_root = try separated(a, move.old_root), .new_root = try separated(a, move.new_root) };
+            self.relocation_growth += item.new_root.len;
+        }
+        self.relocations = items;
+    }
+
+    fn separated(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        const copy = try a.dupe(u8, path);
+        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, copy, '\\', '/');
+        return copy;
+    }
+
     fn originalName(ctx: *anyopaque, path: []const u8) ?[]const u8 {
         const self: *Files = @ptrCast(@alignCast(ctx));
         const store = self.store orelse return null;
@@ -55,7 +146,8 @@ const Files = struct {
         if (path.len > normalized.len) return null;
         @memcpy(normalized[0..path.len], path);
         const absolute = normalizeAbsolute(normalized[0..path.len]) orelse return null;
-        return self.originals.get(under(store, absolute) orelse return null);
+        const located = self.current(absolute, &normalized) orelse return null;
+        return self.originals.get(under(store, located) orelse return null);
     }
 
     fn readCredential(ctx: *anyopaque, buffer: []u8) ?usize {
@@ -64,10 +156,37 @@ const Files = struct {
     }
 
     fn under(root: []const u8, absolute: []const u8) ?[]const u8 {
+        const rest = atOrUnder(root, absolute) orelse return null;
+        return if (rest.len == 0) null else rest[1..];
+    }
+
+    /// What follows `root` in `absolute`: empty when it is the root itself,
+    /// otherwise from the separator after the root on. Null when `absolute`
+    /// is neither.
+    fn atOrUnder(root: []const u8, absolute: []const u8) ?[]const u8 {
         const prefix = std.mem.trimEnd(u8, root, "/");
-        if (absolute.len <= prefix.len or absolute[prefix.len] != '/') return null;
+        if (absolute.len < prefix.len) return null;
+        if (absolute.len > prefix.len and absolute[prefix.len] != '/') return null;
         const matches = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(prefix, absolute[0..prefix.len]) else std.mem.eql(u8, prefix, absolute[0..prefix.len]);
-        return if (matches) absolute[prefix.len + 1 ..] else null;
+        return if (matches) absolute[prefix.len..] else null;
+    }
+
+    /// Where a normalized absolute path is now: moved below the new root of
+    /// each recorded move whose old root it is at or below (T5). The result
+    /// is `absolute` itself or lies in `buffer`, which `absolute` may share.
+    /// Null when the moved path does not fit `buffer`.
+    fn current(self: *const Files, absolute: []const u8, buffer: []u8) ?[]const u8 {
+        var path = absolute;
+        for (self.relocations) |move| {
+            if (atOrUnder(move.new_root, path) != null) continue;
+            const rest = atOrUnder(move.old_root, path) orelse continue;
+            const new_root = std.mem.trimEnd(u8, move.new_root, "/");
+            if (new_root.len + rest.len > buffer.len) return null;
+            @memmove(buffer[new_root.len..][0..rest.len], rest);
+            @memcpy(buffer[0..new_root.len], new_root);
+            path = buffer[0 .. new_root.len + rest.len];
+        }
+        return path;
     }
 
     /// Keep the native volume root, and reject parent traversal before matching either authority.
@@ -101,7 +220,8 @@ const Files = struct {
 
     fn open(self: *Files, a: Allocator, path: []const u8) !std.Io.File {
         const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
-        const normalized = normalizeAbsolute(try absolute) orelse return error.PathDenied;
+        const given = normalizeAbsolute(try absolute) orelse return error.PathDenied;
+        const normalized = self.current(given, try a.alloc(u8, given.len + self.relocation_growth)) orelse return error.PathDenied;
         var root = self.workspace;
         const relative = allowed: {
             if (self.store) |store| if (under(store, normalized)) |rel| {
@@ -173,6 +293,7 @@ pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Tas
         if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, dir, '\\', '/');
         self.store = dir;
     }
+    try self.adoptRelocations(control.data_root_relocations.items);
     for (record.durable.runs) |*slot| if (slot.*) |*run| {
         if (run.input != .multimodal) continue;
         for (run.input.multimodal.attachments) |item| {
@@ -254,4 +375,90 @@ pub fn testWorkspaceRead(open: Open) !void {
     try std.testing.expectEqual(.user, too_large.origin());
     cancel.request();
     try std.testing.expectEqual(Vision.Failure.cancelled, Files.read(&files, a, "screenshot.bin", &cancel).failed);
+}
+
+/// T5 on disk: old attachment and Workspace paths read through the recorded
+/// move, with the same checks as current ones; the old location is never
+/// opened.
+pub fn testRelocatedRead(open: Open) !void {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    for ([_][]const u8{ "new", "new/workbench", "new/workbench/attachments", "new/workbench/attachments/7", "new/workspaces", "new/workspaces/abc", "new/workspaces/def", "old", "old/workspaces", "old/workspaces/abc", "older" }) |path|
+        try dir.dir.createDir(io, path, .default_dir);
+    for ([_][]const u8{ "new/workbench/attachments/7/kept.bin", "new/workbench/attachments/7/other.bin", "new/workspaces/abc/screenshot.bin", "new/workspaces/def/screenshot.bin", "old/workspaces/abc/only-old.bin", "older/screenshot.bin" }) |path|
+        try dir.dir.writeFile(io, .{ .sub_path = path, .data = attachment.testing.png });
+    const base = try dir.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, base, '\\', '/');
+
+    var files: Files = .{ .open_file = open, .io = io, .arena = .init(a), .workspace = undefined, .store = null, .limit = 8192, .decoder = .{ .decode_fn = attachment.testing.decode }, .credential = null, .office_reader = undefined, .cursor_key = undefined };
+    defer files.arena.deinit();
+    const arena = files.arena.allocator();
+    files.workspace = try std.fmt.allocPrint(arena, "{s}/new/workspaces/abc", .{base});
+    files.store = try std.fmt.allocPrint(arena, "{s}/new/workbench/attachments", .{base});
+    try files.originals.put(arena, "7/kept.bin", "kept.png");
+    const old_root = try std.fmt.allocPrint(arena, "{s}/old", .{base});
+    const new_root = try std.fmt.allocPrint(arena, "{s}/new", .{base});
+    try files.adoptRelocations(&.{.{ .old_root = old_root, .new_root = new_root }});
+    var cancel: agent.CompletionCancellation = .{};
+
+    // A registered original and a file of this Task's Workspace, by the paths
+    // the conversation kept.
+    for ([_][]const u8{ "old/workbench/attachments/7/kept.bin", "old/workspaces/abc/screenshot.bin", "old/workspaces/abc/./screenshot.bin" }) |relative| {
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, relative });
+        const read = Files.read(&files, a, path, &cancel);
+        try std.testing.expect(read == .image);
+        a.free(read.image.bytes);
+    }
+    const kept = try std.fmt.allocPrint(arena, "{s}/old/workbench/attachments/7/kept.bin", .{base});
+    try std.testing.expectEqualStrings("kept.png", Files.originalName(&files, kept).?);
+
+    // Moved paths meet the same checks; the old location is never opened.
+    for ([_][]const u8{
+        "old/workbench/attachments/7/other.bin", // not registered by this Task
+        "old/workspaces/def/screenshot.bin", // another Task's Workspace
+        "old/workspaces/abc/only-old.bin", // exists only at the old location
+        "older/screenshot.bin", // shares a prefix with the old root
+        "old", // the old root itself
+        "old/../new/workspaces/abc/screenshot.bin",
+    }) |relative| {
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, relative });
+        try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, path, &cancel).failed);
+    }
+    const other = try std.fmt.allocPrint(arena, "{s}/old/workbench/attachments/7/other.bin", .{base});
+    try std.testing.expect(Files.originalName(&files, other) == null);
+
+    // Current paths read as before.
+    const current_path = try std.fmt.allocPrint(arena, "{s}/new/workspaces/abc/screenshot.bin", .{base});
+    const read = Files.read(&files, a, current_path, &cancel);
+    try std.testing.expect(read == .image);
+    a.free(read.image.bytes);
+}
+
+test "file readers move a path only at or below an old root, oldest move first" {
+    var files: Files = .{ .open_file = undefined, .io = std.testing.io, .arena = .init(std.testing.allocator), .workspace = "/w", .store = null, .limit = 0, .decoder = undefined, .credential = null, .office_reader = undefined, .cursor_key = undefined };
+    defer files.arena.deinit();
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/a/x", files.current("/a/x", &buffer).?);
+    try files.adoptRelocations(&.{
+        .{ .old_root = "/Users/u/Old", .new_root = "/Users/u/Product/Data" },
+        // A later move carries the earlier one's paths on.
+        .{ .old_root = "/Users/u/Product/Data", .new_root = "/Volumes/v/Data" },
+        // A new root below its old root: paths already below it stay.
+        .{ .old_root = "/n", .new_root = "/n/Data" },
+    });
+    try std.testing.expectEqualStrings("/Volumes/v/Data/workspaces/abc/f.png", files.current("/Users/u/Old/workspaces/abc/f.png", &buffer).?);
+    try std.testing.expectEqualStrings("/Volumes/v/Data", files.current("/Users/u/Old", &buffer).?);
+    try std.testing.expectEqualStrings("/Users/u/Older/f.png", files.current("/Users/u/Older/f.png", &buffer).?);
+    try std.testing.expectEqualStrings("/n/Data/f.png", files.current("/n/f.png", &buffer).?);
+    try std.testing.expectEqualStrings("/n/Data/f.png", files.current("/n/Data/f.png", &buffer).?);
+    // The moved path shares the buffer the given one is in.
+    const given = "/Users/u/Old/f.png";
+    @memcpy(buffer[0..given.len], given);
+    try std.testing.expectEqualStrings("/Volumes/v/Data/f.png", files.current(buffer[0..given.len], &buffer).?);
+    // A moved path that does not fit is refused.
+    var small: [8]u8 = undefined;
+    try std.testing.expect(files.current("/Users/u/Old/f.png", &small) == null);
 }

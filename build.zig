@@ -241,6 +241,9 @@ pub fn build(b: *std.Build) void {
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
         });
         test_modules.app.linkFramework("AppKit", .{});
+        // Application asks the keychain whether an entry exists without
+        // reading it (the app links Security through the Native SDK).
+        test_modules.app.linkFramework("Security", .{});
     }
     const lifecycle_fixture = createLifecycleFixture(b, test_modules, bundle.link_libc);
     const office_host_module = b.createModule(.{

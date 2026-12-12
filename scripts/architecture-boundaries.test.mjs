@@ -5145,6 +5145,115 @@ test("transition T3 is reached only from one row of Application's startup migrat
 });
 
 /**
+ * Transition T4, importing what the identity migration left for the user
+ * (src/app/identity_migration/legacy_import.zig): Application's composition
+ * imports it once and installs its Bridge host only in a release build of
+ * the release identity on macOS; its command is one entry of the command
+ * table and one handler.
+ */
+const legacyCredentialsImport = `${identityMigration}legacy_import.zig`;
+const legacyCredentialsCommand = "metawork.identity.legacyCredentials";
+
+function legacyCredentialsViolations(file, source) {
+  const code = file.endsWith(".zig") ? zigWithoutTests(source) : source;
+  const violations = [];
+  // Zig is checked in its string literals, so comments may name it.
+  const literals = file.endsWith(".zig") ? zigLiteralText(source) : source;
+  if (
+    file !== "src/bridge/commands.zig" &&
+    file !== "app.zon" &&
+    literals.includes(legacyCredentialsCommand)
+  )
+    violations.push(`${file} spells ${legacyCredentialsCommand}`);
+  if (
+    file !== "src/bridge/dispatcher.zig" &&
+    file !== "src/bridge/commands.zig" &&
+    /\bidentity_legacy_credentials\b/u.test(code)
+  )
+    violations.push(`${file} reaches the T4 command`);
+  if (
+    file !== "src/app.zig" &&
+    !file.startsWith(identityMigration) &&
+    /@import\("[^"]*legacy_import\.zig"\)/u.test(code)
+  )
+    violations.push(`${file} imports ${legacyCredentialsImport}`);
+  return violations;
+}
+
+test("transition T4's import of what was left for the user has one command and one host", () => {
+  for (const file of [...zigFiles("src/"), "app.zon"])
+    assert.deepEqual(legacyCredentialsViolations(file, read(file)), [], file);
+  const app = zigWithoutTests(read("src/app.zig"));
+  assert.equal(
+    [...app.matchAll(/@import\("[^"]*legacy_import\.zig"\)/gu)].length,
+    1,
+  );
+  assert.match(
+    app,
+    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release and app_identity\.switched_to_release_identity;/u,
+  );
+  assert.match(
+    app,
+    /if \(comptime legacy_credentials_enabled\)\s*self\.dispatcher\.\?\.setLegacyCredentialsHost\(/u,
+  );
+  assert.equal([...app.matchAll(/setLegacyCredentialsHost\(/gu)].length, 1);
+  const commands = read("src/bridge/commands.zig");
+  assert.equal(
+    [...commands.matchAll(/"metawork\.identity\.legacyCredentials"/gu)].length,
+    1,
+  );
+  const dispatcher = zigWithoutTests(read("src/bridge/dispatcher.zig"));
+  assert.equal(
+    [...dispatcher.matchAll(/commands\.identity_legacy_credentials\b/gu)]
+      .length,
+    1,
+  );
+  assert.equal(
+    [...read("app.zon").matchAll(/"metawork\.identity\.legacyCredentials"/gu)]
+      .length,
+    1,
+  );
+  for (const [file, source] of [
+    [
+      "src/app/settings.zig",
+      'const legacy = @import("identity_migration/legacy_import.zig");',
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      'const name = "metawork.identity.legacyCredentials";',
+    ],
+    [
+      "src/app/drafts_coordinator.zig",
+      "_ = bridge_commands.identity_legacy_credentials;",
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyCredentialsViolations(file, source),
+      [],
+      `the T4 import rule must reject ${source} in ${file}`,
+    );
+  for (const [file, source] of [
+    [
+      "src/app.zig",
+      'const legacy_credentials = @import("app/identity_migration/legacy_import.zig");',
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      ".{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },",
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      'test "x" {\n    _ = "metawork.identity.legacyCredentials";\n}\n',
+    ],
+  ])
+    assert.deepEqual(
+      legacyCredentialsViolations(file, source),
+      [],
+      `the T4 import rule must accept ${source} in ${file}`,
+    );
+});
+
+/**
  * Zig source with its `test` blocks removed: test fixtures may spell any
  * value. Strings, character literals and comments are skipped while
  * matching braces, so a brace inside them does not end a block early.

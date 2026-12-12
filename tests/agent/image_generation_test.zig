@@ -1414,6 +1414,10 @@ test "ViewImage reads workspace images by signature and rejects out-of-scope pat
     try image_product.control_api.TestSupport.visionWorkspaceRead(@import("app_output_file").openImageSource);
 }
 
+test "ViewImage reads old attachment and Workspace paths through the recorded data root move, never at the old location" {
+    try image_product.control_api.TestSupport.visionRelocatedRead(@import("app_output_file").openImageSource);
+}
+
 test "ViewImage first restore invalidates a legacy Write grant, matching policy preserves it" {
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);

@@ -62,6 +62,7 @@
             .{ .name = "metawork.drafts.read", .origins = .{"zero://app"} },
             .{ .name = "metawork.drafts.write", .origins = .{"zero://app"} },
             .{ .name = "metawork.drafts.importLegacy", .origins = .{"zero://app"} },
+            .{ .name = "metawork.identity.legacyCredentials", .origins = .{"zero://app"} },
             .{ .name = "metawork.smoke.ping", .origins = .{"zero://app"} },
             .{ .name = "metawork.smoke.eventAck", .origins = .{"zero://app"} },
             .{ .name = "metawork.events.connect", .origins = .{"zero://app"} },

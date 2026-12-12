@@ -755,6 +755,10 @@ pub const RecoveredState = struct {
     /// A record was dropped without its Task number kept anywhere: the
     /// recovered history cannot name every Task it held.
     lost_records: bool = false,
+    /// Where the data root moved as a whole, oldest move first. The paths
+    /// history keeps already follow; readers resolve the old paths that the
+    /// conversation and AgentCore keep through these.
+    relocations: []const relocation.Relocation = &.{},
 
     pub fn deinit(self: *@This()) void {
         const allocator = self.arena.child_allocator;

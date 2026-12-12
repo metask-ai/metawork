@@ -15,7 +15,11 @@ pub const file_name = ".metawork-identity.json";
 /// Where an unreadable record is set aside, so it is kept but never read.
 pub const unreadable_name = ".metawork-identity.unreadable";
 pub const schema: u32 = 1;
-pub const max_file_bytes = 8192;
+/// Room for every entry a full Models and MCP configuration can wait on.
+pub const max_file_bytes = 64 * 1024;
+/// The most entries one owner can leave for the user.
+pub const max_waiting = 512;
+const max_account_bytes = 256;
 const prefix = fs.Prefix.init("identity");
 
 pub const Paths = enum {
@@ -29,9 +33,21 @@ pub const Paths = enum {
 pub const Credentials = enum {
     pending,
     done,
-    /// Values the migration could not read without asking the user (macOS
-    /// entries the helper cannot read). They stay under the old service.
+    /// macOS: old entries wait for the user (`Record.waiting`); reading
+    /// them asks the user, so startup does not. They stay under the old
+    /// service until imported, replaced or no longer used.
     user_action,
+};
+
+/// The old entries each owner left for the user. Each existed under the old
+/// service, unread, when it was noted; an entry leaves the list once it is
+/// imported, the new service holds a value, its owner no longer refers to
+/// it, or it is gone. An entry the migration retired is never listed, so its
+/// placeholder is never offered for import.
+pub const Waiting = struct {
+    account: []const []const u8 = &.{},
+    models: []const []const u8 = &.{},
+    mcp: []const []const u8 = &.{},
 };
 
 pub const Record = struct {
@@ -45,8 +61,16 @@ pub const Record = struct {
     account: Credentials = .pending,
     models: Credentials = .pending,
     mcp: Credentials = .pending,
+    /// Listed exactly for the owners in `user_action`.
+    waiting: Waiting = .{},
     /// Nothing is migrated again once set, whatever appears later.
     completed: bool = false,
+    /// The user asked to import, at the next launch, the values left for
+    /// them; the main program then reads each one, which asks the user once
+    /// per entry (legacy_import.zig).
+    import_requested: bool = false,
+    /// The user answered the one-time notice about those values.
+    import_notice_answered: bool = false,
 
     pub fn credentialsSettled(self: Record) bool {
         return self.account != .pending and self.models != .pending and self.mcp != .pending;
@@ -101,6 +125,12 @@ fn decode(arena: std.mem.Allocator, bytes: []const u8) !Record {
     if (record.schema != schema) return error.UnsupportedSchema;
     if (record.old_root) |root| if (root.len == 0 or !std.fs.path.isAbsolute(root)) return error.InvalidRoot;
     if ((record.old_root == null) != (record.paths == .not_needed)) return error.InvalidPaths;
+    inline for (.{ "account", "models", "mcp" }) |owner| {
+        const waiting = @field(record.waiting, owner);
+        if ((@field(record, owner) == .user_action) != (waiting.len != 0)) return error.InvalidWaiting;
+        if (waiting.len > max_waiting) return error.InvalidWaiting;
+        for (waiting) |account| if (account.len == 0 or account.len > max_account_bytes) return error.InvalidWaiting;
+    }
     return record;
 }
 
@@ -110,12 +140,13 @@ test "identity migration record round trips and refuses what it does not know" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const record: Record = .{ .old_root = "/Users/someone/Library/Application Support/MetaWork Dev", .paths = .pending, .account = .done, .mcp = .user_action };
+    const record: Record = .{ .old_root = "/Users/someone/Library/Application Support/MetaWork Dev", .paths = .pending, .account = .done, .mcp = .user_action, .waiting = .{ .mcp = &.{"v1/0123456789abcdef0123456789abcdef"} } };
     const bytes = try std.json.Stringify.valueAlloc(a, record, .{});
     const back = try decode(a, bytes);
     try testing.expectEqualStrings(record.old_root.?, back.old_root.?);
     try testing.expectEqual(Paths.pending, back.paths);
     try testing.expectEqual(Credentials.user_action, back.mcp);
+    try testing.expectEqualStrings("v1/0123456789abcdef0123456789abcdef", back.waiting.mcp[0]);
     try testing.expectEqualStrings(legacy.bundle_id, back.source);
 
     for ([_][]const u8{
@@ -123,6 +154,9 @@ test "identity migration record round trips and refuses what it does not know" {
         "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":true,\"extra\":1}",
         "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
         "{\"schema\":1,\"source\":\"x\",\"old_root\":\"relative/root\",\"paths\":\"pending\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"completed\":false}",
+        // Entries wait exactly for an owner left to the user.
+        "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"user_action\",\"mcp\":\"done\",\"completed\":true}",
+        "{\"schema\":1,\"source\":\"x\",\"old_root\":null,\"paths\":\"not_needed\",\"account\":\"done\",\"models\":\"done\",\"mcp\":\"done\",\"waiting\":{\"account\":[],\"models\":[\"custom-provider-0\"],\"mcp\":[]},\"completed\":true}",
         "not json",
     }) |text| {
         if (decode(a, text)) |_| return error.TestUnexpectedResult else |_| {}
