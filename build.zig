@@ -1200,9 +1200,17 @@ pub fn build(b: *std.Build) void {
     });
     // The seam's own transport tests: one bounded frame over the real pipe or
     // socket, and a listener stop that always wakes its accept.
+    const single_instance_transport_root = existingImport(test_modules.app, "metawork_app_single_instance_compat");
+    // This independent test root links CoreFoundation itself (the pre-runtime
+    // prompt and the bundle check).
+    if (single_instance_transport_root.resolved_target.?.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| single_instance_transport_root.addFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+    }
     const single_instance_transport_tests = b.addTest(.{
         .name = "metawork-app-single-instance-transport",
-        .root_module = existingImport(test_modules.app, "metawork_app_single_instance_compat"),
+        .root_module = single_instance_transport_root,
     });
     const single_instance_step = b.step(
         "test-single-instance",
