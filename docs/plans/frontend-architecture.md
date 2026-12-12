@@ -407,7 +407,7 @@ components/  components/ai/  components/ui/  i18n/  platform/  styles/
 | 文件 | 去向 | 理由 |
 |---|---|---|
 | `App.tsx`、`AppShell.tsx`、`PluginNavigation.tsx`、`RendererErrorBoundary.tsx` | 留下 | 组合层 |
-| `host-settings.ts`、`legacy-preferences-import.ts`、`host-drafts.ts`、`legacy-handoff-drafts-import.ts` | **留下** | 它们是按连接运行一次的 provider 级资源。两份 legacy 文件是登记过的过渡代码（`transition-compatibility.md:149,164`），守卫按路径写死，到期就删。功能读设置改走 `services/react` 的 `useHostSettings()` Context，类型 `HostSettingsControl` 在 PR A 移到 `bridge/settings.ts`，PR B 后随它落在 `contracts/settings.ts` |
+| `host-settings.ts`、`legacy-preferences-import.ts`、`host-drafts.ts`、`legacy-handoff-drafts-import.ts` | **留下** | 它们是按连接运行一次的 provider 级资源。两份 legacy 文件是登记过的过渡代码（`transition-compatibility.md:149,164`），守卫按路径写死，到期就删。`HostSettingsControl` 也和 `useHostSettings` 一起留在 `host-settings.ts`：它带函数，是一个能力的句柄，不是合同，不进 `contracts/`。功能要用 Host 设置时，自己声明需要的窄端口，由 app 从 `useHostSettings` 的结果适配后传入。PR A 的 `FeedbackReports` 就是这样做的，端口是 `AutomaticErrorReportsSetting` |
 | `command-bar-status.ts` | `stores/feedback.ts` | 每个功能都要往命令栏报状态。这对应 Bulletproof 的通知 store |
 | `connection-status.ts` | 留在 `app/` | `provider.tsx` 用 `connectionStatus` 把连接状态报给命令栏。`connectionFailurePresentation` 被连接失败页和命令栏两处用到，也是 app 层的组合 |
 | `product-identity.ts` | `features/account/` | 3 个使用方都在 account |
@@ -709,7 +709,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 
 把 `frontend-boundaries.test.mjs` 的依赖方向部分改写成**表驱动**：一张「层 → 允许导入的层」表就是唯一的事实源，检查逻辑写成纯函数 `checkBoundaries(files: Map<path, source>) → violation[]`。真实源码树和合成的违规样例用同一个函数检查。现有 T6 和交接草稿两条规则用的就是合成样例，可以沿用这个写法。导入解析改用 `typescript`：`ts.createSourceFile` 加遍历 import、export 声明和 `import()`，这样注释里的 import 不会被误判，也能分出「只导入类型」（R5 要用）。`ts.preProcessFile` 分不出只导入类型，不够用。`typescript` 已经是 frontend 的依赖，经 npm workspaces 提升，脚本可以直接用（先例：`scripts/window-chrome.test.mjs:8`）。
 
-下表是最终形态（PR B 之后的目录名）。PR A 先用今天的目录名落地其中的 R1–R6、R9、R10，对照见 §10.4；R11 在 PR B 加；R7、R8 在 PR C 加（那时才有 `useHostClient` 和 store 写入口），其中 R7 在迁移期间豁免 R10 上限表里的 `app/` 文件，迁完删掉豁免和 R10。
+下表是最终形态（PR B 之后的目录名）。PR A 先用今天的目录名落地其中的 R1–R6、R9、R10，对照见 §10.4。PR A 有四处比下表更严，以 §10.4 为准，PR B 改名时照搬：R1 也拦截目标不是字面量的 `import()`；根文件按组合层处理；R6 也禁止 `.tsx`；R9 不放过合同文件。R11 在 PR B 加；R7、R8 在 PR C 加（那时才有 `useHostClient` 和 store 写入口），其中 R7 在迁移期间豁免 R10 上限表里的 `app/` 文件，迁完删掉豁免和 R10。
 
 | # | 规则 | 违规样例（每条至少一个，断言 checker 会报出来） |
 |---|---|---|
@@ -722,7 +722,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | R7 | **Host 访问点**：`useHostClient` 和 `services/client.ts` 的值导入，只允许出现在 `features/*/hooks.ts`、`features/*/hooks/**` 和 `app/provider.tsx`。`services/react/**` 自己是实现，不受此限 | `features/mcp/McpPage.tsx` 导入 `useHostClient`；`app/App.tsx` 出现 `client.renameMcpServer` |
 | R8 | 快照和导航 store 的写入口（`stores/*-writer.ts`）只允许 `app/` 导入 | `features/x/y.ts` 导入 `../../stores/snapshot-writer.ts` |
 | R9 | `window.zero` 只能出现在 `services/`（已有，改路径） | 沿用 |
-| R10 | **迁移期棘轮**：`app/App.tsx` 里不同的 `client.<member>` 数不得超过表中的上限。每个迁移 PR 把上限调低，迁完删掉这条，由 R7 接管 | 上限设为 N-1 时，checker 报错 |
+| R10 | **迁移期棘轮**：`app/` 下每个文件里不同的 `client.<member>` 数（按语法树数）不得超过表中的上限，表外的 `app/` 文件上限是 0。真实源码树上每个上限必须等于当前值，所以删掉调用的迁移 PR 要同时调低上限。迁完删掉这条，由 R7 接管 | 上限设为 N-1 时，checker 报错 |
 | R11 | **`services/` 只放 Host/SDK 通道**：顶层条目是登记清单——`client.ts`、`requests/`、`react/`、`connection.ts`、`snapshot/`、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`attachment-receive.ts`、`window-chrome.ts`、`renderer-errors.ts`。新增条目要改清单并写明它走哪条 `window.zero` 通道（12-12 新增） | 合成树里多一个 `services/theme.ts` 或 `services/format-date.ts` |
 
 **防止 App.tsx 再长大**：
@@ -741,7 +741,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 
 | PR | 内容 | 为什么排在这里 | App.tsx 预计减少 |
 |---|---|---|---|
-| A | 边界守卫改成表驱动，用今天的目录名落地 R1–R6、R9、R10，每条带合成违规样例；清掉今天 5 处 features → app 导入（`product-identity.ts` 搬到 account，`HostSettingsControl` 类型搬到 `bridge/settings.ts`，`new-task-model-selection.ts` 搬到 `app-state/`）。不改行为。**实施说明见 §10.4** | 改名之前必须先有 R1，否则改名会让规则静默失效 | 约 0（只改 2 行 import） |
+| A | 边界守卫改成表驱动，用今天的目录名落地 R1–R6、R9、R10，每条带合成违规样例；清掉今天 5 处 features → app 导入（`product-identity.ts` 搬到 account；`FeedbackReports` 改收自己声明的窄端口 `AutomaticErrorReportsSetting`，由 App 从 `useHostSettings` 适配后传入，`HostSettingsControl` 不搬；`new-task-model-selection.ts` 搬到 `app-state/`）。不改行为。**实施说明见 §10.4** | 改名之前必须先有 R1，否则改名会让规则静默失效 | 约 0（新增 12 行、删 3 行：2 行 import 路径，其余是端口适配） |
 | B | 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
 | C | `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350 |
 | D | `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300 |
@@ -830,19 +830,20 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 
 | 层（今天的名字） | 可以导入 | 今天的实测 |
 |---|---|---|
-| 根文件 `main.tsx`、`bootstrap.ts` | 任何层 | 导入 app、bridge、i18n |
+| 根文件 `main.tsx`、`bootstrap.ts`、根目录的 `*.d.ts` | 任何层 | 导入 app、bridge、i18n |
 | `app/` | 任何层 | — |
 | `features/<x>/` | 本功能、`app-state/`、`bridge/`、`components/`、`i18n/`、`platform/`；不得导入 `app/` 和其他功能 | 5 处导入 `app/`，由下面第二部分清掉 |
 | `app-state/` | 只有合同文件；不得导入 React，不得有 `.tsx` | 9 处，全是 `contracts.ts` |
-| `bridge/` 的合同文件 | 只有其他合同文件和 `platform/` 的类型 | 符合：`settings.ts` 只从 `platform/` 取 `Locale` 类型 |
-| `bridge/` 的其余文件 | `bridge/` 和 `platform/` 的类型；不得导入 React | 符合 |
+| `bridge/` 的合同文件 | 只有其他合同文件和 `platform/` 的类型；不得导入 React，不得有 `.tsx` | 符合：`settings.ts` 只从 `platform/` 取 `Locale` 类型 |
+| `bridge/` 的其余文件 | `bridge/` 和 `platform/` 的类型；不得导入 React，不得有 `.tsx` | 符合 |
 | `components/`（含 `ai/`、`ui/`） | `components/`、`i18n/`、`platform/`；不得导入 `bridge/`、`app-state/`、features、app | 符合；`components/ai/` 只能经 `../ui/*` 的现有规则保留 |
 | `i18n/` | `i18n/`、`platform/`；合同文件只能取类型 | 3 处，全是只取类型 |
 | `platform/` | 只有 `platform/` | 符合 |
+| `styles/` | 只有 `styles/` | 符合：今天只有 CSS |
 
 - 规则和合成违规样例。每条至少一个样例，断言 checker 报出对应的规则号：
-  - **R1** 顶层条目登记：`app`、`app-state`、`bridge`、`components`、`features`、`i18n`、`platform`、`styles`、`main.tsx`、`bootstrap.ts`、`index.css`、`*.d.ts`。层表里查不到的层也算违规，不能静默放过。样例：`lib/x.ts`。
-  - **R2** `features/` 不得导入 `app/`。样例：`features/x/A.tsx` 导入 `../../app/host-settings.ts`。
+  - **R1** 顶层条目登记：`app`、`app-state`、`bridge`、`components`、`features`、`i18n`、`platform`、`styles`、`main.tsx`、`bootstrap.ts`、`index.css`、`*.d.ts`。层表里查不到的层也算违规，不能静默放过。`import()` 的目标不是字面量时也报 R1，因为没法判断它进了哪一层。样例：`lib/x.ts`；`features/x/a.ts` 含 `import(name)`。
+  - **R2** `features/` 不得导入 `app/`。根文件按组合层处理：features 导入根文件也算 R2，下层和旁支导入根文件算 R4。样例：`features/x/A.tsx` 导入 `../../app/host-settings.ts`；`features/x/a.ts` 动态导入 `../../main.tsx`。
   - **R3** 功能之间不互相导入。样例：`features/mcp/A.tsx` 导入 `../skills/B.ts`。
   - **R4** `app-state/`、`bridge/`、`components/`、`i18n/`、`platform/` 不得导入 features 和 app。样例：`app-state/s.ts` 导入 `../features/x/y.ts`；`i18n/x.ts` 导入 `../app/App.tsx`。
   - **R5** 下层之间的顺序按上表。样例：
@@ -851,9 +852,9 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
     - `app-state/x.ts` 导入 `../bridge/client.ts`；
     - `components/FileMenu.tsx` 导入 `../bridge/contracts.ts`；
     - `i18n/x.ts` 值导入 `../bridge/contracts.ts`。
-  - **R6** `bridge/` 不得导入 `react`（新）；`app-state/` 不得导入 `react`、不得有 `.tsx`（已有）。样例：`bridge/x.ts` 含 `from "react"`；`app-state/x.tsx`。
-  - **R9** `window.zero` 只能出现在 `bridge/`（已有）。样例：`features/x/y.ts` 含 `window.zero`。
-  - **R10** 迁移期棘轮：`app/` 下每个文件里不同的 `client.<member>` 个数不得超过上限表。今天的上限是 `App.tsx` 101、`edit-custom-model.ts` 4、`host-settings.ts` 3、`legacy-handoff-drafts-import.ts` 3、`legacy-preferences-import.ts` 2、`host-drafts.ts` 1，表外的 `app/` 文件上限是 0，防止把调用挪到 `app/` 的新文件里。之后每个迁移 PR 把对应的数调低。样例：上限设为 N-1 时报错；`app/new.ts` 出现 `client.foo` 时报错。
+  - **R6** `bridge/` 不得导入 `react`（新）；`app-state/` 不得导入 `react`、不得有 `.tsx`（已有）。`bridge/`（含合同文件）也不得有 `.tsx`，因为 JSX 会隐式导入 React。样例：`bridge/x.ts` 含 `from "react"`；`app-state/x.tsx`；`bridge/view.tsx`。
+  - **R9** `window.zero` 只能出现在 `bridge/`（已有）。合同文件也不行，它们在 PR B 搬出 `bridge/`。按文本匹配，注释里的也算，和旧规则一样。样例：`features/x/y.ts` 含 `window.zero`；`bridge/contracts.ts` 含 `window.zero`。
+  - **R10** 迁移期棘轮：`app/` 下每个文件里不同的 `client.<member>` 个数不得超过上限表。按语法树数：对象是 `client`（或 `….client`）的成员访问，跨行的调用也算；注释、字符串和 import 路径不算。今天的上限是 `App.tsx` 103、`edit-custom-model.ts` 3、`host-settings.ts` 2、`legacy-handoff-drafts-import.ts` 2、`legacy-preferences-import.ts` 1。`host-drafts.ts` 只把 `client` 传给别人，没有成员访问，不进表。12-11 用正则数出的 101、4、3、3、2、1 有两处偏差：把 import 路径里的 `client.ts` 也算了进去；又漏了 App.tsx 里 3 个跨行写的调用。表外的 `app/` 文件上限是 0，防止把调用挪到 `app/` 的新文件里。真实源码树上每个上限必须等于当前值：删掉调用的 PR 要同时调低上限，删掉文件时去掉它那一项。样例：上限设为 N-1 时报错；`app/new.ts` 出现 `client.foo` 时报错。
 - 旧用例里的每条断言都要在新表里有对应规则，覆盖面不能减少。旧断言是：`App.tsx` 在 `app/` 里、`app-state` 无 React 无 `.tsx`、`bridge` 不导入产品层、`components` 不导入 app/features/bridge/app-state、功能之间不互相导入、`window.zero` 只在 `bridge`。
 - R7、R8、R11 不在 PR A 做：R11 在 PR B 加（那时才有 `services/`）；R7、R8 在 PR C 加（那时才有 `useHostClient` 和 store 写入口），R7 在迁移期间豁免 R10 上限表里的 `app/` 文件。
 
@@ -874,7 +875,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 1. 真实源码树对 R1–R6、R9、R10 没有违规；每条规则至少有一个合成违规样例，并断言报出的规则号正确。
 2. `features/` 不再导入 `app/`，R2 就是证明。
 3. 旧用例里的断言都有对应规则（见第一部分最后一条）。
-4. 行为不变：不改 i18n 文案、CSS、DOM 结构和 fixture。`git diff --stat` 里除了 `scripts/frontend-boundaries.test.mjs`（以及可能新加的 `scripts/test-support/frontend-boundaries.mjs`），只出现第二部分表里列的文件。`App.tsx` 只改 2 行 import 路径。
+4. 行为不变：不改 i18n 文案、CSS、DOM 结构和 fixture。`git diff --stat` 里除了 `scripts/frontend-boundaries.test.mjs`、新加的 `scripts/test-support/frontend-boundaries.mjs` 和本文，只出现第二部分表里列的文件。`App.tsx` 新增 12 行、删 3 行：2 行 import 路径，其余是把 `useHostSettings` 的结果适配成 `AutomaticErrorReportsSetting` 端口的代码。`FeedbackReports.tsx` 只改这个端口。
 5. 不提前做 R7、R8、R11，也不改目录名（那是 PR B）。
 
 **四、要跑的检查**
