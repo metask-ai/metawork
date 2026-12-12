@@ -217,8 +217,33 @@ const CONTROL_AGGREGATES = {
   mcp: "src/product/mcp/runtime.zig",
 };
 
+// Only the history writer writes history or reads it back (§4.2, PR 1): the
+// store port, how files name its module, and what on it writes. The approval
+// lane's jobs run the writer's background commits and readbacks on a worker
+// thread; approval_job.zig keeps those jobs (§5.1, approval.zig row).
+const HISTORY_PORT = {
+  store: "src/product/task/persistence.zig:Capability",
+  modules:
+    "product_task_persistence,persistence.zig,metawork_product_task.history",
+  methods: "commit,commitConfirmed,resolveCommit,recover",
+  fields:
+    "generation_commit_fn,commit_fn,confirmed_commit_fn,resolve_commit_fn,recover_fn",
+};
+const HISTORY_WRITERS = [
+  "src/product/control/history_writer.zig",
+  "src/product/task/approval_job.zig",
+];
+
 function zigFiles(directory) {
   return readdirSync(join(root, directory))
+    .filter((name) => name.endsWith(".zig"))
+    .sort()
+    .map((name) => `${directory}/${name}`);
+}
+
+function zigTree(directory) {
+  return readdirSync(join(root, directory), { recursive: true })
+    .map((name) => name.replaceAll("\\", "/"))
     .filter((name) => name.endsWith(".zig"))
     .sort()
     .map((name) => `${directory}/${name}`);
@@ -414,6 +439,49 @@ test("G7 rejects an else prong in a disposition", () => {
     reportedLines(violations, file),
     expectedLines(file, "G7"),
     describe(violations),
+  );
+});
+
+test("only the history writer writes history, however the port is held", () => {
+  const directory = `${fixtures}/history`;
+  const file = `${directory}/elsewhere.zig`;
+  const { violations, writes } = guard(
+    "history",
+    {
+      ...HISTORY_PORT,
+      store: `${directory}/persistence.zig:Capability`,
+      writers: `${directory}/writer.zig`,
+    },
+    zigFiles(directory),
+  );
+  assert.deepEqual(
+    reportedLines(violations, file),
+    expectedLines(file, "writer"),
+    describe(violations),
+  );
+  assert.deepEqual(
+    writes.map((w) => `${w.file}:${w.detail}`),
+    [`${directory}/writer.zig:commit`, `${directory}/writer.zig:resolveCommit`],
+  );
+});
+
+test("Control and Task write history only through the writer and its lane", () => {
+  const { violations, writes } = guard(
+    "history",
+    { ...HISTORY_PORT, writers: HISTORY_WRITERS.join(",") },
+    [...zigTree("src/product/control"), ...zigTree("src/product/task")],
+  );
+  assert.deepEqual(violations, [], describe(violations));
+  // The guard must see the writes it permits, or it proves nothing.
+  assert.deepEqual(
+    [...new Set(writes.map((w) => `${w.file}:${w.detail}`))].sort(),
+    [
+      "src/product/control/history_writer.zig:commit",
+      "src/product/control/history_writer.zig:commitConfirmed",
+      "src/product/control/history_writer.zig:recover",
+      "src/product/task/approval_job.zig:commitConfirmed",
+      "src/product/task/approval_job.zig:resolveCommit",
+    ],
   );
 });
 

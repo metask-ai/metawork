@@ -34,6 +34,13 @@
 //!   commands --runtime <file> --task <field> --aggregates <field=file,...>
 //!       G8. Functions marked `guard: command` that are not thin: more than
 //!       one Task call, a `switch`, or a condition that reads aggregate facts.
+//!   history --store <file:Type> --modules <names> --methods <names>
+//!           --fields <names> --writers <file,...>
+//!       Only the history writer writes or reads back history (§4.2, PR 1).
+//!       Calls of the store port's write and readback methods on a value of
+//!       the port type, however it is held, and any use of the port's
+//!       function fields: in `writers` they are reported as writes, anywhere
+//!       else in production code as violations.
 //!
 //! A marker is a `// guard: <kind>` comment in the comment lines directly
 //! above the declaration.
@@ -956,6 +963,212 @@ fn commandShapes(gpa: Allocator, files: []File, scope: *const ControlScope, out:
     }
 }
 
+// ---------------------------------------------------------------- writer
+
+/// The history store port, how files name its module, and what on it writes.
+const Store = struct {
+    /// The file that declares the port; it is the port's own code.
+    path: []const u8,
+    type_name: []const u8,
+    /// `module` for `@import("module")`, or `module.decl` for a declaration
+    /// of an imported module (`metawork_product_task.history`).
+    modules: []const u8,
+    methods: []const u8,
+    fields: []const u8,
+};
+
+/// Names one file uses for the store's module and for the port type.
+const StoreNames = struct {
+    type_name: []const u8,
+    modules: std.ArrayList([]const u8) = .empty,
+    types: std.ArrayList([]const u8) = .empty,
+
+    fn of(gpa: Allocator, file: *const File, store: *const Store) !StoreNames {
+        const tree = &file.tree;
+        var names: StoreNames = .{ .type_name = store.type_name };
+        // `module.decl` entries: the names bound to `@import("module")`.
+        var parents: std.ArrayList(struct { name: []const u8, decl: []const u8 }) = .empty;
+        if (pathMatches(file.path, store.path)) try names.types.append(gpa, store.type_name);
+        for (tree.rootDecls()) |decl| {
+            const var_decl = tree.fullVarDecl(decl) orelse continue;
+            const name = tree.tokenSlice(var_decl.ast.mut_token + 1);
+            const init = var_decl.ast.init_node.unwrap() orelse continue;
+            const text = tree.getNodeSource(init);
+            var it = std.mem.splitScalar(u8, store.modules, ',');
+            while (it.next()) |raw| {
+                const entry = std.mem.trim(u8, raw, " ");
+                if (entry.len == 0) continue;
+                const dot = if (std.mem.endsWith(u8, entry, ".zig")) null else std.mem.indexOfScalar(u8, entry, '.');
+                const module = if (dot) |d| entry[0..d] else entry;
+                if (text.len == module.len + "@import(\"\")".len and std.mem.startsWith(u8, text, "@import(\"") and
+                    std.mem.eql(u8, text["@import(\"".len..][0..module.len], module) and std.mem.endsWith(u8, text, "\")"))
+                {
+                    if (dot) |d| try parents.append(gpa, .{ .name = name, .decl = entry[d + 1 ..] }) else try names.modules.append(gpa, name);
+                }
+            }
+            for (parents.items) |parent| {
+                if (std.mem.startsWith(u8, text, parent.name) and text.len > parent.name.len and text[parent.name.len] == '.' and
+                    std.mem.eql(u8, text[parent.name.len + 1 ..], parent.decl)) try names.modules.append(gpa, name);
+            }
+            for (names.modules.items) |module| if (std.mem.eql(u8, text, module)) {
+                try names.modules.append(gpa, name);
+                break;
+            };
+            if (names.isType(text)) try names.types.append(gpa, name);
+        }
+        return names;
+    }
+
+    /// The port type, behind pointers and optionals, under any of its names.
+    fn isType(self: *const StoreNames, type_text: []const u8) bool {
+        var text = type_text;
+        while (true) {
+            text = std.mem.trim(u8, text, " ");
+            if (std.mem.startsWith(u8, text, "*") or std.mem.startsWith(u8, text, "?")) {
+                text = text[1..];
+            } else if (std.mem.startsWith(u8, text, "const ")) {
+                text = text["const ".len..];
+            } else break;
+        }
+        for (self.types.items) |name| if (std.mem.eql(u8, text, name)) return true;
+        const dot = std.mem.lastIndexOfScalar(u8, text, '.') orelse return false;
+        if (!std.mem.eql(u8, text[dot + 1 ..], self.type_name)) return false;
+        for (self.modules.items) |module| if (std.mem.eql(u8, text[0..dot], module)) return true;
+        return false;
+    }
+};
+
+/// The name a value expression ends in: `a.b.c` is `c`, `x` is `x`.
+fn lastName(tree: *const Ast, node: Node.Index) ?[]const u8 {
+    const root = valueRoot(tree, node);
+    return switch (tree.nodeTag(root)) {
+        .identifier => tree.tokenSlice(tree.nodeMainToken(root)),
+        .field_access => tree.tokenSlice(tree.nodeData(root).node_and_token[1]),
+        else => null,
+    };
+}
+
+fn containsName(list: []const []const u8, name: []const u8) bool {
+    for (list) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return false;
+}
+
+/// Calls that write history or read it back through the store port: one of
+/// its methods on a value of the port type (a field of that type under any
+/// name, a parameter, a local or alias of either, a capture), the method
+/// through the type (`Type.commit(port, ...)`), or any use of the port's
+/// function fields. Calls in `writers` are reported as `writes`; any other
+/// one in production code is a violation. The store's own file is skipped.
+fn historyWrites(gpa: Allocator, files: []File, store: *const Store, writers: []const u8, violations: *std.ArrayList(Violation), writes: *std.ArrayList(Violation)) !void {
+    const names = try gpa.alloc(StoreNames, files.len);
+    for (files, names) |*file, *n| n.* = try StoreNames.of(gpa, file, store);
+    // Fields of the port type, in any file: `x.<field>` holds the port.
+    var fields: std.ArrayList([]const u8) = .empty;
+    for (files, names) |*file, *n| {
+        const tree = &file.tree;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @enumFromInt(i);
+            const field = tree.fullContainerField(node) orelse continue;
+            const type_expr = field.ast.type_expr.unwrap() orelse continue;
+            if (n.isType(tree.getNodeSource(type_expr))) try fields.append(gpa, tree.tokenSlice(field.ast.main_token));
+        }
+    }
+    for (files, names) |*file, *n| {
+        if (pathMatches(file.path, store.path)) continue;
+        const tree = &file.tree;
+        const outline = try Outline.of(gpa, file);
+        const test_only = try TestOnly.of(gpa, file, outline);
+        const groups = try outline.nodesByFunction(gpa, tree);
+        var writer_file = false;
+        var it = std.mem.splitScalar(u8, writers, ',');
+        while (it.next()) |raw| {
+            const entry = std.mem.trim(u8, raw, " ");
+            if (entry.len != 0 and pathMatches(file.path, entry)) writer_file = true;
+        }
+        for (outline.functions, groups) |f, group| {
+            if (!productionFunction(file, &test_only, f)) continue;
+            // Locals that hold the port, in source order.
+            var locals: std.ArrayList([]const u8) = .empty;
+            var one: [1]Node.Index = undefined;
+            const proto = tree.fullFnProto(&one, tree.nodeData(f.node).node_and_node[0]).?;
+            var params = proto.iterate(tree);
+            while (params.next()) |param| {
+                const name_token = param.name_token orelse continue;
+                const type_expr = param.type_expr orelse continue;
+                if (n.isType(tree.getNodeSource(type_expr))) try locals.append(gpa, tree.tokenSlice(name_token));
+            }
+            for (group.items) |node| {
+                const tag = tree.nodeTag(node);
+                const holds = struct {
+                    fn port(t: *const Ast, value: Node.Index, l: []const []const u8, fs: []const []const u8) bool {
+                        const root = valueRoot(t, value);
+                        const name = lastName(t, root) orelse return false;
+                        return switch (t.nodeTag(root)) {
+                            .identifier => containsName(l, name),
+                            else => containsName(fs, name),
+                        };
+                    }
+                };
+                switch (tag) {
+                    .simple_var_decl, .local_var_decl, .aligned_var_decl => {
+                        const var_decl = tree.fullVarDecl(node).?;
+                        const name = tree.tokenSlice(var_decl.ast.mut_token + 1);
+                        if (var_decl.ast.type_node.unwrap()) |type_node| {
+                            if (n.isType(tree.getNodeSource(type_node))) try locals.append(gpa, name);
+                            continue;
+                        }
+                        const init = var_decl.ast.init_node.unwrap() orelse continue;
+                        if (holds.port(tree, init, locals.items, fields.items)) try locals.append(gpa, name);
+                    },
+                    .if_simple, .@"if", .while_simple, .while_cont, .@"while" => {
+                        const condition, const payload = if (tag == .if_simple or tag == .@"if") blk: {
+                            const full = tree.fullIf(node).?;
+                            break :blk .{ full.ast.cond_expr, full.payload_token };
+                        } else blk: {
+                            const full = tree.fullWhile(node).?;
+                            break :blk .{ full.ast.cond_expr, full.payload_token };
+                        };
+                        var token = payload orelse continue;
+                        if (tree.tokenTag(token) == .asterisk) token += 1;
+                        if (holds.port(tree, condition, locals.items, fields.items)) try locals.append(gpa, tree.tokenSlice(token));
+                    },
+                    .field_access => {
+                        const receiver, const name_token = tree.nodeData(node).node_and_token;
+                        if (!holds.port(tree, receiver, locals.items, fields.items)) continue;
+                        const name = tree.tokenSlice(name_token);
+                        var field_names = std.mem.splitScalar(u8, store.fields, ',');
+                        while (field_names.next()) |raw| if (std.mem.eql(u8, std.mem.trim(u8, raw, " "), name)) {
+                            try (if (writer_file) writes else violations).append(gpa, .{
+                                .file = file.path,
+                                .line = file.line(tree.firstToken(node)),
+                                .detail = name,
+                            });
+                        };
+                    },
+                    .call, .call_comma, .call_one, .call_one_comma => {
+                        const call = tree.fullCall(&one, node).?;
+                        if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+                        const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+                        const method = tree.tokenSlice(method_token);
+                        var methods = std.mem.splitScalar(u8, store.methods, ',');
+                        const is_method = while (methods.next()) |raw| {
+                            if (std.mem.eql(u8, std.mem.trim(u8, raw, " "), method)) break true;
+                        } else false;
+                        if (!is_method) continue;
+                        if (!holds.port(tree, receiver, locals.items, fields.items) and !n.isType(tree.getNodeSource(receiver))) continue;
+                        try (if (writer_file) writes else violations).append(gpa, .{
+                            .file = file.path,
+                            .line = file.line(method_token),
+                            .detail = method,
+                        });
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- main
 
 fn parseScope(gpa: Allocator, io: std.Io, runtime: []const u8, task: []const u8, registry: []const u8) !ControlScope {
@@ -1041,6 +1254,22 @@ pub fn main(init: std.process.Init) !void {
         var list: std.ArrayList(Violation) = .empty;
         try dispositionElses(gpa, files.items, &list);
         try out.violations("violations", list.items);
+    } else if (std.mem.eql(u8, command, "history")) {
+        const port = options.get("store") orelse return error.Usage;
+        const colon = std.mem.lastIndexOfScalar(u8, port, ':') orelse return error.Usage;
+        const store: Store = .{
+            .path = port[0..colon],
+            .type_name = port[colon + 1 ..],
+            .modules = options.get("modules") orelse return error.Usage,
+            .methods = options.get("methods") orelse return error.Usage,
+            .fields = options.get("fields") orelse "",
+        };
+        var list: std.ArrayList(Violation) = .empty;
+        var writes: std.ArrayList(Violation) = .empty;
+        try historyWrites(gpa, files.items, &store, options.get("writers") orelse "", &list, &writes);
+        try out.violations("violations", list.items);
+        try w.writeByte(',');
+        try out.violations("writes", writes.items);
     } else return error.Usage;
     try w.writeAll("}\n");
     try w.flush();
