@@ -8,6 +8,7 @@ import {
   checkBoundaries,
   clientMemberCaps,
   clientMemberCounts,
+  hostAccessExceptions,
   layerOf,
   layers,
   nativeSdkImportExceptions,
@@ -68,6 +69,15 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   // An R12 exception names a file that exists.
   for (const path of nativeSdkImportExceptions)
     assert.equal(tree.has(path), true, path);
+  // An R7 exception is still needed: without it, its file breaks R7.
+  assert.deepEqual(
+    checkBoundaries(tree, { hostAccessExceptions: {} })
+      .map(({ rule, file }) => `${rule} ${file}`)
+      .sort(),
+    Object.keys(hostAccessExceptions)
+      .map((path) => `R7 ${path}`)
+      .sort(),
+  );
   // Every registered directory has a row in the layer table.
   for (const directory of registeredDirectories)
     assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
@@ -290,6 +300,107 @@ const violationSamples = [
   // was: app-state/ is React-free and holds no .tsx.
   ["R6", { "stores/x.ts": 'import { useMemo } from "react";' }],
   ["R6", { "stores/x.tsx": "export const x = 1;" }],
+  // R7: only a feature's hooks and app/provider.tsx get the Host client.
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { useHostClient as host } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import * as host from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/server-row.ts":
+        'export { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/server-row.ts":
+        'export const load = () => import("../../services/react/host.tsx");',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  ["R7", { "features/mcp/model.ts": 'import "../../services/client.ts";' }],
+  // A hooks file by name only: hooks.ts or a file under hooks/.
+  [
+    "R7",
+    {
+      "features/mcp/hooks.tsx":
+        'import { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  // An app/ file that R10 does not cap; App.tsx, which it does, is left to it.
+  [
+    "R7",
+    {
+      "app/navigation.ts":
+        'import { useHostClient } from "../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    { "main.tsx": 'import { BridgeClient } from "./services/client.ts";' },
+  ],
+  // R8: only app/ imports a store's write side, types included.
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import { snapshotWriter } from "../../stores/snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import type { W } from "../../stores/navigation-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/selectors.ts":
+        'import { snapshotWriter } from "./snapshot-writer.ts";',
+    },
+  ],
+  // Only a store's own read module takes from its writer.
+  [
+    "R8",
+    {
+      "stores/navigation.ts":
+        'import { snapshotSource } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "main.tsx":
+        'import { snapshotWriter } from "./stores/snapshot-writer.ts";',
+    },
+  ],
   // R9, was: window.zero only in bridge/ (now services/).
   ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
   ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
@@ -317,7 +428,6 @@ const violationSamples = [
   ],
   ["R12", { "app/App.tsx": 'export { type X } from "@native-sdk/cli/x";' }],
   ["R12", { "main.tsx": 'import "@native-sdk/cli";' }],
-  ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
   [
     "R12",
     {
@@ -349,7 +459,8 @@ test("the boundary check reads real imports, not text", () => {
       "features/mcp/a.ts": [
         'import { b } from "./b.ts";',
         'import { c } from "./nested/c.ts";',
-        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+        'import type { BridgeClient } from "../../services/client.ts";',
+        'import { useHostSession } from "../../services/react/host.tsx";',
         'import { emptyView } from "../../contracts/contracts.ts";',
         'import { store } from "../../stores/store.ts";',
         'import { Button } from "../../components/ui/button.tsx";',
@@ -385,7 +496,7 @@ test("the boundary check reads real imports, not text", () => {
         'import { BridgeClient } from "../client.ts";',
       "services/react/HostProvider.ts": 'import { c } from "../client.ts";',
     },
-    // The React binding of the session takes React, services/ and contracts/.
+    // The React binding of the session, and who may take what from it.
     {
       "services/react/host.tsx": [
         'import { useState } from "react";',
@@ -393,10 +504,32 @@ test("the boundary check reads real imports, not text", () => {
         'import type { ViewScope } from "../../contracts/contracts.ts";',
         "export const view = <div />;",
       ].join("\n"),
-      "features/mcp/McpPage.tsx":
-        'import { useHostSession } from "../../services/react/host.tsx";',
-      "app/provider.tsx":
+      "features/mcp/hooks.ts": [
+        'import { useHostClient } from "../../services/react/host.tsx";',
+        'import { BridgeClient } from "../../services/client.ts";',
+      ].join("\n"),
+      "features/mcp/hooks/server.ts":
+        'import { useHostClient } from "../../../services/react/host.tsx";',
+      "features/mcp/McpPage.tsx": [
+        'import { useHostSession, type HostSession } from "../../services/react/host.tsx";',
+        'import type { BridgeClient } from "../../services/client.ts";',
+        'type C = import("../../services/client.ts").BridgeClient;',
+      ].join("\n"),
+      "app/provider.tsx": [
+        'import { BridgeClient } from "../services/client.ts";',
         'import { HostProvider } from "../services/react/host.tsx";',
+        'import { snapshotWriter } from "../stores/snapshot-writer.ts";',
+      ].join("\n"),
+      // Capped by R10 while it migrates.
+      "app/App.tsx":
+        'import { useHostClient } from "../services/react/host.tsx";',
+      // A registered exception, until PR 1 moves the error classes.
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+      "stores/snapshot.ts":
+        'import { snapshotSource } from "./snapshot-writer.ts";',
+      "features/x/y.ts":
+        'import { snapshotStore } from "../../stores/snapshot.ts";',
     },
     // services/ and the global declaration entry take the Native SDK types.
     {
@@ -443,7 +576,7 @@ test("R10 caps the distinct client members each app/ file names", () => {
   );
   // An app/ file without a cap may name none.
   assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
-  // Features are not ratcheted; R7 governs them later.
+  // Features are not ratcheted: R7 decides which of their files get the client.
   assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
 });
 
