@@ -105,7 +105,9 @@ pub const PermissionReviewState = struct {
         tool_namespace: ?agent.PermissionToolNamespace = null,
     };
     pub const Phase = enum { idle, reviewing, needs_user };
-    pub const Cause = enum { unavailable, reviewer_concern, rejection_limit, context_incomplete, timeout, call_failed, invalid_response, capacity, input_changed, state_changed };
+    /// `sensitive_location` and `unverifiable_target`: MetaWork's own policy
+    /// leaves the request to a person without asking the reviewer.
+    pub const Cause = enum { unavailable, reviewer_concern, rejection_limit, context_incomplete, timeout, call_failed, invalid_response, capacity, input_changed, state_changed, sensitive_location, unverifiable_target };
     pub const rejection_limit = 3;
     pub const Outcome = enum { allow_once, deny, needs_user, failed, not_started };
     pub const Audit = struct {

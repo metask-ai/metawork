@@ -294,6 +294,8 @@ test("manual review explanations are bounded request-only facts with typed failu
     "input_changed",
     "state_changed",
     "unavailable",
+    "sensitive_location",
+    "unverifiable_target",
   ]) {
     task.permissionReviewExplanation = { cause, reason: null };
     assert.doesNotThrow(() => decodeAppSnapshot(value));
@@ -3805,6 +3807,8 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     policyGeneration: "1",
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
+    remember: null,
+    reason: null,
   };
   assert.throws(
     () => decodeAppSnapshot(closingWithRequest),
@@ -3875,6 +3879,8 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     policyGeneration: "1",
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
+    remember: null,
+    reason: null,
   };
   assert.doesNotThrow(() => decodeAppSnapshot(pendingPermission));
 
@@ -4301,6 +4307,69 @@ test("file Session candidate fixture matches the Host pending serializer", () =>
     () => decodeAppSnapshot(candidate),
     /built-in request identity/,
   );
+});
+
+test("a sensitive read fixture matches the Host pending serializer and its remembered scope stays with reads", () => {
+  const candidate = clone(fixture);
+  candidate.tasks[0].currentRunPhase = "waiting_ui";
+  candidate.tasks[0].runs[0].phase = "waiting_ui";
+  candidate.tasks[0].runs[0].activity = { kind: "waiting_user" };
+  candidate.tasks[0].pendingUi = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/bridge/__fixtures__/permission-sensitive-read.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  const pending = () => candidate.tasks[0].pendingUi;
+  const original = clone(pending());
+  const variants = [
+    [(value) => delete value.remember, /remember/],
+    [(value) => delete value.reason, /reason/],
+    [(value) => (value.tool = "Write"), /read that asked only/],
+    [(value) => (value.tool = "Grep"), /read that asked only/],
+    [(value) => (value.remember.access = "write"), /access/],
+    [(value) => delete value.remember.access, /access/],
+    [(value) => (value.remember.place = "anywhere"), /place/],
+    [
+      (value) => (value.availableChoices = ["deny_once", "allow_once"]),
+      /both Session choices/,
+    ],
+    [
+      (value) => (value.remember = { kind: "domain", host: "example.com" }),
+      /WebFetch only/,
+    ],
+    [
+      (value) => (value.reason = { kind: "unverifiable_path", place: "ssh" }),
+      /reason/,
+    ],
+    [(value) => (value.reason = { kind: "sensitive_command" }), /place/],
+  ];
+  for (const [mutate, message] of variants) {
+    candidate.tasks[0].pendingUi = clone(original);
+    mutate(pending());
+    assert.throws(() => decodeAppSnapshot(candidate), message);
+  }
+  // A fetch remembers its host; the host must already be normalized.
+  candidate.tasks[0].pendingUi = clone(original);
+  Object.assign(pending(), {
+    tool: "WebFetch",
+    presentation: null,
+    remember: { kind: "domain", host: "docs.example.com" },
+    reason: null,
+  });
+  assert.doesNotThrow(() => decodeAppSnapshot(candidate));
+  pending().remember.host = "Docs.Example.com";
+  assert.throws(() => decodeAppSnapshot(candidate), /normalized host/);
+  // A scope of its own needs no Core candidate.
+  candidate.tasks[0].pendingUi = clone(original);
+  pending().candidate = null;
+  assert.doesNotThrow(() => decodeAppSnapshot(candidate));
+  pending().remember = null;
+  assert.throws(() => decodeAppSnapshot(candidate), /permission candidate/);
 });
 
 test("approval mode changes preserve historical Run permissions and reviewer provenance", () => {

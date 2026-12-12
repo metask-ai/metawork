@@ -12,6 +12,7 @@ const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
 const worker_lease = @import("product_task_worker_lease");
 const execution_credentials = @import("product_task_execution_binding").credential;
+const permission_decision = @import("product_permission_decision");
 pub const product_instructions = @import("metawork_product_instructions").source;
 
 pub const automatic_title_result_capacity: usize = 512;
@@ -1462,6 +1463,14 @@ pub const UiRecordState = enum {
 };
 
 pub const UiRecord = struct {
+    pub const PolicyBasis = enum {
+        /// A remembered grant answered it (`grant_id`).
+        grant,
+        /// A hard limit denied it.
+        hard_limit,
+        /// A fetch of a host the user wrote in this Task.
+        user_named_host,
+    };
     pub const ReviewAuthority = struct { approval_revision: u64, policy_generation: u64 };
     pub const Review = task_attachment.PermissionReviewState.Audit;
     pub const ReviewOutcome = task_attachment.PermissionReviewState.Outcome;
@@ -1474,11 +1483,14 @@ pub const UiRecord = struct {
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
     /// `policy`: MetaWork's own decision layer answered without a person,
-    /// from a remembered grant or a hard limit.
+    /// for the reason `policy_basis` names. Routine reads are answered
+    /// without a record.
     answered_by: ?enum { user, reviewer, policy } = null,
     /// The Task grant this record created (a remembered user answer) or that
     /// answered it (`policy`). Null for answers that touch no grant.
     grant_id: ?u64 = null,
+    /// Present exactly when `answered_by` is `policy`.
+    policy_basis: ?PolicyBasis = null,
     review_authority: ?ReviewAuthority = null,
     review: ?Review = null,
     review_reason: [ui_record_detail_capacity]u8 = undefined,
@@ -1519,7 +1531,12 @@ pub const PermissionGrant = struct {
     pub const Effect = enum { allow, deny };
     /// `exact_call`: the same tool with the same canonical arguments digest.
     /// `file_target`: the same tool changing the same file.
-    pub const Kind = enum { exact_call, file_target };
+    /// `sensitive_read`: the same access (`access`) to the same path in a
+    /// sensitive place, by any tool.
+    /// `domain`: any fetch of the same host.
+    pub const Kind = enum { exact_call, file_target, sensitive_read, domain };
+    pub const Place = permission_decision.sensitive.Id;
+    pub const Access = permission_decision.ReadAccess;
 
     id: u64,
     effect: Effect,
@@ -1529,8 +1546,14 @@ pub const PermissionGrant = struct {
     tool_name_len: usize = 0,
     tool_binding: [permission_summary_field_capacity]u8 = undefined,
     tool_binding_len: usize = 0,
-    /// Digest for `exact_call`; normalized path key for `file_target`.
+    /// Digest for `exact_call`; normalized path key for `file_target` and
+    /// `sensitive_read`; host for `domain`.
     key: []u8,
+    /// The sensitive place a `sensitive_read` is in; null for other kinds.
+    place: ?Place = null,
+    /// What a `sensitive_read` covers: reading the file, listing names under
+    /// the root, or searching contents under it. Null for other kinds.
+    access: ?Access = null,
     /// The answer that created it.
     run_id: u64,
     request_id: u64,

@@ -268,17 +268,39 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
 - Host 在形成 projection 前执行 schema-aware filtering、credential redaction、UTF-8 与容量验证；Renderer 不是 secret 过滤边界；
 - permission 是 Product/Agent 协作的安全事实，不是 Renderer preference 或平行 AgentCore protocol。持久规则必须绑定 stable Workspace、tool/version、operation、canonical resource constraint 与 rule schema；相关 authority 变化时 fail closed；
 - AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
-  1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；
+  1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
   2. 记住的拒绝；
-  3. 完全访问模式：此时 AgentCore 只会因自身安全上限（受保护路径、凭据存储）回调，这类请求留给人决定；
-  4. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
-  5. 记住的允许；
-  6. 以上都不适用的，交给审核或卡片。
-  授权目前只有 Task 范围。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
+  3. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice），所有模式下都适用：
+     - 目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；
+     - 目标在敏感位置里，或 Grep、Glob 的搜索根包含敏感位置：本 Task 为这个路径、这种访问方式记住过的就放行，否则交给人，不送审核；
+     - 其余直接放行，不写审计记录。这与 AgentCore 原本对读取的处理一致；
+  4. WebFetch：
+     - 完全访问模式下放行，不写记录；
+     - 主机解析不了，即 MetaWork 和 curl 可能读成不同主机的 URL，交给人，不提供「记住」；
+     - 主机是用户在本 Task 消息里写过的，或是本 Task 记住的，就放行，并写审计记录；
+     - 其余交给审核或卡片，卡片可以按主机记住，范围是本 Task；
+  5. 完全访问模式下，还会回调的只有两类：AgentCore 自身安全上限（Bash/Monitor 提到凭据库），以及命令里写到敏感位置的 Bash。两者在请求里分不出来，都留给人决定；
+  6. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
+  7. 记住的允许；
+  8. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
+  请求接住时 Task 若还不能送审核，之后才切到自动审批，送审核前会用同一个判断函数重新判一次：不能送审核的直接交给人；重新判断出错也交给人。
+  授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
+- 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，按交互性二选一：
+  - **交互式 Session**：对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
+  - **无人值守的 Session**：碰到任何询问就会结束这次运行，所以不下发路由规则，ViewImage、ReadOffice 保持 allow。定时任务因此没有敏感读取和主机的判断，要等无人值守改为由 Product 代答以后再补。
+  - Core 规则的顺序是 deny → ask → allow；数据目录的 deny 只针对 Write/Edit，和这些 ask 规则不重叠。
+- 读取和抓取的目标由 Agent 在执行进程里确定，作为请求事实随待答请求交给 Product（`src/agent/session/permission_facts.zig`），Product 只做比较，不做 I/O。
+  - **路径**：先照 AgentCore 自己的规则处理——去掉首尾空白，`~` 和 `~/` 展开为 home，相对路径拼到工作区，按字面折叠 `.` 和 `..`；再由 OS 解析出最终路径。Windows 上用 `GetFinalPathNameByHandleW`，只取属性权限，大小写、8.3 短名、junction、符号链接、结尾的点或空格、`::$DATA` 都会还原；不存在的路径取最近一个存在的祖先，接上其余部分。macOS 上用 `realpath`。硬链接认不出来。
+  - **主机**：严格按 curl 的读法解析。带用户信息、反斜杠、百分号转义、空白的 URL，以及十进制整数、十六进制、八进制、缩写这类非标准写法的数字 IP，都没有主机；主机名转小写，去掉结尾的点。非 ASCII 主机在 Windows 上用 `IdnToAscii` 转换，与 curl 的 WinIDN 一致；其他平台上没有主机。超出转换缓冲区的主机也没有主机，不截断。
+  - **重定向**：AgentCore 的 WebFetch 自行跟随重定向，不再询问，结果里也只有请求时的地址。所以允许一个主机，也就允许了它跳转去的地方。
+- 敏感位置表由 Product 拥有（`src/product/permission/sensitive.zig`）。
+  - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里的状态目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
+  - 本 Task 自己的附件目录 `<attachments>/<task id>` 和内置 Office Skill 按设计可读。
+  - 同一张表生成 Bash 字面词。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。
 - MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；
-  - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录。
-  AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。完全访问模式下，Write/Edit 不会回调，这一类写法没有第二道复核。Bash 和其他工具也不在这条限制之内；
+  - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
+  AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法没有第二道复核。Bash 和其他工具也不在这条限制之内；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 

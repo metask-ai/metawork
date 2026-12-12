@@ -78,8 +78,12 @@ const CoreProbe = struct {
         if (active.legacy_tools) {
             std.debug.assert(host.allowed_tool_count == 16);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
-            var previous_rules = host.permission_rules.?.*;
-            previous_rules.allow_count = 1;
+            // The version with five Host tools allowed ViewImage alone.
+            const legacy_allow = [_]sdk.types.BytesViewV1{sdk.bytesView("ViewImage")};
+            var previous_rules = std.mem.zeroes(sdk.types.PermissionRuleSetV1);
+            previous_rules.struct_size = @sizeOf(sdk.types.PermissionRuleSetV1);
+            previous_rules.allow = &legacy_allow;
+            previous_rules.allow_count = legacy_allow.len;
             host.permission_rules = if (active.legacy_host_count == 5) &previous_rules else null;
             host.allowed_tool_count -= 6 - active.legacy_host_count;
             copy.host = &host;
@@ -368,6 +372,31 @@ const Harness = struct {
     }
 };
 
+/// Answers every permission request a Run raises with allow_once, the way
+/// Product answers the routine reads an interactive Session routes to it,
+/// until `stop` is set. Counts the answers.
+fn ReadResponder(comptime SessionHandle: type) type {
+    return struct {
+        session: SessionHandle,
+        run_id: u64,
+        stop: std.atomic.Value(bool) = .init(false),
+        answers: std.atomic.Value(usize) = .init(0),
+
+        fn loop(self: *@This()) void {
+            var previous: u64 = 0;
+            while (!self.stop.load(.acquire)) {
+                if (self.session.pendingUiObservation()) |observed| if (observed.request_id != previous) {
+                    if (self.session.respondPermission(self.run_id, observed.request_id, .allow_once)) |_| {
+                        previous = observed.request_id;
+                        _ = self.answers.fetchAdd(1, .acq_rel);
+                    } else |_| {}
+                };
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    };
+}
+
 const Work = struct {
     session: *agent.Session,
     id: u64,
@@ -519,7 +548,9 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     const answers = try permissionRunText(h.runtime, restored.session, "Write the checkpoint fixture.", .allow_once, false);
     try std.testing.expectEqual(@as(usize, if (!grant or changed) 1 else 0), answers);
     if (old_host_count >= 4) {
-        try std.testing.expectEqual(@as(usize, 0), try permissionRunText(h.runtime, restored.session, "Inspect the checkpoint image.", .deny_once, true));
+        // An interactive Session routes ViewImage to MetaWork, which allows a
+        // routine read once; it holds no Session grant to restore.
+        try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, restored.session, "Inspect the checkpoint image.", .allow_once, true));
     }
     // Host authorization must still be requested independently of any Write grant.
     const prompt = if (target == .added_video) video_prompt else "Generate the fixture image.";
@@ -1627,8 +1658,14 @@ const VisionBudgetFixture = struct {
         const id = try session.prepareRunWithVision(.{ .text = "Inspect the fixture image." }, null, null, null, null, fixture.input(protocol, base_url));
         var run = try session.beginRun(id);
         defer run.deinit();
+        var responder: ReadResponder(*agent.Session) = .{ .session = session, .run_id = id };
+        const answering = try std.Thread.spawn(.{}, ReadResponder(*agent.Session).loop, .{&responder});
         var terminal = run.execute();
         defer terminal.deinit();
+        responder.stop.store(true, .release);
+        answering.join();
+        // An interactive Session routes ViewImage to MetaWork, which allows it once.
+        try std.testing.expectEqual(@as(usize, 1), responder.answers.load(.acquire));
         try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
         try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
         try std.testing.expectEqual(@as(usize, 1), fixture.requests);
@@ -1679,8 +1716,13 @@ fn expectVisionFailure(child_flag: ?[]const u8, mode: []const u8, reason: []cons
             .failure => return error.BeginRunFailed,
         };
         defer run.deinit();
+        const Responder = ReadResponder(@TypeOf(route.session));
+        var responder: Responder = .{ .session = route.session, .run_id = run_id };
+        const answering = try std.Thread.spawn(.{}, Responder.loop, .{&responder});
         var terminal = run.execute();
         defer terminal.deinit();
+        responder.stop.store(true, .release);
+        answering.join();
         try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
     }
     try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
@@ -3524,8 +3566,9 @@ test "ReadOffice checkpoint from the earlier declaration restores complete under
     const session = try h.session(.default, false);
     try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, session, "Write the checkpoint fixture.", .allow_session, false));
     var before: OfficeFixtureReader = .{ .key = @splat(1) };
-    // ReadOffice is allowed by the Host's fixed rule, so it asks nothing.
-    try std.testing.expectEqual(@as(usize, 0), try permissionRunPrepared(h.runtime, session, try session.prepareRunWithReaders(.{ .text = "OFFICE PHASE1" }, null, null, null, null, null, .{ .context = &before, .read_fn = OfficeFixtureReader.read }), .allow_once, false));
+    // An interactive Session routes every ReadOffice call to MetaWork, which
+    // allows a routine read once.
+    try std.testing.expectEqual(@as(usize, 2), try permissionRunPrepared(h.runtime, session, try session.prepareRunWithReaders(.{ .text = "OFFICE PHASE1" }, null, null, null, null, null, .{ .context = &before, .read_fn = OfficeFixtureReader.read }), .allow_once, false));
     try std.testing.expectEqual(@as(usize, 2), before.calls);
     const last_run_id = session.active_run_id;
     while (h.runtime.takeEvent()) |value| {
@@ -3576,9 +3619,10 @@ test "ReadOffice checkpoint from the earlier declaration restores complete under
     try std.testing.expectEqual(@as(usize, 0), report.value.issues.len);
     // A restarted Application derives a new cursor key.
     var after: OfficeFixtureReader = .{ .key = @splat(2) };
-    try std.testing.expectEqual(@as(usize, 0), try permissionRunPrepared(h.runtime, restored.session, try restored.session.prepareRunWithReaders(.{ .text = "OFFICE PHASE2" }, null, null, null, null, null, .{ .context = &after, .read_fn = OfficeFixtureReader.read }), .allow_once, false));
+    const phase2_answers = try permissionRunPrepared(h.runtime, restored.session, try restored.session.prepareRunWithReaders(.{ .text = "OFFICE PHASE2" }, null, null, null, null, null, .{ .context = &after, .read_fn = OfficeFixtureReader.read }), .allow_once, false);
     // limit 500 is refused before any file is read.
     try std.testing.expectEqual(@as(usize, 3), after.calls);
+    try std.testing.expect(phase2_answers >= after.calls);
     // The restored Session grant still covers Write.
     try std.testing.expectEqual(@as(usize, 0), try permissionRunText(h.runtime, restored.session, "Write the checkpoint fixture.", .allow_once, false));
     const trace = try h.trace();
