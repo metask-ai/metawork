@@ -10330,9 +10330,12 @@ pub const Runtime = struct {
         };
         const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = self, .apply_fn = scrubPreservedHistory });
         self.task_persistence.security_epoch = status.epoch;
+        // A write or readback holds the store: it runs this maintenance
+        // before it releases, and the next sync reads what it found.
+        const ready = status.ready orelse return;
         // Maintenance is also not ready while the original transaction is
         // unresolved. Keep that stronger fact visible until token resolution.
-        if (!status.ready and self.task_persistence_health != .outcome_unknown) {
+        if (!ready and self.task_persistence_health != .outcome_unknown) {
             // The snapshot historically projects write_failed here even when
             // the initial open failed. No credential write was attempted then.
             const initial_failure = status.restore_failed and self.task_persistence_health == .read_failed;
@@ -15855,6 +15858,22 @@ test "Product ownership: history writer readbacks after an unknown outcome are p
         try std.testing.expect(control.history_writer.blocked());
         try std.testing.expectEqual(commits, history.commits.load(.acquire));
     }
+}
+
+test "a credential sync that finds the store busy leaves history health as it was" {
+    const Busy = struct {
+        fn credentials(_: ?*anyopaque, _: []const []const u8, _: bool, _: task_persistence.CredentialScrub) task_persistence.CredentialStatus {
+            return .{ .epoch = 1, .ready = null };
+        }
+    };
+    var control = try testRuntime();
+    defer control.deinit();
+    control.task_persistence = .{ .enabled = true, .credentials_fn = Busy.credentials };
+    control.task_persistence_health = .ready;
+    const revision = control.currentRevision();
+    control.syncHistoryCredentials(null, null);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
+    try std.testing.expectEqual(revision, control.currentRevision());
 }
 
 test "Task invariant rejection preserves the last good persistence candidate" {

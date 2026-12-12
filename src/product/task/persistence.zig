@@ -154,7 +154,10 @@ test "owned history job input does not alias its source" {
     try std.testing.expectEqualStrings("source field", owned.candidate.value.failures[0].reason);
 }
 
-pub const CredentialStatus = struct { epoch: u64, ready: bool, restore_failed: bool = false };
+/// What a credential sync found. `ready` is null when a write or readback
+/// holds the store: whether it is ready is not known now; the holder scrubs
+/// before it releases, and the next sync reads what it found.
+pub const CredentialStatus = struct { epoch: u64, ready: ?bool, restore_failed: bool = false };
 pub const CredentialScrub = struct {
     context: ?*anyopaque = null,
     apply_fn: ?*const fn (?*anyopaque, []const u8) bool = null,
