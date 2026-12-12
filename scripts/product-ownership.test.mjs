@@ -479,6 +479,7 @@ test("Control and Task write history only through the writer and its lane", () =
       "src/product/control/history_writer.zig:commit",
       "src/product/control/history_writer.zig:commitConfirmed",
       "src/product/control/history_writer.zig:recover",
+      "src/product/control/history_writer.zig:resolveCommit",
       "src/product/task/approval_job.zig:commitConfirmed",
       "src/product/task/approval_job.zig:resolveCommit",
     ],

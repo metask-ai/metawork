@@ -6,14 +6,18 @@
 //! Workspace registration share one store.
 //!
 //! A write whose outcome is unknown is never written over and never read
-//! back on the main thread. The writer reads it back on the approval lane,
-//! one readback at a time, whatever kind of write it was: a best-effort or
-//! required commit, a handoff, a model selection, an approval mode change or
-//! a restore's binding. A readback that stays unknown waits 1 s, then twice
-//! as long each time up to 60 s, before the next; the user's "recover
-//! history" may try again at once. Until a readback decides, everything the
-//! unknown write froze stays frozen: no write is retried, no candidate
-//! dropped, no outcome guessed.
+//! back on the main thread while the approval lane runs. The writer reads it
+//! back on that lane, one readback at a time, whatever kind of write it was:
+//! a best-effort or required commit, a handoff, a model selection, an
+//! approval mode change or a restore's binding. A readback that stays
+//! unknown waits 1 s, then twice as long each time up to 60 s, before the
+//! next; the user's "recover history" may try again at once. Until a
+//! readback decides, everything the unknown write froze stays frozen: no
+//! write is retried, no candidate dropped, no outcome guessed. A readback
+//! that finds the write did not land leaves the store `write_failed`, so
+//! the lane never loops write, readback, write on its own. Shutdown, after
+//! the lane is joined, reads an ordinary write back once on the main thread
+//! before its last commit.
 //!
 //! The writer has two halves until S5 of the plan: the writes it makes on
 //! the main thread, and the jobs on the approval lane, whose slots are still
@@ -219,7 +223,10 @@ pub const Writer = struct {
 
     /// The readback of `ordinary_unknown` decided: the write landed or it did
     /// not. A handoff that waited on it ends now; otherwise what memory has
-    /// that the store may not is written again.
+    /// that the store may not is written again. A write the readback proves
+    /// did not land leaves the store `write_failed` (PA:730): the writer's
+    /// own lane stops writing, and the next write is a command's or the
+    /// user's "recover history", as before the writer.
     fn settleOrdinary(self: *Writer, committed: bool) void {
         const c = self.control();
         self.ordinary_unknown = null;
@@ -227,11 +234,10 @@ pub const Writer = struct {
             if (transaction.created) |*created| created.task.reveal();
             c.finishHandoff(transaction, committed);
             self.pending_handoff = null;
-            self.setHealth(if (committed) .ready else .write_failed, .unknown);
         } else {
             self.dirty = true;
-            self.setHealth(.ready, .unknown);
         }
+        self.setHealth(if (committed) .ready else .write_failed, .unknown);
         c.bumpRevision();
     }
 
@@ -288,23 +294,46 @@ pub const Writer = struct {
     }
 
     /// Starts the readback an unknown write waits for, once its backoff has
-    /// passed. A finished readback of Task's own write is judged here: Task
-    /// reaped it, so the writer sees only whether Task still waits.
+    /// passed. A backoff belongs to the unknown write it waits for: with none
+    /// left, the next unknown write is read back without waiting.
     fn pumpReadback(self: *Writer) void {
         const c = self.control();
         if (c.shutting_down) return;
         if (c.task_runtime.approvalHistoryWorkerActive()) return;
-        if (self.readback == .adoption) {
-            self.readback = null;
-            if (self.readbackTarget() == .adoption) self.backOff() else self.resetBackoff();
-        }
-        const target = self.readbackTarget() orelse return;
+        const target = self.readbackTarget() orelse return self.resetBackoff();
         if (!self.readbackDue()) return;
         self.startReadback(target) catch |err| switch (err) {
             // Task has no token to read back: the transaction ends its own way.
             error.ApprovalUnavailable => {},
             else => self.backOff(),
         };
+    }
+
+    /// Task reaped the readback of its own write, which the writer judges by
+    /// whether Task still waits. Runs right after the reap, before any other
+    /// history job may start, so an idle lane means this readback is over.
+    /// While Task's write is unknown no other confirmed write can start, so a
+    /// Task that still waits waits on the same write.
+    fn noteAdoptionReadback(self: *Writer) void {
+        const c = self.control();
+        if (self.readback != .adoption or c.task_runtime.approvalHistoryWorkerActive()) return;
+        self.readback = null;
+        if (self.readbackTarget() != .adoption) return self.resetBackoff();
+        if (!c.shutting_down) self.backOff();
+    }
+
+    /// Shutdown joined the approval lane, so the last commit cannot wait for
+    /// a background readback. An ordinary write's unknown outcome is read
+    /// back here, once, on the main thread, as the last commit did before
+    /// the writer; with the store recovered, that commit then writes what
+    /// changed since. Task's own writes stay frozen for the next launch.
+    pub fn readBackAtShutdown(self: *Writer) void {
+        const c = self.control();
+        std.debug.assert(c.executor_shutdown);
+        const token = self.ordinary_unknown orelse return;
+        c.syncHistoryCredentials(null, null);
+        const outcome = c.task_persistence.resolveCommit(token);
+        if (outcome != .outcome_unknown) self.settleOrdinary(outcome == .committed);
     }
 
     /// Application ran the readback timer out.
@@ -380,7 +409,10 @@ pub const Writer = struct {
                     self.background_unknown = null;
                     self.dirty = true;
                 }
-                if (completion.readback or result == .committed)
+                // A write proven not to have landed, whether the lane saw it
+                // fail or a readback found the old record, leaves the store
+                // `write_failed`: the lane does not write again on its own.
+                if (result == .committed)
                     self.setHealth(.ready, .unknown)
                 else {
                     self.dirty = true;
@@ -418,6 +450,7 @@ pub const Writer = struct {
         defer self.syncing = false;
         const effects = c.approvalEffects();
         var changed = c.task_runtime.reapApprovalJobs(effects);
+        self.noteAdoptionReadback();
         if (c.shutting_down) if (c.task_runtime.takeShutdownRestoreWitness()) |token| {
             std.debug.assert(self.background_unknown == null);
             self.background_unknown = token;
@@ -491,7 +524,9 @@ pub const Writer = struct {
             },
             .failed => .failed,
             .outcome_unknown => unknown: {
-                self.ordinary_unknown = candidate.token;
+                // No token: the store could not settle a write of its own
+                // first, and wrote nothing of this one.
+                self.ordinary_unknown = candidate.token orelse break :unknown .unavailable;
                 self.setHealth(.outcome_unknown, .unknown);
                 c.bumpRevision();
                 break :unknown .outcome_unknown;
@@ -531,7 +566,8 @@ pub const Writer = struct {
                 return error.TaskPersistenceFailed;
             },
             .outcome_unknown => {
-                self.background_unknown = candidate.token orelse return error.TaskPersistenceFailed;
+                // No token: refused before prepare, as in `commit`.
+                self.background_unknown = candidate.token orelse return error.TaskBusy;
                 self.dirty = true;
                 self.setHealth(.outcome_unknown, .unknown);
                 c.bumpRevision();
@@ -713,7 +749,13 @@ pub const Writer = struct {
                 return error.TaskPersistenceFailed;
             },
             .outcome_unknown => {
-                self.ordinary_unknown = candidate.token;
+                // Without a token the store refused before it prepared,
+                // behind a write of its own the writer does not wait on:
+                // nothing was written, so this is the busy answer.
+                self.ordinary_unknown = candidate.token orelse {
+                    if (purpose == .projection) self.dirty = true;
+                    return error.TaskBusy;
+                };
                 self.setHealth(.outcome_unknown, .unknown);
                 c.bumpRevision();
                 return error.TaskPersistenceOutcomeUnknown;

@@ -8701,6 +8701,8 @@ pub const Runtime = struct {
         self.attachments.cancelActiveReceive();
         if (self.mcp) |*runtime| runtime.beginShutdown();
         self.schedule.cancelTimer();
+        // No readback starts from here on; shutdown reads back once itself.
+        self.history_writer.cancelTimer();
         self.skill.beginShutdown();
         self.task_runtime.prepareShutdown(.{
             .context = self,
@@ -8738,6 +8740,7 @@ pub const Runtime = struct {
         }
         self.settleCheckpointTransactionsForShutdown();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
+        self.history_writer.readBackAtShutdown();
         self.history_writer.commitProjection();
     }
 
@@ -15858,6 +15861,135 @@ test "Product ownership: history writer readbacks after an unknown outcome are p
     }
 }
 
+test "Product ownership: with a run clock, each unknown write is read back again once its backoff passes (S1 table)" {
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var clock: TestMillisecondClock = .{};
+        var control = try testRuntimeWith(.{ .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.history_writer.health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        const commits = history.commits.load(.acquire);
+        for (0..3) |_| try settleTestHistoryWriter(&control);
+        const first = history.readbacks();
+        try std.testing.expectEqual(row.wakes.worker, first.worker);
+        // The readback stayed unknown: wakes inside its second read nothing.
+        clock.now_ms += 999;
+        for (0..3) |_| try settleTestHistoryWriter(&control);
+        try std.testing.expectEqual(first.worker, history.readbacks().worker);
+        // Once the second passes, a wake reads back once more on the lane;
+        // that one stays unknown too, and the next waits two seconds.
+        clock.now_ms += 1;
+        for (0..3) |_| try settleTestHistoryWriter(&control);
+        try std.testing.expectEqual(first.worker + 1, history.readbacks().worker);
+        try std.testing.expectEqual(@as(usize, 0), history.readbacks().main);
+        try std.testing.expect(control.history_writer.blocked());
+        try std.testing.expectEqual(commits, history.commits.load(.acquire));
+    }
+}
+
+test "a readback that finds an unknown write did not land stops the writer writing on its own" {
+    // A store that judges every write unknown while its readback finds the
+    // old record, as when a full disk fails the WAL checkpoint.
+    const NotLanding = struct {
+        commits: std.atomic.Value(usize) = .init(0),
+        readbacks: std.atomic.Value(usize) = .init(0),
+        fn commit(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.commits.fetchAdd(1, .acq_rel);
+            candidate.token = @splat(41);
+            return .outcome_unknown;
+        }
+        fn resolve(context: ?*anyopaque, _: task_persistence.CommitToken) TaskPersistenceCommit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.readbacks.fetchAdd(1, .acq_rel);
+            return .failed;
+        }
+        fn capability(self: *@This()) TaskPersistence {
+            return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve, .recover_fn = commit };
+        }
+    };
+    // From the main thread's write and from the lane's own.
+    for ([_]bool{ false, true }) |from_lane| {
+        var store: NotLanding = .{};
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = store.capability();
+        control.history_writer.health = .ready;
+        if (from_lane) {
+            control.history_writer.noteDurableChange();
+        } else {
+            try control.renameTask(3, "unknown, then not landed");
+        }
+        for (0..20) |_| try settleTestHistoryWriter(&control);
+        // One write, one readback that found it did not land, and nothing
+        // more however often the writer is woken.
+        try std.testing.expectEqual(@as(usize, 1), store.commits.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), store.readbacks.load(.acquire));
+        try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
+        try std.testing.expect(control.history_writer.dirty);
+        try std.testing.expect(!control.history_writer.blocked());
+        // A command writes again, as before the writer: one write, one
+        // readback.
+        try control.renameTask(3, "the next command");
+        for (0..20) |_| try settleTestHistoryWriter(&control);
+        try std.testing.expectEqual(@as(usize, 2), store.commits.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2), store.readbacks.load(.acquire));
+        try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
+    }
+}
+
+test "a new unknown write is read back at once after the one an earlier backoff waited for is gone" {
+    var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+    var control = try testRuntime();
+    defer control.deinit();
+    control.task_persistence = history.capability();
+    control.history_writer.health = .ready;
+    try history_unknown_dispositions.leaveUnknown(&control, .approval);
+    for (0..3) |_| try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), history.readbacks().worker);
+    // That readback stayed unknown, so the next one waits; without a run
+    // clock only the timer would make it due.
+    try std.testing.expect(control.history_writer.readback_backoff_ms != 0);
+    // Task ends its change its own way: no unknown write is left.
+    control.testTask(3).?.approval_change = null;
+    try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(u64, 0), control.history_writer.readback_backoff_ms);
+    // A new unknown write is read back without waiting for any timer.
+    try control.renameTask(3, "a new unknown write");
+    for (0..3) |_| try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 2), history.readbacks().worker);
+}
+
+test "a write the store refuses behind a write of its own is busy, not unknown" {
+    const Refusing = struct {
+        commits: usize = 0,
+        fn commit(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.commits += 1;
+            // Refused before prepare: no token.
+            candidate.token = null;
+            return .outcome_unknown;
+        }
+        fn capability(self: *@This()) TaskPersistence {
+            return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .recover_fn = commit };
+        }
+    };
+    var store: Refusing = .{};
+    var control = try testRuntime();
+    defer control.deinit();
+    control.task_persistence = store.capability();
+    control.history_writer.health = .ready;
+    try control.renameTask(3, "refused before prepare");
+    try std.testing.expectEqual(@as(usize, 1), store.commits);
+    try std.testing.expect(control.history_writer.ordinary_unknown == null);
+    try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
+    try std.testing.expect(control.history_writer.dirty);
+    try std.testing.expectError(error.TaskBusy, control.history_writer.commitWith(null, .required));
+}
+
 test "a credential sync that finds the store busy leaves history health as it was" {
     const Busy = struct {
         fn credentials(_: ?*anyopaque, _: []const []const u8, _: bool, _: task_persistence.CredentialScrub) task_persistence.CredentialStatus {
@@ -15872,6 +16004,77 @@ test "a credential sync that finds the store busy leaves history health as it wa
     control.syncHistoryCredentials(null, null);
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expectEqual(revision, control.currentRevision());
+}
+
+test "shutdown reads an ordinary unknown write back once and then writes what changed since" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence: TestTaskPersistence = .{ .storage = storage, .result = .outcome_unknown };
+    var control = try testRuntime();
+    defer control.deinit();
+    // The fixture's Run ends first: a Run still running when its worker is
+    // gone is not this test's.
+    _ = commitTerminal(&control.testTask(3).?.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
+    finalizeTestTerminalEvents(&control);
+    control.task_persistence = persistence.capability(null);
+    control.history_writer.health = .ready;
+    try control.renameTask(3, "unknown write");
+    try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), persistence.resolutions);
+    // The readback stayed unknown and its backoff still runs when the user
+    // quits; meanwhile memory moved on.
+    try control.renameTask(3, "renamed after the unknown write");
+    try std.testing.expectEqual(@as(usize, 1), persistence.commits);
+    // The store has recovered.
+    persistence.resolution_result = .committed;
+    persistence.result = .committed;
+    control.shutdownExecutor();
+    try std.testing.expectEqual(@as(usize, 2), persistence.resolutions);
+    try std.testing.expect(control.history_writer.ordinary_unknown == null);
+    try std.testing.expectEqual(@as(usize, 2), persistence.commits);
+    var restored = try task_persistence.decode(std.testing.allocator, persistence.storage[0..persistence.len], control.taskPersistenceLimits());
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("renamed after the unknown write", restored.value.tasks[0].title);
+}
+
+test "shutdown cancels an armed readback timer, and a late timer starts nothing" {
+    const Timer = struct {
+        arms: usize = 0,
+        cancels: usize = 0,
+        fn arm(context: ?*anyopaque, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.arms += 1;
+            return true;
+        }
+        fn cancel(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.cancels += 1;
+        }
+    };
+    var timer: Timer = .{};
+    var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel } });
+    defer control.deinit();
+    control.task_persistence = history.capability();
+    control.history_writer.health = .ready;
+    try control.renameTask(3, "unknown at shutdown");
+    for (0..2) |_| try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), timer.arms);
+    try std.testing.expect(control.history_writer.timer_armed);
+    control.shutdownExecutor();
+    try std.testing.expectEqual(@as(usize, 1), timer.cancels);
+    try std.testing.expect(!control.history_writer.timer_armed);
+    // Shutdown read it back once itself, on the main thread: the lane is
+    // joined. The readback stayed unknown, so the write stays for the
+    // database witness on the next launch and nothing is written over it.
+    try std.testing.expectEqual(@as(usize, 1), history.readbacks().main);
+    try std.testing.expect(control.history_writer.ordinary_unknown != null);
+    try std.testing.expectEqual(@as(usize, 1), history.commits.load(.acquire));
+    // A timer that fires after shutdown arms nothing and reads nothing back.
+    control.onHistoryReadbackTimer();
+    try std.testing.expectEqual(@as(usize, 1), history.readbacks().worker);
+    try std.testing.expectEqual(@as(usize, 1), history.readbacks().main);
+    try std.testing.expectEqual(@as(usize, 1), timer.arms);
 }
 
 test "Task invariant rejection preserves the last good persistence candidate" {
@@ -16317,6 +16520,10 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(before_readback_claim + 2, persistence.commits);
     try std.testing.expectEqual(before_readback + 2, task_history.resolutions);
     try std.testing.expect(control.history_writer.ordinary_unknown == null);
+    // The readback found the write did not land: the store is write_failed
+    // and what it did not hold waits, unwritten, for a write that lands.
+    try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
+    try std.testing.expect(control.history_writer.dirty);
 
     control.history_writer.health = .ready;
     const waiting_id = try control.createScheduledTask(.{
@@ -16326,6 +16533,9 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 3000 } },
     });
+    // With the store ready again the writer's lane writes it.
+    try settleTestHistoryWriter(&control);
+    try std.testing.expect(!control.history_writer.dirty);
     var held: TestHeldApprovalJob = .{};
     try held.hold(&control);
     defer held.finish();
@@ -26698,14 +26908,30 @@ test "approval projection writes deferred facts off-thread and its unknown readb
         try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
         for (0..2000) |_| {
             control.syncLifecycle();
-            if (!control.history_writer.blocked() and !control.history_writer.dirty) break;
+            if (!control.history_writer.blocked() and
+                (!control.history_writer.dirty or control.history_writer.health == .write_failed)) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(control.history_writer.background_unknown == null);
         try std.testing.expect(!control.history_writer.blocked());
+        try std.testing.expectEqual(@as(usize, 3), history.resolutions);
+        if (case.resolved == .failed) {
+            // The readback found the projection did not land: the store is
+            // write_failed, and the writer does not write again on its own.
+            try std.testing.expectEqual(.write_failed, control.history_writer.health);
+            try std.testing.expect(control.history_writer.dirty);
+            for (0..10) |_| control.syncLifecycle();
+            try std.testing.expectEqual(@as(usize, 2), history.worker_commits);
+            // "Recover history" writes it.
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+            for (0..2000) |_| {
+                control.syncLifecycle();
+                if (!control.history_writer.blocked() and !control.history_writer.dirty) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+        }
         try std.testing.expect(!control.history_writer.dirty);
         try std.testing.expectEqual(.ready, control.history_writer.health);
-        try std.testing.expectEqual(@as(usize, 3), history.resolutions);
         try std.testing.expectEqual(@as(usize, 3), history.worker_commits);
         try std.testing.expectEqual(main_commits, history.main_commits);
         try std.testing.expectEqual(@as(usize, 0), history.recoveries);
