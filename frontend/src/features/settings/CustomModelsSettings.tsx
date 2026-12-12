@@ -6,6 +6,10 @@ import type {
   ModelsView,
   Protocol,
 } from "../../bridge/contracts.ts";
+import {
+  WebLink,
+  type MarkdownWebLink,
+} from "../../components/ai/Markdown.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
@@ -178,10 +182,12 @@ const emptyDraft = (): Draft => ({
 export function CustomModelsSettings({
   models,
   disabled,
+  webLink,
   ...actions
 }: CustomModelActions & {
   models: ModelsView;
   disabled: boolean;
+  webLink: MarkdownWebLink;
 }) {
   const { t } = useI18n();
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -1003,23 +1009,21 @@ export function CustomModelsSettings({
                     </p>
                     {preset && (
                       <p className="text-xs text-(--ui-content-muted)">
-                        <a
+                        <WebLink
                           className="text-(--ui-action-primary) hover:underline"
                           href={preset.apiKeyUrl}
-                          target="_blank"
-                          rel="noreferrer"
+                          webLink={webLink}
                         >
                           {t("settings.get_api_key")}
-                        </a>{" "}
+                        </WebLink>{" "}
                         ·{" "}
-                        <a
+                        <WebLink
                           className="text-(--ui-action-primary) hover:underline"
                           href={preset.documentationUrl}
-                          target="_blank"
-                          rel="noreferrer"
+                          webLink={webLink}
                         >
                           {t("settings.open_provider_docs")}
-                        </a>
+                        </WebLink>
                       </p>
                     )}
                     {provider && provider.credentialStatus !== "ready" && (

@@ -4,6 +4,7 @@ import type {
   ModelsView,
   AppSnapshot,
 } from "../../bridge/contracts.ts";
+import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -52,6 +53,7 @@ export function SettingsPage({
   accountDiagnostics,
   models,
   modelContext,
+  webLink,
   automaticWorkspaceRoot,
   customProviderCapabilities,
   focusTarget,
@@ -90,6 +92,8 @@ export function SettingsPage({
   accountDiagnostics?: ReactNode;
   models: ModelsView;
   modelContext: string;
+  /** Opens a provider's web pages in the system browser. */
+  webLink: MarkdownWebLink;
   automaticWorkspaceRoot: AppSnapshot["automaticWorkspaceRoot"];
   customProviderCapabilities: {
     management: boolean;
@@ -776,6 +780,7 @@ export function SettingsPage({
                   key={modelContext}
                   models={models}
                   disabled={disabled || executionDisabled}
+                  webLink={webLink}
                   onCreateCustomProvider={onCreateCustomProvider}
                   onCreateBuiltinProvider={onCreateBuiltinProvider}
                   onSaveCustomModel={onSaveCustomModel}

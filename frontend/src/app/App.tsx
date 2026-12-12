@@ -6862,6 +6862,7 @@ export default function App() {
             // The model settings hold only what the person typed; a security
             // epoch replaces the Host facts they are shown with, not the form.
             modelContext={bridgeGeneration}
+            webLink={markdownWebLink}
             archiveManagement={{
               tasks: snapshot.taskIndex,
               query: archivedQuery,
