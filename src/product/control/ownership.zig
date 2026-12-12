@@ -71,7 +71,7 @@ const control_fields = [_]Field{
     .{ .name = "approval_history_unknown", .type_name = "?[32]u8", .category = .loose_component_state },
     .{ .name = "ordinary_history_unknown", .type_name = "?[32]u8", .category = .loose_component_state },
     .{ .name = "event_history_pending", .type_name = "bool", .category = .loose_component_state },
-    .{ .name = "slow_history_commits", .type_name = "runtime.SlowHistoryCommits", .category = .loose_component_state },
+    .{ .name = "slow_history_commits", .type_name = "history_writer.SlowHistoryCommits", .category = .loose_component_state },
     .{ .name = "pending_handoff", .type_name = "?runtime.HandoffTransaction", .category = .loose_component_state },
     .{ .name = "checkpoint_store", .type_name = "?*checkpoint_store.FileStore", .category = .component },
     .{ .name = "checkpoint_store_health", .type_name = "atomic.Value(checkpoint_store.Health)", .category = .component },
