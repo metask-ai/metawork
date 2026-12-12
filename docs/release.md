@@ -90,14 +90,37 @@ done
 
 组件按锁定的上游输入独立维护。四个目标分别选择一份 python-build-standalone `install_only_stripped` 归档及配套 wheel，通用 wheel 共用同一对象。桌面应用直接读取仓库中的[构建锁](../build_support/office-python.lock.json)。
 
+锁的 `version` 是锁定日期，写作 `YYYY.MM.DD`，组件对外报告这个值。组件身份只由各目标输入的文件名和 SHA-256 决定，与 `version` 无关：输入不变时，改日期不会让用户重新下载。
+
+### 版本规则
+
+1. 起点是四个主库：python-docx、python-pptx、openpyxl、XlsxWriter，各取最新稳定版，不用预发布版。依赖集合按四个主库声明的 `requires_dist` 确定，另加 defusedxml：openpyxl 检测到它时用它加固 XML 解析。
+2. Python 小版本要满足四个主库的 `requires_python`。在此前提下，选同时满足以下条件的最新一个：
+   - 还处在修 bug 阶段；
+   - x.0 发布已满约半年；
+   - python-build-standalone 在四个目标都有 `install_only_stripped` 归档；
+   - lxml 和 Pillow 在四个目标都有对应的 wheel。
+
+   主库的 classifiers 没列出这个版本，不算不兼容的证据。
+3. 实测把关：在选中的 Python 上，用四个主库把三种文件各新建、修改、重新打开一遍，pptx 要插图片，xlsx 要有公式和图表（见 [Office Python 组件验收](validation.md#office-python-组件验收)）。不通过就退回上一个 Python 小版本。
+4. 只在三种情况下升级：
+   - 安全公告命中当前锁定的版本，这时尽快升级；
+   - 当前 Python 小版本快要进入只修安全问题的阶段；
+   - 确实需要新功能。
+
+   不跟随应用发版升级，因为每升级一次，用户都要重新下载组件。
+5. 查漏洞要看 GitHub Advisory 数据库、PyPI 的 `vulnerabilities` 字段，以及 lxml、Pillow 各自仓库的安全公告；全局数据库会滞后。
+6. 每次改锁文件，都在 PR 里写明日期、来源和理由。
+7. 每次复盘顺带看一眼：python-docx、python-pptx、openpyxl 有没有仍在维护的替代品。
+
 ### 更新锁和站点缓存
 
-更换 Python 或文档库时，先核对发布方提供的文件名、上游 HTTPS 地址、字节数和 SHA-256，更新锁内的输入及目标选择。用 `python3 scripts/office-component/stage_inputs.py site --refresh-inventory` 从锁定输入计算各目标安装清单的摘要和文件总大小，审阅锁的差异。
+更换 Python 或文档库时，先核对发布方提供的文件名、上游 HTTPS 地址、字节数和 SHA-256，更新锁内的输入及目标选择，并把 `version` 改成当天日期。用 `python3 -I scripts/office-component/stage_inputs.py site --refresh-inventory` 从锁定输入计算各目标安装清单的摘要和文件总大小，审阅锁的差异。Windows 上用 `py -3 -I` 代替 `python3 -I`；`site` 应是新建的空目录。
 
 发布负责人在锁变更时执行以下命令。它从上游下载原文件，逐个校验长度和摘要，已有文件也会复核，并核对四个安装清单。成功后将 `site/python/cpython/` 中的 Python 归档按原名上传至 `https://downloads.metask-ai.com/python/cpython/`，`site/python/wheels/` 中的 wheel 按原名上传至 `https://downloads.metask-ai.com/python/wheels/`，已发布的文件保持不可变。路径不带应用或组件名，其他产品钉住同一份原文件时可以共用。地址中的文件名按 URL 规则做百分号编码，`+` 写作 `%2B`，与上游写法一致。
 
 ```sh
-python3 scripts/office-component/stage_inputs.py site
+python3 -I scripts/office-component/stage_inputs.py site
 ```
 
 应用安装组件时逐文件先读站点缓存，主源不可用或内容校验失败时读取同一文件的锁定上游地址。验证原始输入、本机组装清单和扩展导入之后原子发布代次。输入未变的应用升级直接复用已验证的代次。
