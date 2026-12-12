@@ -31,6 +31,9 @@
 !ifndef MW_SDK
   !error "identity-retire.nsh belongs to migration.nsh"
 !endif
+!ifndef MW_PUBLISHER
+  !error "identity-retire.nsh belongs to migration.nsh"
+!endif
 !define MW_LEGACY_ID "com.metask.metawork.dev"
 !define MW_LEGACY_SDK "Software\Microsoft\Windows\CurrentVersion\Uninstall\${MW_LEGACY_ID}"
 !define MW_RETIRE_RECOVERY "Software\Metask\MetaWork\IdentityMigration"
@@ -77,12 +80,27 @@ Function MetaWorkRetireFind
 FunctionEnd
 
 ; GUIINIT: the directory page starts at the old installation's folder, so one
-; the user placed elsewhere (D:\MetaWork) stays there. Nothing changes yet.
+; the user placed elsewhere (D:\MetaWork) stays there: a registered folder
+; only while its image is the retired identity's, as the Native SDK judges it,
+; or the folder an earlier retirement emptied. Nothing changes yet.
 Function MetaWorkRetireSelectDirectory
   Call MetaWorkRetireFind
-  ${If} $MWRetireRoot != ""
-    StrCpy $INSTDIR $MWRetireRoot
+  ${If} $MWRetireRoot == ""
+    Return
   ${EndIf}
+  EnumRegValue $0 HKCU "${MW_LEGACY_SDK}" 0
+  ${If} $0 != ""
+    ${IfNot} ${FileExists} "$MWRetireRoot\app\native-install.json"
+      Return
+    ${EndIf}
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper owner "$MWRetireRoot" "${MW_LEGACY_ID}"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      Return
+    ${EndIf}
+  ${EndIf}
+  StrCpy $INSTDIR $MWRetireRoot
 FunctionEnd
 
 ; Leaving the welcome page (the installer's copy only): before the directory
@@ -110,6 +128,8 @@ FunctionEnd
 ; Runs identity-retire.ps1 until it has retired the old installation, or
 ; quits: with 2 while that installation runs and cannot be closed, with 1 on
 ; any other failure. An installer never continues while it is still there.
+; The worker answers 2 only for a folder it has shown to be the old
+; installation's, so only such a folder's processes are closed here.
 Function MetaWorkRetireRun
   ${If} $MWRetireMutex == ""
     System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\MetaWork-IdentityRetire") p.r0 ?e'
@@ -128,7 +148,7 @@ Function MetaWorkRetireRun
   ${IfNot} ${Silent}
     Banner::show /set 76 "MetaWork" "$(MWRetiring)"
   ${EndIf}
-  nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\identity-retire.ps1" -AppId "${MW_APP_ID}" -LegacyId "${MW_LEGACY_ID}"'
+  nsExec::Exec '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\identity-retire.ps1" -AppId "${MW_APP_ID}" -LegacyId "${MW_LEGACY_ID}" -Publisher "${MW_PUBLISHER}"'
   Pop $0
   ${IfNot} ${Silent}
     Banner::destroy

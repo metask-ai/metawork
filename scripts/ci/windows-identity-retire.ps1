@@ -185,27 +185,48 @@ function Check-Old($Root) {
     Check-Data
 }
 
-function Check-Retired($Root, $OldRoot, $WithDesktop = $true, $WithProfile = $true) {
-    foreach ($path in @($legacyKey, $legacyToast, $recoveryKey, "$OldRoot\app", "$OldRoot\metawork.exe", "$OldRoot\uninstall.exe")) {
+function Read-FolderInventory($Folder) {
+    (Get-ChildItem -LiteralPath $Folder -Recurse -Force | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($Folder.Length) + ' ' + $(if ($_.PSIsContainer) { 'dir' } else { (Get-FileHash -LiteralPath $_.FullName).Hash })
+    }) -join "`n"
+}
+
+# -RegistrationOnly: the registered folder was not shown to hold our image,
+# so only the registration went: the folder is as -OldInventory recorded it
+# (or still gone), and the taskbar pins into it are left alone.
+function Check-Retired($Root, $OldRoot, [switch]$NoProfile, [switch]$RegistrationOnly, $OldInventory) {
+    foreach ($path in @($legacyKey, $legacyToast, $recoveryKey)) {
         Check (-not (Test-Path -LiteralPath $path)) "Retired installation left $path"
     }
-    if ($OldRoot -ne $Root) { Check (-not (Test-Path -LiteralPath $OldRoot)) "Old folder remains: $OldRoot" }
+    if ($RegistrationOnly) {
+        if ($null -eq $OldInventory) {
+            Check (-not (Test-Path -LiteralPath $OldRoot)) "A deleted folder came back: $OldRoot"
+        } else {
+            Check ((Read-FolderInventory $OldRoot) -ceq $OldInventory) "Touched a folder that is not ours: $OldRoot"
+        }
+    } else {
+        foreach ($path in @("$OldRoot\app", "$OldRoot\metawork.exe", "$OldRoot\uninstall.exe")) {
+            Check (-not (Test-Path -LiteralPath $path)) "Retired installation left $path"
+        }
+        if ($OldRoot -ne $Root) { Check (-not (Test-Path -LiteralPath $OldRoot)) "Old folder remains: $OldRoot" }
+    }
     $entry = Get-ItemProperty -LiteralPath $releaseKey
     Check ($entry.InstallLocation -eq $Root) 'Wrong InstallLocation'
     Check ($entry.Publisher -ceq $publisher) 'Wrong Publisher'
     $apps = @(Get-ChildItem -LiteralPath $uninstall | Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'MetaWork' })
     Check ($apps.Count -eq 1) "Expected one MetaWork in Apps, found $($apps.Count)"
     Check-Link $start $Root $releaseId
-    Check ((Test-Path -LiteralPath $desktop) -eq $WithDesktop) 'Wrong desktop shortcut'
-    if ($WithDesktop) {
-        Check-Link $desktop $Root $releaseId
-        Check ($entry.NativeSdkDesktopShortcut -eq $desktop) 'Desktop shortcut not recorded for the uninstaller'
+    Check-Link $desktop $Root $releaseId
+    Check ($entry.NativeSdkDesktopShortcut -eq $desktop) 'Desktop shortcut not recorded for the uninstaller'
+    if ($RegistrationOnly) {
+        Check ($links.CreateShortcut($pin).TargetPath -eq "$OldRoot\metawork.exe") 'Rewrote a pin into a folder that is not ours'
+    } else {
+        Check-Link $pin $Root $releaseId
     }
-    Check-Link $pin $Root $releaseId
     Check ((Get-FileHash -LiteralPath $otherPin).Hash -eq $otherPinHash) 'Unrelated pinned shortcut changed'
     Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\metawork.exe" "%1"')) 'Wrong activation command'
     Check ((Get-Content "$legacyData\WebView2\EBWebView\Default\Preferences") -eq 'old-ui-marker') 'Old profile changed'
-    if ($WithProfile) {
+    if (-not $NoProfile) {
         Check ((Get-Content "$releaseData\WebView2\EBWebView\Default\Preferences") -eq 'old-ui-marker') 'Profile not copied'
         Check ((Get-Content "$releaseData\State\windows.zon") -eq '.{ .identity_retire_marker = true }') 'Window state not copied'
     }
@@ -271,7 +292,7 @@ try {
     Write-Host 'Unsigned old installation in the default folder: removed by the hooks, entries restored'
     Run-Setup $new "/S /D=$newRoot"
     Check-Retired $newRoot $defaultRoot
-    Select-RetireLog 'removing the registered installation directly'
+    Select-RetireLog 'The legacy uninstaller is not trusted'
     Write-Host 'Running the same installer again changes nothing'
     Run-Setup $new "/S /D=$newRoot"
     Check-Retired $newRoot $defaultRoot
@@ -279,7 +300,7 @@ try {
 
     Write-Host 'Trusted old uninstaller: run in place, then the shortcuts follow the new installation'
     Install-Old $otherRoot
-    $trusted = Build-Fixture 'trusted' '$signature.Status -ne ''Valid''' '$false'
+    $trusted = Build-Fixture 'trusted' '    return $signature.Status -eq ''Valid'' -and (Test-SignerOrganization $signature.SignerCertificate)' '    return $true'
     Run-Setup $trusted "/S /D=$newRoot"
     Select-RetireLog 'Legacy uninstaller exited 0.'
     foreach ($path in @($legacyKey, $otherRoot, $start, $desktop)) { Check (-not (Test-Path -LiteralPath $path)) "Old uninstaller left $path" }
@@ -290,9 +311,47 @@ try {
     Check-Retired $newRoot $otherRoot
     Uninstall-New $newRoot
 
+    Write-Host 'A registered folder without our image, now holding another app, is left as it is'
+    Install-Old $otherRoot
+    Remove-Item -LiteralPath $otherRoot -Recurse -Force
+    New-Item -ItemType Directory "$otherRoot\app.next" | Out-Null
+    Copy-Item "$env:WINDIR\System32\whoami.exe" "$otherRoot\uninstall.exe"
+    foreach ($file in @('metawork.exe', '.native-switch', 'app.next\keep.txt')) { Set-Content "$otherRoot\$file" 'another app' }
+    $inventory = Read-FolderInventory $otherRoot
+    # The fixture stops after PREINSTALL, so the record can be read.
+    Run-Setup $trusted "/S /D=$newRoot"
+    Select-RetireLog 'removing its registration only'
+    Check ((Read-FolderInventory $otherRoot) -ceq $inventory) 'Touched a folder that is not ours'
+    Check (-not (Test-Path -LiteralPath $legacyKey)) 'Kept the registration'
+    $saved = Get-ItemProperty -LiteralPath $recoveryKey
+    Check ($saved.Phase -eq 'shortcuts' -and $saved.DesktopLink -eq 'MetaWork.lnk' -and -not $saved.LegacyRoot -and
+        -not (Test-Path -LiteralPath "$recoveryKey\Pins")) 'Recorded a folder that is not ours'
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $otherRoot -RegistrationOnly -OldInventory $inventory
+    Uninstall-New $newRoot
+    Remove-Item -LiteralPath $otherRoot -Recurse -Force
+
+    Write-Host 'With the release identity installed elsewhere, its shared entries stay with it'
+    Install-Old $otherRoot
+    # Install the release identity beside the old one, hiding the old
+    # registration from its installer, as a user who cancelled could have.
+    Rename-Item -LiteralPath $legacyKey -NewName "$legacyId.hidden"
+    Run-Setup $new "/S /D=$newRoot"
+    Rename-Item -LiteralPath "$uninstall\$legacyId.hidden" -NewName $legacyId
+    Check-Link $start $newRoot $releaseId
+    Run-Setup $trusted "/S /D=$newRoot"
+    Select-RetireLog 'already installed'
+    Check (-not (Test-Path -LiteralPath $legacyKey)) 'Kept the old registration'
+    Check (-not (Test-Path -LiteralPath $otherRoot)) 'Kept the old folder'
+    Check-Link $start $newRoot $releaseId
+    Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $newRoot + '\metawork.exe" "%1"')) 'Removed the URL scheme of the release identity'
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $otherRoot
+    Uninstall-New $newRoot
+
     Write-Host 'A retirement interrupted after the old registration was removed resumes'
     Install-Old $otherRoot
-    $interrupted = Build-Fixture 'interrupted' '        Remove-Item -LiteralPath $legacyKey -Recurse -Force' "        Remove-Item -LiteralPath `$legacyKey -Recurse -Force; throw 'Injected interruption'"
+    $interrupted = Build-Fixture 'interrupted' '    Remove-RegistryTree "$uninstallRoot\$LegacyId"' "    Remove-RegistryTree `"`$uninstallRoot\`$LegacyId`"; throw 'Injected interruption'"
     Run-Setup $interrupted "/S /D=$newRoot" 1
     Check (-not (Test-Path -LiteralPath $legacyKey)) 'Interruption came too early'
     Check (Test-Path -LiteralPath "$otherRoot\app\native-install.json") 'Interruption came too late'
@@ -309,7 +368,7 @@ try {
     Run-Setup $new "/S /D=$newRoot"
     Select-RetireLog 'still in use'
     Check (-not (Test-Path -LiteralPath "$releaseData\WebView2")) 'A profile in use was copied'
-    Check-Retired $newRoot $otherRoot $true $false
+    Check-Retired $newRoot $otherRoot -NoProfile
     Stop-Process -Id $webview.Id -Force
     Uninstall-New $newRoot
 
@@ -317,34 +376,29 @@ try {
     Install-Old $otherRoot
     Remove-Item -LiteralPath $otherRoot -Recurse -Force
     Run-Setup $new "/S /D=$newRoot"
-    Check-Retired $newRoot $otherRoot
+    Check-Retired $newRoot $otherRoot -RegistrationOnly
     Uninstall-New $newRoot
 
-    Write-Host 'A registered folder that holds another app is never touched'
+    Write-Host 'A registered folder whose image names another app loses only its registration'
     Install-Old $otherRoot
     $config = "$otherRoot\app\native-install.json"
-    $original = [IO.File]::ReadAllText($config)
-    [IO.File]::WriteAllText($config, $original.Replace("`"$legacyId`"", '"com.example.other"'))
-    Run-Setup $new "/S /D=$newRoot" 1
-    Check ((Get-ItemProperty -LiteralPath $legacyKey).InstallLocation -eq $otherRoot) 'Lost the registration'
-    Check (Test-Path -LiteralPath "$otherRoot\metawork.exe") 'Touched the folder'
-    Check (-not (Test-Path -LiteralPath $releaseKey)) 'Installed beside the registration'
-    Check (-not (Test-Path -LiteralPath $recoveryKey)) 'Recovery record written before the checks passed'
-    [IO.File]::WriteAllText($config, $original)
-    Run-Setup "$otherRoot\uninstall.exe" '/S'
-    Check (-not (Test-Path -LiteralPath $legacyKey)) 'Could not remove the old installation'
-    Check-Data
+    [IO.File]::WriteAllText($config, [IO.File]::ReadAllText($config).Replace("`"$legacyId`"", '"com.example.other"'))
+    $inventory = Read-FolderInventory $otherRoot
+    Run-Setup $new "/S /D=$newRoot"
+    Check-Retired $newRoot $otherRoot -RegistrationOnly -OldInventory $inventory
+    Uninstall-New $newRoot
+    Remove-Item -LiteralPath $otherRoot -Recurse -Force
 } finally {
     foreach ($fake in $fakes) { if (-not $fake.HasExited) { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue } }
     [IO.File]::WriteAllBytes($manifest, $manifestBytes)
     foreach ($key in @($releaseKey, $legacyKey)) {
         $location = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).InstallLocation
-        if ($location -and (Test-Path -LiteralPath "$location\uninstall.exe")) {
+        if ($location -and (Test-Path -LiteralPath "$location\uninstall.exe") -and (Test-Path -LiteralPath "$location\app\native-install.json")) {
             Start-Process -FilePath "$location\uninstall.exe" -ArgumentList '/S' -Wait
         }
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
     }
-    foreach ($path in @($recoveryKey, $legacyToast, $releaseToast, $pin, $otherPin, $desktop, $legacyData, $releaseData, $otherRoot, $newRoot)) {
+    foreach ($path in @($recoveryKey, "$uninstall\$legacyId.hidden", $legacyToast, $releaseToast, $pin, $otherPin, $desktop, $legacyData, $releaseData, $otherRoot, $newRoot)) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
     }
     Remove-Item -LiteralPath "$data\identity-retire-marker" -Force -ErrorAction SilentlyContinue

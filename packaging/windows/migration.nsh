@@ -8,11 +8,18 @@
 ; The installer's app_id, which names its uninstall entry and its folder under
 ; LocalAppData: the Native SDK takes it from app.zon's .id, and so do these
 ; hooks. A test fixture outside the repository defines it with /D.
+; The first line of app.zon with an `.id` must be its top-level field: nothing
+; but the four spaces of top-level indentation before it, and a value that
+; names this product. Anything else stops the build.
 !ifndef MW_APP_ID
-  !searchparse /file "${__FILEDIR__}\..\..\app.zon" `.id = "` MW_APP_ID `"`
+  !searchparse /file "${__FILEDIR__}\..\..\app.zon" `` MW_APP_ID_INDENT `.id = "` MW_APP_ID `"`
+  !if "${MW_APP_ID_INDENT}" != "    "
+    !error "app.zon's first .id is not its top-level field"
+  !endif
 !endif
-!if "${MW_APP_ID}" == ""
-  !error "Cannot read the app_id from app.zon"
+!searchparse /noerrors "|${MW_APP_ID}" `|com.metask.metawork` MW_APP_ID_TAIL
+!ifndef MW_APP_ID_TAIL
+  !error "app.zon .id is not a MetaWork app_id: ${MW_APP_ID}"
 !endif
 !define MW_SCRIPT "${__FILEDIR__}\migration.ps1"
 !define MW_INNO "Software\Microsoft\Windows\CurrentVersion\Uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
@@ -118,6 +125,9 @@ Function MetaWorkMigrationFailed
 FunctionEnd
 
 !macro NATIVE_HOOK_PREINSTALL
+  ; First: the old NSIS uninstaller deletes MW_RECOVERY, which the Inno
+  ; migration below writes before it removes anything.
+  Call MetaWorkRetirePreinstall
   Call MetaWorkFindLegacy
   ${If} $MWOldRoot == ""
     EnumRegValue $0 HKCU "${MW_INNO}" 0
@@ -193,7 +203,6 @@ FunctionEnd
       ${EndIf}
     ${EndIf}
   ${EndIf}
-  Call MetaWorkRetirePreinstall
 !macroend
 
 Function MetaWorkRestoreShortcut

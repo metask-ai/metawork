@@ -6,11 +6,21 @@
 # keep it ASCII.
 #
 # Exit codes: 0 retired (or nothing to retire), 2 the old installation is
-# running, 1 anything else. Nothing is removed before every check passes, and
-# a run that stops partway leaves a recovery record the next run resumes.
+# running, 1 anything else. A run that stops partway leaves a recovery record
+# the next run resumes.
+#
+# Files are removed, and processes looked for, only in a folder shown to hold
+# the retired identity's image: its app\native-install.json says so, and no
+# image beside it names another app. A registration whose folder cannot be
+# shown to be ours loses only the registration: its uninstall entry, its
+# notification registration and its shortcuts that start something there.
+# Shared entries (the URL scheme, the Start menu shortcut) are removed only
+# while they still point into that folder.
 param(
     [Parameter(Mandatory)][string]$AppId,
-    [Parameter(Mandatory)][string]$LegacyId
+    [Parameter(Mandatory)][string]$LegacyId,
+    # The organization the code signing certificate names (MW_PUBLISHER).
+    [Parameter(Mandatory)][string]$Publisher
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +30,9 @@ $env:PSModulePath = "$PSHOME\Modules"
 $reparsePoint = 0x400
 $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $recovery = 'HKCU:\Software\Metask\MetaWork\IdentityMigration'
+# The Inno migration's record. The old uninstaller's POSTUNINSTALL deletes it.
+$innoRecovery = 'HKCU:\Software\Metask\MetaWork\InnoMigration'
+$tempPrefix = '.identity-retire-'
 # What the Native SDK keeps beside the install image (windows_nsis.zig).
 $imageFolders = @('app.next', 'app.prev', 'app')
 $transientFiles = @('.native-switch', '.native-update-result', '.native-update-feed.json',
@@ -44,13 +57,18 @@ function Assert-PlainPath([string]$Path) {
     }
 }
 
+# The registered folder, in the one spelling the prefix checks on processes
+# and shortcuts compare: absolute, no short (8.3) names, no doubled
+# separators, no name ending in a dot or space (Windows drops them), and
+# unchanged by Windows' own normalization.
 function Resolve-InstallRoot($Value) {
     if ($Value -isnot [string] -or $Value -notmatch '^[A-Za-z]:\\[^:]+$' -or
-        $Value -match '(?:^|\\)\.{1,2}(?:\\|$)|[/*?<>|"\x00-\x1f]') {
+        $Value -match '(?:^|\\)\.{1,2}(?:\\|$)|\\\\|~[0-9]|[. ](?:\\|$)|[/*?<>|"\x00-\x1f]') {
         throw 'Invalid registered installation path'
     }
     $path = $Value.TrimEnd('\')
     if ($path.Length -le 3) { throw 'Invalid volume root' }
+    if ([IO.Path]::GetFullPath($path) -cne $path) { throw 'The registered installation path is not in its full form' }
     Assert-PlainPath $path
     return $path
 }
@@ -78,32 +96,31 @@ function Read-ImageConfig($Image) {
     try { return Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
 }
 
-# The install configuration of the image in <Root>\app, judged as the Native
-# SDK judges whose folder it is: $null when there is no image, the
-# configuration when it is the retired identity's, and an error for anything
-# else, so nothing that belongs to another app is touched. -Trusted is for a
-# root this script recorded itself while resuming: an image the old
-# uninstaller was removing may have lost its configuration already.
-function Read-InstallConfig($Root, [switch]$Trusted) {
-    foreach ($staged in @('app.next', 'app.prev')) {
-        $other = Read-ImageConfig (Join-Path $Root $staged)
-        if ($other -and $other.bundle_id -cne $LegacyId) { throw 'The folder holds another app' }
+# Whether an image folder in <Root> names another app, as the Native SDK
+# judges whose folder it is.
+function Test-ForeignImage($Root) {
+    foreach ($folder in $imageFolders) {
+        $other = Read-ImageConfig (Join-Path $Root $folder)
+        if ($other -and $other.bundle_id -cne $LegacyId) { return $true }
     }
-    $image = Join-Path $Root 'app'
-    Assert-PlainPath $image
-    if (-not (Test-Path -LiteralPath $image)) { return $null }
-    $config = Read-ImageConfig $image
-    if (-not $config) {
-        if ($Trusted) { return $null }
-        throw 'Cannot identify the installed image'
-    }
-    if ($config.format -ne 1 -or $config.bundle_id -cne $LegacyId) { throw 'The folder holds another app' }
-    if (-not (Test-PlainName $config.name) -or $config.name -match '\.exe$') { throw 'Invalid launcher name' }
+    return $false
+}
+
+# The retired identity's install configuration of the image in <Root>\app, or
+# $null when the folder cannot be shown to hold that image: no image, an
+# unreadable or invalid configuration, another identity, or a staged or
+# previous image of another app. Only a configuration returned here makes the
+# folder ours to look for processes in and remove files from.
+function Read-InstallConfig($Root) {
+    $config = Read-ImageConfig (Join-Path $Root 'app')
+    if (-not $config -or $config.format -ne 1 -or $config.bundle_id -cne $LegacyId) { return $null }
+    if (-not (Test-PlainName $config.name) -or $config.name -match '\.exe$') { return $null }
     foreach ($entry in @($config.registry_cleanup)) {
         if ($null -eq $entry) { continue }
-        if (-not (Test-ClassesKey $entry.key)) { throw 'Invalid registry cleanup entry' }
-        if ($null -ne $entry.name -and $entry.name -isnot [string]) { throw 'Invalid registry cleanup entry' }
+        if (-not (Test-ClassesKey $entry.key)) { return $null }
+        if ($null -ne $entry.name -and $entry.name -isnot [string]) { return $null }
     }
+    if (Test-ForeignImage $Root) { return $null }
     return $config
 }
 
@@ -125,6 +142,40 @@ function Test-ProfileInUse($Profile) {
         if ($process.CommandLine -and $process.CommandLine.IndexOf($Profile, 'OrdinalIgnoreCase') -ge 0) { return $true }
     }
     return $false
+}
+
+# Whether a registered open command still starts something in <Root>; the
+# Native SDK writes it as "<launcher>" "%1".
+function Test-CommandUnderRoot($Command, $Root) {
+    return $Command -is [string] -and $Command.StartsWith('"' + $Root + '\', 'OrdinalIgnoreCase')
+}
+
+# Whether the shortcut at $Link starts something in <Root>: $true, $false, or
+# $null when Shell COM cannot tell. Only the target is judged. A shortcut is
+# removed, never followed, and a desktop that OneDrive keeps marks its files
+# as reparse points.
+function Test-OwnedShortcut($Link, $Root) {
+    if ($Link -isnot [string] -or $Link -notmatch '^[A-Za-z]:\\' -or -not $Link.EndsWith('.lnk', 'OrdinalIgnoreCase') -or
+        -not (Test-Path -LiteralPath $Link -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($Link).TargetPath
+    } catch {
+        return $null
+    }
+    return [bool]($target -and $target.StartsWith($Root + '\', 'OrdinalIgnoreCase'))
+}
+
+function Remove-OwnedShortcut($Link, $Root) {
+    $owned = Test-OwnedShortcut $Link $Root
+    if ($owned) {
+        Remove-Item -LiteralPath $Link -Force
+    } elseif ($null -eq $owned) {
+        Write-RetireLog "Shell COM unavailable; $Link is left."
+    } elseif ($Link -is [string] -and (Test-Path -LiteralPath $Link)) {
+        Write-RetireLog "$Link starts something outside $Root; it is left."
+    }
 }
 
 function Copy-PlainTree($Source, $Destination) {
@@ -167,13 +218,17 @@ function Remove-EmptyDirectory($Path) {
     }
 }
 
+function Remove-RegistryTree($Path) {
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
+}
+
 # Copies $Source to $Destination only when the destination does not exist:
 # into a temporary sibling, verified, then renamed. Best effort: the old copy
 # stays where it is, and a copy that cannot be made is logged and skipped.
 function Publish-Copy($Source, $Destination) {
     if ((Test-Path -LiteralPath $Destination) -or -not (Test-Path -LiteralPath $Source)) { return }
     $parent = Split-Path -Parent $Destination
-    $temp = Join-Path $parent ('.identity-retire-' + [guid]::NewGuid())
+    $temp = Join-Path $parent ($tempPrefix + [guid]::NewGuid())
     try {
         Assert-PlainPath $Source
         Assert-PlainPath $parent
@@ -192,8 +247,26 @@ function Publish-Copy($Source, $Destination) {
     }
 }
 
+# The temporary copies a run that stopped left beside where Publish-Copy
+# would have put them.
+function Clear-RetireLeftovers {
+    foreach ($dir in @($application, (Join-Path $application 'State'))) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -Filter "$tempPrefix*")) {
+            try {
+                if ($item.Attributes -band $reparsePoint) { throw 'it is a reparse point' }
+                if ($item.PSIsContainer) { Remove-PlainTree $item.FullName } else { Remove-Item -LiteralPath $item.FullName -Force }
+            } catch {
+                Write-RetireLog "Left $($item.FullName): $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
 # The WebView2 profile and window state the Native SDK keeps by bundle id.
-# The app under the new id would otherwise start without them.
+# The app under the new id would otherwise start without them. Run once the
+# old installation is gone: the old uninstaller never touches this folder,
+# and a run that fails leaves no copy that a later one would keep as is.
 function Protect-UserInterfaceState {
     $legacyData = Join-Path $env:LOCALAPPDATA $LegacyId
     $profile = Join-Path $legacyData 'WebView2'
@@ -211,19 +284,19 @@ function Protect-UserInterfaceState {
     Publish-Copy (Join-Path $legacyData 'State\windows.zon') (Join-Path $application 'State\windows.zon')
 }
 
-# The desktop shortcut the old installation recorded, and the taskbar pins
-# that start anything in its folder. The old uninstaller deletes the first;
-# the pins stay behind and keep the old AppUserModelID.
-function Get-ShortcutSnapshot($Root, $Entry) {
+# The desktop shortcut the old installation recorded, when it still starts
+# something in <Root>, and, for a folder shown to be ours, the taskbar pins
+# that do. The old uninstaller deletes the first; the pins stay behind and
+# keep the old AppUserModelID.
+function Get-ShortcutSnapshot($Root, $Entry, [switch]$WithPins) {
     $desktop = $null
     $link = $Entry.NativeSdkDesktopShortcut
-    if ($link -is [string] -and (Test-PlainName (Split-Path -Leaf $link)) -and
-        $link.EndsWith('.lnk', 'OrdinalIgnoreCase') -and (Test-Path -LiteralPath $link -PathType Leaf)) {
+    if ((Test-OwnedShortcut $link $Root) -and (Test-PlainName (Split-Path -Leaf $link))) {
         $desktop = Split-Path -Leaf $link
     }
     $pins = @()
     $taskbar = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
-    if (Test-Path -LiteralPath $taskbar) {
+    if ($WithPins -and (Test-Path -LiteralPath $taskbar)) {
         try {
             $shell = New-Object -ComObject WScript.Shell
             $prefix = $Root + '\'
@@ -238,12 +311,10 @@ function Get-ShortcutSnapshot($Root, $Entry) {
     return @{ Desktop = $desktop; Pins = $pins }
 }
 
-# Written before anything is removed. An earlier record that still waits for
+# The shortcuts POSTINSTALL restores. An earlier record that still waits for
 # its shortcuts keeps them: this one only adds.
-function Save-Recovery($Root, $Launcher, $Snapshot) {
+function Save-Shortcuts($Snapshot) {
     if (-not (Test-Path -LiteralPath $recovery)) { New-Item -Path $recovery -Force | Out-Null }
-    New-ItemProperty -LiteralPath $recovery -Name LegacyRoot -Value $Root -PropertyType String -Force | Out-Null
-    if ($Launcher) { New-ItemProperty -LiteralPath $recovery -Name Launcher -Value $Launcher -PropertyType String -Force | Out-Null }
     if ($Snapshot.Desktop) {
         New-ItemProperty -LiteralPath $recovery -Name DesktopLink -Value $Snapshot.Desktop -PropertyType String -Force | Out-Null
     }
@@ -251,36 +322,80 @@ function Save-Recovery($Root, $Launcher, $Snapshot) {
         if (-not (Test-Path -LiteralPath "$recovery\Pins")) { New-Item -Path "$recovery\Pins" | Out-Null }
         New-ItemProperty -LiteralPath "$recovery\Pins" -Name $pin -Value 1 -PropertyType DWord -Force | Out-Null
     }
+}
+
+# Written before anything is removed from a folder shown to be ours: the
+# folder a stopped run resumes in, and only such a folder.
+function Save-Recovery($Root, $Launcher, $Snapshot) {
+    Save-Shortcuts $Snapshot
+    New-ItemProperty -LiteralPath $recovery -Name LegacyRoot -Value $Root -PropertyType String -Force | Out-Null
+    New-ItemProperty -LiteralPath $recovery -Name Launcher -Value $Launcher -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $recovery -Name Phase -Value 'cleaning' -PropertyType String -Force | Out-Null
 }
 
-# The old installation's own uninstaller, when Windows trusts its signature.
-# `_?=` runs it in place, so ExecWait-style waiting covers the whole removal;
-# it leaves uninstall.exe, which Remove-LegacyInstallation then deletes.
-function Invoke-LegacyUninstaller($Root) {
+# Whether the certificate names $Publisher as its one organization, exactly.
+function Test-SignerOrganization($Certificate) {
+    if ($Certificate -isnot [System.Security.Cryptography.X509Certificates.X509Certificate2]) { return $false }
+    $flags = [System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]'UseNewLines, DoNotUseQuotes'
+    $organizations = @($Certificate.SubjectName.Decode($flags) -split "`r?`n" | Where-Object { $_.StartsWith('O=') })
+    return $organizations.Count -eq 1 -and $organizations[0] -ceq "O=$Publisher"
+}
+
+function Test-TrustedUninstaller($Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    Write-RetireLog "Legacy uninstaller signature: $($signature.Status), $($signature.SignerCertificate.Subject)"
+    return $signature.Status -eq 'Valid' -and (Test-SignerOrganization $signature.SignerCertificate)
+}
+
+# Whether to run the old installation's own uninstaller rather than remove
+# what it would. It removes the Start menu shortcut and URL scheme without
+# asking whose they are now, and deletes the Inno migration's record.
+function Test-UseLegacyUninstaller($Root) {
     $uninstaller = Join-Path $Root 'uninstall.exe'
     Assert-PlainPath $uninstaller
     if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
-        Write-RetireLog 'No legacy uninstaller; removing the registered installation directly.'
-        return
+        Write-RetireLog 'No legacy uninstaller; removing the installation directly.'
+        return $false
     }
-    $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
-    if ($signature.Status -ne 'Valid') {
-        Write-RetireLog "Legacy uninstaller signature is $($signature.Status); removing the registered installation directly."
-        return
+    if (Test-Path -LiteralPath "$uninstallRoot\$AppId") {
+        Write-RetireLog 'This identity is already installed and shares entries with the old one; removing the installation directly.'
+        return $false
     }
-    $process = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$Root" -Wait -PassThru
+    if (Test-Path -LiteralPath $innoRecovery) {
+        Write-RetireLog 'An Inno migration is in progress; removing the installation directly.'
+        return $false
+    }
+    if (-not (Test-TrustedUninstaller $uninstaller)) {
+        Write-RetireLog 'The legacy uninstaller is not trusted; removing the installation directly.'
+        return $false
+    }
+    return $true
+}
+
+# `_?=` runs it in place, so waiting covers the whole removal; it leaves
+# uninstall.exe, which Remove-LegacyFiles then deletes.
+function Invoke-LegacyUninstaller($Root) {
+    $process = Start-Process -FilePath (Join-Path $Root 'uninstall.exe') -ArgumentList "/S _?=$Root" -Wait -PassThru
     Write-RetireLog "Legacy uninstaller exited $($process.ExitCode)."
     if ($process.ExitCode -ne 0) { throw "The legacy uninstaller failed with exit code $($process.ExitCode)" }
 }
 
 # One value or key of the image's registry cleanup, as the Native SDK's
-# uninstaller removes it: a whole key, or a value only while it still holds
-# what the app wrote, and then its key once nothing is left in it.
-function Remove-Registration($Entry) {
+# uninstaller removes it, but only while it still belongs to <Root>: a whole
+# key unless its open command now starts something elsewhere, or a value only
+# while it still holds what the app wrote, and then its key once nothing is
+# left in it.
+function Remove-Registration($Entry, $Root) {
     $name = $Entry.name
     if ($null -eq $name) {
-        if (Test-Path -LiteralPath "HKCU:\$($Entry.key)") { Remove-Item -LiteralPath "HKCU:\$($Entry.key)" -Recurse -Force }
+        $path = "HKCU:\$($Entry.key)"
+        if (-not (Test-Path -LiteralPath $path)) { return }
+        $command = Get-Item -LiteralPath "$path\shell\open\command" -ErrorAction SilentlyContinue
+        if ($command -and -not (Test-CommandUnderRoot $command.GetValue('') $Root)) {
+            Write-RetireLog "$($Entry.key) starts something outside $Root; it is left."
+            return
+        }
+        Remove-Item -LiteralPath $path -Recurse -Force
         return
     }
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Entry.key, $true)
@@ -296,37 +411,33 @@ function Remove-Registration($Entry) {
     if ($empty) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($Entry.key, $false) }
 }
 
-# What the old installation's own uninstaller removes, for an installation
-# whose uninstaller cannot run, and for what remains after it ran: its
-# shortcuts and Start menu folder, the registry values its image names, its
-# uninstall entry, the image and the files beside it, and the folder when
-# nothing else is left in it.
-function Remove-LegacyInstallation($Root, $Launcher, $Config) {
-    $legacyKey = "$uninstallRoot\$LegacyId"
-    $entry = Get-ItemProperty -LiteralPath $legacyKey -ErrorAction SilentlyContinue
-    if ($entry) {
-        foreach ($name in @('NativeSdkShortcut', 'NativeSdkDesktopShortcut')) {
-            $link = $entry.$name
-            if ($link -is [string] -and $link.EndsWith('.lnk', 'OrdinalIgnoreCase') -and $link -match '^[A-Za-z]:\\') {
-                Assert-PlainPath $link
-                if (Test-Path -LiteralPath $link -PathType Leaf) { Remove-Item -LiteralPath $link -Force }
+# The old installation's registration under HKCU: its shortcuts that still
+# start something in <Root>, its Start menu folder once empty, its uninstall
+# entry and its notification registration. $Config, given only for a folder
+# shown to be ours, adds the registry values its image names. Touches no file
+# in <Root>.
+function Remove-LegacyRegistration($Root, $Entry, $Config) {
+    if ($Entry) {
+        foreach ($name in @('NativeSdkShortcut', 'NativeSdkDesktopShortcut')) { Remove-OwnedShortcut $Entry.$name $Root }
+        $folder = $Entry.NativeSdkStartMenuFolder
+        if ((Test-PlainName $folder) -and -not $folder.StartsWith('>')) {
+            try {
+                Remove-EmptyDirectory (Join-Path ([Environment]::GetFolderPath('Programs')) $folder)
+            } catch {
+                Write-RetireLog "Left the Start menu folder ${folder}: $($_.Exception.Message)"
             }
         }
-        $folder = $entry.NativeSdkStartMenuFolder
-        if ((Test-PlainName $folder) -and -not $folder.StartsWith('>')) {
-            Remove-EmptyDirectory (Join-Path ([Environment]::GetFolderPath('Programs')) $folder)
-        }
-        if ($Config) {
-            foreach ($cleanup in @($Config.registry_cleanup)) { if ($null -ne $cleanup) { Remove-Registration $cleanup } }
-        } else {
-            # No image is left to name its registrations: the folder is gone.
-            # The new installation rewrites the URL scheme it shares.
-            Write-RetireLog "No image in $Root; removing its registration only."
-        }
-        Remove-Item -LiteralPath $legacyKey -Recurse -Force
     }
-    $toast = "HKCU:\Software\Classes\AppUserModelId\$LegacyId"
-    if (Test-Path -LiteralPath $toast) { Remove-Item -LiteralPath $toast -Recurse -Force }
+    if ($Config) {
+        foreach ($cleanup in @($Config.registry_cleanup)) { if ($null -ne $cleanup) { Remove-Registration $cleanup $Root } }
+    }
+    Remove-RegistryTree "$uninstallRoot\$LegacyId"
+    Remove-RegistryTree "HKCU:\Software\Classes\AppUserModelId\$LegacyId"
+}
+
+# The image and the files the Native SDK keeps beside it, in a folder shown
+# to be ours, and the folder once nothing else is left in it.
+function Remove-LegacyFiles($Root, $Launcher) {
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return }
     foreach ($folder in $imageFolders) {
         $image = Join-Path $Root $folder
@@ -334,7 +445,7 @@ function Remove-LegacyInstallation($Root, $Launcher, $Config) {
         if (Test-Path -LiteralPath $image) { Remove-PlainTree $image }
     }
     $files = $transientFiles + @('uninstall.exe')
-    if ($Launcher) { $files += @("$Launcher.exe", "$Launcher.exe.old") }
+    if (Test-PlainName $Launcher) { $files += @("$Launcher.exe", "$Launcher.exe.old") }
     foreach ($file in $files) {
         $path = Join-Path $Root $file
         Assert-PlainPath $path
@@ -343,56 +454,81 @@ function Remove-LegacyInstallation($Root, $Launcher, $Config) {
     Remove-EmptyDirectory $Root
 }
 
+# Nothing of ours is left: the uninstall entry, the image, the launcher, and
+# the image's whole-key registrations that still start something in <Root>.
 function Assert-Retired($Root, $Launcher, $Config) {
     $remaining = @("$uninstallRoot\$LegacyId", (Join-Path $Root 'app'))
-    if ($Launcher) { $remaining += Join-Path $Root "$Launcher.exe" }
-    foreach ($cleanup in @($Config.registry_cleanup)) {
-        if ($null -ne $cleanup -and $null -eq $cleanup.name) { $remaining += "HKCU:\$($cleanup.key)" }
-    }
+    if (Test-PlainName $Launcher) { $remaining += Join-Path $Root "$Launcher.exe" }
     foreach ($path in $remaining) {
         if (Test-Path -LiteralPath $path) { throw "Legacy entry remains: $path" }
     }
+    foreach ($cleanup in @($Config.registry_cleanup)) {
+        if ($null -eq $cleanup -or $null -ne $cleanup.name) { continue }
+        $path = "HKCU:\$($cleanup.key)"
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $command = Get-Item -LiteralPath "$path\shell\open\command" -ErrorAction SilentlyContinue
+        if (-not $command -or (Test-CommandUnderRoot $command.GetValue('') $Root)) { throw "Legacy entry remains: $path" }
+    }
+}
+
+function Complete-Retirement {
+    Protect-UserInterfaceState
+    if (-not (Test-Path -LiteralPath $recovery)) { New-Item -Path $recovery -Force | Out-Null }
+    New-ItemProperty -LiteralPath $recovery -Name Phase -Value 'shortcuts' -PropertyType String -Force | Out-Null
+    Write-RetireLog 'Retired.'
 }
 
 function Invoke-Retirement {
+    Clear-RetireLeftovers
     $entry = Get-ItemProperty -LiteralPath "$uninstallRoot\$LegacyId" -ErrorAction SilentlyContinue
     $saved = Get-ItemProperty -LiteralPath $recovery -ErrorAction SilentlyContinue
     if ($entry) {
         $root = Resolve-InstallRoot $entry.InstallLocation
+        Write-RetireLog "Retiring the $LegacyId installation registered in $root."
+        $config = Read-InstallConfig $root
+        if (-not $config) {
+            Write-RetireLog "$root does not hold the $LegacyId image; removing its registration only."
+            Save-Shortcuts (Get-ShortcutSnapshot $root $entry)
+            Remove-LegacyRegistration $root $entry $null
+            if (Test-Path -LiteralPath "$uninstallRoot\$LegacyId") { throw 'Legacy entry remains: its uninstall entry' }
+            Complete-Retirement
+            return 0
+        }
+        if (Test-RunningUnder $root) {
+            Write-RetireLog 'The installation is running.'
+            return 2
+        }
+        Save-Recovery $root $config.name (Get-ShortcutSnapshot $root $entry -WithPins)
+        if (Test-UseLegacyUninstaller $root) { Invoke-LegacyUninstaller $root }
+        Remove-LegacyRegistration $root (Get-ItemProperty -LiteralPath "$uninstallRoot\$LegacyId" -ErrorAction SilentlyContinue) $config
     } elseif ($saved -and $saved.Phase -eq 'cleaning') {
+        # A folder this script showed to be ours before it started removing.
+        # The image may be half gone; another app's image is still refused.
         $root = Resolve-InstallRoot $saved.LegacyRoot
+        Write-RetireLog "Resuming the retirement in $root."
+        if (Test-ForeignImage $root) { throw 'The folder holds another app' }
+        if (Test-RunningUnder $root) {
+            Write-RetireLog 'The installation is running.'
+            return 2
+        }
+        $config = Read-InstallConfig $root
+        Remove-LegacyRegistration $root $null $config
     } else {
         Write-RetireLog 'No installation to retire.'
         return 0
     }
-    Write-RetireLog "Retiring the $LegacyId installation in $root."
-    $config = Read-InstallConfig $root -Trusted:(-not $entry)
-    if (Test-RunningUnder $root) {
-        Write-RetireLog 'The installation is running.'
-        return 2
-    }
-    $launcher = if ($config) { $config.name } elseif ($saved -and (Test-PlainName $saved.Launcher)) { $saved.Launcher } else { $null }
-    if ($entry) {
-        $snapshot = Get-ShortcutSnapshot $root $entry
-        Protect-UserInterfaceState
-        if (Test-RunningUnder $root) {
-            Write-RetireLog 'The installation started again.'
-            return 2
-        }
-        Save-Recovery $root $launcher $snapshot
-        if ($config) { Invoke-LegacyUninstaller $root }
-    }
-    Remove-LegacyInstallation $root $launcher $config
+    $launcher = if ($config) { $config.name } else { $saved.Launcher }
+    Remove-LegacyFiles $root $launcher
     Assert-Retired $root $launcher $config
-    Set-ItemProperty -LiteralPath $recovery -Name Phase -Value 'shortcuts'
-    Write-RetireLog 'Retired.'
+    Complete-Retirement
     return 0
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
         Set-Content -LiteralPath (Join-Path $PSScriptRoot 'identity-retire.started') -Value 'started'
-        if (-not (Test-Identity $AppId) -or -not (Test-Identity $LegacyId) -or $AppId -eq $LegacyId) {
+        if (-not (Test-Identity $AppId) -or -not (Test-Identity $LegacyId) -or $AppId -eq $LegacyId -or
+            $Publisher.Length -eq 0 -or $Publisher -match '[\x00-\x1f]') {
             throw 'Invalid identities'
         }
         $application = Join-Path $env:LOCALAPPDATA $AppId

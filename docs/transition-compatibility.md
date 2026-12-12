@@ -198,14 +198,18 @@
 ### 正式版身份：安装器退役旧安装
 
 - **做什么**：0.3.5 起、`<V>` 以前的 Windows NSIS 安装包以 `com.metask.metawork.dev` 安装：卸载项、快捷方式的 AUMID、`%LOCALAPPDATA%` 下 Native SDK 的目录都按这个 id。正式版身份的安装包遇到这样的安装时先把它退役，再照常安装，结果只剩一个 MetaWork，装在原来的目录：
-  - Native SDK 只认自己 app_id 的安装，并在任何安装钩子之前，把装着别的 app_id 镜像的目录判为另一个应用、拒绝安装（缺口 G1）。所以退役放在这次检查之前：交互安装由 GUIINIT 把目录页预选为旧安装的目录，在欢迎页离开时说明将移除旧版程序、数据和设置保留，用户确认后退役。静默安装（`/S`）在检查之前没有任何钩子：装进旧目录时按 G1 以退出码 1 结束，旧安装原样不动；`/D=` 指向另一个目录时在 PREINSTALL 里退役，安装位置随之改变。
-  - 退役时，旧安装的进程还在运行就先关闭：交互时征得同意，静默时以退出码 2 结束。然后按镜像里的 `native-install.json` 核对目录确实是旧身份的安装，不是就中止，什么都不动。接着记下桌面快捷方式和指向旧目录的任务栏固定项；把旧 id 目录下的 WebView2 profile 和 `State\windows.zon` 复制到新 id 的目录，目标已存在时不复制，profile 仍被 WebView2 占用时最多等 10 秒，之后跳过并记日志，原件不动。最后移除旧安装：旧卸载程序签名有效时就地运行它（`/S _?=`）；否则按镜像自己的注册项清单，移除旧卸载程序会移除的快捷方式、开始菜单目录、注册项、卸载项和镜像，不跟随 junction。
-  - 移除后核对旧卸载项、镜像、启动器和镜像登记的协议注册都已不在。任何一步失败就中止安装，旧安装还在时绝不继续装。进度记在 `HKCU\Software\Metask\MetaWork\IdentityMigration`：中途停下的退役由下一次运行续做；装好以后（POSTINSTALL）以新的 AUMID 重建桌面快捷方式、改写任务栏固定项，再删除这个键。取消发生在退役之后、安装之前时，旧程序已经移除，数据还在，重新运行安装包会装进原目录并恢复这些入口。
+  - Native SDK 只认自己 app_id 的安装，并在任何安装钩子之前，把装着别的 app_id 镜像的目录判为另一个应用、拒绝安装（缺口 G1）。所以退役放在这次检查之前：交互安装由 GUIINIT 把目录页预选为旧安装的目录（只在 Native SDK 也认定那里是旧身份的镜像时），在欢迎页离开时说明将移除旧版程序、数据和设置保留，用户确认后退役。静默安装（`/S`）在检查之前没有任何钩子：装进旧目录时按 G1 以退出码 1 结束，旧安装原样不动；`/D=` 指向另一个目录时在 PREINSTALL 里退役，安装位置随之改变。
+  - 卸载项登记的目录先按 Native SDK 的规则认归属：`app\native-install.json` 是旧身份，`app.next`、`app.prev` 也没有别的应用的镜像。登记的路径还要是完整写法（不含 8.3 短名、连续的反斜杠和以点或空格结尾的名字），否则中止。
+  - 认定是旧安装时：进程还在运行就先关闭，交互时征得同意，静默时以退出码 2 结束；记下桌面快捷方式和指向旧目录的任务栏固定项；移除旧安装。旧卸载程序同时满足三条时就地运行它（`/S _?=`）：签名有效且证书的组织名正是卸载项的发布者（同一个常量）；正式版身份没有已装在别处（旧卸载程序会不问归属地删掉共用的开始菜单快捷方式和协议）；没有进行中的 Inno 迁移（它的 POSTUNINSTALL 会删掉那条记录）。否则按镜像自己的注册项清单移除旧卸载程序会移除的东西，不跟随 junction，共用的协议键、开始菜单和桌面快捷方式只在仍指向旧目录时才删。
+  - 认不出是旧安装时（目录被删、被别的应用占用、镜像读不出或不是旧身份）：只删登记，即卸载项、通知注册和目标在这个目录下的快捷方式；不查进程，不删这个目录里的任何文件，任务栏固定项也不动，不把这个目录记为可续做的位置。
+  - 退役完成后，才把旧 id 目录下的 WebView2 profile 和 `State\windows.zon` 复制到新 id 的目录：目标已存在时不复制，profile 仍被 WebView2 占用时最多等 10 秒，之后跳过并记日志，原件不动。退役失败、用户继续用 0.3.x 时，不会留下一份过期的副本。上次中途停下留下的临时副本在下一次运行时清掉。
+  - 移除后核对旧卸载项、镜像、启动器和仍指向旧目录的协议注册都已不在。任何一步失败就中止安装，旧安装还在时绝不继续装。进度记在 `HKCU\Software\Metask\MetaWork\IdentityMigration`：中途停下的退役由下一次运行续做；装好以后（POSTINSTALL）以新的 AUMID 重建桌面快捷方式、改写任务栏固定项，再删除这个键。取消发生在退役之后、安装之前时，旧程序已经移除，数据还在，重新运行安装包会装进原目录并恢复这些入口。
+  - PREINSTALL 先退役，再做 Inno 迁移：旧 NSIS 卸载程序会删掉 Inno 迁移的记录。
   - 切换以前的安装包本身就是旧身份，不编入这些步骤，行为不变。
 - **代码**：
   - 模块：`packaging/windows/identity-retire.nsh` 是入口，旧身份的值只写在这里；它在 PowerShell 里运行 `packaging/windows/identity-retire.ps1`，身份由它传入。`migration.nsh` 引入一次，在编译时从 `app.zon` 读出安装包的 app_id（`MW_APP_ID`），等于旧身份时只编入空函数。调用四处：`migration.nsh` 的 `MetaWorkSelectDirectory`（GUIINIT）、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`，以及 `close-running.nsh` 里安装程序那一份 `MetaWorkCloseSdkApp`（欢迎页离开）。和 Inno 迁移共用 `migration.nsh` 的日志、失败提示和关闭进程的函数。
   - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T2 is reached only from the installer hooks' four places`；旧身份的字面量由[正式版身份迁移](#正式版身份迁移)的字面量规则管，这个模块和它的 CI 场景在允许列表里。都用违规样本证明生效。
-  - 测试：`scripts/packaging-identity-retire.test.mjs` 在临时目录里测 worker 的身份、路径、目录归属和不跟随 junction 的检查，不碰注册表。`scripts/ci/windows-identity-retire.ps1` 在 CI Windows x64 打包任务里运行：从同一份镜像另打一个身份的安装包，在托管机上真实安装、退役和卸载，结束时自己清理。交互安装要开窗口，留给实机验证。
+  - 测试：`scripts/packaging-identity-retire.test.mjs` 在临时目录里测 worker 的身份、路径、目录归属、只删登记、按目标判断快捷方式（含重定向的桌面）、签名者、临时副本清理和不跟随 junction 的检查；注册表操作换成记录器，不碰注册表。`scripts/ci/windows-identity-retire.ps1` 在 CI Windows x64 打包任务里运行：从同一份镜像另打一个身份的安装包，在托管机上真实安装、退役和卸载，结束时自己清理。交互安装要开窗口，留给实机验证。
 - **owner**：Windows 分发。
 - **为什么需要**：0.3.5 至 `<V>` 的前一个版本的 Windows 安装包以开发身份安装；从 `<V>` 起以 `com.metask.metawork` 安装。不退役的话，装进原目录会被拒绝；装到别的目录会出现两个 MetaWork，之后卸载旧版还会删掉两者共用的开始菜单快捷方式和 `metawork://` 协议注册。
 - **删除条件**：`<V>` 之后再发出两个对外版本，和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除。
