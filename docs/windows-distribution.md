@@ -11,7 +11,7 @@ zig-out/package/metawork-<version>-windows-x64.exe
 zig-out/package/metawork-<version>-windows-arm64.exe
 ```
 
-安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名，「切换到安装版」按同一个 id 读取卸载项里的安装位置。Native SDK 不提供卸载项发布者的配置（缺口 G2），安装钩子在安装完成时写入 `Publisher`，值为 `Metask`。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
+安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名，「切换到安装版」按同一个 id 读取卸载项里的安装位置。Native SDK 不提供卸载项发布者的配置（缺口 G2），安装钩子在安装完成时写入 `Publisher`，值为 `Hangzhou Yuan Renwu Technology Co., Ltd.`。它和代码签名证书上的组织名逐字一致，用户在「应用」列表里看到的发布者才和 UAC、SmartScreen、文件属性里显示的对得上；换证书时，`packaging/windows/migration.nsh` 的 `MW_PUBLISHER` 要同步改。注册表路径 `HKCU\Software\Metask` 是品牌名，不是发布者，不随证书变。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
 
 交互式安装和卸载检测到 MetaWork 正在运行时，会先征求用户确认。点击“确定”后，向导请求应用正常退出，并显示等待提示。宽限期结束后，向导会强制结束安装目录中仍在运行的应用进程。正在执行的任务会停止。点击“取消”会退出向导，应用继续运行。如果自动关闭失败，可从系统托盘退出 MetaWork 后点击“重试”。静默模式（`/S`）检测到应用运行时以退出码 2 结束。
 

@@ -19,9 +19,10 @@
 !define MW_SDK "Software\Microsoft\Windows\CurrentVersion\Uninstall\${MW_APP_ID}"
 !define MW_RECOVERY "Software\Metask\MetaWork\InnoMigration"
 ; Native SDK gap G2: its uninstall entry has a Publisher only from a value its
-; manifest cannot give, so POSTINSTALL writes it. The same vendor name as our
-; HKCU\Software\Metask keys.
-!define MW_PUBLISHER "Metask"
+; manifest cannot give, so POSTINSTALL writes it. It is the organization the
+; code signing certificate names, as UAC, SmartScreen and file properties show
+; it; change both together. HKCU\Software\Metask is the brand, not this.
+!define MW_PUBLISHER "Hangzhou Yuan Renwu Technology Co., Ltd."
 !define MUI_CUSTOMFUNCTION_GUIINIT MetaWorkSelectDirectory
 
 Var MWOldRoot

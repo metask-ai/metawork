@@ -20,6 +20,8 @@ function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
 
 $legacyId = 'com.metask.metawork.dev'
 $releaseId = 'com.metask.metawork'
+# The code signing certificate's organization (packaging/windows/migration.nsh).
+$publisher = 'Hangzhou Yuan Renwu Technology Co., Ltd.'
 $manifest = (Resolve-Path 'app.zon').Path
 $manifestBytes = [IO.File]::ReadAllBytes($manifest)
 $manifestText = [Text.Encoding]::UTF8.GetString($manifestBytes)
@@ -156,7 +158,7 @@ function Install-Old($Root) {
     Run-Setup $old $(if ($Root -eq $defaultRoot) { '/S' } else { "/S /D=$Root" })
     $entry = Get-ItemProperty -LiteralPath $legacyKey
     Check ($entry.InstallLocation -eq $Root) 'Wrong legacy InstallLocation'
-    Check ($entry.Publisher -eq 'Metask') 'Legacy uninstall entry has no Publisher'
+    Check ($entry.Publisher -ceq $publisher) 'Legacy uninstall entry has the wrong Publisher'
     Run-Setup "$Root\metawork.exe" "--installer-helper shortcut `"$Root`" `"$desktop`""
     Set-ItemProperty -LiteralPath $legacyKey -Name NativeSdkDesktopShortcut -Value $desktop
     New-Item $legacyToast -Force | Out-Null
@@ -190,7 +192,7 @@ function Check-Retired($Root, $OldRoot, $WithDesktop = $true, $WithProfile = $tr
     if ($OldRoot -ne $Root) { Check (-not (Test-Path -LiteralPath $OldRoot)) "Old folder remains: $OldRoot" }
     $entry = Get-ItemProperty -LiteralPath $releaseKey
     Check ($entry.InstallLocation -eq $Root) 'Wrong InstallLocation'
-    Check ($entry.Publisher -eq 'Metask') 'Missing Publisher'
+    Check ($entry.Publisher -ceq $publisher) 'Wrong Publisher'
     $apps = @(Get-ChildItem -LiteralPath $uninstall | Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'MetaWork' })
     Check ($apps.Count -eq 1) "Expected one MetaWork in Apps, found $($apps.Count)"
     Check-Link $start $Root $releaseId
