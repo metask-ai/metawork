@@ -564,8 +564,10 @@ fn bindingOf(context: Context, bindings: *const Bindings, node: Node.Index) ?Bin
                 .field_access => {},
                 else => return null,
             }
-            const lhs, _ = tree.nodeData(call.ast.fn_expr).node_and_token;
-            const base = bindingOf(context, bindings, lhs) orelse return null;
+            const lhs, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+            // A method of this file that returns Control, such as a
+            // component's way back to its owner.
+            const base = bindingOf(context, bindings, lhs) orelse return context.returns.get(tree.tokenSlice(method));
             return switch (base) {
                 .aggregate => |field| if (std.mem.eql(u8, field, scope.task_field)) .{ .task_value = 0 } else null,
                 else => null,

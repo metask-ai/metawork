@@ -358,7 +358,7 @@ test("G5 rejects internal reads through aliases, captures and helpers", () => {
   assert.equal(taskCalls.modelFacts, 2);
   assert.deepEqual(
     fields.map((field) => field.name),
-    ["mcp", "task_runtime", "shutting_down", "revision"],
+    ["mcp", "task_runtime", "shutting_down", "revision", "component"],
   );
 });
 

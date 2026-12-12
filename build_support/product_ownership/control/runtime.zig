@@ -11,6 +11,7 @@ pub const Runtime = struct {
     task_runtime: task_runtime.Runtime,
     shutting_down: bool = false,
     revision: u64 = 0,
+    component: @import("writer.zig").Component = .{},
 
     pub fn aliasedFacade(self: *Runtime) bool {
         const m = &self.mcp;
