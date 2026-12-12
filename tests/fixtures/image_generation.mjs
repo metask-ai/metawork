@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import {
   appendFileSync,
+  existsSync,
   readFileSync,
   mkdirSync,
   renameSync,
@@ -113,6 +114,10 @@ const server = createServer(async (request, response) => {
       if (request.url === `/v1/videos/${id}`) {
         trace({ kind: "video_poll", videoAcceptEncoding });
         videoPolls++;
+        if (mode === "video-repeat-poll-missing") {
+          response.writeHead(404);
+          return response.end();
+        }
         if (mode === "video-poll-connection" && videoPolls === 1)
           return request.socket.destroy();
         if (mode === "video-poll-retry") {
@@ -137,9 +142,37 @@ const server = createServer(async (request, response) => {
       if (request.url !== `/v1/videos/${id}/content`)
         throw Error("video read path");
       trace({ kind: "video_download", videoAcceptEncoding });
+      if (mode === "video-repeat-download-reset") {
+        const marker = join(dirname(tracePath), "reset-video-download");
+        const socket = request.socket;
+        const reset = setInterval(() => {
+          if (!existsSync(marker)) return;
+          clearInterval(reset);
+          trace({ kind: "video_reset" });
+          socket.resetAndDestroy();
+        }, 10);
+        const timeout = setTimeout(() => response.destroy(), 5000);
+        response.on("close", () => {
+          clearTimeout(timeout);
+          clearInterval(reset);
+        });
+        response.writeHead(200, {
+          "content-type": "video/mp4",
+          "content-length": mp4.length,
+        });
+        return response.write(mp4.subarray(0, 64));
+      }
       if (mode === "video-download-failed") {
         response.writeHead(502);
         return response.end();
+      }
+      if (mode === "video-download-short") {
+        response.writeHead(200, {
+          "content-type": "video/mp4",
+          "content-length": mp4.length + 1024,
+          connection: "close",
+        });
+        return response.end(mp4);
       }
       if (mode === "video-download-hold") {
         response.writeHead(200, { "content-type": "video/mp4" });
@@ -245,10 +278,31 @@ const server = createServer(async (request, response) => {
         );
       const path = references.at(-1);
       const format = path?.split(".").at(-1);
+      // One check per page, in reading order.
       const expected = {
-        docx: ["表前", "表内"],
-        xlsx: ["A&B", "1+1", "2", "E3+1", "inline"],
-        pptx: ["首页", "末页"],
+        docx: [
+          (page) =>
+            JSON.stringify(page.outline) ===
+              '{"paragraphs":2,"tables":1,"headings":[]}' &&
+            JSON.stringify(page.items) === '[{"p":1,"t":"表前"}]',
+          (page) =>
+            JSON.stringify(page.items) ===
+            '[{"p":2,"table":1,"r":1,"cells":["表内"]}]',
+        ],
+        xlsx: [
+          (page) =>
+            JSON.stringify(page.sheets) ===
+              '[{"name":"数据","range":"B3:G3","rows":1}]' &&
+            JSON.stringify(page.blocks) ===
+              '[{"sheet":"数据","rows":[{"r":3,"B":"A&B","E":{"f":"1+1","v":"2"},"F":{"f":"E3+1"},"G":"inline"}]}]',
+        ],
+        pptx: [
+          (page) =>
+            page.slideCount === 2 &&
+            JSON.stringify(page.slides) === '[{"slide":1,"text":["首页"]}]',
+          (page) =>
+            JSON.stringify(page.slides) === '[{"slide":2,"text":["末页"]}]',
+        ],
       }[format];
       if (!expected || !payload.tools.some((t) => t.name === "ReadOffice"))
         throw Error("missing Office attachment or tool");
@@ -268,30 +322,12 @@ const server = createServer(async (request, response) => {
             ? returned.content
             : returned?.content?.[0]?.text;
         const page = JSON.parse(body);
-        const item = page.items?.[0];
         if (
           page.status !== "ok" ||
           page.format !== format ||
-          page.items.length !== 1 ||
-          item.text !== expected[uses.length - 1]
+          !expected[uses.length - 1](page)
         )
           throw Error("unexpected Office page: " + body);
-        if (
-          format === "docx" &&
-          uses.length === 2 &&
-          (item.row !== 1 || item.column !== 1)
-        )
-          throw Error("table coordinates");
-        if (
-          format === "xlsx" &&
-          (item.sheet !== "数据" ||
-            item.address !== ["B3", "E3", "E3", "F3", "G3"][uses.length - 1] ||
-            (uses.length === 2 && !item.hasCachedValue) ||
-            (uses.length === 4 && item.hasCachedValue !== false))
-        )
-          throw Error("cell coordinates or cache");
-        if (format === "pptx" && item.slide !== uses.length)
-          throw Error("slide order");
         if (uses.length === expected.length) {
           if (page.nextCursor !== null) throw Error("nonterminal last page");
           trace({ kind: "office_pages_verified", format, pages: uses.length });
@@ -309,6 +345,107 @@ const server = createServer(async (request, response) => {
           "ReadOffice",
           args,
         ),
+      );
+    }
+    if (mode === "office-restore") {
+      // A checkpoint taken under an earlier ReadOffice declaration, then
+      // restored: phase 1 reads two pages, phase 2 uses the current
+      // arguments, an out-of-range limit, the phase 1 cursor and a
+      // recorded-style call.
+      const messages = payload.messages;
+      const flat = messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const boundary = messages.findLastIndex(
+        (m) =>
+          m.role === "user" &&
+          (typeof m.content === "string" ||
+            m.content.some((p) => p.type === "text")),
+      );
+      const turn = JSON.stringify(messages[boundary]);
+      const phase = turn.includes("OFFICE PHASE1")
+        ? "phase1"
+        : turn.includes("OFFICE PHASE2")
+          ? "phase2"
+          : turn.includes("Write the checkpoint fixture.")
+            ? "write"
+            : "other";
+      const turnUses = messages
+        .slice(boundary)
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+        .filter((p) => p.type === "tool_use");
+      const officeUses = flat.filter(
+        (p) => p.type === "tool_use" && p.name === "ReadOffice",
+      );
+      const resultText = (r) =>
+        typeof r.content === "string" ? r.content : r.content?.[0]?.text;
+      const officeResults = officeUses.map((u) =>
+        flat.find((p) => p.type === "tool_result" && p.tool_use_id === u.id),
+      );
+      const last = messages.at(-1);
+      for (const r of Array.isArray(last.content) ? last.content : [])
+        if (r.type === "tool_result")
+          trace({
+            kind: "office_result",
+            phase,
+            content: (resultText(r) ?? "").slice(0, 400),
+          });
+      const office = payload.tools.find((t) => t.name === "ReadOffice");
+      trace({
+        kind: "office_request",
+        phase,
+        description: office?.description,
+        historyOfficeInputs: officeUses.map((u) => u.input),
+      });
+      const cursorOf = (r) => JSON.parse(resultText(r)).nextCursor;
+      const plan = {
+        write: [
+          {
+            name: "Write",
+            args: {
+              file_path: join(dirname(tracePath), "checkpoint-grant.txt"),
+              content: "checkpoint authority",
+            },
+          },
+        ],
+        phase1: [
+          { name: "ReadOffice", args: { path: "dense.xlsx", limit: 2 } },
+          {
+            name: "ReadOffice",
+            args: () => ({
+              path: "dense.xlsx",
+              cursor: cursorOf(officeResults.at(-1)),
+              limit: 2,
+            }),
+          },
+        ],
+        phase2: [
+          {
+            name: "ReadOffice",
+            args: { path: "dense.xlsx", sheet: "数据", range: "A1:B2" },
+          },
+          { name: "ReadOffice", args: { path: "dense.xlsx", limit: 500 } },
+          {
+            name: "ReadOffice",
+            args: () => ({
+              path: "dense.xlsx",
+              cursor: cursorOf(officeResults[0]),
+              limit: 2,
+            }),
+          },
+          { name: "ReadOffice", args: { path: "dense.xlsx", limit: 2 } },
+        ],
+        other: [],
+      }[phase];
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const step = plan[turnUses.length];
+      if (!step)
+        return response.end(protocolTextSse("anthropic", "fixture completed"));
+      const args = typeof step.args === "function" ? step.args() : step.args;
+      return response.end(
+        protocolToolSse("anthropic", messages.length, step.name, args),
       );
     }
     if (mode === "view-image") {
@@ -607,7 +744,18 @@ const server = createServer(async (request, response) => {
         .filter(
           (part) => part.type === "tool_use" && part.name === "GenerateVideo",
         );
-      const requestAgain = mode === "video-repeat" && videoCalls.length === 1;
+      const requestAgain =
+        mode.startsWith("video-repeat") && videoCalls.length === 1;
+      if (mode.startsWith("video-repeat-") && results.length) {
+        if (results.length !== 1 || !results[0].is_error)
+          throw Error("expected one failed video tool call");
+        const { error } = JSON.parse(results[0].content);
+        trace({
+          kind: "video_tool_result",
+          call: videoCalls.length,
+          status: JSON.parse(error.detail).status,
+        });
+      }
       if (mode === "video-product" && results.length) {
         const result = results[0];
         const resultText =
@@ -816,7 +964,9 @@ const server = createServer(async (request, response) => {
     if (mode === "read-office") {
       // End this turn so the test can report its missing verification record.
       response.writeHead(200, { "content-type": "text/event-stream" });
-      return response.end(protocolTextSse("anthropic", "Fixture assertion failed."));
+      return response.end(
+        protocolTextSse("anthropic", "Fixture assertion failed."),
+      );
     }
     response.writeHead(500);
     response.end("fixture assertion failed");

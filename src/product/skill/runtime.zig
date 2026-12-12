@@ -132,7 +132,7 @@ pub const PackageError = management_runtime.Error;
 
 pub const AssetError = PackageError || Error;
 
-pub const MutationError = AssetError || error{TaskBusy};
+pub const MutationError = AssetError || error{ TaskBusy, StaleCatalog, SkillNotFound };
 
 const Scope = union(enum) {
     personal,
@@ -1459,6 +1459,31 @@ pub const Runtime = struct {
         return result;
     }
 
+    pub fn uninstallExternal(
+        self: *Runtime,
+        skill_id: []const u8,
+        expected_catalog_revision: []const u8,
+        now_unix_seconds: ?u64,
+    ) MutationError!state.MutationResult {
+        try self.requireMutationAvailable(.personal);
+        const snapshot = self.state.catalog.slot.snapshotConst() orelse return error.CatalogUnavailable;
+        if (!std.mem.eql(u8, expected_catalog_revision, snapshot.revision)) return error.StaleCatalog;
+        const skill = snapshot.findSkill(skill_id) orelse return error.SkillNotFound;
+        if (!policy.canUninstallPersonalContribution(skill.*) or
+            self.state.inventoryConst().findTarget(.personal, skill.invocation_name) != null)
+            return error.AssetNotFound;
+        const result = try management_runtime.uninstallExternal(
+            self.managementContext(),
+            try self.canonicalBase(.personal),
+            skill.invocation_name,
+            now_unix_seconds,
+        );
+        self.scheduleReconciliation(.personal) catch {
+            self.state.reconciliation = null;
+        };
+        return result;
+    }
+
     pub fn retryVerification(
         self: *Runtime,
         install_id: management.InstallId,
@@ -2208,7 +2233,9 @@ const TestHarness = struct {
     cancel_count: usize = 0,
     notify_count: usize = 0,
     projected_bytes: usize = 0,
-    last_root: [128]u8 = undefined,
+    /// Roots below a test's temporary directory are as long as the checkout
+    /// path makes them: room for any path the platform can name.
+    last_root: [std.Io.Dir.max_path_bytes]u8 = undefined,
     last_root_len: usize = 0,
     last_epoch: [32]u8 = undefined,
     last_epoch_len: usize = 0,
@@ -2216,7 +2243,7 @@ const TestHarness = struct {
     last_default_source_priority: i32 = 0,
     last_source_scopes: [1]agent.CatalogSourceScope = undefined,
 
-    last_builtin_root: [4096]u8 = undefined,
+    last_builtin_root: [std.Io.Dir.max_path_bytes]u8 = undefined,
     last_builtin_root_len: usize = 0,
     last_source_lifetime: ?agent.CatalogSourceLifetime = null,
 

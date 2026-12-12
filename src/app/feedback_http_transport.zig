@@ -17,7 +17,7 @@ pub const Error = error{ Network, Timeout, Cancelled, InvalidResponse };
 
 pub const Transport = struct {
     context: *anyopaque,
-    perform_fn: *const fn (*anyopaque, Upload, []u8, *const std.atomic.Value(u32), *?u64) Error!Response,
+    perform_fn: *const fn (*anyopaque, Upload, []u8, *const std.Io.Event, *?u64) Error!Response,
 };
 
 pub const Adapter = struct {
@@ -27,15 +27,15 @@ pub const Adapter = struct {
         return .{ .context = self, .perform_fn = perform };
     }
 
-    fn perform(context: *anyopaque, upload: Upload, output: []u8, cancellation: *const std.atomic.Value(u32), http_request: *?u64) Error!Response {
+    fn perform(context: *anyopaque, upload: Upload, output: []u8, cancellation: *const std.Io.Event, http_request: *?u64) Error!Response {
         const self: *Adapter = @ptrCast(@alignCast(context));
         http_request.* = null;
-        if (cancellation.load(.acquire) != 0) return error.Cancelled;
+        if (cancellation.isSet()) return error.Cancelled;
         const result = self.http.run(.{
             .consumer = .feedback,
             .isolation = if (upload.principal) |principal| .of(.metask_account, principal) else .public,
-            .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = .fromSeconds(60), .clock = .boot }) },
-            .cancellation = .atomic(cancellation),
+            .budget = .{ .progress = .{ .connect = .fromSeconds(15), .idle = .fromSeconds(60) } },
+            .cancellation = .event(cancellation),
         }, fetch, .{ feedback.endpoint, upload, output });
         http_request.* = result.http_request;
         return switch (result.outcome) {
@@ -80,7 +80,7 @@ test "feedback HTTP refuses a cancelled upload before any network work" {
     engine.init(std.testing.allocator, std.testing.io);
     defer engine.deinit();
     var adapter: Adapter = .{ .http = &engine };
-    var cancellation: std.atomic.Value(u32) = .init(1);
+    var cancellation: std.Io.Event = .is_set;
     var buffer: [8]u8 = undefined;
     var http_request: ?u64 = null;
     try std.testing.expectError(error.Cancelled, adapter.transport().perform_fn(&adapter, .{

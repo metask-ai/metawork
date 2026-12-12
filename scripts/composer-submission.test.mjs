@@ -123,6 +123,47 @@ function imageItem(file) {
   return { kind: "file", type: file.type, getAsFile: () => file };
 }
 
+/** A Host that keeps drafts in a map, as Product Control keeps them on disk. */
+function draftKey(slot) {
+  return `${slot.kind}:${slot.taskId ?? slot.project ?? slot.operationId}`;
+}
+function fakeDraftHost(stored) {
+  return {
+    describeDrafts: async () => {
+      const description = {
+        available: true,
+        store: "c".repeat(32),
+        tasks: [],
+        projects: [],
+        handoffs: [],
+      };
+      for (const [key, value] of stored) {
+        const [kind, id] = key.split(":");
+        if (kind === "task") description.tasks.push(id);
+        else if (kind === "new") description.projects.push(id);
+        else if (kind === "handoff")
+          description.handoffs.push({ operationId: id, ...value });
+      }
+      return description;
+    },
+    readDraft: async (slot) => {
+      const value = stored.get(draftKey(slot));
+      return value === undefined
+        ? { state: "missing", value: null }
+        : { state: "ready", value: structuredClone(value) };
+    },
+    writeDraft: async (slot, value) => {
+      if (value === null) {
+        stored.delete(draftKey(slot));
+        return "removed";
+      }
+      stored.set(draftKey(slot), structuredClone(value));
+      return "saved";
+    },
+    importLegacyDrafts: async () => new Map(),
+  };
+}
+
 async function renderSubmissionApp(
   ctx,
   {
@@ -132,9 +173,9 @@ async function renderSubmissionApp(
     active = false,
     inputReady = true,
     workspace,
+    drafts = new Map(),
   } = {},
 ) {
-  window.sessionStorage.clear();
   window.matchMedia = (query) => ({
     matches: false,
     media: query,
@@ -146,7 +187,7 @@ async function renderSubmissionApp(
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -197,11 +238,12 @@ async function renderSubmissionApp(
     cancellations = [];
   let creations = 0;
   for (const [name, fn] of Object.entries({
+    ...fakeDraftHost(drafts),
     available: () => true,
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback, reject) => {
+    onAppRevision: (callback, reject) => {
       revision = callback;
       rejectRevision = reject;
       return () => {};
@@ -290,6 +332,7 @@ async function renderSubmissionApp(
   const textarea = document.querySelector(".composer-bar textarea");
   return {
     textarea,
+    drafts,
     snapshot,
     task,
     inputs,
@@ -347,6 +390,21 @@ async function renderSubmissionApp(
       act(async () => resolveRun(result)),
   };
 }
+
+test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const slot = `task:${fixture.task.id}`;
+  fireEvent.change(fixture.textarea, { target: { value: "keep until sent" } });
+  await waitFor(() =>
+    assert.equal(fixture.drafts.get(slot)?.draft.text, "keep until sent"),
+  );
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.equal(fixture.textarea.value, "");
+  assert.equal(fixture.drafts.get(slot)?.draft.text, "keep until sent");
+  await fixture.settle({ accepted: true });
+  await waitFor(() => assert.equal(fixture.drafts.has(slot), false));
+});
 
 test("App sends a selected Skill and its message from the first unscoped draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
@@ -1706,6 +1764,94 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
   assert.equal(titlebar.queryByRole("button", shortcut), null);
 });
 
+test("App sets a model's reasoning effort through Models and keeps Host's value when it is not saved", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const provider = fixture.snapshot.models.providers[0];
+  const model = provider.models[0];
+  provider.models = [
+    {
+      ...model,
+      id: "kimi-k3.1-pro",
+      displayName: "kimi-k3.1-pro",
+      reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    },
+    { ...model, id: "glm-5.3-flash", displayName: "glm-5.3-flash" },
+  ];
+  fixture.snapshot.models.defaultSelection = {
+    sourceId: "metask",
+    modelId: "kimi-k3.1-pro",
+  };
+  fixture.snapshot.models.defaultSelectionDisplayName = "kimi-k3.1-pro";
+  await fixture.publish();
+  const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+  let settle;
+  const setEffort = ctx.mock.method(
+    BridgeClient.prototype,
+    "setModelReasoningEffort",
+    () =>
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+  );
+  const selector = screen.getByRole("combobox", { name: "Model" });
+  await waitFor(() => assert.match(selector.textContent, /kimi-k3.1-pro/));
+  const user = userEvent.setup({ document });
+  await user.click(selector);
+  // A narrow window reaches the selected model's details through the entry.
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
+  const group = await screen.findByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(setEffort.mock.calls[0].arguments, [
+    { sourceId: "metask", modelId: "kimi-k3.1-pro" },
+    "low",
+  ]);
+  // One choice at a time.
+  await waitFor(() =>
+    assert.equal(
+      within(group).getByRole("radio", { name: "High" }).disabled,
+      true,
+    ),
+  );
+  settle({ accepted: false, errorCode: "persistence_failed" });
+  await screen.findByText(
+    "The reasoning effort wasn't saved; the previous one still applies.",
+  );
+  // The menu shows what Host still holds.
+  await waitFor(() =>
+    assert.equal(
+      within(group)
+        .getByRole("radio", { name: "Max" })
+        .getAttribute("aria-checked"),
+      "true",
+    ),
+  );
+  assert.equal(
+    within(group)
+      .getByRole("radio", { name: "Low" })
+      .getAttribute("aria-checked"),
+    "false",
+  );
+  // A model that offers no choice shows none.
+  await user.click(
+    await screen.findByRole("button", { name: "Back to models" }),
+  );
+  await user.click(
+    await screen.findByRole("option", { name: /glm-5.3-flash/ }),
+  );
+  await waitFor(() => assert.match(selector.textContent, /glm-5.3-flash/));
+  await user.click(selector);
+  await screen.findByRole("option", { name: /kimi-k3.1-pro/ });
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
+  await screen.findByRole("complementary", { name: "Model details" });
+  assert.equal(screen.queryByRole("radiogroup"), null);
+});
+
 test("App new Task lists all Providers while existing Tasks preserve their source and actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];
@@ -1760,33 +1906,12 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
     name: /gpt-5.6-sol/,
   });
   assert.equal(customOption.textContent, "gpt-5.6-sol");
-  assert.equal(
-    customOption.querySelector(".model-vendor-icon")?.dataset.vendor,
-    "custom",
-  );
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customOption.closest('[role="group"]'), customGroup);
   assert.equal(customGroup.querySelector("small"), null);
-  for (const [name, vendor] of [
-    ["minimax-m3", "minimax"],
-    ["glm-5.3-flash", "glm"],
-    ["DeepSeek-V4.1-Flash-1017", "deepseek"],
-    ["kimi-k3.1-pro", "kimi"],
-  ]) {
-    assert.equal(
-      screen
-        .getByRole("option", { name, exact: true })
-        .querySelector(".model-vendor-icon")?.dataset.vendor,
-      vendor,
-    );
-  }
+  // Rows carry only the Host name, in Host catalog order.
   assert.deepEqual(
-    screen
-      .getAllByRole("option")
-      .map(
-        (option) =>
-          option.querySelector(".selection-menu-item-copy").textContent,
-      ),
+    screen.getAllByRole("option").map((option) => option.textContent),
     [
       "minimax-m3",
       "glm-5.3-flash",
@@ -1838,7 +1963,7 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
   const run = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   ).tasks[0].runs[0];
@@ -1910,12 +2035,7 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   assert.ok(await screen.findByRole("option", { name: /minimax-m3/ }));
   assert.ok(screen.getByRole("option", { name: /glm-5.3-flash/ }));
   assert.deepEqual(
-    screen
-      .getAllByRole("option")
-      .map(
-        (option) =>
-          option.querySelector(".selection-menu-item-copy").textContent,
-      ),
+    screen.getAllByRole("option").map((option) => option.textContent),
     [
       "minimax-m3",
       "glm-5.3-flash",
@@ -2243,10 +2363,14 @@ test("App leaving Task creation keeps the submitted target and preserves the oth
     document.querySelector(".composer-bar textarea").value,
     "other task draft",
   );
-  const { readNewTaskDraft, unscopedNewTaskDraftId } = await vite.ssrLoadModule(
-    "/src/features/composer/drafts.ts",
+  // The input is not accepted yet: the Host keeps the submitted text, while
+  // the New task Composer shows it as taken.
+  await waitFor(() =>
+    assert.equal(
+      fixture.drafts.get("new:unscoped")?.draft.text,
+      "first instruction",
+    ),
   );
-  assert.equal(readNewTaskDraft(unscopedNewTaskDraftId).text, "");
 });
 
 test("App sends to the current Run without preparation and shows Stop when its busy draft is cleared", async (ctx) => {
@@ -2355,6 +2479,7 @@ function finishWithPendingContinuation(fixture) {
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
     additionalInputs: [
@@ -2508,6 +2633,7 @@ test("App uncertain submission is retained as a message and never replays on com
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
   });
@@ -2578,6 +2704,7 @@ test("App idle follow-up addresses only Task when currentRunId is zero", async (
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
   });
@@ -3515,7 +3642,18 @@ test("a created Task deleted while away cannot keep its project draft locked", a
 });
 
 test("opening a project preserves the unscoped draft when the project draft already has an explicit directory choice", async (ctx) => {
-  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  // The Host already keeps Project Q's draft with an explicit directory.
+  const drafts = new Map([
+    [
+      "new:2",
+      {
+        directory: { kind: "explicit", workspaceId: null },
+        draft: { kind: "text", text: "", attachmentsReloadRequired: false },
+        originalMessage: null,
+      },
+    ],
+  ]);
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
   const user = userEvent.setup({ document });
   fixture.snapshot.workspaces.push({
     ...structuredClone(fixture.snapshot.workspaces[0]),
@@ -3524,13 +3662,6 @@ test("opening a project preserves the unscoped draft when the project draft alre
     canonicalRoot: "/project-q",
   });
   await fixture.publish();
-  const { writeNewTaskDraftRecord } = await vite.ssrLoadModule(
-    "/src/features/composer/drafts.ts",
-  );
-  writeNewTaskDraftRecord("2", {
-    directory: { kind: "explicit", workspaceId: null },
-    content: { kind: "text", text: "" },
-  });
   await user.type(fixture.textarea, "Keep the unscoped draft");
   await user.click(
     screen.getByRole("button", { name: "New conversation in “Project Q”" }),
@@ -3550,8 +3681,6 @@ for (const path of ["fresh", "lost", "not-created"]) {
     "Inbox handoff takes the verified task into the workbench: " + path,
     async (ctx) => {
       const fixture = await renderSubmissionApp(ctx, { newTask: true });
-      window.localStorage.clear();
-      ctx.after(() => window.localStorage.clear());
       const { BridgeClient } = await vite.ssrLoadModule(
         "/src/bridge/client.ts",
       );
@@ -3897,6 +4026,7 @@ async function renderReferenceApp(ctx) {
         reason: null,
         offerInputPreparation: false,
       },
+      environmentFault: null,
       modelError: null,
     },
     additionalInputs: [],
@@ -4010,6 +4140,23 @@ test("App adds a conversation file once however often the same file is chosen", 
     },
   ]);
   assert.equal(app.fixture.inputs.length, 0);
+});
+
+test("App enables Send when a file is added to an empty message", async (ctx) => {
+  const app = await renderReferenceApp(ctx);
+  const send = () => screen.getByRole("button", { name: "Send", exact: true });
+  await waitFor(() => assert.equal(send().disabled, true));
+  await app.reference();
+  await waitFor(() => assert.equal(send().disabled, false));
+  fireEvent.click(send());
+  await waitFor(() => assert.equal(app.fixture.inputs.length, 1));
+  assert.deepEqual(app.fixture.inputs[0][2], {
+    kind: "multimodal",
+    text: "",
+    attachmentTokens: ["d".repeat(48)],
+    skill: null,
+  });
+  await app.fixture.settle();
 });
 
 test("App keeps the whole draft when a referenced file fails its check before sending", async (ctx) => {

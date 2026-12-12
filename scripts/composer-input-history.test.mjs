@@ -18,10 +18,7 @@ const loadTaskInputHistory = (...args) =>
   createTaskInputHistoryReader().load(...args);
 test.after(() => vite.close());
 const base = JSON.parse(
-  readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
-    "utf8",
-  ),
+  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
 );
 const scope = {
   taskId: "3",

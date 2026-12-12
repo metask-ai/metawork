@@ -1020,7 +1020,7 @@ test "a media request refused for its token tells Account the generation it send
     var buffer: [8]u8 = undefined;
     for ([_]u16{ 200, 401 }) |status| {
         fixture.status = status;
-        const response = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
+        const response = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
         // The answer itself goes on unchanged.
         try std.testing.expectEqual(status, response.status);
         try std.testing.expectEqual(@as(?u64, if (status == 401) 7 else null), fixture.reported);
@@ -1028,7 +1028,7 @@ test "a media request refused for its token tells Account the generation it send
     // Renewed, the Run sends the next generation's token, and that is the
     // generation refused.
     credentials.source.?.replaceAt("token-b", 8);
-    _ = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
+    _ = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
     try std.testing.expectEqual(@as(?u64, 8), fixture.reported);
 }
 

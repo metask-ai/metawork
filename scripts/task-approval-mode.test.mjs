@@ -1,4 +1,4 @@
-import { decodeProductStateFixture as decodeWorkbenchSnapshot } from "./test-support/decode-product-state-fixture.mjs";
+import { decodeProductStateFixture as decodeAppSnapshot } from "./test-support/decode-product-state-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { BridgeClient } from "../frontend/src/bridge/client.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -63,7 +63,11 @@ test("approval request acceptance waits for committed mode and revision, with du
   assert.deepEqual(
     state.observe(
       snapshot(
-        task({ approvalRevision: "2", approvalMode: "full_access" }),
+        task({
+          approvalRevision: "2",
+          approvalMode: "full_access",
+          approvalResult: { revision: "2", outcome: "verifying", reason: null },
+        }),
         "3",
       ),
       "1",
@@ -261,7 +265,7 @@ test("approval command is strict, identity-bound and transports the two exact CA
 });
 
 test("strict Snapshot preserves approval availability, operation and terminal truth", () => {
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(fixture));
+  assert.doesNotThrow(() => decodeAppSnapshot(fixture));
   const pending = snapshot(
     task({
       availableApprovalModes: [],
@@ -272,7 +276,7 @@ test("strict Snapshot preserves approval availability, operation and terminal tr
       },
     }),
   );
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(pending));
+  assert.doesNotThrow(() => decodeAppSnapshot(pending));
   for (const mutate of [
     (t) => {
       delete t.approvalRevision;
@@ -301,6 +305,6 @@ test("strict Snapshot preserves approval availability, operation and terminal tr
   ]) {
     const invalid = structuredClone(pending);
     mutate(invalid.tasks[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 });

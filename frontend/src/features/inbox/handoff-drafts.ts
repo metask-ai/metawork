@@ -3,11 +3,19 @@ import type {
   InboxMessage,
   ModelRef,
 } from "../../bridge/contracts.ts";
+import type {
+  WireHandoffRecord,
+  WireOriginalMessage,
+} from "../../bridge/drafts.ts";
 
-const prefix = "metawork.handoff.v1.";
+/**
+ * An inbox handoff that has not created its Task yet. Product Control keeps
+ * the record (src/product/drafts.zig); its text and the quoted message are
+ * the handoff's New task slot. `pendingWorkspace` is set while a creation
+ * was sent and its outcome is not known.
+ */
 export type HandoffDraft = HandoffCreate & {
   title?: string;
-  originalMessage?: { quote: string; included: boolean };
   aliases: string[];
   model: ModelRef | null;
   pendingWorkspace: string | null;
@@ -22,69 +30,53 @@ export function newHandoffDraft(
   storeId: string,
   title: string,
   message?: InboxMessage,
-): HandoffDraft {
+): { draft: HandoffDraft; originalMessage?: WireOriginalMessage } {
   return {
-    source,
-    storeId,
-    title,
+    draft: {
+      source,
+      storeId,
+      title,
+      operationId,
+      aliases: [...new Set([source.referenced, source.canonical])],
+      model: null,
+      pendingWorkspace: null,
+    },
     originalMessage: message
       ? { quote: quoteMessage(message, source.canonical), included: false }
       : undefined,
-    operationId,
-    aliases: [...new Set([source.referenced, source.canonical])],
-    model: null,
-    pendingWorkspace: null,
   };
 }
 
-export function saveHandoffDraft(draft: HandoffDraft) {
-  window.localStorage.setItem(
-    prefix + draft.operationId,
-    JSON.stringify(draft),
-  );
-}
-export function removeHandoffDraft(id: string) {
-  window.localStorage.removeItem(prefix + id);
+/** The record the Host keeps; the binding is the connection's, not stored. */
+export function handoffRecord(draft: HandoffDraft): WireHandoffRecord {
+  return {
+    source: {
+      account: draft.source.account,
+      referenced: draft.source.referenced,
+      canonical: draft.source.canonical,
+    },
+    title: draft.title ?? null,
+    aliases: draft.aliases,
+    model: draft.model,
+    pendingWorkspace: draft.pendingWorkspace,
+  };
 }
 
-export function readHandoffDrafts(): HandoffDraft[] {
-  const drafts: HandoffDraft[] = [];
-  try {
-    const storage = window.localStorage;
-    for (let i = 0; i < storage.length; ++i) {
-      const key = storage.key(i);
-      if (!key?.startsWith(prefix)) continue;
-      try {
-        const v = JSON.parse(storage.getItem(key) ?? "null");
-        if (
-          v &&
-          key === prefix + v.operationId &&
-          /^[0-9a-f]{32}$/.test(v.operationId) &&
-          /^[0-9a-f]{32}$/.test(v.storeId) &&
-          /^[0-9a-f]{64}$/.test(v.source?.account) &&
-          typeof v.source.referenced === "string" &&
-          typeof v.source.canonical === "string" &&
-          (v.title === undefined || typeof v.title === "string") &&
-          (v.originalMessage === undefined ||
-            (typeof v.originalMessage?.quote === "string" &&
-              typeof v.originalMessage.included === "boolean")) &&
-          Array.isArray(v.aliases) &&
-          v.aliases.every((item: unknown) => typeof item === "string") &&
-          (v.model === null ||
-            (typeof v.model?.sourceId === "string" &&
-              typeof v.model.modelId === "string")) &&
-          (v.pendingWorkspace === null ||
-            typeof v.pendingWorkspace === "string")
-        )
-          drafts.push(v);
-      } catch {
-        /* Another entry can still be resumed. */
-      }
-    }
-  } catch {
-    /* A new operation must persist successfully before it can start. */
-  }
-  return drafts;
+/** A kept record, for the history store whose identity is `storeId`. */
+export function restoredHandoffDraft(
+  operationId: string,
+  storeId: string,
+  record: WireHandoffRecord,
+): HandoffDraft {
+  return {
+    source: { binding: "", ...record.source },
+    storeId,
+    operationId,
+    ...(record.title === null ? {} : { title: record.title }),
+    aliases: record.aliases,
+    model: record.model,
+    pendingWorkspace: record.pendingWorkspace,
+  };
 }
 
 export function matchingDrafts(

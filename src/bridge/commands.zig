@@ -35,11 +35,19 @@ pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
 pub const feedback_stage = "metawork.feedback.stage";
+pub const settings_describe = "metawork.settings.describe";
+pub const settings_update = "metawork.settings.update";
+pub const settings_import_legacy = "metawork.settings.importLegacy";
+pub const drafts_describe = "metawork.drafts.describe";
+pub const drafts_read = "metawork.drafts.read";
+pub const drafts_write = "metawork.drafts.write";
+pub const drafts_import_legacy = "metawork.drafts.importLegacy";
 pub const add_project = "metawork.workspaces.addProject";
 pub const choose_workspace = "metawork.workspaces.choose";
 pub const open_workspace = "metawork.workspaces.open";
 pub const remove_workspace = "metawork.workspaces.remove";
 pub const remove_project = "metawork.workspaces.removeProject";
+pub const set_project_pinned = "metawork.workspaces.setProjectPinned";
 pub const choose_automatic_workspace_root = "metawork.workspaces.chooseAutomaticRoot";
 pub const reset_automatic_workspace_root = "metawork.workspaces.resetAutomaticRoot";
 pub const retry_automatic_workspace_root = "metawork.workspaces.retryAutomaticRoot";
@@ -54,6 +62,7 @@ pub const prepare_skill_import = "metawork.skills.prepareImport";
 pub const install_skill = "metawork.skills.install";
 pub const reimport_skill = "metawork.skills.reimport";
 pub const uninstall_skill = "metawork.skills.uninstall";
+pub const uninstall_external_skill = "metawork.skills.uninstallExternal";
 pub const retry_skill = "metawork.skills.retry";
 pub const export_skill = "metawork.skills.export";
 pub const skill_detail = "metawork.skills.detail";
@@ -75,8 +84,8 @@ pub const mcp_remove_server = "metawork.mcp.removeServer";
 pub const mcp_test_connection = "metawork.mcp.testConnection";
 pub const mcp_apply_configuration = "metawork.mcp.applyConfiguration";
 pub const mcp_refresh_catalog = "metawork.mcp.refreshCatalog";
-pub const snapshot = "metawork.workbench.snapshot";
-pub const snapshot_chunk = "metawork.workbench.snapshot.chunk";
+pub const snapshot = "metawork.app.snapshot";
+pub const snapshot_chunk = "metawork.app.snapshot.chunk";
 pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
@@ -108,6 +117,7 @@ pub const account_refresh_summary = "metawork.account.refreshSummary";
 pub const account_open_recharge = "metawork.account.openRecharge";
 pub const models_refresh_catalog = "metawork.models.refreshCatalog";
 pub const models_reset_store = "metawork.models.resetStore";
+pub const models_set_reasoning_effort = "metawork.models.setReasoningEffort";
 pub const custom_provider_create = "metawork.models.customProviders.create";
 pub const builtin_provider_create = "metawork.models.builtinProviders.create";
 pub const builtin_provider_update_base_url = "metawork.models.builtinProviders.updateBaseUrl";
@@ -137,6 +147,7 @@ pub const refresh_task_skill_catalog = "metawork.tasks.refreshSkillCatalog";
 pub const cancel = "metawork.tasks.cancel";
 pub const respond_ui = "metawork.tasks.respondUi";
 pub const set_task_project = "metawork.tasks.setProject";
+pub const set_task_pinned = "metawork.tasks.setPinned";
 pub const rename_task = "metawork.tasks.rename";
 pub const archive_task = "metawork.tasks.archive";
 pub const mark_task_completion_seen = "metawork.tasks.markCompletionSeen";
@@ -179,12 +190,20 @@ pub const product = [_][]const u8{
     feedback_submit,
     feedback_describe,
     feedback_stage,
+    settings_describe,
+    settings_update,
+    settings_import_legacy,
+    drafts_describe,
+    drafts_read,
+    drafts_write,
+    drafts_import_legacy,
     inbox_list_people,
     choose_workspace,
     add_project,
     open_workspace,
     remove_workspace,
     remove_project,
+    set_project_pinned,
     choose_automatic_workspace_root,
     reset_automatic_workspace_root,
     retry_automatic_workspace_root,
@@ -199,6 +218,7 @@ pub const product = [_][]const u8{
     install_skill,
     reimport_skill,
     uninstall_skill,
+    uninstall_external_skill,
     retry_skill,
     export_skill,
     skill_detail,
@@ -253,6 +273,7 @@ pub const product = [_][]const u8{
     account_open_recharge,
     models_refresh_catalog,
     models_reset_store,
+    models_set_reasoning_effort,
     custom_provider_create,
     builtin_provider_create,
     builtin_provider_update_base_url,
@@ -283,6 +304,7 @@ pub const product = [_][]const u8{
     respond_ui,
     rename_task,
     set_task_project,
+    set_task_pinned,
     archive_task,
     mark_task_completion_seen,
     delete_task,

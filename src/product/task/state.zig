@@ -12,6 +12,7 @@ const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
 const worker_lease = @import("product_task_worker_lease");
 const execution_credentials = @import("product_task_execution_binding").credential;
+const permission_decision = @import("product_permission_decision");
 pub const product_instructions = @import("metawork_product_instructions").source;
 
 pub const automatic_title_result_capacity: usize = 512;
@@ -138,12 +139,19 @@ pub const RunCause = enum {
     agent_failure,
     provider_failure,
     tool_failure,
+    /// AgentCore's environment-fault breaker ended the Run: tool results it
+    /// classed as faults retrying cannot fix reached its limit.
+    environment_unavailable,
     image_input_unsupported,
     stale_catalog,
     skill_not_found,
     invalid_skill_arguments,
     skill_policy_violation,
     skill_unavailable,
+    conversation_too_large,
+    checkpoint_item_too_large,
+    admission_budget_unknown,
+    max_turns,
     resource_limit,
     dependency_contract_failure,
 };
@@ -457,6 +465,8 @@ pub const TerminalPayload = struct {
     diagnostic_truncated: bool = false,
     diagnostic_redacted: bool = false,
     model_error: ?*RunModelError = null,
+    /// The breaker fault, kept only with cause `environment_unavailable`.
+    environment_fault: ?agent.EnvironmentFault = null,
     event_delivery_lost: bool = false,
 };
 
@@ -663,6 +673,7 @@ pub const OwnedRunInput = struct {
 };
 
 pub const InputSubmission = struct {
+    size_limit: ?InputSizeLimit = null,
     submission: Submission,
     input: RunInputRecord,
     payload: ?OwnedRunInput,
@@ -683,6 +694,36 @@ pub const InputSubmission = struct {
     /// Account's attempt epoch when this message began waiting to connect to
     /// Metask; it waits for that one attempt only. Runtime-only.
     metask_recovery_epoch: ?u64 = null,
+    /// The wait last logged for this message, so each wait and each change
+    /// of reason is logged once. Runtime-only.
+    waiting_reason: ?InputWaitReason = null,
+};
+
+/// Why an accepted message has neither started a Run nor joined one yet.
+/// Diagnostic only: no decision reads it.
+pub const InputWaitReason = enum {
+    /// A Run is in progress and the message needs a Run of its own or a free
+    /// slot in it.
+    run_active,
+    /// The Run in progress cannot take another message at this moment.
+    run_not_ready,
+    run_stopping,
+    /// The Run has ended and its terminal events are still settling.
+    run_finishing,
+    run_changed,
+    /// Other work holds the Task, such as a worker or a continuation.
+    task_busy,
+    compacting,
+    session_closing,
+    /// Restoring the Session, including one this message started.
+    session_recovering,
+    approval_mode_change,
+    model_selection_preparing,
+    /// Task history cannot be written, or its last write has no known outcome.
+    history_blocked,
+    models_catalog_loading,
+    catalog_loading,
+    metask_authorization_recovering,
 };
 
 // Fixed message metadata is charged to the shared projection budget. Its
@@ -799,7 +840,10 @@ pub const SendInputResult = struct {
     }
 };
 
+pub const InputSizeLimit = struct { measured: u64, limit: u64 };
+
 pub const InputAcceptance = struct {
+    size_limit: ?InputSizeLimit = null,
     task_id: u64,
     operation_id: [64]u8 = @splat(0),
     operation_id_len: u8,
@@ -927,6 +971,7 @@ pub const CheckpointAnchor = enum {
 
 pub const CheckpointAttempt = enum {
     none,
+    export_size_limit,
     export_failed,
     describe_failed,
     cancelled,
@@ -1145,6 +1190,16 @@ pub const TrackedOutput = struct {
 };
 
 pub const RunRecord = struct {
+    // Stays charged to the pending-input pool until Core accepts the root or
+    // the user resends/discards a budget-refused root. Never enters history.
+    unsent_input: ?OwnedRunInput = null,
+    resent_as: ?Submission = null,
+    host_input_bytes: ?u64 = null,
+    accepted_additional_bytes: u64 = 0,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
+    observed_budget: ?agent.control.DurableBudgetObservation = null,
+    budget_status: ?agent.Status = null,
+    budget_stop: ?agent.StopReason = null,
     execution: ?*RunExecution = null,
     /// Projection invalidation only; never persisted or supplied to AgentCore.
     projection_content_version: u64 = 1,
@@ -1224,6 +1279,9 @@ pub const RunRecord = struct {
     next_input_id: u64 = 1,
     /// Worker writes before publishing terminal; readers require that publication.
     completed_input_counts: ?agent.InputCounts = null,
+    permission_verification: ?agent.PermissionVerification = null,
+    previous_review_delegated: bool = false,
+    prior_policy_request_id: ?u64 = null,
     assistant: TrackedText = .{},
     assistant_redacted: bool = false,
     /// Cumulative byte ends for each non-empty, closed commentary group in
@@ -1299,6 +1357,11 @@ pub const RunRecord = struct {
     agent_handoff: std.atomic.Value(AgentHandoffState) = .init(.queued),
     pending_termination: std.atomic.Value(PendingInterruption) = .init(.none),
     checkpoint: CheckpointPostprocess = .{},
+
+    pub fn retryableBudgetRefusal(self: *const RunRecord) bool {
+        const terminal = productTerminalFacts(self) orelse return false;
+        return terminal.outcome == .failed and (terminal.cause == .admission_budget_unknown or terminal.cause == .conversation_too_large);
+    }
 
     pub fn processRevision(self: *const RunRecord) u64 {
         return self.tool_revision +% self.process_state_revision;
@@ -1400,6 +1463,15 @@ pub const UiRecordState = enum {
 };
 
 pub const UiRecord = struct {
+    pub const PolicyBasis = enum {
+        /// A remembered grant answered it (`grant_id`).
+        grant,
+        /// A hard limit denied it.
+        hard_limit,
+        /// A fetch of a host the user wrote in this Task.
+        user_named_host,
+    };
+    pub const ReviewAuthority = struct { approval_revision: u64, policy_generation: u64 };
     pub const Review = task_attachment.PermissionReviewState.Audit;
     pub const ReviewOutcome = task_attachment.PermissionReviewState.Outcome;
     pub const ReviewCause = task_attachment.PermissionReviewState.Cause;
@@ -1410,7 +1482,16 @@ pub const UiRecord = struct {
     kind: UiRecordKind,
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
-    answered_by: ?enum { user, reviewer } = null,
+    /// `policy`: MetaWork's own decision layer answered without a person,
+    /// for the reason `policy_basis` names. Routine reads are answered
+    /// without a record.
+    answered_by: ?enum { user, reviewer, policy } = null,
+    /// The Task grant this record created (a remembered user answer) or that
+    /// answered it (`policy`). Null for answers that touch no grant.
+    grant_id: ?u64 = null,
+    /// Present exactly when `answered_by` is `policy`.
+    policy_basis: ?PolicyBasis = null,
+    review_authority: ?ReviewAuthority = null,
     review: ?Review = null,
     review_reason: [ui_record_detail_capacity]u8 = undefined,
     review_reason_len: usize = 0,
@@ -1433,6 +1514,85 @@ pub const UiRecord = struct {
 
     pub fn reviewReason(self: *const UiRecord) ?[]const u8 {
         return if (self.review_reason_len == 0) null else self.review_reason[0..self.review_reason_len];
+    }
+};
+
+/// Most remembered answers one Task keeps. When full the card stops offering
+/// to remember, so a remembered answer is never silently dropped.
+pub const permission_grant_capacity: usize = 64;
+/// Longest grant key: a canonical arguments digest, or a normalized file path.
+pub const permission_grant_key_capacity: usize = 4096;
+
+/// A remembered answer that holds for one Task: MetaWork's replacement for
+/// AgentCore's Session grants, which Core clears on every rule update and on
+/// a mode switch. Matched only by Product's decision layer; Core only ever
+/// receives allow_once or deny_once.
+pub const PermissionGrant = struct {
+    pub const Effect = enum { allow, deny };
+    /// `exact_call`: the same tool with the same canonical arguments digest.
+    /// `file_target`: the same tool changing the same file.
+    /// `sensitive_read`: the same access (`access`) to the same path in a
+    /// sensitive place, by any tool.
+    /// `domain`: any fetch of the same host.
+    pub const Kind = enum { exact_call, file_target, sensitive_read, domain };
+    pub const Place = permission_decision.sensitive.Id;
+    pub const Access = permission_decision.ReadAccess;
+
+    id: u64,
+    effect: Effect,
+    kind: Kind,
+    tool_namespace: agent.PermissionToolNamespace,
+    tool_name: [permission_summary_field_capacity]u8 = undefined,
+    tool_name_len: usize = 0,
+    tool_binding: [permission_summary_field_capacity]u8 = undefined,
+    tool_binding_len: usize = 0,
+    /// Digest for `exact_call`; normalized path key for `file_target` and
+    /// `sensitive_read`; host for `domain`.
+    key: []u8,
+    /// The sensitive place a `sensitive_read` is in; null for other kinds.
+    place: ?Place = null,
+    /// What a `sensitive_read` covers: reading the file, listing names under
+    /// the root, or searching contents under it. Null for other kinds.
+    access: ?Access = null,
+    /// The answer that created it.
+    run_id: u64,
+    request_id: u64,
+
+    pub fn toolName(self: *const PermissionGrant) []const u8 {
+        return self.tool_name[0..self.tool_name_len];
+    }
+
+    pub fn toolBinding(self: *const PermissionGrant) []const u8 {
+        return self.tool_binding[0..self.tool_binding_len];
+    }
+
+    /// Text a grant may hold and history restores unchanged: valid UTF-8
+    /// within capacity, no control characters.
+    pub fn storableText(value: []const u8, capacity: usize, allow_empty: bool) bool {
+        if ((!allow_empty and value.len == 0) or value.len > capacity or !std.unicode.utf8ValidateSlice(value)) return false;
+        for (value) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+        return true;
+    }
+};
+
+/// The Task's remembered answers, deny and allow, in creation order.
+pub const PermissionGrants = struct {
+    items: std.ArrayList(PermissionGrant) = .empty,
+    next_id: u64 = 1,
+
+    pub fn full(self: *const PermissionGrants) bool {
+        return self.items.items.len >= permission_grant_capacity;
+    }
+
+    pub fn find(self: *const PermissionGrants, id: u64) ?*const PermissionGrant {
+        for (self.items.items) |*grant| if (grant.id == id) return grant;
+        return null;
+    }
+
+    pub fn deinit(self: *PermissionGrants, allocator: std.mem.Allocator) void {
+        for (self.items.items) |grant| allocator.free(grant.key);
+        self.items.deinit(allocator);
+        self.* = .{};
     }
 };
 
@@ -1552,6 +1712,8 @@ pub const DurableTaskRecord = struct {
     permission_interaction: PermissionInteraction,
     binding_epoch: u64 = initial_binding_epoch,
     approval_revision: u64 = 1,
+    /// Most recent Run whose cross-profile selection was durably committed.
+    last_live_profile_run_id: u64 = 0,
     /// Persisted current Task delegation; Run authority is captured separately.
     permission_review_delegated: bool = false,
     project_id: ?u64 = null,
@@ -1564,6 +1726,9 @@ pub const DurableTaskRecord = struct {
     title: []u8,
     title_redacted: bool = false,
     archived: bool = false,
+    /// The user pinned this Task. Kept while archived; navigation decides
+    /// where an archived Task shows, not this fact.
+    pinned: bool = false,
     runs: []?RunRecord,
     compacts: []?CompactRecord,
     /// The highest `compact_boundary` this Task has observed, read with the
@@ -1577,6 +1742,8 @@ pub const DurableTaskRecord = struct {
     ui_history: []?UiRecord,
     ui_history_count: usize = 0,
     ui_history_next: usize = 0,
+    /// Remembered answers for this Task; deleted with it.
+    permission_grants: PermissionGrants = .{},
     checkpoint: ?checkpoint_record.Record = null,
     checkpoint_anchor: CheckpointAnchor = .none,
     checkpoint_attempt: CheckpointAttempt = .none,
@@ -1611,6 +1778,8 @@ pub const ApprovalChange = struct {
         outcome_unknown,
     } = .waiting,
     baseline_confirmed: bool = false,
+    live_run_id: ?u64 = null,
+    correcting_mode: bool = false,
     recovery_attempt_id: ?u64 = null,
     recovery_wait: ?struct { binding_epoch: u64, reason: ApprovalRecoveryWait } = null,
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
@@ -1646,6 +1815,7 @@ pub const Task = struct {
     skills_unavailable: bool = false,
     approval_change: ?ApprovalChange = null,
     approval_result: ?ApprovalResult = null,
+    verifying_run_id: ?u64 = null,
     /// One recovery step may retire its candidate plus the three finishRecovery
     /// records. Further checkpoint transitions wait for this batch to enqueue.
     pending_checkpoint_retirements: [4]?@FieldType(checkpoint_record.Record, "blob") = @splat(null),
@@ -1675,6 +1845,11 @@ pub const Task = struct {
 
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {
         if (ApprovalMode.fromFacts(self.durable.permission_profile, self.durable.permission_review_delegated) != .auto_review) return .idle;
+        if (self.runtime.pending_ui_request_id != 0) {
+            if (findRunConst(self.durable.runs, self.runtime.active_run_id)) |run| {
+                if (run.prior_policy_request_id == self.runtime.pending_ui_request_id) return .needs_user;
+            }
+        }
         return self.runtime.permission_review.phaseForRequest(self.runtime.active_run_id, self.runtime.pending_ui_request_id);
     }
 
@@ -1794,6 +1969,7 @@ pub fn finalizedFileChangeObservation(run: *const RunRecord) FileChangeObservati
     const intact = if (terminal.cause) |cause| switch (cause) {
         .provider_failure,
         .tool_failure,
+        .environment_unavailable,
         .image_input_unsupported,
         .stale_catalog,
         .skill_not_found,
@@ -1801,6 +1977,7 @@ pub fn finalizedFileChangeObservation(run: *const RunRecord) FileChangeObservati
         .skill_policy_violation,
         .skill_unavailable,
         => true,
+        .conversation_too_large, .checkpoint_item_too_large, .admission_budget_unknown, .max_turns => true,
         .resource_limit => terminal.phase == .stopped,
         .user_cancel,
         .approval_mode_change,

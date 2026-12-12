@@ -7,6 +7,7 @@
 const std = @import("std");
 const sdk = @import("metask_agentcore");
 pub const ModelError = @import("model_error.zig").ModelError;
+pub const EnvironmentFault = @import("environment_fault.zig").EnvironmentFault;
 
 pub const SessionState = enum {
     idle,
@@ -304,6 +305,11 @@ pub const TerminalResult = struct {
     /// Validated supplemental observation; only OK + api_error makes it the
     /// explanation of the Run's model failure. Dependency failures suppress it.
     model_error: ?ModelError = null,
+    permission_verification: ?PermissionVerification = null,
+    /// AgentCore's latest `environment_fault` in this Run. With stop reason
+    /// `tool_loop` and `tripped()`, AgentCore's environment-fault breaker
+    /// ended the Run; `tool_loop` alone also covers other breakers.
+    environment_fault: ?EnvironmentFault = null,
 
     pub fn coreWasInvoked(self: *const TerminalResult) bool {
         return self.raw_status_code != null;
@@ -409,6 +415,19 @@ pub const EventReadyNotifier = struct {
     pub fn notify(self: EventReadyNotifier) EventReadyNotification {
         return self.notify_fn(self.context);
     }
+};
+
+pub const LivePermissionUpdate = union(enum) {
+    accepted: ?u64, // permission request already delivered under the old policy
+    busy,
+    rejected,
+    unavailable,
+};
+
+pub const PermissionVerification = union(enum) {
+    matched,
+    mismatch: PermissionMode,
+    unavailable,
 };
 
 pub const PermissionMode = enum {

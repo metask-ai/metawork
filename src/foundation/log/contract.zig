@@ -3,7 +3,7 @@ const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
-pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox };
+pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts };
 pub const Process = enum { ui, execution, renderer, launch };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -62,6 +62,10 @@ pub const Event = enum {
     @"mcp.apply_finished",
     @"mcp.process_failed",
     @"mcp.process_observation_unavailable",
+    @"mcp.connection_lost",
+    @"mcp.connection_restored",
+    @"mcp.connection_recovery_stopped",
+    @"mcp.connection_observation_unavailable",
     @"mcp.connection_test_finished",
     @"mcp.server_added",
     @"mcp.server_removed",
@@ -74,16 +78,21 @@ pub const Event = enum {
     @"task.runs_interrupted_on_load",
     @"task.rewind_position_rejected",
     @"task.instructions_update_failed",
+    @"task.reasoning_effort_update_failed",
     @"task.event_rejection",
     @"control.late_terminal_event",
     @"run.finished",
+    @"run.budget_limit",
+    @"task.checkpoint_limit",
     @"run.finished_model_error",
     @"permission.review_finished",
     @"permission.answered",
     @"task.create_rejected",
     @"input.rejected",
+    @"input.waiting",
     @"input.failed",
     @"task.compact_finished",
+    @"task.recovery_started",
     @"task.recovery_finished",
     @"app.exited",
     @"app.shutdown_received",
@@ -508,7 +517,7 @@ pub fn httpFailureOrigin(cause: http.Cause, phase: http.Phase) ?Origin {
     return switch (cause) {
         .dns_failed, .connect_failed, .tls_failed => .environment,
         .deadline_exceeded => switch (phase) {
-            .resolve, .connect => .environment,
+            .resolve, .connect, .tls => .environment,
             .admission, .send, .head, .body, .complete => .unknown,
         },
         .invalid_response => .external_service,

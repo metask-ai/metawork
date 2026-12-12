@@ -124,7 +124,7 @@ pub const Coordinator = struct {
         self.transition(phase, null);
     }
     fn checkCancel(self: *Coordinator) !void {
-        if (self.cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (self.cancellation.state.isSet()) return error.Cancelled;
     }
 
     fn tryInstallLock(self: *Coordinator) !?Io.File {
@@ -150,7 +150,7 @@ pub const Coordinator = struct {
         self.install(action) catch |err| {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.cancellation.state.load(.acquire) != 0 or err == error.Cancelled) {
+            if (self.cancellation.state.isSet() or err == error.Cancelled) {
                 self.transition(.cancelled, null);
             } else self.transition(.failed, switch (err) {
                 error.Network, error.Timeout => .network,
@@ -546,7 +546,7 @@ pub const TestDownload = struct {
         const self: *TestDownload = @ptrCast(@alignCast(ctx));
         self.calls += 1;
         if (self.pause) {
-            while (cancel.state.load(.acquire) == 0) Io.sleep(cancel.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
+            while (!cancel.state.isSet()) Io.sleep(cancel.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
         }
         if (self.full) {

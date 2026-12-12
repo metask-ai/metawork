@@ -109,6 +109,15 @@ const { SelectionMenu } = await vite.ssrLoadModule(
 const { useNewTaskDrafts, useTaskDrafts } = await vite.ssrLoadModule(
   "/src/features/composer/useTaskDrafts.ts",
 );
+const { HostDraftStore } = await vite.ssrLoadModule(
+  "/src/features/composer/host-drafts.ts",
+);
+/** Drafts kept in memory only, as without a Host that keeps them. */
+function memoryDrafts() {
+  const store = new HostDraftStore({});
+  store.state = "memory";
+  return store;
+}
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
@@ -218,7 +227,15 @@ test("SelectionMenu portals above Settings and supports keyboard selection", asy
   assert.equal(positioner.classList.contains("z-[120]"), true);
   assert.equal(positioner.classList.contains("z-50"), false);
 
-  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+  const alpha = screen.getByRole("option", { name: /Alpha/ });
+  await waitFor(() => assert.ok(document.activeElement === alpha));
+  await user.keyboard("{ArrowDown}{ArrowDown}");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement === screen.getByRole("option", { name: /Bravo/ }),
+    ),
+  );
+  await user.keyboard("{Enter}");
   assert.deepEqual(selected, ["bravo"]);
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, trigger);
@@ -353,6 +370,12 @@ test("SelectionMenu labels the custom group without adding a selectable item or 
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customGroup.querySelectorAll('[role="option"]').length, 2);
   assert.equal(screen.getAllByRole("option").length, 3);
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Official model" }),
+    ),
+  );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["custom-one"]);
 });
@@ -829,7 +852,7 @@ const completeModelCapabilities = {
 const presetModels = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -2402,10 +2425,11 @@ function renderComposer(overrides = {}, afterDraftCommit) {
   let setSlashCommandsFromTest;
   let setStopStateFromTest;
   let setSecurityEpochFromTest;
+  const draftStore = overrides.taskDraftId ? memoryDrafts() : null;
   function ComposerHarness() {
     const [localDraft, setDraft] = useState(initialDraft);
-    const owner = overrides.taskDraftId
-      ? useTaskDrafts(overrides.taskDraftId)
+    const owner = draftStore
+      ? useTaskDrafts(draftStore, overrides.taskDraftId)
       : null;
     const draft = owner?.draft ?? localDraft;
     useLayoutEffect(() => {
@@ -3035,6 +3059,115 @@ test("Task model trigger keeps the model name when the selection leaves the cata
     );
     cleanup();
   }
+});
+
+test("the narrow model menu offers the selected model's efforts inside details", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const chosen = [];
+  const menu = {
+    modelEditable: true,
+    modelLabel: "kimi-k3.1-pro",
+    selectedModelId: "kimi",
+    modelOptions: [{ selectionId: "kimi", displayName: "kimi-k3.1-pro" }],
+    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    onSelectReasoningEffort: (effort) => chosen.push(effort),
+  };
+  const openDetails = async () => {
+    act(() => screen.getByRole("combobox", { name: "Model" }).focus());
+    await user.keyboard("{ArrowDown}");
+    const detailsToggle = await screen.findByRole("button", {
+      name: "Model details",
+    });
+    assert.equal(screen.queryByRole("radiogroup"), null);
+    await user.click(detailsToggle);
+    return screen.findByRole("complementary", { name: "Model details" });
+  };
+  renderComposer(menu);
+  const details = await openDetails();
+  const group = within(details).getByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  assert.deepEqual(
+    within(details)
+      .getAllByRole("heading", { level: 4 })
+      .map((h) => h.textContent),
+    ["Capabilities", "Reasoning effort"],
+  );
+  const radios = within(group).getAllByRole("radio");
+  // Only the declared efforts, in order: no Default and no reasoning off.
+  assert.deepEqual(
+    radios.map((radio) => radio.textContent),
+    ["Low", "High", "Max"],
+  );
+  assert.deepEqual(
+    radios.map((radio) => radio.getAttribute("aria-checked")),
+    ["false", "false", "true"],
+  );
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(chosen, ["low"]);
+  cleanup();
+
+  // Nothing preselected without a remembered effort or a default.
+  renderComposer({
+    ...menu,
+    reasoningEffort: { efforts: ["low", "high"], selected: null },
+  });
+  for (const radio of within(await openDetails()).getAllByRole("radio"))
+    assert.equal(radio.getAttribute("aria-checked"), "false");
+  cleanup();
+
+  // Busy while the choice is being saved.
+  renderComposer({ ...menu, reasoningEffortPending: true });
+  for (const radio of within(await openDetails()).getAllByRole("radio"))
+    assert.equal(radio.disabled, true);
+  cleanup();
+
+  // A model with no choice offers none.
+  renderComposer({ ...menu, reasoningEffort: null });
+  assert.equal(within(await openDetails()).queryByRole("radiogroup"), null);
+});
+
+test("the wide model menu shows effort only in the selected model's details", async (ctx) => {
+  const originalMatchMedia = dom.window.matchMedia;
+  ctx.mock.method(dom.window, "matchMedia", (query) => ({
+    ...originalMatchMedia(query),
+    matches: query === "(min-width: 1101px)",
+  }));
+  const chosen = [];
+  const user = userEvent.setup({ document });
+  const metadata = emptyModelMetadata();
+  metadata.capabilities.pdfInput = true;
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha" },
+      { selectionId: "beta", displayName: "Beta", metadata },
+    ],
+    reasoningEffort: { efforts: ["low", "high"], selected: "high" },
+    onSelectReasoningEffort: (effort) => chosen.push(effort),
+  });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const details = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
+  assert.ok(
+    within(details).getByRole("radiogroup", { name: "Reasoning effort" }),
+  );
+
+  const beta = screen.getByRole("option", { name: "Beta" });
+  await user.hover(beta);
+  assert.ok(within(details).getByRole("heading", { name: "Beta" }));
+  assert.ok(within(details).getByText("PDF"));
+  assert.equal(screen.queryByRole("radiogroup"), null);
+  assert.equal(beta.getAttribute("aria-selected"), "false");
+
+  await user.unhover(beta);
+  assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
+  await user.click(within(details).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(chosen, ["low"]);
 });
 
 test("detached Conversation uses the ordinary send action", async () => {
@@ -4460,27 +4593,6 @@ test("Office file drafts are sendable with an explicit instruction", () => {
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, false);
 });
 
-test("ZIP file drafts quietly require an explicit user instruction", () => {
-  renderComposer({
-    attachmentsEnabled: true,
-    canSubmit: false,
-    draft: {
-      kind: "multimodal",
-      text: " \n",
-      attachments: [
-        {
-          token: "a".repeat(48),
-          kind: "file",
-          displayName: "archive.zip",
-          sizeBytes: "128",
-        },
-      ],
-    },
-  });
-  assert.equal(screen.queryByRole("status"), null);
-  assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
-});
-
 test("file size rejection displays the Host limit and preserves ready chips", () => {
   renderComposer({
     attachmentsEnabled: true,
@@ -4696,8 +4808,9 @@ test("cancelling keeps one disabled action and the existing text editable", () =
 });
 test("attachment draft handoff is synchronous and rejects changed or missing targets", () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness({ id }) {
-    drafts = useNewTaskDrafts(id);
+    drafts = useNewTaskDrafts(store, id);
     return null;
   }
   const view = render(createElement(Harness, { id: "attachment-handoff-one" }));
@@ -4753,14 +4866,14 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
   });
 });
 
-function approvalElement(task, overrides = {}) {
+function approvalElement(task, overrides = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(ApprovalModeMenu, {
@@ -4794,7 +4907,13 @@ test("existing conversation approval selection is Host-controlled and restores k
   await user.keyboard("{Enter}");
   assert.match(
     (await screen.findByRole("option", { name: /Full access/ })).textContent,
-    /Stops the current run/,
+    /Takes effect right away\. Operations already in progress continue\./,
+  );
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: /Manual approval/ }),
+    ),
   );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["auto_review"]);
@@ -4810,6 +4929,55 @@ test("existing conversation approval selection is Host-controlled and restores k
   assert.match(trigger.textContent, /Automatic approval/);
   await user.keyboard("{Enter}{Escape}");
   assert.equal(document.activeElement, trigger);
+});
+
+test("a published live revision accepts a second selection before terminal verification", async () => {
+  const selected = [];
+  const user = userEvent.setup({ document: dom.window.document });
+  render(
+    approvalElement(
+      {
+        ...approvalTask,
+        approvalMode: "full_access",
+        approvalRevision: "3",
+        approvalResult: { revision: "3", outcome: "verifying", reason: null },
+      },
+      { onSelect: (mode) => selected.push(mode) },
+      "zh-CN",
+    ),
+  );
+  assert.equal(screen.queryByRole("status"), null);
+  const trigger = screen.getByRole("combobox", { name: "审批模式" });
+  assert.match(trigger.textContent, /完全访问/);
+  assert.equal(trigger.disabled, false);
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const manual = await screen.findByRole("option", { name: /人工审批/ });
+  assert.match(manual.textContent, /立即生效，正在进行的操作会继续完成。/);
+  await user.click(manual);
+  assert.deepEqual(selected, ["manual"]);
+  assert.equal(document.activeElement, trigger);
+});
+
+test("failed terminal verification shows the failure and the mode confirmed by the Host", () => {
+  render(
+    approvalElement({
+      ...approvalTask,
+      activeOperation: null,
+      approvalMode: "manual",
+      approvalRevision: "4",
+      approvalResult: {
+        revision: "4",
+        outcome: "failed",
+        reason: "mode_update_failed",
+      },
+    }),
+  );
+  assert.match(screen.getByRole("status").textContent, /could not be changed/);
+  assert.match(
+    screen.getByRole("combobox", { name: "Approval mode" }).textContent,
+    /Manual approval/,
+  );
 });
 
 test("approval pending, unavailable and unknown states admit no duplicate mode and refresh only", async () => {
@@ -5109,14 +5277,20 @@ test("Workspace menu separates the folder picker and mutes directory status hint
     { name: "Open local folder", picker: 1, trailing: [] },
     { name: "Default", picker: 0, trailing: [] },
   ]);
-  assert.ok(options[3].previousElementSibling);
+  const footer = options[3].closest(".composer-workspace-actions");
+  assert.ok(footer);
+  assert.equal(options[4].parentElement, footer);
+  assert.equal(
+    options[0].parentElement.className,
+    "composer-workspace-directories",
+  );
   const stylesheet = readFileSync(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
   );
   assert.match(
     stylesheet,
-    /\.composer-workspace-menu\s+\.selection-menu-item:has\(\.composer-workspace-picker-icon\):not\(\s*:first-child\s*\)::before\s*\{[^}]*border-top: 1px solid/su,
+    /\.composer-workspace-actions\s*\{[^}]*border-top: 1px solid/su,
   );
   assert.match(
     stylesheet,
@@ -5229,8 +5403,9 @@ test("Composer draft kind changes do not reclaim focus from another control", as
 
 test("send acknowledgement preserves newer text and unsubmitted attachments", () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness() {
-    drafts = useNewTaskDrafts("send-acknowledgement");
+    drafts = useNewTaskDrafts(store, "send-acknowledgement");
     return null;
   }
   render(createElement(Harness));
@@ -5300,4 +5475,61 @@ test("Global search distinguishes a pending work page and exposes bounded contin
   assert.equal(more, 1);
   assert.equal(first, 1);
   view.unmount();
+});
+
+test("Model picker details show only the name and Host-declared inputs without selecting", async () => {
+  const choices = [];
+  const metadata = emptyModelMetadata();
+  metadata.capabilities.imageInput = true;
+  metadata.capabilities.textInput = true;
+  metadata.maxInputTokens = "128000";
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha" },
+      { selectionId: "beta", displayName: "Beta", group: "custom", metadata },
+    ],
+    onSelectModel: (id) => choices.push(id),
+  });
+  const user = userEvent.setup({ document });
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  await screen.findByRole("listbox");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Alpha", exact: true }),
+    ),
+  );
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.keyboard("{ArrowDown}");
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const detail = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  await within(detail).findByRole("heading", { name: "Beta" });
+  assert.deepEqual(
+    [...detail.querySelectorAll(".model-picker-capabilities span")].map(
+      (chip) => chip.textContent,
+    ),
+    ["Text", "Images"],
+  );
+  assert.equal(within(detail).queryByText("128,000 tokens"), null);
+  // Nothing beyond the Host name and declared inputs: no tags, blurbs or metrics.
+  assert.equal(detail.textContent, "Back to modelsBetaCapabilitiesTextImages");
+  assert.deepEqual(choices, []);
+  await user.click(screen.getByRole("button", { name: "Back to models" }));
+  await user.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  await waitFor(() => assert.deepEqual(choices, ["beta"]));
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, trigger);
 });

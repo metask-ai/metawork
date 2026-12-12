@@ -18,6 +18,13 @@ pub const RendererBridgeConnect = struct {
 };
 pub const EventDisconnect = struct { generation: []const u8 };
 pub const ModelsResetStore = struct { expectedRevision: []const u8 };
+pub const ModelsSetReasoningEffort = struct {
+    modelRef: struct {
+        sourceId: []const u8,
+        modelId: []const u8,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
+};
 pub const UpdateDownload = struct { expectedVersion: []const u8 };
 
 pub const WireText = struct {
@@ -252,6 +259,11 @@ pub const WorkspaceIdentity = struct {
     workspaceId: []const u8,
     expectedWorkspaceEpoch: []const u8,
 };
+pub const WorkspaceProjectPin = struct {
+    workspaceId: []const u8,
+    expectedWorkspaceEpoch: []const u8,
+    pinned: bool,
+};
 pub const AutomaticWorkspaceRootMutation = struct {
     expectedGeneration: []const u8,
 };
@@ -303,7 +315,9 @@ pub const InboxSend = struct {
 /// One feedback report. `diagnostics` carries closed identifiers and
 /// numbers only; `transcriptBytes` names the session staged under `key`.
 /// Without `generation` it comes from the startup window before any
-/// Workbench connection, and then carries no session.
+/// App connection, and then carries no session. `automatic` marks a
+/// report MetaWork sends on its own; `taskId` and `runId` name what the user
+/// reported from.
 pub const FeedbackSubmit = struct {
     generation: ?[]const u8 = null,
     requestId: []const u8,
@@ -315,6 +329,49 @@ pub const FeedbackSubmit = struct {
     diagnostics: ?FeedbackDiagnostics = null,
     transcriptBytes: ?[]const u8 = null,
     crash: bool = false,
+    automatic: bool = false,
+    taskId: ?[]const u8 = null,
+    runId: ?[]const u8 = null,
+};
+
+/// A change to the settings the user decides; absent fields are unchanged.
+pub const SettingsChange = struct {
+    displayLanguage: ?[]const u8 = null,
+    automaticErrorReports: ?bool = null,
+    modelSetupIntroduced: ?bool = null,
+};
+
+/// Which draft: exactly one id, the one its kind names.
+pub const DraftSlot = struct {
+    kind: []const u8,
+    taskId: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    operationId: ?[]const u8 = null,
+};
+
+pub const DraftRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    slot: DraftSlot,
+};
+
+/// `value` null removes the draft; its shape follows the slot's kind.
+pub const DraftWrite = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    slot: DraftSlot,
+    value: std.json.Value,
+};
+
+/// Transition: handoffs an older release kept in the WebView.
+pub const DraftImport = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    items: []const struct {
+        operationId: []const u8,
+        record: std.json.Value,
+        content: std.json.Value,
+    },
 };
 
 /// One part of a report's transcript, appended where the staged bytes end.
@@ -378,6 +435,10 @@ pub const SkillInstall = struct {
 };
 pub const SkillReimport = SkillInstall;
 pub const SkillIdentity = struct { installId: []const u8 };
+pub const ExternalSkillUninstall = struct {
+    skillId: []const u8,
+    expectedCatalogRevision: []const u8,
+};
 pub const McpCreateStdioServer = struct {
     expectedDesiredGeneration: []const u8,
     displayName: []const u8,
@@ -818,6 +879,7 @@ pub const AttachmentReceiveAppend = struct {
     dataBase64: []const u8,
 };
 pub const TaskSetProject = struct { taskId: []const u8, projectId: ?[]const u8 };
+pub const TaskSetPinned = struct { taskId: []const u8, pinned: bool };
 pub const TaskRename = struct { taskId: []const u8, title: []const u8 };
 pub const TaskArchive = struct { taskId: []const u8, archived: bool };
 pub const TaskDelete = struct { taskId: []const u8 };

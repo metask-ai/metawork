@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,17 +41,17 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   assert.equal(paths.has(`app${sep}App.tsx`), true);
   assert.equal(
     [...paths].some(
-      (path) => path.startsWith(`workbench${sep}`) && path.endsWith(".tsx"),
+      (path) => path.startsWith(`app-state${sep}`) && path.endsWith(".tsx"),
     ),
     false,
-    "workbench/ owns projection consumption, not React product views",
+    "app-state/ owns projection consumption, not React product views",
   );
 
   for (const file of files) {
     const source = await readFile(file, "utf8");
     const parts = sourceParts(file);
     const layer = parts[0];
-    if (layer === "workbench")
+    if (layer === "app-state")
       assert.equal(
         /from\s+["']react/.test(source),
         false,
@@ -67,13 +68,13 @@ test("Renderer modules preserve the approved dependency direction", async () => 
       const targetParts = sourceParts(resolve(dirname(file), specifier));
       if (layer === "bridge")
         assert.equal(
-          ["app", "features", "workbench", "components", "i18n"].includes(
+          ["app", "features", "app-state", "components", "i18n"].includes(
             targetParts[0],
           ),
           false,
           `${relative(sourceRoot, file)} imports product layer ${specifier}`,
         );
-      if (layer === "workbench")
+      if (layer === "app-state")
         assert.equal(
           ["app", "features", "components", "i18n"].includes(targetParts[0]),
           false,
@@ -81,7 +82,7 @@ test("Renderer modules preserve the approved dependency direction", async () => 
         );
       if (layer === "components")
         assert.equal(
-          ["app", "features", "bridge", "workbench"].includes(targetParts[0]),
+          ["app", "features", "bridge", "app-state"].includes(targetParts[0]),
           false,
           `${relative(sourceRoot, file)} is not a reusable UI primitive`,
         );
@@ -122,7 +123,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
 
     assert.doesNotMatch(
       source,
-      /from\s+["']\.\.\/(?:features|bridge|workbench|app)\//,
+      /from\s+["']\.\.\/(?:features|bridge|app-state|app)\//,
       `${path} must not import product or transport owners`,
     );
     assert.doesNotMatch(
@@ -173,7 +174,7 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
   assert.doesNotMatch(composer, legacy);
 });
 
-test("Account states never replace or reinterpret the Workbench", async () => {
+test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const newTask = await readFile(
     resolve(sourceRoot, "features", "tasks", "NewTaskView.tsx"),
@@ -215,7 +216,7 @@ test("Account states never replace or reinterpret the Workbench", async () => {
 test("Task persistence failure remains diagnostic without blocking mutations", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const store = await readFile(
-    resolve(sourceRoot, "workbench", "store.ts"),
+    resolve(sourceRoot, "app-state", "store.ts"),
     "utf8",
   );
   const taskList = await readFile(
@@ -226,16 +227,13 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
     resolve(sourceRoot, "components", "ConfirmationNotice.tsx"),
     "utf8",
   );
-  assert.match(app, /const workbenchMutationDisabled =\s*bridgeUnavailable;/);
+  assert.match(app, /const appMutationDisabled =\s*bridgeUnavailable;/);
   assert.doesNotMatch(app, /taskHistoryMutationBlocked/);
   assert.doesNotMatch(store, /taskHistoryMutationBlocked/);
+  assert.match(app, /const taskMutationDisabled =\s*appMutationDisabled \|\|/);
   assert.match(
     app,
-    /const taskMutationDisabled =\s*workbenchMutationDisabled \|\|/,
-  );
-  assert.match(
-    app,
-    /actionDisabled=\{workbenchMutationDisabled \|\| workspaceBusy\}/,
+    /actionDisabled=\{appMutationDisabled \|\| workspaceBusy\}/,
   );
   assert.match(app, /<TaskList[\s\S]*tasks=\{navigableTaskItems\}/);
   assert.match(taskList, /className="task-list-item focus-ring"/);
@@ -269,8 +267,8 @@ test("draft Workspace selection stays local until Task creation", async () => {
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
   const [app, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "workbench", "store.ts"), "utf8"),
-    readFile(resolve(sourceRoot, "workbench", "selectors.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "app-state", "store.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "app-state", "selectors.ts"), "utf8"),
   ]);
   assert.doesNotMatch(app, /navigationWorkspaceId|activeWorkspaceId/);
   assert.doesNotMatch(store, /activeWorkspaceId/);
@@ -282,11 +280,11 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   );
   assert.match(
     app,
-    /const selectedTaskSummary = snapshot\.taskIndex\.find\(\s*\(task\) => task\.id === workbench\.activeTaskId/,
+    /const selectedTaskSummary = snapshot\.taskIndex\.find\(\s*\(task\) => task\.id === appState\.activeTaskId/,
   );
 });
 
-test("Settings is a full content overlay that preserves the Workbench mount", async () => {
+test("Settings is a full content overlay that preserves the App mount", async () => {
   const [app, shell, status, css] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
     readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
@@ -397,7 +395,7 @@ test("Settings is a full content overlay that preserves the Workbench mount", as
   assert.doesNotMatch(settings, /settings-workspaces|WorkspaceSettings/);
 });
 
-test("workbench columns use bounded proportional Flex without an overlay resizer", async () => {
+test("app columns use bounded proportional Flex without an overlay resizer", async () => {
   const shell = await readFile(
     resolve(sourceRoot, "app", "AppShell.tsx"),
     "utf8",
@@ -445,7 +443,7 @@ test("workbench columns use bounded proportional Flex without an overlay resizer
   assert.match(shell, /metawork\.panel\.task\.share/);
   assert.doesNotMatch(shell, /metawork\.panel\.task\.width/);
   assert.match(shell, /new ResizeObserver/);
-  assert.match(shell, /ref=\{workbenchElement\}[\s\S]*?className="app-window"/);
+  assert.match(shell, /ref=\{appElement\}[\s\S]*?className="app-window"/);
   assert.doesNotMatch(shell, /<div\s+ref=\{[^}]+\}\s+className="app-columns"/);
   assert.match(shell, /\{effectiveRightPanelOpen && rightPanelDocked && \(/);
 });
@@ -482,7 +480,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
 
-  assert.match(shell, /workbench-commandbar/);
+  assert.match(shell, /app-commandbar/);
   assert.match(shell, /attentionNotice/);
   assert.match(shell, /commandbar-alert-slot/);
   assert.match(shell, /aria-live="polite"/);
@@ -518,7 +516,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   assert.match(css, /--window-bar-height: 52px/);
   assert.doesNotMatch(
     css,
-    /\.workbench-commandbar::before\s*\{[^}]*border-right:/,
+    /\.app-commandbar::before\s*\{[^}]*border-right:/,
     "the resting sidebar divider starts below the titlebar",
   );
   assert.match(
@@ -646,4 +644,170 @@ test("overlay popups stay mounted while their root can animate closed", async ()
       );
     }
   }
+});
+
+test("the Renderer keeps the retired Workbench names of the whole App out", async () => {
+  assert.equal(existsSync(resolve(sourceRoot, "workbench")), false);
+  const retired =
+    /\bWorkbench(?:Snapshot|Connection\w*|State|Action|ScopeSupersededError)\b|\b(?:decode|fetch)WorkbenchSnapshot\b|\bonWorkbenchRevision\b|\bworkbenchReducer\b|\binitialWorkbenchState\b|\bdispatchWorkbench\b|\bsearchWorkbench\b|\bopenWorkbenchPage\b|\bworkbenchMutationDisabled\b|metawork\.workbench\.|metawork:workbench-changed|\bdesktopWorkbenchWidth\b|\bresolveWorkbenchColumns\b|\bwideWorkbench\b|\bworkbenchElement\b|workbench-commandbar|--workbench-content-surface/;
+  for (const file of [
+    ...(await sourceFiles(sourceRoot)),
+    resolve(sourceRoot, "index.css"),
+  ])
+    assert.doesNotMatch(
+      await readFile(file, "utf8"),
+      retired,
+      relative(sourceRoot, file),
+    );
+});
+
+/**
+ * Transition T6 (frontend/src/app/legacy-preferences-import.ts): only its
+ * module names the localStorage keys of the settings the Host now keeps, and
+ * only the settings hook imports it.
+ */
+const legacyPreferenceModule = "app/legacy-preferences-import.ts";
+const legacyPreferenceImporters = ["app/host-settings.ts"];
+const legacyPreferenceKeys = [
+  "metawork.locale",
+  "metawork.feedback.automatic-error-reports",
+  "metawork.model-setup-handled",
+];
+
+function legacyPreferenceViolations(path, source) {
+  const violations = [];
+  if (path !== legacyPreferenceModule)
+    for (const key of legacyPreferenceKeys)
+      if (new RegExp(`["'\`]${key.replaceAll(".", "\\.")}["'\`]`).test(source))
+        violations.push(`${path} names ${key}`);
+  if (
+    !legacyPreferenceImporters.includes(path) &&
+    [...relativeImports(source)].some((target) =>
+      target.endsWith("legacy-preferences-import.ts"),
+    )
+  )
+    violations.push(`${path} imports ${legacyPreferenceModule}`);
+  return violations;
+}
+
+test("transition T6 keeps the old preference keys and their import in one module", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyPreferenceViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  assert.ok(
+    files.some(
+      (file) =>
+        relative(sourceRoot, file).split(sep).join("/") ===
+        legacyPreferenceModule,
+    ),
+    `${legacyPreferenceModule} is registered but missing`,
+  );
+  for (const [path, source] of [
+    ["i18n/provider.tsx", 'const storageKey = "metawork.locale";'],
+    [
+      "features/feedback/FeedbackReports.tsx",
+      "readLocalPreference('metawork.feedback.automatic-error-reports')",
+    ],
+    ["app/App.tsx", "const key = `metawork.model-setup-handled`;"],
+    [
+      "app/App.tsx",
+      'import { importLegacyPreferences } from "./legacy-preferences-import.ts";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyPreferenceViolations(path, source),
+      [],
+      `the T6 rule must reject ${source} in ${path}`,
+    );
+  // The first-paint hint is a different key, and the owning module may name the old ones.
+  assert.deepEqual(
+    legacyPreferenceViolations(
+      "i18n/provider.tsx",
+      'const hintKey = "metawork.locale-hint";',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    legacyPreferenceViolations(
+      legacyPreferenceModule,
+      'displayLanguage: "metawork.locale",',
+    ),
+    [],
+  );
+});
+
+const legacyHandoffModule = "app/legacy-handoff-drafts-import.ts";
+const legacyHandoffImporters = ["app/host-drafts.ts"];
+const legacyHandoffPrefixes = [
+  "metawork.handoff.v1.",
+  "metawork.new-task-project-draft.v1.",
+  "metawork.task-draft.",
+];
+
+function legacyHandoffViolations(path, source) {
+  const violations = [];
+  if (path !== legacyHandoffModule)
+    for (const prefix of legacyHandoffPrefixes)
+      if (source.includes(prefix)) violations.push(`${path} names ${prefix}`);
+  if (
+    !legacyHandoffImporters.includes(path) &&
+    [...relativeImports(source)].some((target) =>
+      target.endsWith("legacy-handoff-drafts-import.ts"),
+    )
+  )
+    violations.push(`${path} imports ${legacyHandoffModule}`);
+  return violations;
+}
+
+test("the handoff drafts import keeps the old draft keys and its call in one module", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyHandoffViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  assert.ok(
+    files.some(
+      (file) =>
+        relative(sourceRoot, file).split(sep).join("/") === legacyHandoffModule,
+    ),
+    `${legacyHandoffModule} is registered but missing`,
+  );
+  for (const [path, source] of [
+    [
+      "features/inbox/handoff-drafts.ts",
+      'const prefix = "metawork.handoff.v1.";',
+    ],
+    [
+      "features/composer/drafts.ts",
+      'const newTaskPrefix = "metawork.new-task-project-draft.v1.";',
+    ],
+    [
+      "features/composer/drafts.ts",
+      'const legacyTaskPrefix = "metawork.task-draft.";',
+    ],
+    [
+      "app/App.tsx",
+      'import { importLegacyHandoffDrafts } from "./legacy-handoff-drafts-import.ts";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyHandoffViolations(path, source),
+      [],
+      `the handoff import rule must reject ${source} in ${path}`,
+    );
+  assert.deepEqual(
+    legacyHandoffViolations(
+      legacyHandoffModule,
+      'const recordPrefix = "metawork.handoff.v1.";',
+    ),
+    [],
+  );
 });

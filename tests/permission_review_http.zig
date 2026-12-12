@@ -6,6 +6,39 @@ const http = @import("completion_http_backend");
 const options = @import("review_http_fixture_options");
 const evaluation = @import("permission_review_evaluation");
 
+test "review diagnostics count DNS failures on the caller before transport returns" {
+    const Dns = struct {
+        fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, queue: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+            defer queue.close(std.Io.Threaded.global_single_threaded.io());
+            return error.UnknownHostName;
+        }
+    };
+    var trace: @import("permission_review_network_trace").Trace = undefined;
+    try trace.init(std.testing.io);
+    defer trace.deinit();
+    var engine: @import("metawork_http_transport").Engine = undefined;
+    trace.initEngine(&engine, std.testing.allocator);
+    defer engine.deinit();
+    engine.lookup = Dns.lookup;
+    var backend: http.Backend = .{ .http = &engine };
+    const transport = trace.wrap(backend.transport());
+    trace.prepare();
+    var token = agent.CompletionCancellation.init(transport);
+    var output: [8]u8 = undefined;
+    try std.testing.expectError(error.DnsFailed, transport.perform(.{
+        .url = "https://trace.invalid/",
+        .body = "{}",
+        .headers = &.{},
+        .connect_timeout_ms = 5_000,
+        .idle_timeout_ms = 5_000,
+        .source = "fixture",
+    }, &token, &output));
+    const dns = trace.report().finished.?.dns;
+    try std.testing.expectEqual(1, dns.calls);
+    try std.testing.expectEqual(1, dns.errors);
+    try std.testing.expectEqual(0, dns.pending);
+}
+
 const Fixture = struct {
     child: std.process.Child,
     base: []u8,
@@ -59,14 +92,14 @@ test "review HTTP deadline joins the old request and isolates later 503 invalid 
     try std.testing.expect(trace.io().userdata == threaded.io().userdata);
     try std.testing.expect(trace.io().vtable != threaded.io().vtable);
     inline for (@typeInfo(std.Io.VTable).@"struct".fields) |field| {
-        if (comptime !std.mem.eql(u8, field.name, "netLookup") and !std.mem.eql(u8, field.name, "netConnectIp") and !std.mem.eql(u8, field.name, "netRead") and !std.mem.eql(u8, field.name, "netWrite")) {
+        if (comptime !std.mem.eql(u8, field.name, "netConnectIp") and !std.mem.eql(u8, field.name, "netRead") and !std.mem.eql(u8, field.name, "netWrite")) {
             try std.testing.expect(@field(trace.table, field.name) == @field(threaded.io().vtable.*, field.name));
         }
     }
     var duplicate_trace: @import("permission_review_network_trace").Trace = undefined;
     try std.testing.expectError(error.DiagnosticTraceAlreadyActive, duplicate_trace.init(threaded.io()));
     var engine: @import("metawork_http_transport").Engine = undefined;
-    engine.init(std.testing.allocator, trace.io());
+    trace.initEngine(&engine, std.testing.allocator);
     defer engine.deinit();
     var backend = http.Backend{ .http = &engine };
     var observed = evaluation.ObservedTransport{ .inner = trace.wrap(backend.transport()), .trace = &trace };
@@ -78,7 +111,7 @@ test "review HTTP deadline joins the old request and isolates later 503 invalid 
     trace.prepare();
     var early_cancellation = owner.newCancellation();
     early_cancellation.request();
-    try std.testing.expect(owner.complete(.{ .messages = &.{.{ .role = .user, .text = "synthetic" }}, .max_output_tokens = 1, .connect_timeout_ms = 1_000 }, &early_cancellation).failure == .cancelled);
+    try std.testing.expect(owner.complete(.{ .messages = &.{.{ .role = .user, .text = "synthetic" }}, .max_output_tokens = 1, .connect_timeout_ms = 1_000, .idle_timeout_ms = 1_000 }, &early_cancellation).failure == .cancelled);
     try std.testing.expect(trace.report().cancelled_before_transport);
     try std.testing.expect(trace.report().finished == null);
     const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);

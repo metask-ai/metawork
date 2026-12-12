@@ -24,6 +24,7 @@ pub const Source = struct {
 };
 
 pub const Expectation = struct {
+    revoke_session_grants: bool = false,
     logical_session_id: []const u8,
     checkpoint_generation: u64,
     last_run_id: u64,
@@ -70,6 +71,8 @@ pub const Report = struct {
     invalidated_skill_authority: u32,
     restored_permission_rules: u32,
     invalidated_permission_rules: u32,
+    /// Host invalidation after the verified Core restore report, before admission.
+    revoked_after_restore: bool = false,
     invalidated_mcp_bindings: u32,
 };
 
@@ -275,18 +278,13 @@ pub fn restore(
         return failWithCandidate(api, candidate, dependencyFailure(.report));
     }
 
-    const described = checkpoint.describe(
-        allocator,
-        api,
-        candidate,
-        .{
-            .checkpoint_generation = expectation.checkpoint_generation,
-            .last_run_id = expectation.last_run_id,
-            .last_compact_id = expectation.last_compact_id,
-            .model = expectation.model,
-        },
-    );
-    var description = switch (described) {
+    const expected_description: checkpoint.Expectation = .{
+        .checkpoint_generation = expectation.checkpoint_generation,
+        .last_run_id = expectation.last_run_id,
+        .last_compact_id = expectation.last_compact_id,
+        .model = expectation.model,
+    };
+    var description = switch (checkpoint.describe(allocator, api, candidate, expected_description)) {
         .success => |value| value,
         .failure => |failure| {
             return failWithCandidate(api, candidate, mapDescriptionFailure(failure));
@@ -310,6 +308,35 @@ pub fn restore(
         return failWithCandidate(api, candidate, dependencyFailure(.describe));
     }
 
+    const revoke = expectation.revoke_session_grants and report.permission.restored_rules != 0;
+    if (revoke) {
+        // Reapply the exact Host rules on the unpublished idle candidate.
+        // This starts a fresh generation without switching its mode.
+        const code = api.sessionControl().updatePermissionRules()(candidate, host.permission_rules, &diagnostic);
+        const valid = validOwnedBytes(diagnostic);
+        releaseOwned(api, &diagnostic);
+        if (!valid or code != wire.STATUS_OK) {
+            description.deinit();
+            const reason = sdk.Status.fromCode(code) catch return failWithCandidate(api, candidate, dependencyFailure(.restore));
+            return failWithCandidate(api, candidate, if (valid) failureForStatus(reason, .none) else dependencyFailure(.restore));
+        }
+        var after = switch (checkpoint.describe(allocator, api, candidate, expected_description)) {
+            .success => |value| value,
+            .failure => |failure| {
+                description.deinit();
+                return failWithCandidate(api, candidate, mapDescriptionFailure(failure));
+            },
+        };
+        const verified = std.mem.eql(u8, after.session_id, description.session_id) and after.lifecycle == .idle and
+            after.registered and after.origin == .restored and after.permission_mode == description.permission_mode and after.policy_generation > description.policy_generation;
+        description.deinit();
+        if (!verified) {
+            after.deinit();
+            return failWithCandidate(api, candidate, dependencyFailure(.describe));
+        }
+        description = after;
+    }
+
     return .{ .success = .{
         .raw_session = candidate,
         .report = .{
@@ -323,6 +350,7 @@ pub fn restore(
             .invalidated_skill_authority = report.skill.invalidated,
             .restored_permission_rules = report.permission.restored_rules,
             .invalidated_permission_rules = report.permission.invalidated_rules,
+            .revoked_after_restore = revoke,
             .invalidated_mcp_bindings = report.mcp.invalidated_bindings,
         },
         .description = description,
@@ -380,6 +408,8 @@ fn failureForStatus(status: sdk.Status, local: LocalSourceFailure) Failure {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         .ok,
         => dependencyFailure(.restore),
     };

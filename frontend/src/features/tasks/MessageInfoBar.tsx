@@ -61,7 +61,10 @@ export function MessageInfoBar({
   );
   const metadata =
     time || model ? (
-      <span className="message-info-metadata">
+      <span
+        className="message-info-metadata"
+        tabIndex={time || onCopy || onEdit ? undefined : 0}
+      >
         {time && (
           <Tooltip.Root>
             <Tooltip.Trigger

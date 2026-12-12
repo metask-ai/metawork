@@ -9,6 +9,7 @@ const component = @import("metawork_product_office_component");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
+const drafts = @import("metawork_product_drafts");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -26,7 +27,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 29;
+const async_product_handler_count = 32;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -75,6 +76,38 @@ fn unavailableDialog(_: ?*anyopaque, _: u64, _: u64, _: product_control.NativeDi
 }
 /// A composition without a window system has no banner to label.
 fn ignoreNotificationText(_: ?*anyopaque, _: *const notification_text.Table) void {}
+
+fn settingsChange(wire: handlers.SettingsChange) !SettingsChange {
+    return .{
+        .display_language = if (wire.displayLanguage) |text|
+            std.meta.stringToEnum(notification_text.Locale, text) orelse return error.InvalidBridgePayload
+        else
+            null,
+        .automatic_error_reports = wire.automaticErrorReports,
+        .model_setup_introduced = wire.modelSetupIntroduced,
+    };
+}
+
+fn writeSettingsView(output: []u8, view: SettingsView) ![]const u8 {
+    return std.fmt.bufPrint(output, "{{\"displayLanguage\":{s},\"automaticErrorReports\":{},\"modelSetupIntroduced\":{},\"available\":{}}}", .{
+        if (view.display_language) |language| switch (language) {
+            .@"en-US" => "\"en-US\"",
+            .@"zh-CN" => "\"zh-CN\"",
+            .pseudo => "\"pseudo\"",
+        } else "null",
+        view.automatic_error_reports,
+        view.model_setup_introduced,
+        view.available,
+    });
+}
+
+fn writeSettingsResult(output: []u8, accepted: bool, view: SettingsView) ![]const u8 {
+    const head = try std.fmt.bufPrint(output, "{{\"accepted\":{},\"settings\":", .{accepted});
+    const body = try writeSettingsView(output[head.len..], view);
+    if (head.len + body.len >= output.len) return error.NoSpaceLeft;
+    output[head.len + body.len] = '}';
+    return output[0 .. head.len + body.len + 1];
+}
 fn cancelUnavailableDialog(_: ?*anyopaque, _: u64) void {}
 
 pub const Platform = struct {
@@ -227,9 +260,77 @@ pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
     stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
-    /// The size of the previous launch's crash summary, when there is one.
-    crash_fn: *const fn (*anyopaque) ?usize,
+    describe_fn: *const fn (*anyopaque) FeedbackDescription,
 };
+
+pub const FeedbackDescription = struct {
+    /// The previous launch's crash summary, until a report has taken it.
+    crash_bytes: ?usize,
+    /// Whether the logs a report carries include detailed diagnostics.
+    detail_logs: bool,
+    /// Whether this build sends automatic reports at all.
+    automatic_reports: bool,
+};
+
+/// The settings the user decides, which Application keeps
+/// (src/app/settings.zig). The Renderer only reads and changes them.
+pub const SettingsHost = struct {
+    context: *anyopaque,
+    describe_fn: *const fn (*anyopaque) SettingsView,
+    /// Records one change; false when it could not be recorded.
+    update_fn: *const fn (*anyopaque, SettingsChange) bool,
+    /// Transition T6 (src/app/legacy_preferences_import.zig): fills only
+    /// what the user has not decided; false when nothing could be recorded.
+    import_legacy_fn: *const fn (*anyopaque, SettingsChange) bool,
+};
+
+pub const SettingsView = struct {
+    /// Null follows the system's languages.
+    display_language: ?notification_text.Locale,
+    automatic_error_reports: bool,
+    model_setup_introduced: bool,
+    /// False while changes cannot be recorded.
+    available: bool,
+};
+
+pub const SettingsChange = struct {
+    display_language: ?notification_text.Locale = null,
+    automatic_error_reports: ?bool = null,
+    model_setup_introduced: ?bool = null,
+
+    fn count(self: SettingsChange) usize {
+        return @as(usize, @intFromBool(self.display_language != null)) +
+            @intFromBool(self.automatic_error_reports != null) +
+            @intFromBool(self.model_setup_introduced != null);
+    }
+};
+
+/// Product Control's drafts, which Application runs on a thread of its own
+/// (src/app/drafts_coordinator.zig). Reads and writes are answered there.
+pub const DraftsHost = struct {
+    context: *anyopaque,
+    describe_fn: *const fn (*anyopaque, []u8) anyerror![]const u8,
+    read_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, drafts.Slot) bool,
+    /// A null value removes the draft.
+    write_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, drafts.Slot, ?drafts.Value) bool,
+    /// Transition: see src/product/drafts/legacy_handoff_import.zig.
+    import_legacy_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, []const drafts.legacy_handoff_import.Item) bool,
+};
+
+fn draftSlot(wire: handlers.DraftSlot) !drafts.Slot {
+    const kind = std.meta.stringToEnum(enum { task, new, new_handoff, handoff }, wire.kind) orelse return error.InvalidBridgePayload;
+    const ids = @as(u2, @intFromBool(wire.taskId != null)) + @intFromBool(wire.project != null) + @intFromBool(wire.operationId != null);
+    if (ids != 1) return error.InvalidBridgePayload;
+    return switch (kind) {
+        .task => .{ .task = drafts.format.parseId(wire.taskId orelse return error.InvalidBridgePayload) orelse return error.InvalidBridgePayload },
+        .new => .{ .new = if (std.mem.eql(u8, wire.project orelse return error.InvalidBridgePayload, "unscoped"))
+            .unscoped
+        else
+            .{ .workspace = drafts.format.parseId(wire.project.?) orelse return error.InvalidBridgePayload } },
+        .new_handoff => .{ .new = .{ .handoff = drafts.format.parseOperation(wire.operationId orelse return error.InvalidBridgePayload) orelse return error.InvalidBridgePayload } },
+        .handoff => .{ .handoff = drafts.format.parseOperation(wire.operationId orelse return error.InvalidBridgePayload) orelse return error.InvalidBridgePayload },
+    };
+}
 
 pub const ModelsHost = struct {
     context: *anyopaque,
@@ -390,6 +491,8 @@ pub const Dispatcher = struct {
     updates_host: ?UpdatesHost = null,
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
+    settings_host: ?SettingsHost = null,
+    drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
@@ -473,6 +576,14 @@ pub const Dispatcher = struct {
         self.feedback_host = host;
     }
 
+    pub fn setSettingsHost(self: *Dispatcher, host: ?SettingsHost) void {
+        self.settings_host = host;
+    }
+
+    pub fn setDraftsHost(self: *Dispatcher, host: ?DraftsHost) void {
+        self.drafts_host = host;
+    }
+
     pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
         self.updates_host = host;
     }
@@ -529,6 +640,10 @@ pub const Dispatcher = struct {
             .{ .name = commands.report_renderer_error, .function = reportRendererError },
             .{ .name = commands.feedback_describe, .function = describeFeedback },
             .{ .name = commands.feedback_stage, .function = stageFeedback },
+            .{ .name = commands.settings_describe, .function = describeSettings },
+            .{ .name = commands.settings_update, .function = updateSettings },
+            .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.drafts_describe, .function = describeDrafts },
             .{ .name = commands.connect, .function = connectEvents },
             .{ .name = commands.disconnect, .function = disconnectEvents },
             .{ .name = commands.window_chrome_connect, .function = connectWindowChrome },
@@ -554,6 +669,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
+            .{ .name = commands.set_project_pinned, .function = setProjectPinned },
             .{ .name = commands.open_workspace, .function = openWorkspaceDirectory },
             .{ .name = commands.reset_automatic_workspace_root, .function = resetAutomaticWorkspaceRoot },
             .{ .name = commands.retry_automatic_workspace_root, .function = retryAutomaticWorkspaceRoot },
@@ -567,6 +683,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.install_skill, .function = installSkill },
             .{ .name = commands.reimport_skill, .function = reimportSkill },
             .{ .name = commands.uninstall_skill, .function = uninstallSkill },
+            .{ .name = commands.uninstall_external_skill, .function = uninstallExternalSkill },
             .{ .name = commands.retry_skill, .function = retrySkill },
             .{ .name = commands.skill_detail, .function = skillDetail },
             .{ .name = commands.mcp_cancel_installation, .function = cancelMcpInstallation },
@@ -593,6 +710,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_open_recharge, .function = accountOpenRecharge },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
             .{ .name = commands.models_reset_store, .function = modelsResetStore },
+            .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
             .{ .name = commands.custom_provider_create, .function = customProviderCreate },
             .{ .name = commands.builtin_provider_create, .function = builtinProviderCreate },
             .{ .name = commands.builtin_provider_update_base_url, .function = builtinProviderUpdateBaseUrl },
@@ -628,6 +746,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.respond_ui, .function = respondUi },
             .{ .name = commands.rename_task, .function = renameTask },
             .{ .name = commands.set_task_project, .function = setTaskProject },
+            .{ .name = commands.set_task_pinned, .function = setTaskPinned },
             .{ .name = commands.archive_task, .function = archiveTask },
             .{ .name = commands.mark_task_completion_seen, .function = markTaskCompletionSeen },
             .{ .name = commands.delete_task, .function = deleteTask },
@@ -686,6 +805,9 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[25] = self.asyncHandler(commands.inbox_send, beginInboxSend, "Inbox message was not sent");
         self.registered_async_handlers[11] = self.asyncHandler(commands.inbox_list_people, beginInboxPeople, "Inbox members are unavailable");
         self.registered_async_handlers[28] = self.asyncHandler(commands.feedback_submit, beginFeedback, "Feedback was not sent");
+        self.registered_async_handlers[29] = self.asyncHandler(commands.drafts_read, beginDraftRead, "Drafts are unavailable");
+        self.registered_async_handlers[30] = self.asyncHandler(commands.drafts_write, beginDraftWrite, "Drafts are unavailable");
+        self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -764,19 +886,19 @@ pub const Dispatcher = struct {
     }
 
     fn releaseAllAttachmentGrants(self: *Dispatcher) void {
-        if (self.control) |workbench| for (self.attachment_in_flight) |slot| {
+        if (self.control) |control| for (self.attachment_in_flight) |slot| {
             if (slot.active) {
                 if (slot.dialog_handle != 0) {
                     self.platform.cancel_dialog_fn(self.platform.context, slot.dialog_handle);
                     self.completeAttachmentStaging(slot.completion_id, .cancelled);
-                } else _ = workbench.cancelAttachmentStaging(slot.completion_id);
+                } else _ = control.cancelAttachmentStaging(slot.completion_id);
             }
         };
         if (self.receive_active) |receive| {
-            if (self.control) |workbench| {
-                if (!workbench.attachmentWriterActive()) {
-                    _ = workbench.cancelAttachmentPreparation(receive.product_id);
-                    _ = workbench.cancelAttachmentReceive(receive.product_id);
+            if (self.control) |control| {
+                if (!control.attachmentWriterActive()) {
+                    _ = control.cancelAttachmentPreparation(receive.product_id);
+                    _ = control.cancelAttachmentReceive(receive.product_id);
                 }
             }
         }
@@ -784,16 +906,16 @@ pub const Dispatcher = struct {
         self.receive_high_water = 0;
         var ids: [attachment_grant.capacity]u64 = undefined;
         const taken = self.attachment_grants.takeAll(&ids);
-        const workbench = self.control orelse return;
-        for (taken) |id| _ = workbench.releaseAttachment(id);
+        const control = self.control orelse return;
+        for (taken) |id| _ = control.releaseAttachment(id);
     }
 
     fn releaseAttachmentDescriptors(
         self: *Dispatcher,
         descriptors: []const product_control.AttachmentDescriptor,
     ) void {
-        const workbench = self.control orelse return;
-        for (descriptors) |descriptor| _ = workbench.releaseAttachment(descriptor.id);
+        const control = self.control orelse return;
+        for (descriptors) |descriptor| _ = control.releaseAttachment(descriptor.id);
     }
 
     pub fn connectedWindow(self: *const Dispatcher) ?native_sdk.platform.WindowId {
@@ -834,11 +956,11 @@ pub const Dispatcher = struct {
 
     pub fn emitProductChanged(self: *Dispatcher) !void {
         self.deliverNotificationTask() catch {};
-        const workbench = self.control orelse return;
-        const revision = workbench.currentRevision();
+        const control = self.control orelse return;
+        const revision = control.currentRevision();
         _ = self.delivery.deliverRevision(
             revision,
-            workbench.projectionSecurityEpoch(),
+            control.projectionSecurityEpoch(),
             self.now(),
             self.transport(),
         ) catch |err| switch (err) {
@@ -1139,7 +1261,7 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const value = parsed.value;
         // A connection failure is reported from the startup window before
-        // any Workbench connection exists, and then without a session.
+        // any App connection exists, and then without a session.
         if (value.generation) |generation| {
             try self.requireManagementAuthority(invocation.source.window_id);
             try self.delivery.validateConnection(try handlers.parseWireId(generation), invocation.source.window_id);
@@ -1152,7 +1274,11 @@ pub const Dispatcher = struct {
         if (request_id == 0) return error.InvalidBridgePayload;
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
         const diagnostics: ?feedback.Diagnostics = if (value.diagnostics) |input| .{
-            .source = std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload,
+            // A crash or an abnormal exit is the Host's own report, never the Renderer's.
+            .source = switch (std.meta.stringToEnum(feedback.Source, input.source) orelse return error.InvalidBridgePayload) {
+                .run, .connection => |source| source,
+                .crash, .abnormal_exit => return error.InvalidBridgePayload,
+            },
             .category = input.category,
             .code = input.code,
             .http_status = input.httpStatus,
@@ -1169,6 +1295,9 @@ pub const Dispatcher = struct {
             .key = value.key,
             .transcript_bytes = if (value.transcriptBytes) |text| try handlers.parseWireId(text) else null,
             .crash = value.crash,
+            .automatic = value.automatic,
+            .task_id = if (value.taskId) |text| try handlers.parseWireId(text) else null,
+            .run_id = if (value.runId) |text| try handlers.parseWireId(text) else null,
         };
         if (!host.submit_fn(host.context, responder, invocation.request.id, submission)) return error.InvalidBridgePayload;
     }
@@ -1181,11 +1310,118 @@ pub const Dispatcher = struct {
         if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
-        const crash = if (self.feedback_host) |host| host.crash_fn(host.context) else null;
-        return if (crash) |bytes|
-            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\"}}", .{bytes})
+        const description: FeedbackDescription = if (self.feedback_host) |host| host.describe_fn(host.context) else .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
+        return if (description.crash_bytes) |bytes|
+            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"detailLogs\":{},\"automaticReports\":{}}}", .{ bytes, description.detail_logs, description.automatic_reports })
         else
-            std.fmt.bufPrint(output, "{{\"crashBytes\":null}}", .{});
+            std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"detailLogs\":{},\"automaticReports\":{}}}", .{ description.detail_logs, description.automatic_reports });
+    }
+
+    fn describeSettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.settings_host orelse return error.InvalidBridgePayload;
+        return writeSettingsView(output, host.describe_fn(host.context));
+    }
+
+    /// One change at a time; the reply carries the settings as recorded.
+    fn updateSettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.SettingsChange, invocation.request.payload);
+        defer parsed.deinit();
+        const change = try settingsChange(parsed.value);
+        if (change.count() != 1) return error.InvalidBridgePayload;
+        const host = self.settings_host orelse return error.InvalidBridgePayload;
+        return writeSettingsResult(output, host.update_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    /// Transition T6: the values an older release kept in the Renderer.
+    fn importLegacySettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.SettingsChange, invocation.request.payload);
+        defer parsed.deinit();
+        const change = try settingsChange(parsed.value);
+        if (change.count() == 0) return error.InvalidBridgePayload;
+        const host = self.settings_host orelse return error.InvalidBridgePayload;
+        return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    fn describeDrafts(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.drafts_host orelse
+            return std.fmt.bufPrint(output, "{{\"available\":false,\"store\":null,\"tasks\":[],\"projects\":[],\"handoffs\":[]}}", .{});
+        return host.describe_fn(host.context, output);
+    }
+
+    /// The request's connection and id; drafts answer only the current one.
+    fn draftRequest(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, generation: []const u8, request_id: []const u8) !u64 {
+        try self.requireManagementAuthority(invocation.source.window_id);
+        try self.delivery.validateConnection(try handlers.parseWireId(generation), invocation.source.window_id);
+        const id = try handlers.parseWireId(request_id);
+        if (id == 0) return error.InvalidBridgePayload;
+        return id;
+    }
+
+    fn beginDraftRead(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.DraftRead, invocation.request.payload);
+        defer parsed.deinit();
+        const request_id = try self.draftRequest(invocation, parsed.value.generation, parsed.value.requestId);
+        const slot = try draftSlot(parsed.value.slot);
+        const host = self.drafts_host orelse return error.InvalidBridgePayload;
+        if (!host.read_fn(host.context, responder, invocation.request.id, request_id, slot)) return error.InvalidBridgePayload;
+    }
+
+    fn beginDraftWrite(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayloadWithLimit(handlers.DraftWrite, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        const request_id = try self.draftRequest(invocation, parsed.value.generation, parsed.value.requestId);
+        const slot = try draftSlot(parsed.value.slot);
+        const value: ?drafts.Value = if (parsed.value.value == .null) null else drafts.format.decodeWire(parsed.arena.allocator(), slot, parsed.value.value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidDraft => return error.InvalidBridgePayload,
+        };
+        const host = self.drafts_host orelse return error.InvalidBridgePayload;
+        if (!host.write_fn(host.context, responder, invocation.request.id, request_id, slot, value)) return error.InvalidBridgePayload;
+    }
+
+    /// Transition: see src/product/drafts/legacy_handoff_import.zig. Items
+    /// that do not decode are left out; the answer lists the rest.
+    fn beginDraftImport(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayloadWithLimit(handlers.DraftImport, invocation.request.payload, native_sdk.bridge.max_message_bytes);
+        defer parsed.deinit();
+        const request_id = try self.draftRequest(invocation, parsed.value.generation, parsed.value.requestId);
+        if (parsed.value.items.len == 0 or parsed.value.items.len > drafts.format.max_handoffs) return error.InvalidBridgePayload;
+        const arena = parsed.arena.allocator();
+        var items: std.ArrayList(drafts.legacy_handoff_import.Item) = .empty;
+        for (parsed.value.items) |wire| {
+            const operation = drafts.format.parseOperation(wire.operationId) orelse continue;
+            const record = drafts.format.decodeWire(arena, .{ .handoff = operation }, wire.record) catch continue;
+            const content: ?drafts.format.NewDraft = if (wire.content == .null) null else (drafts.format.decodeWire(arena, .{ .new = .{ .handoff = operation } }, wire.content) catch continue).new;
+            try items.append(arena, .{ .operation = operation, .record = record.handoff, .content = content });
+        }
+        const host = self.drafts_host orelse return error.InvalidBridgePayload;
+        if (!host.import_legacy_fn(host.context, responder, invocation.request.id, request_id, items.items)) return error.InvalidBridgePayload;
     }
 
     fn stageFeedback(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -2430,8 +2666,8 @@ pub const Dispatcher = struct {
             const size = handlers.parseWireId(file.sizeBytes) catch return receiveRejected(output, error.InvalidTransfer);
             files[index] = .{ .display_name = file.name, .size_bytes = std.math.cast(usize, size) orelse return receiveRejected(output, error.FileTooLarge) };
         }
-        const workbench = try self.requireProductControl();
-        const id = workbench.beginAttachmentReceive(files[0..parsed.value.files.len]) catch |err| return receiveRejected(output, err);
+        const control = try self.requireProductControl();
+        const id = control.beginAttachmentReceive(files[0..parsed.value.files.len]) catch |err| return receiveRejected(output, err);
         self.receive_active = .{ .batch_id = key.batch_id, .product_id = id };
         return "{\"status\":\"accepted\"}";
     }
@@ -2453,8 +2689,8 @@ pub const Dispatcher = struct {
         const size = decoder.calcSizeForSlice(parsed.value.dataBase64) catch return receiveRejected(output, error.InvalidTransfer);
         if (size == 0 or size > bytes.len) return receiveRejected(output, error.InvalidTransfer);
         decoder.decode(bytes[0..size], parsed.value.dataBase64) catch return receiveRejected(output, error.InvalidTransfer);
-        const workbench = try self.requireProductControl();
-        workbench.appendAttachmentReceive(active.product_id, parsed.value.fileIndex, std.math.cast(usize, offset) orelse return receiveRejected(output, error.InvalidTransfer), bytes[0..size]) catch |err| return receiveRejected(output, err);
+        const control = try self.requireProductControl();
+        control.appendAttachmentReceive(active.product_id, parsed.value.fileIndex, std.math.cast(usize, offset) orelse return receiveRejected(output, error.InvalidTransfer), bytes[0..size]) catch |err| return receiveRejected(output, err);
         return "{\"status\":\"accepted\"}";
     }
 
@@ -2468,10 +2704,10 @@ pub const Dispatcher = struct {
         const active = self.receive_active orelse return receiveRejected(output, error.StaleTransfer);
         if (active.unified) return receiveRejected(output, error.InvalidTransfer);
         if (active.batch_id != key.batch_id) return receiveRejected(output, error.StaleTransfer);
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         var descriptors: [attachment_grant.max_batch_files]product_control.AttachmentDescriptor = undefined;
-        const ready = workbench.finishAttachmentReceive(active.product_id, &descriptors) catch |err| {
-            _ = workbench.cancelAttachmentReceive(active.product_id);
+        const ready = control.finishAttachmentReceive(active.product_id, &descriptors) catch |err| {
+            _ = control.cancelAttachmentReceive(active.product_id);
             self.receive_active = null;
             return receiveRejected(output, err);
         };
@@ -2480,7 +2716,7 @@ pub const Dispatcher = struct {
         var issued_storage: [attachment_grant.max_batch_files]attachment_grant.Issued = undefined;
         const issued = self.attachment_grants.issueBatch(key.generation, invocation.source.window_id, ids[0..ready.len], &issued_storage, self.platform.context, self.platform.random_fn) catch {
             self.releaseAttachmentDescriptors(ready);
-            if (workbench.attachmentCleanupPending(active.product_id, null)) {
+            if (control.attachmentCleanupPending(active.product_id, null)) {
                 try self.rememberAddDebt(.{ .generation = key.generation, .window_id = invocation.source.window_id, .batch_id = key.batch_id, .product_id = active.product_id });
                 self.receive_active = null;
                 return error.CleanupFailed;
@@ -2495,12 +2731,12 @@ pub const Dispatcher = struct {
     }
 
     fn cancelReceiveBatch(self: *Dispatcher, generation: u64, window_id: native_sdk.platform.WindowId, batch_id: u64) !bool {
-        const workbench = self.control orelse return false;
+        const control = self.control orelse return false;
         var released = false;
         var failed = false;
         if (self.receive_active) |active| if (active.batch_id == batch_id) {
             if (active.unified) return error.InvalidTransfer;
-            released = workbench.cancelAttachmentReceiveChecked(active.product_id) catch cleanup: {
+            released = control.cancelAttachmentReceiveChecked(active.product_id) catch cleanup: {
                 failed = true;
                 try self.rememberAddDebt(.{ .generation = generation, .window_id = window_id, .batch_id = batch_id, .product_id = active.product_id });
                 break :cleanup false;
@@ -2509,7 +2745,7 @@ pub const Dispatcher = struct {
         };
         var ids: [attachment_grant.max_batch_files]u64 = undefined;
         for (self.attachment_grants.receiveBatchIds(generation, window_id, batch_id, &ids)) |id| {
-            released = (workbench.releaseAttachmentChecked(id) catch cleanup: {
+            released = (control.releaseAttachmentChecked(id) catch cleanup: {
                 failed = true;
                 try self.rememberAddDebt(.{ .generation = generation, .window_id = window_id, .batch_id = batch_id, .attachment_id = id });
                 break :cleanup false;
@@ -2606,7 +2842,7 @@ pub const Dispatcher = struct {
             respondAddError(responder, invocation.request.id, error.TooManyFiles);
             return;
         }
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         if (source == .file_bytes) {
             const files = source.file_bytes;
             if (files.len == 0 or files.len > max_files) {
@@ -2621,17 +2857,17 @@ pub const Dispatcher = struct {
                     return;
                 } };
             }
-            const product_id = workbench.prepareAttachmentAdd() catch |err| {
+            const product_id = control.prepareAttachmentAdd() catch |err| {
                 respondAddError(responder, invocation.request.id, err);
                 return;
             };
             const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-                _ = workbench.cancelAttachmentPreparation(product_id);
+                _ = control.cancelAttachmentPreparation(product_id);
                 respondAddError(responder, invocation.request.id, error.InputBusy);
                 return;
             };
             self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = true };
-            workbench.beginPreparedAttachmentBytes(completion, product_id, metadata[0..files.len]) catch |err| {
+            control.beginPreparedAttachmentBytes(completion, product_id, metadata[0..files.len]) catch |err| {
                 self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
                 return;
             };
@@ -2643,12 +2879,12 @@ pub const Dispatcher = struct {
             respondAddError(responder, invocation.request.id, err);
             return;
         } else &.{};
-        const product_id = workbench.prepareAttachmentAdd() catch |err| {
+        const product_id = control.prepareAttachmentAdd() catch |err| {
             respondAddError(responder, invocation.request.id, err);
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            _ = workbench.cancelAttachmentPreparation(product_id);
+            _ = control.cancelAttachmentPreparation(product_id);
             respondAddError(responder, invocation.request.id, error.InputBusy);
             return;
         };
@@ -2657,8 +2893,8 @@ pub const Dispatcher = struct {
             slot.max_files = max_files;
         };
         if (source == .workspace_file or source == .message_file) {
-            workbench.beginAttachmentReference(completion, product_id, if (source == .workspace_file) .{ .file = source.workspace_file } else .{ .message = source.message_file }) catch |err| {
-                _ = workbench.cancelAttachmentPreparation(product_id);
+            control.beginAttachmentReference(completion, product_id, if (source == .workspace_file) .{ .file = source.workspace_file } else .{ .message = source.message_file }) catch |err| {
+                _ = control.cancelAttachmentPreparation(product_id);
                 self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
             };
         } else if (source == .native_paths) {
@@ -2699,30 +2935,30 @@ pub const Dispatcher = struct {
             self.completeAttachmentStaging(id, .cancelled);
             return;
         };
-        const workbench = self.control orelse {
+        const control = self.control orelse {
             self.completeAttachmentStaging(id, .cancelled);
             return;
         };
         self.delivery.validateConnection(slot.generation, slot.window_id) catch {
-            _ = workbench.cancelAttachmentPreparation(active.product_id);
+            _ = control.cancelAttachmentPreparation(active.product_id);
             self.completeAttachmentStaging(id, .cancelled);
             return;
         };
         const selected = switch (result) {
             .files => |files| files,
             else => {
-                _ = workbench.cancelAttachmentPreparation(active.product_id);
+                _ = control.cancelAttachmentPreparation(active.product_id);
                 self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = .read_failed });
                 return;
             },
         };
         if (selected.count == 0 or selected.count > slot.max_files) {
-            _ = workbench.cancelAttachmentPreparation(active.product_id);
+            _ = control.cancelAttachmentPreparation(active.product_id);
             self.completeAttachmentStaging(id, .{ .rejected = .too_many_files });
             return;
         }
-        workbench.beginPreparedAttachmentStaging(id, active.product_id, selected.count, selected.paths) catch |err| {
-            _ = workbench.cancelAttachmentPreparation(active.product_id);
+        control.beginPreparedAttachmentStaging(id, active.product_id, selected.count, selected.paths) catch |err| {
+            _ = control.cancelAttachmentPreparation(active.product_id);
             self.completeAttachmentStaging(id, .{ .rejected = addRejection(err) });
         };
     }
@@ -2824,8 +3060,8 @@ pub const Dispatcher = struct {
         for (self.add_debt) |slot| if (slot) |existing| {
             if (std.meta.eql(existing, debt)) return;
         };
-        if (self.control) |workbench| for (&self.add_debt) |*slot| if (slot.*) |existing| {
-            if (!workbench.attachmentCleanupPending(existing.product_id, existing.attachment_id)) slot.* = null;
+        if (self.control) |control| for (&self.add_debt) |*slot| if (slot.*) |existing| {
+            if (!control.attachmentCleanupPending(existing.product_id, existing.attachment_id)) slot.* = null;
         };
         for (&self.add_debt) |*slot| if (slot.* == null) {
             slot.* = debt;
@@ -2835,12 +3071,12 @@ pub const Dispatcher = struct {
         return error.CleanupFailed;
     }
     fn cleanAdd(self: *Dispatcher, generation: u64, window: native_sdk.platform.WindowId, batch: u64) !bool {
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         var released = false;
         var failed = false;
         if (self.receive_active) |active| if (active.unified and active.batch_id == batch) {
-            released = workbench.cancelAttachmentPreparation(active.product_id);
-            released = (workbench.cancelAttachmentReceiveChecked(active.product_id) catch debt_failed: {
+            released = control.cancelAttachmentPreparation(active.product_id);
+            released = (control.cancelAttachmentReceiveChecked(active.product_id) catch debt_failed: {
                 try self.rememberAddDebt(.{ .generation = generation, .window_id = window, .batch_id = batch, .product_id = active.product_id });
                 failed = true;
                 break :debt_failed false;
@@ -2849,7 +3085,7 @@ pub const Dispatcher = struct {
         };
         var ids: [attachment_grant.max_batch_files]u64 = undefined;
         for (self.attachment_grants.receiveBatchIds(generation, window, batch, &ids)) |id| {
-            released = (workbench.releaseAttachmentChecked(id) catch debt_failed: {
+            released = (control.releaseAttachmentChecked(id) catch debt_failed: {
                 try self.rememberAddDebt(.{ .generation = generation, .window_id = window, .batch_id = batch, .attachment_id = id });
                 failed = true;
                 break :debt_failed false;
@@ -2857,7 +3093,7 @@ pub const Dispatcher = struct {
             self.attachment_grants.discard(id);
         }
         for (&self.add_debt) |*slot| if (slot.*) |debt| {
-            if (!workbench.attachmentCleanupPending(debt.product_id, debt.attachment_id)) {
+            if (!control.attachmentCleanupPending(debt.product_id, debt.attachment_id)) {
                 slot.* = null;
                 continue;
             }
@@ -3137,9 +3373,9 @@ pub const Dispatcher = struct {
         if (result == .ready) self.releaseAttachmentDescriptors(result.ready);
     }
     fn hasAddDebt(self: *Dispatcher, generation: u64, window: native_sdk.platform.WindowId, batch: u64) bool {
-        const workbench = self.control orelse return false;
+        const control = self.control orelse return false;
         for (self.add_debt) |slot| if (slot) |debt| {
-            if (debt.generation == generation and debt.window_id == window and debt.batch_id == batch and workbench.attachmentCleanupPending(debt.product_id, debt.attachment_id)) return true;
+            if (debt.generation == generation and debt.window_id == window and debt.batch_id == batch and control.attachmentCleanupPending(debt.product_id, debt.attachment_id)) return true;
         };
         return false;
     }
@@ -3262,7 +3498,7 @@ pub const Dispatcher = struct {
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const workbench = self.requireProductControl() catch {
+        const control = self.requireProductControl() catch {
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
@@ -3273,7 +3509,7 @@ pub const Dispatcher = struct {
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
-        switch (workbench.beginFileChangeDiff(
+        switch (control.beginFileChangeDiff(
             completion_id,
             task_id,
             run_id,
@@ -3538,6 +3774,33 @@ pub const Dispatcher = struct {
             output,
             host.resetStore(try handlers.parseWireId(parsed.value.expectedRevision)),
         );
+    }
+
+    fn modelsSetReasoningEffort(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.ModelsSetReasoningEffort, invocation.request.payload);
+        defer parsed.deinit();
+        const target: models_contract.ModelRef = .{
+            .source_id = parsed.value.modelRef.sourceId,
+            .model_id = parsed.value.modelRef.modelId,
+        };
+        if (!target.valid()) return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const error_code: []const u8 = switch (control.setModelReasoningEffort(target, parsed.value.reasoningEffort)) {
+            .accepted => "none",
+            .unavailable => "unavailable",
+            .persistence_failed => "persistence_failed",
+        };
+        var writer = std.Io.Writer.fixed(output);
+        writer.print("{{\"accepted\":{},\"errorCode\":\"{s}\"}}", .{ std.mem.eql(u8, error_code, "none"), error_code }) catch return error.NoSpaceLeft;
+        return writer.buffered();
     }
 
     fn customProviderCreate(
@@ -4057,8 +4320,8 @@ pub const Dispatcher = struct {
         const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
         const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
         if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
-        const workbench = try self.requireProductControl();
-        const directory = workbench.workspaceDirectoryForOpen(workspace_id, expected_epoch) catch |err| switch (err) {
+        const control = try self.requireProductControl();
+        const directory = control.workspaceDirectoryForOpen(workspace_id, expected_epoch) catch |err| switch (err) {
             error.UnknownWorkspace, error.WorkspaceEpochMismatch, error.ExecutorShuttingDown, error.WorkspaceUnavailable => return "{\"opened\":false,\"reason\":\"workspace_unavailable\"}",
             else => return err,
         };
@@ -4088,8 +4351,33 @@ pub const Dispatcher = struct {
         const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
         const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
         if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
-        const workbench = try self.requireProductControl();
-        workbench.removeProjectAtEpoch(workspace_id, expected_epoch) catch |err| {
+        const control = try self.requireProductControl();
+        control.removeProjectAtEpoch(workspace_id, expected_epoch) catch |err| {
+            const reason: []const u8 = switch (err) {
+                error.UnknownWorkspace => "workspace_unavailable",
+                error.WorkspaceEpochMismatch => "workspace_changed",
+                error.WorkspaceRemovalInProgress => "workspace_removing",
+                error.ProjectionCapacity => "capacity_reached",
+                else => return err,
+            };
+            return std.fmt.bufPrint(output, "{{\"accepted\":false,\"workspaceId\":\"{d}\",\"reason\":\"{s}\"}}", .{ workspace_id, reason });
+        };
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"accepted\":true,\"workspaceId\":\"{d}\",\"reason\":null}}", .{workspace_id});
+    }
+
+    fn setProjectPinned(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WorkspaceProjectPin, invocation.request.payload);
+        defer parsed.deinit();
+        const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
+        const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
+        if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
+        const control = try self.requireProductControl();
+        control.setProjectPinnedAtEpoch(workspace_id, expected_epoch, parsed.value.pinned) catch |err| {
             const reason: []const u8 = switch (err) {
                 error.UnknownWorkspace => "workspace_unavailable",
                 error.WorkspaceEpochMismatch => "workspace_changed",
@@ -4113,10 +4401,10 @@ pub const Dispatcher = struct {
         const workspace_id = try handlers.parseWireId(parsed.value.workspaceId);
         const expected_epoch = try handlers.parseWireId(parsed.value.expectedWorkspaceEpoch);
         if (workspace_id == 0 or expected_epoch == 0) return error.InvalidBridgeId;
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         // Session close can fail after the Product has already changed state.
         defer self.notifyCommitted();
-        workbench.removeWorkspaceAtEpoch(workspace_id, expected_epoch) catch |err| {
+        control.removeWorkspaceAtEpoch(workspace_id, expected_epoch) catch |err| {
             const reason: []const u8 = switch (err) {
                 error.UnknownWorkspace => "workspace_unavailable",
                 error.WorkspaceEpochMismatch => "workspace_changed",
@@ -4359,7 +4647,7 @@ pub const Dispatcher = struct {
             try handlers.parseWireId(revision)
         else
             null;
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         const approval_mode = handlers.approvalMode(
             parsed.value.approvalMode,
         ) orelse return error.InvalidBridgePayload;
@@ -4370,19 +4658,19 @@ pub const Dispatcher = struct {
         var existing = false;
         const creation = if (parsed.value.handoff) |request| block: {
             try handlers.validateInputOperationId(request.operationId.value);
-            const result = workbench.createHandoffTask(request.source.source(), request.storeId.value, request.operationId.value, workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, approval_mode) catch |err| break :block @as(product_control.Error!u64, err);
+            const result = control.createHandoffTask(request.source.source(), request.storeId.value, request.operationId.value, workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, approval_mode) catch |err| break :block @as(product_control.Error!u64, err);
             existing = result.existing;
             break :block @as(product_control.Error!u64, result.id);
-        } else workbench.createTaskForWorkspace(workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, .{ .interactive = approval_mode });
+        } else control.createTaskForWorkspace(workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, .{ .interactive = approval_mode });
         const task_id = creation catch |err| {
             if (err == error.TaskBusy and parsed.value.handoff != null) return encodeTaskCreateResult(output, false, null, null, null, "history_unavailable", null, null);
             if (taskCreateRejection(err)) |reason|
-                return encodeTaskCreateResult(output, false, null, null, null, reason, if (err == error.SessionReleaseFailed) workbench.sessionReleaseFailureTaskId() else null, null);
+                return encodeTaskCreateResult(output, false, null, null, null, reason, if (err == error.SessionReleaseFailed) control.sessionReleaseFailureTaskId() else null, null);
             return err;
         };
-        const binding_epoch = try workbench.taskBindingEpoch(task_id);
-        const mcp_authority = try workbench.taskMcpAuthority(task_id);
-        const actual_project_id = try workbench.taskProjectId(task_id);
+        const binding_epoch = try control.taskBindingEpoch(task_id);
+        const mcp_authority = try control.taskMcpAuthority(task_id);
+        const actual_project_id = try control.taskProjectId(task_id);
         self.notifyCommitted();
         const result = try encodeTaskCreateResult(output, true, task_id, binding_epoch, mcp_authority, null, null, actual_project_id);
         if (!existing) return result;
@@ -4409,7 +4697,7 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
-        const workbench_input: product_control.TaskRunInput = switch (input.value) {
+        const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
                 break :text_input .{ .text = text };
@@ -4457,7 +4745,7 @@ pub const Dispatcher = struct {
         const run_id = (try self.requireProductControl()).runTaskAtBinding(
             task_id,
             binding_epoch,
-            workbench_input,
+            control_input,
         ) catch |err| {
             if (taskRunRejection(err)) |reason|
                 return encodeTaskRunResult(output, false, task_id, null, reason);
@@ -4492,7 +4780,7 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
-        const workbench_input: product_control.TaskRunInput = switch (input.value) {
+        const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
                 break :text_input .{ .text = text };
@@ -4538,7 +4826,7 @@ pub const Dispatcher = struct {
             },
         };
         const control = try self.requireProductControl();
-        const result = control.sendInput(parsed.value.operationId, task_id, workbench_input) catch |err| {
+        const result = control.sendInput(parsed.value.operationId, task_id, control_input) catch |err| {
             if (err == error.InvalidInput) return error.InvalidBridgePayload;
             if (err == error.UnknownTask) {
                 var rejected: product_control.SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(parsed.value.operationId.len), .reason = .task_unavailable };
@@ -4576,7 +4864,7 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
-        const workbench_input: product_control.TaskRunInput = switch (input.value) {
+        const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
                 break :text_input .{ .text = text };
@@ -4621,7 +4909,7 @@ pub const Dispatcher = struct {
             parsed.value.operationId,
             task_id,
             run_id,
-            workbench_input,
+            control_input,
         ) catch |err| {
             if (err == error.InvalidInput) return error.InvalidBridgePayload;
             if (err == error.UnknownTask) {
@@ -4863,8 +5151,8 @@ pub const Dispatcher = struct {
         const binding_epoch = try handlers.parseWireId(
             parsed.value.expectedBindingEpoch,
         );
-        const workbench = try self.requireProductControl();
-        const attempt_id = workbench.restoreTaskConversation(
+        const control = try self.requireProductControl();
+        const attempt_id = control.restoreTaskConversation(
             task_id,
             binding_epoch,
         ) catch |err| {
@@ -4875,7 +5163,7 @@ pub const Dispatcher = struct {
                     task_id,
                     null,
                     reason,
-                    if (err == error.SessionReleaseFailed) workbench.sessionReleaseFailureTaskId() else null,
+                    if (err == error.SessionReleaseFailed) control.sessionReleaseFailureTaskId() else null,
                 );
             return err;
         };
@@ -4982,8 +5270,8 @@ pub const Dispatcher = struct {
         const expected_epoch = try handlers.parseWireId(
             parsed.value.expectedWorkspaceEpoch,
         );
-        const workbench = try self.requireProductControl();
-        workbench.refreshWorkspaceCatalog(
+        const control = try self.requireProductControl();
+        control.refreshWorkspaceCatalog(
             workspace_id,
             expected_epoch,
         ) catch |err| {
@@ -5201,7 +5489,15 @@ pub const Dispatcher = struct {
         return mutateExistingSkill(context, invocation, output, .retry);
     }
 
-    const ExistingSkillMutation = enum { uninstall, retry };
+    fn uninstallExternalSkill(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        return mutateExistingSkill(context, invocation, output, .uninstall_external);
+    }
+
+    const ExistingSkillMutation = enum { uninstall, uninstall_external, retry };
 
     fn mutateExistingSkill(
         context: *anyopaque,
@@ -5213,23 +5509,25 @@ pub const Dispatcher = struct {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(
-            handlers.SkillIdentity,
-            invocation.request.payload,
-        );
-        defer parsed.deinit();
-        const install_id = parseSkillInstallId(parsed.value.installId) catch
-            return encodeSkillMutationResult(
-                output,
-                false,
-                null,
-                false,
-                "asset_unavailable",
-            );
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         const result = switch (operation) {
-            .uninstall => workbench.uninstallSkill(install_id),
-            .retry => workbench.retrySkillVerification(install_id),
+            .uninstall_external => external: {
+                var parsed = try handlers.parsePayload(handlers.ExternalSkillUninstall, invocation.request.payload);
+                defer parsed.deinit();
+                if (parsed.value.skillId.len == 0 or parsed.value.expectedCatalogRevision.len == 0)
+                    return error.InvalidBridgePayload;
+                break :external control.uninstallExternalSkill(parsed.value.skillId, parsed.value.expectedCatalogRevision);
+            },
+            .uninstall, .retry => managed: {
+                var parsed = try handlers.parsePayload(handlers.SkillIdentity, invocation.request.payload);
+                defer parsed.deinit();
+                const install_id = parseSkillInstallId(parsed.value.installId) catch
+                    return encodeSkillMutationResult(output, false, null, false, "asset_unavailable");
+                break :managed if (operation == .uninstall)
+                    control.uninstallSkill(install_id)
+                else
+                    control.retrySkillVerification(install_id);
+            },
         } catch |err| {
             if (skillMutationRejection(err)) |reason| {
                 if (skillMutationMayHaveCommitted(err)) self.notifyCommitted();
@@ -5324,8 +5622,8 @@ pub const Dispatcher = struct {
             parsed.value.environmentNames,
         );
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        const outcome = try workbench.createMcpStdioServer(expected, .{
+        const control = try self.requireProductControl();
+        const outcome = try control.createMcpStdioServer(expected, .{
             .display_name = parsed.value.displayName,
             .negotiation = parsed.value.negotiation,
             .timeout_ms = parsed.value.timeoutMs,
@@ -5335,7 +5633,7 @@ pub const Dispatcher = struct {
             .auth_mode = if (parsed.value.environmentNames.len == 0) .none else .static,
             .environment_names = parsed.value.environmentNames,
         });
-        return self.finishMcpCreate(workbench, output, outcome);
+        return self.finishMcpCreate(control, output, outcome);
     }
 
     fn createMcpHttpServer(
@@ -5363,10 +5661,10 @@ pub const Dispatcher = struct {
             parsed.value.headerNames,
         );
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
+        const control = try self.requireProductControl();
         const outcome = if (std.mem.eql(u8, parsed.value.authMode, "oauth")) oauth: {
             if (parsed.value.headerNames.len != 0) return error.InvalidBridgePayload;
-            break :oauth try workbench.createMcpOauthHttpServer(expected, .{
+            break :oauth try control.createMcpOauthHttpServer(expected, .{
                 .display_name = parsed.value.displayName,
                 .negotiation = parsed.value.negotiation,
                 .timeout_ms = parsed.value.timeoutMs,
@@ -5374,7 +5672,7 @@ pub const Dispatcher = struct {
                 .sensitive_endpoint = parsed.value.sensitiveEndpoint,
                 .client = try mcpOauthClientPlan(parsed.value.registration),
             });
-        } else try workbench.createMcpHttpServer(expected, .{
+        } else try control.createMcpHttpServer(expected, .{
             .display_name = parsed.value.displayName,
             .negotiation = parsed.value.negotiation,
             .timeout_ms = parsed.value.timeoutMs,
@@ -5387,7 +5685,7 @@ pub const Dispatcher = struct {
             ),
             .header_names = parsed.value.headerNames,
         });
-        return self.finishMcpCreate(workbench, output, outcome);
+        return self.finishMcpCreate(control, output, outcome);
     }
 
     fn beginMcpHttpDraft(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -5500,10 +5798,10 @@ pub const Dispatcher = struct {
             parsed.value.environmentNames,
         );
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
-        const outcome = try workbench.updateMcpStdioConnection(expected, .{
+        const outcome = try control.updateMcpStdioConnection(expected, .{
             .server_id = parsed.value.serverId,
             .display_name = parsed.value.displayName,
             .negotiation = parsed.value.negotiation,
@@ -5514,7 +5812,7 @@ pub const Dispatcher = struct {
             .auth_mode = if (parsed.value.environmentNames.len == 0) .none else .static,
             .environment_names = parsed.value.environmentNames,
         });
-        return self.finishMcpMutation(workbench, output, outcome);
+        return self.finishMcpMutation(control, output, outcome);
     }
 
     fn updateMcpHttpConnection(
@@ -5542,12 +5840,12 @@ pub const Dispatcher = struct {
             parsed.value.headerNames,
         );
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
         const outcome = if (std.mem.eql(u8, parsed.value.authMode, "oauth")) oauth: {
             if (parsed.value.headerNames.len != 0) return error.InvalidBridgePayload;
-            break :oauth try workbench.updateMcpOauthHttpConnection(expected, .{
+            break :oauth try control.updateMcpOauthHttpConnection(expected, .{
                 .server_id = parsed.value.serverId,
                 .display_name = parsed.value.displayName,
                 .negotiation = parsed.value.negotiation,
@@ -5556,7 +5854,7 @@ pub const Dispatcher = struct {
                 .sensitive_endpoint = parsed.value.sensitiveEndpoint,
                 .client = try mcpOauthClientPlan(parsed.value.registration),
             });
-        } else try workbench.updateMcpHttpConnection(expected, .{
+        } else try control.updateMcpHttpConnection(expected, .{
             .server_id = parsed.value.serverId,
             .display_name = parsed.value.displayName,
             .negotiation = parsed.value.negotiation,
@@ -5570,7 +5868,7 @@ pub const Dispatcher = struct {
             ),
             .header_names = parsed.value.headerNames,
         });
-        return self.finishMcpMutation(workbench, output, outcome);
+        return self.finishMcpMutation(control, output, outcome);
     }
 
     fn renameMcpServer(
@@ -5588,14 +5886,14 @@ pub const Dispatcher = struct {
         );
         defer parsed.deinit();
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
-        const outcome = try workbench.renameMcpServer(expected, .{
+        const outcome = try control.renameMcpServer(expected, .{
             .server_id = parsed.value.serverId,
             .display_name = parsed.value.displayName,
         });
-        return self.finishMcpMutation(workbench, output, outcome);
+        return self.finishMcpMutation(control, output, outcome);
     }
 
     fn beginMcpApproval(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -5671,8 +5969,8 @@ pub const Dispatcher = struct {
         );
         defer parsed.deinit();
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
         const slot: McpSecretSlot = if (std.mem.eql(u8, parsed.value.slot.kind, "stdio_environment"))
             .{ .stdio_environment = parsed.value.slot.name orelse return error.InvalidBridgePayload }
@@ -5686,7 +5984,7 @@ pub const Dispatcher = struct {
         else
             return error.InvalidBridgePayload;
         const host = self.mcp_management_host orelse
-            return self.finishMcpHostMutation(workbench, output, .capability_unavailable);
+            return self.finishMcpHostMutation(control, output, .capability_unavailable);
         if (parsed.value.secret.len == 0 or
             parsed.value.secret.len > native_sdk.platform.max_credential_secret_bytes)
             return error.InvalidBridgePayload;
@@ -5697,7 +5995,7 @@ pub const Dispatcher = struct {
             slot,
             parsed.value.secret,
         );
-        return self.finishMcpHostMutation(workbench, output, outcome);
+        return self.finishMcpHostMutation(control, output, outcome);
     }
 
     fn authorizeMcpOauth(
@@ -5712,8 +6010,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.McpServerIdentity, invocation.request.payload);
         defer parsed.deinit();
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId)) return std.fmt.bufPrint(
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId)) return std.fmt.bufPrint(
             output,
             "{{\"outcome\":\"busy\",\"operationId\":null}}",
             .{},
@@ -5779,14 +6077,14 @@ pub const Dispatcher = struct {
         );
         defer parsed.deinit();
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
-        const outcome = try workbench.setMcpServerEnabled(expected, .{
+        const outcome = try control.setMcpServerEnabled(expected, .{
             .server_id = parsed.value.serverId,
             .enabled = parsed.value.enabled,
         });
-        return self.finishMcpMutation(workbench, output, outcome);
+        return self.finishMcpMutation(control, output, outcome);
     }
 
     fn setMcpAllowedTools(
@@ -5806,14 +6104,14 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         try validateMcpToolNames(parsed.value.toolNames);
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
-        const outcome = try workbench.setMcpAllowedTools(expected, .{
+        const outcome = try control.setMcpAllowedTools(expected, .{
             .server_id = parsed.value.serverId,
             .tools = parsed.value.toolNames,
         });
-        return self.finishMcpMutation(workbench, output, outcome);
+        return self.finishMcpMutation(control, output, outcome);
     }
 
     fn removeMcpServer(
@@ -5831,11 +6129,11 @@ pub const Dispatcher = struct {
         );
         defer parsed.deinit();
         const expected = try handlers.parseWireId(parsed.value.expectedDesiredGeneration);
-        const workbench = try self.requireProductControl();
-        if (workbench.mcpServerOperationBusy(parsed.value.serverId))
+        const control = try self.requireProductControl();
+        if (control.mcpServerOperationBusy(parsed.value.serverId))
             return encodeMcpTypedOutcome(output, "busy", null);
-        const outcome = try workbench.removeMcpServer(expected, parsed.value.serverId);
-        return self.finishMcpMutation(workbench, output, outcome);
+        const outcome = try control.removeMcpServer(expected, parsed.value.serverId);
+        return self.finishMcpMutation(control, output, outcome);
     }
 
     fn refreshMcpCatalog(
@@ -5849,8 +6147,8 @@ pub const Dispatcher = struct {
         try self.requireWindow(invocation.source.window_id);
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
-        const workbench = try self.requireProductControl();
-        workbench.refreshMcpCatalog() catch |err| {
+        const control = try self.requireProductControl();
+        control.refreshMcpCatalog() catch |err| {
             const outcome: ?[]const u8 = if (err == error.CatalogLoading)
                 "busy"
             else if (err == error.CatalogUnavailable)
@@ -5915,8 +6213,8 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)});
     }
 
-    fn finishMcpCreate(self: *Dispatcher, workbench: *product_control.Runtime, output: []u8, result: mcp_configuration.CreateResult) ![]const u8 {
-        const base = try self.finishMcpMutation(workbench, output, result.outcome);
+    fn finishMcpCreate(self: *Dispatcher, control: *product_control.Runtime, output: []u8, result: mcp_configuration.CreateResult) ![]const u8 {
+        const base = try self.finishMcpMutation(control, output, result.outcome);
         const suffix = if (result.server_id) |id|
             try std.fmt.bufPrint(output[base.len - 1 ..], ",\"serverId\":\"{s}\"}}", .{id})
         else
@@ -5926,15 +6224,15 @@ pub const Dispatcher = struct {
 
     fn finishMcpMutation(
         self: *Dispatcher,
-        workbench: *product_control.Runtime,
+        control: *product_control.Runtime,
         output: []u8,
         outcome: mcp_configuration.ManagementOutcome,
     ) ![]const u8 {
         if (outcome == .saved or outcome == .saved_recovery_required)
-            self.startMcpConfigurationApplyIfNeeded(workbench);
+            self.startMcpConfigurationApplyIfNeeded(control);
         if (outcome != .unchanged and outcome != .stale_generation)
             self.notifyCommitted();
-        const inspection = workbench.inspectMcpDesiredConfiguration();
+        const inspection = control.inspectMcpDesiredConfiguration();
         const generation: ?u64 = if (outcome == .indeterminate)
             null
         else if (inspection) |value|
@@ -5962,16 +6260,16 @@ pub const Dispatcher = struct {
 
     fn finishMcpHostMutation(
         self: *Dispatcher,
-        workbench: *product_control.Runtime,
+        control: *product_control.Runtime,
         output: []u8,
         outcome: McpHostOutcome,
     ) ![]const u8 {
         if (outcome == .saved or outcome == .saved_recovery_required)
-            self.startMcpConfigurationApplyIfNeeded(workbench);
+            self.startMcpConfigurationApplyIfNeeded(control);
         if (outcome == .saved or outcome == .saved_recovery_required or
             outcome == .indeterminate)
             self.notifyCommitted();
-        const inspection = workbench.inspectMcpDesiredConfiguration();
+        const inspection = control.inspectMcpDesiredConfiguration();
         const generation: ?u64 = if (outcome == .indeterminate)
             null
         else if (inspection) |value|
@@ -5986,9 +6284,9 @@ pub const Dispatcher = struct {
 
     fn startMcpConfigurationApplyIfNeeded(
         self: *Dispatcher,
-        workbench: *product_control.Runtime,
+        control: *product_control.Runtime,
     ) void {
-        const inspection = workbench.inspectMcpDesiredConfiguration() orelse return;
+        const inspection = control.inspectMcpDesiredConfiguration() orelse return;
         if (inspection.health != .ready or
             inspection.runtime_alignment != .restart_required)
             return;
@@ -6215,6 +6513,29 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"applied\":true,\"taskId\":\"{d}\",\"projectId\":{s},\"reason\":null}}", .{ task_id, project });
     }
 
+    fn setTaskPinned(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskSetPinned, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const control = try self.requireProductControl();
+        control.setTaskPinned(task_id, parsed.value.pinned) catch |err| {
+            const reason: []const u8 = switch (err) {
+                error.UnknownTask => "task_missing",
+                error.ExecutorShuttingDown => "shutting_down",
+                error.TaskReadOnly, error.TaskBusy, error.TaskClosing => "task_unavailable",
+                else => return err,
+            };
+            return std.fmt.bufPrint(output, "{{\"applied\":false,\"taskId\":\"{d}\",\"pinned\":null,\"reason\":\"{s}\"}}", .{ task_id, reason });
+        };
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"applied\":true,\"taskId\":\"{d}\",\"pinned\":{},\"reason\":null}}", .{ task_id, try control.taskPinned(task_id) });
+    }
+
     fn renameTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -6326,9 +6647,9 @@ pub const Dispatcher = struct {
             instruction,
             parsed.value.recurrence,
         );
-        const workbench = try self.requireProductControl();
-        const scheduled_task_id = try workbench.createScheduledTask(definition);
-        const epoch = try workbench.scheduledTaskEpoch(scheduled_task_id);
+        const control = try self.requireProductControl();
+        const scheduled_task_id = try control.createScheduledTask(definition);
+        const epoch = try control.scheduledTaskEpoch(scheduled_task_id);
         self.notifyCommitted();
         return std.fmt.bufPrint(
             output,
@@ -6365,13 +6686,13 @@ pub const Dispatcher = struct {
             instruction,
             parsed.value.recurrence,
         );
-        const workbench = try self.requireProductControl();
-        try workbench.updateScheduledTask(
+        const control = try self.requireProductControl();
+        try control.updateScheduledTask(
             scheduled_task_id,
             expected_epoch,
             definition,
         );
-        const epoch = try workbench.scheduledTaskEpoch(scheduled_task_id);
+        const epoch = try control.scheduledTaskEpoch(scheduled_task_id);
         self.notifyCommitted();
         return std.fmt.bufPrint(
             output,
@@ -6396,9 +6717,9 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const id = try handlers.parseWireId(parsed.value.scheduledTaskId);
         const epoch = try handlers.parseWireId(parsed.value.expectedEpoch);
-        const workbench = try self.requireProductControl();
-        const enabled = try workbench.setScheduledTaskEnabled(id, epoch, parsed.value.enabled);
-        const next_epoch = try workbench.scheduledTaskEpoch(id);
+        const control = try self.requireProductControl();
+        const enabled = try control.setScheduledTaskEnabled(id, epoch, parsed.value.enabled);
+        const next_epoch = try control.scheduledTaskEpoch(id);
         self.notifyCommitted();
         return std.fmt.bufPrint(
             output,
@@ -6423,8 +6744,8 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const id = try handlers.parseWireId(parsed.value.scheduledTaskId);
         const epoch = try handlers.parseWireId(parsed.value.expectedEpoch);
-        const workbench = try self.requireProductControl();
-        const task_id = try workbench.runScheduledTaskNow(
+        const control = try self.requireProductControl();
+        const task_id = try control.runScheduledTaskNow(
             id,
             epoch,
         );
@@ -6452,8 +6773,8 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const id = try handlers.parseWireId(parsed.value.scheduledTaskId);
         const epoch = try handlers.parseWireId(parsed.value.expectedEpoch);
-        const workbench = try self.requireProductControl();
-        try workbench.deleteScheduledTask(id, epoch);
+        const control = try self.requireProductControl();
+        try control.deleteScheduledTask(id, epoch);
         self.notifyCommitted();
         return std.fmt.bufPrint(
             output,
@@ -6745,6 +7066,7 @@ fn taskRunRejection(err: anyerror) ?[]const u8 {
         error.InvalidSkillArguments => "invalid_skill_arguments",
         error.MissingInstruction => "missing_instruction",
         error.UnsupportedType => "unsupported_attachment",
+        error.McpSelectionUpdateFailed => "mcp_update_failed",
         error.RunCapacity, error.QueueFull, error.ProjectionCapacity => "capacity_reached",
         error.ExecutorShuttingDown => "shutting_down",
         else => null,
@@ -6937,6 +7259,7 @@ fn skillMutationRejection(err: anyerror) ?[]const u8 {
         error.InvalidTransaction,
         error.RevisionMismatch,
         error.StaleCatalog,
+        error.CatalogUnavailable,
         => "state_changed",
         error.TargetAlreadyExists, error.DuplicateTarget => "target_exists",
         error.TaskBusy => "busy",
@@ -6986,7 +7309,7 @@ fn encodeTaskCreateResult(
     accepted: bool,
     task_id: ?u64,
     binding_epoch: ?u64,
-    mcp_authority: ?product_control.TaskMcpAuthorityAtCreation,
+    mcp_authority: ?product_control.TaskMcpAuthority,
     reason: ?[]const u8,
     blocking_task_id: ?u64,
     project_id: ?u64,
@@ -8452,8 +8775,8 @@ test "file receive dispatch scopes cancellation, response loss and generation cl
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
     var configuration = fixture.productControlConfiguration();
     configuration.attachment_store = &store;
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
-    var dispatcher = try Dispatcher.init(std.testing.allocator, &workbench, undefined, undefined, .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
         .attachment_input = .file_bytes,
         .context = null,
         .wake_fn = Host.wake,
@@ -8471,9 +8794,9 @@ test "file receive dispatch scopes cancellation, response loss and generation cl
     }, .{}, 3);
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control.deinit();
         runtime.deinit();
     }
     const native = dispatcher.register(@import("policy.zig").product(.release));
@@ -8497,7 +8820,7 @@ test "file receive dispatch scopes cancellation, response loss and generation cl
     try Driver.run(native, source, &output, "beginReceive", begin, "stale_transfer");
     const begin2 = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), wire.value.object.get("begin").?, .{});
     try Driver.run(native, source, &output, "beginReceive", begin2, "accepted");
-    try std.testing.expectEqual(@as(usize, 3), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 3), control.attachments.used_bytes);
     try Driver.run(native, .{ .origin = "zero://app", .window_id = 4 }, &output, "cancelReceive", "{\"generation\":\"1\",\"batchId\":\"2\"}", "handler_failed");
     try Driver.run(native, source, &output, "appendReceive", "{\"generation\":\"1\",\"batchId\":\"2\",\"fileIndex\":0,\"offset\":\"1\",\"dataBase64\":\"YWJj\"}", "invalid_transfer");
     try Driver.run(native, source, &output, "appendReceive", "{\"generation\":\"1\",\"batchId\":\"2\",\"fileIndex\":0,\"offset\":\"0\",\"dataBase64\":\"?\"}", "invalid_transfer");
@@ -8509,15 +8832,15 @@ test "file receive dispatch scopes cancellation, response loss and generation cl
     try Driver.run(native, source, &output, "finishReceive", key2, expected_ready);
     try Driver.run(native, source, &output, "finishReceive", key2, "stale_transfer");
     try Driver.run(native, source, &output, "cancelReceive", key2, "\"released\":true");
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control.attachments.used_bytes);
     try Driver.run(native, source, &output, "beginReceive", "{\"generation\":\"1\",\"batchId\":\"3\",\"files\":[{\"name\":\"a\",\"sizeBytes\":\"3\"}]}", "accepted");
     _ = native.dispatch(connect_request, source, &output);
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control.attachments.used_bytes);
     try Driver.run(native, source, &output, "beginReceive", "{\"generation\":\"2\",\"batchId\":\"1\",\"files\":[{\"name\":\"a\",\"sizeBytes\":\"3\"}]}", "accepted");
     try Driver.run(native, source, &output, "cancelReceive", key, "handler_failed");
-    try std.testing.expectEqual(@as(usize, 3), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 3), control.attachments.used_bytes);
     dispatcher.breakConnection();
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control.attachments.used_bytes);
 }
 
 const DialogTestDispatch = struct {
@@ -8574,7 +8897,7 @@ test "global instructions cross the Bridge only as the editor's own load and rev
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
     var configuration = fixture.productControlConfiguration();
     configuration.directories.canonical_user_home = home;
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8584,7 +8907,7 @@ test "global instructions cross the Bridge only as the editor's own load and rev
     var harness: Harness = .{};
     var dispatcher = try Dispatcher.init(
         std.testing.allocator,
-        &workbench,
+        &control,
         undefined,
         undefined,
         .{
@@ -8606,9 +8929,9 @@ test "global instructions cross the Bridge only as the editor's own load and rev
     );
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control.deinit();
         runtime.deinit();
     }
     const native = dispatcher.register(@import("policy.zig").product(.release));
@@ -8722,7 +9045,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
         .automatic_workspace_system_root = default_root,
         .automatic_workspace_configuration_store = &store,
     };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8735,7 +9058,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     };
     var dispatcher = try Dispatcher.init(
         std.testing.allocator,
-        &workbench,
+        &control,
         undefined,
         undefined,
         .{
@@ -8757,9 +9080,9 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     );
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control.deinit();
         runtime.deinit();
     }
     const native = dispatcher.register(@import("policy.zig").product(.release));
@@ -8782,7 +9105,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
         const response = try DialogTestDispatch.run(&harness, native, request, source, &output);
         try std.testing.expect(std.mem.indexOf(u8, response, "handler_failed") != null);
     }
-    try std.testing.expectEqual(@as(u64, 1), workbench.automaticWorkspaceRootConfiguration().generation);
+    try std.testing.expectEqual(@as(u64, 1), control.automaticWorkspaceRootConfiguration().generation);
 
     harness.cancel_next = true;
     const cancelled = try DialogTestDispatch.run(
@@ -8793,7 +9116,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
         &output,
     );
     try std.testing.expect(std.mem.indexOf(u8, cancelled, "\"outcome\":\"cancelled\"") != null);
-    try std.testing.expectEqual(@as(u64, 1), workbench.automaticWorkspaceRootConfiguration().generation);
+    try std.testing.expectEqual(@as(u64, 1), control.automaticWorkspaceRootConfiguration().generation);
 
     const chosen = try DialogTestDispatch.run(
         &harness,
@@ -8803,7 +9126,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
         &output,
     );
     try std.testing.expect(std.mem.indexOf(u8, chosen, "\"outcome\":\"applied\"") != null);
-    const custom_view = workbench.automaticWorkspaceRootConfiguration();
+    const custom_view = control.automaticWorkspaceRootConfiguration();
     try std.testing.expectEqualStrings(custom_root, custom_view.canonical_root.?);
     try std.testing.expectEqual(product_control.AutomaticWorkspaceRootConfigurationMode.custom, custom_view.mode.?);
 
@@ -8819,7 +9142,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     try std.testing.expect(std.mem.indexOf(u8, cancelled_custom, "\"outcome\":\"cancelled\"") != null);
     try std.testing.expectEqual(
         custom_view.generation,
-        workbench.automaticWorkspaceRootConfiguration().generation,
+        control.automaticWorkspaceRootConfiguration().generation,
     );
 
     var reset_request_storage: [256]u8 = undefined;
@@ -8830,7 +9153,7 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     );
     const reset = try DialogTestDispatch.run(&harness, native, reset_request, source, &output);
     try std.testing.expect(std.mem.indexOf(u8, reset, "\"outcome\":\"applied\"") != null);
-    const reset_view = workbench.automaticWorkspaceRootConfiguration();
+    const reset_view = control.automaticWorkspaceRootConfiguration();
     try std.testing.expectEqualStrings(default_root, reset_view.canonical_root.?);
     try std.testing.expectEqual(product_control.AutomaticWorkspaceRootConfigurationMode.system_default, reset_view.mode.?);
 }
@@ -8919,14 +9242,17 @@ test "Dispatcher validates authority before domain calls and preserves committed
         }
         fn submitFeedback(_: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, submission: feedback.Submission) bool {
             if (!std.mem.eql(u8, submission.key, "11111111-2222-4333-8444-555555555555")) return false;
+            // The wire's Task, Run and automatic marks reach the Host as sent.
+            if (submission.task_id) |task| if (task != 3 or submission.run_id != 7) return false;
+            if (submission.automatic and submission.diagnostics == null) return false;
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
         fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
             return offset + text.len;
         }
-        fn feedbackCrash(_: *anyopaque) ?usize {
-            return null;
+        fn describeFeedback(_: *anyopaque) FeedbackDescription {
+            return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = true };
         }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -9107,15 +9433,15 @@ test "Dispatcher validates authority before domain calls and preserves committed
 
     fixture.fake_core.reset();
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
         .{ .max_tasks = 1, .max_runs_per_task = 1 },
         fixture.productControlConfiguration(),
     );
-    try fixture.installProductControlExecution(&workbench);
-    const initial_revision = workbench.currentRevision();
+    try fixture.installProductControlExecution(&control);
+    const initial_revision = control.currentRevision();
     var workspace_tmp = std.testing.tmpDir(.{});
     defer workspace_tmp.cleanup();
     const workspace_path = try workspace_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -9123,7 +9449,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     var harness: Harness = .{ .workspace_path = workspace_path };
     var dispatcher = try Dispatcher.init(
         std.testing.allocator,
-        &workbench,
+        &control,
         .{
             .context = &harness,
             .submit_fn = Harness.submitAccount,
@@ -9154,9 +9480,9 @@ test "Dispatcher validates authority before domain calls and preserves committed
     );
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control.deinit();
         runtime.deinit();
     }
     dispatcher.setModelsHost(.{
@@ -9165,7 +9491,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .cancel_install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
-    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .crash_fn = Harness.feedbackCrash });
+    dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .describe_fn = Harness.describeFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
         @import("policy.zig").product(.release),
@@ -9185,7 +9511,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     var response: [4096]u8 = undefined;
 
     for ([_][]const u8{
-        "{\"id\":\"snapshot-before-contract\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{}}",
+        "{\"id\":\"snapshot-before-contract\",\"command\":\"metawork.app.snapshot\",\"payload\":{}}",
         "{\"id\":\"account-before-contract\",\"command\":\"metawork.account.beginLogin\",\"payload\":{}}",
         "{\"id\":\"task-before-contract\",\"command\":\"metawork.tasks.create\",\"payload\":{\"workspaceGrant\":\"1\"}}",
         "{\"id\":\"link-before-contract\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com\"}}",
@@ -9195,7 +9521,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }
     try std.testing.expectEqual(@as(usize, 0), harness.account_calls);
     try std.testing.expectEqual(@as(usize, 0), harness.external_link_calls);
-    try std.testing.expectEqual(initial_revision, workbench.currentRevision());
+    try std.testing.expectEqual(initial_revision, control.currentRevision());
 
     const chrome_connect = native_dispatcher.dispatch(
         "{\"id\":\"chrome-connect\",\"command\":\"metawork.host.windowChrome.connect\",\"payload\":{}}",
@@ -9353,7 +9679,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         &response,
     );
     try std.testing.expect(std.mem.indexOf(u8, invalid, "\"handler_failed\"") != null);
-    try std.testing.expectEqual(initial_revision, workbench.currentRevision());
+    try std.testing.expectEqual(initial_revision, control.currentRevision());
 
     _ = native_dispatcher.dispatch(
         "{\"id\":\"connect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}",
@@ -9529,7 +9855,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
         }
         // A connection failure is reported from the startup window with no
-        // Workbench generation, and then never with a session; a session is
+        // App generation, and then never with a session; a session is
         // staged and submitted on the current connection only.
         const submit = native_dispatcher.async_registry.find(commands.feedback_submit).?;
         for ([_]struct { []const u8, native_sdk.platform.WindowId, bool }{
@@ -9539,6 +9865,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"archive\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcriptBytes\":\"5\"}", 3, true },
             .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\"}", 3, false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"transcript\":\"raw\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"3\",\"runId\":\"7\"}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"bug\",\"description\":\"x\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"taskId\":\"three\"}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"automatic\":true,\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", 3, true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"automatic\":true,\"diagnostics\":{\"source\":\"crash\"}}", 3, false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"delivery\":\"upload\",\"kind\":\"error\",\"description\":\"\",\"key\":\"11111111-2222-4333-8444-555555555555\",\"diagnostics\":{\"source\":\"abnormal_exit\"}}", 3, false },
         }) |case| {
             const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
             defer std.testing.allocator.free(payload);
@@ -9551,7 +9882,146 @@ test "Dispatcher validates authority before domain calls and preserves committed
         defer std.testing.allocator.free(staged_request);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
-        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"detailLogs\":false,\"automaticReports\":true}") != null);
+        const SettingsHarness = struct {
+            view: SettingsView = .{ .display_language = null, .automatic_error_reports = true, .model_setup_introduced = false, .available = true },
+            accept: bool = true,
+            imported: ?SettingsChange = null,
+
+            fn describe(context: *anyopaque) SettingsView {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                return self.view;
+            }
+            fn update(context: *anyopaque, change: SettingsChange) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (!self.accept) return false;
+                if (change.display_language) |value| self.view.display_language = value;
+                if (change.automatic_error_reports) |value| self.view.automatic_error_reports = value;
+                if (change.model_setup_introduced) |value| self.view.model_setup_introduced = value;
+                return true;
+            }
+            fn importLegacy(context: *anyopaque, change: SettingsChange) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.imported = change;
+                return self.accept;
+            }
+        };
+        var settings_harness: SettingsHarness = .{};
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.describe\",\"payload\":{}}", source, &response), "displayLanguage") == null);
+        dispatcher.setSettingsHost(.{ .context = &settings_harness, .describe_fn = SettingsHarness.describe, .update_fn = SettingsHarness.update, .import_legacy_fn = SettingsHarness.importLegacy });
+        defer dispatcher.setSettingsHost(null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.describe\",\"payload\":{}}", source, &response), "{\"displayLanguage\":null,\"automaticErrorReports\":true,\"modelSetupIntroduced\":false,\"available\":true}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":false}}", source, &response), "{\"accepted\":true,\"settings\":{\"displayLanguage\":null,\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"displayLanguage\":\"zh-CN\"}}", source, &response), "\"displayLanguage\":\"zh-CN\"") != null);
+        // One change per update, a known language, no other fields.
+        for ([_][]const u8{
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":true,\"modelSetupIntroduced\":true}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"displayLanguage\":\"fr-FR\"}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":\"false\"}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"theme\":\"dark\"}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{}}",
+        }) |request| try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"accepted\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{\"automaticErrorReports\":false,\"modelSetupIntroduced\":true}}", source, &response), "\"accepted\":true") != null);
+        try std.testing.expectEqual(false, settings_harness.imported.?.automatic_error_reports.?);
+        try std.testing.expectEqual(true, settings_harness.imported.?.model_setup_introduced.?);
+        try std.testing.expect(settings_harness.imported.?.display_language == null);
+        settings_harness.accept = false;
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        // Drafts: describe answers from the host; reads, writes and the
+        // legacy import reach it only for the current connection, with a
+        // slot naming exactly one id and a value of the slot's own shape.
+        const DraftsHarness = struct {
+            reads: usize = 0,
+            writes: usize = 0,
+            removes: usize = 0,
+            imported: usize = 0,
+            last_text: [16]u8 = undefined,
+            last_text_len: usize = 0,
+
+            fn describe(_: *anyopaque, output: []u8) anyerror![]const u8 {
+                return std.fmt.bufPrint(output, "{{\"available\":true,\"store\":\"00112233445566778899aabbccddeeff\",\"tasks\":[\"7\"],\"projects\":[],\"handoffs\":[]}}", .{});
+            }
+            fn read(context: *anyopaque, reply: native_sdk.bridge.AsyncResponder, id: []const u8, request_id: u64, _: drafts.Slot) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.reads += 1;
+                var buffer: [96]u8 = undefined;
+                reply.success(id, std.fmt.bufPrint(&buffer, "{{\"requestId\":\"{d}\",\"state\":\"missing\",\"value\":null}}", .{request_id}) catch unreachable) catch {};
+                return true;
+            }
+            fn write(context: *anyopaque, reply: native_sdk.bridge.AsyncResponder, id: []const u8, request_id: u64, _: drafts.Slot, value: ?drafts.Value) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (value) |v| {
+                    self.writes += 1;
+                    const text = v.task.text.text;
+                    self.last_text_len = @min(text.len, self.last_text.len);
+                    @memcpy(self.last_text[0..self.last_text_len], text[0..self.last_text_len]);
+                } else self.removes += 1;
+                var buffer: [96]u8 = undefined;
+                reply.success(id, std.fmt.bufPrint(&buffer, "{{\"requestId\":\"{d}\",\"outcome\":\"saved\"}}", .{request_id}) catch unreachable) catch {};
+                return true;
+            }
+            fn importLegacy(context: *anyopaque, reply: native_sdk.bridge.AsyncResponder, id: []const u8, _: u64, items: []const drafts.legacy_handoff_import.Item) bool {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.imported += items.len;
+                reply.success(id, "{\"outcomes\":[]}") catch {};
+                return true;
+            }
+        };
+        var drafts_harness: DraftsHarness = .{};
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"drafts\",\"command\":\"metawork.drafts.describe\",\"payload\":{}}", source, &response), "\"available\":false") != null);
+        dispatcher.setDraftsHost(.{ .context = &drafts_harness, .describe_fn = DraftsHarness.describe, .read_fn = DraftsHarness.read, .write_fn = DraftsHarness.write, .import_legacy_fn = DraftsHarness.importLegacy });
+        defer dispatcher.setDraftsHost(null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"drafts\",\"command\":\"metawork.drafts.describe\",\"payload\":{}}", source, &response), "\"tasks\":[\"7\"]") != null);
+        const draft_read = native_dispatcher.async_registry.find(commands.drafts_read).?;
+        const draft_write = native_dispatcher.async_registry.find(commands.drafts_write).?;
+        const draft_import = native_dispatcher.async_registry.find(commands.drafts_import_legacy).?;
+        for ([_]struct { []const u8, bool }{
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"new\",\"project\":\"unscoped\"}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"handoff\",\"operationId\":\"0123456789abcdef0123456789abcdef\"}}", true },
+            .{ "{\"generation\":\"999\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"0\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"07\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\",\"project\":\"3\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"handoff\",\"operationId\":\"ABCDEF\"}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"1\",\"slot\":{\"kind\":\"workspace\",\"project\":\"3\"}}", false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try draft_read.invoke_fn(draft_read.context, .{ .request = .{ .id = "draft-read", .command = commands.drafts_read, .payload = payload }, .source = source }, responder);
+            try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"state\":\"missing\"") != null);
+        }
+        try std.testing.expectEqual(@as(usize, 3), drafts_harness.reads);
+        for ([_]struct { []const u8, bool }{
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":null}", true },
+            // A New task value in a Task slot, an unknown key, a missing flag.
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\"}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
+        }) |case| {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator, case[0], "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try draft_write.invoke_fn(draft_write.context, .{ .request = .{ .id = "draft-write", .command = commands.drafts_write, .payload = payload }, .source = source }, responder);
+            try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"outcome\":\"saved\"") != null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), drafts_harness.writes);
+        try std.testing.expectEqual(@as(usize, 1), drafts_harness.removes);
+        try std.testing.expectEqualStrings("hello", drafts_harness.last_text[0..drafts_harness.last_text_len]);
+        {
+            const payload = try std.mem.replaceOwned(u8, std.testing.allocator,
+                \\{"generation":"GEN","requestId":"3","items":[
+                \\{"operationId":"0123456789abcdef0123456789abcdef","record":{"source":{"account":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","referenced":"T-1","canonical":"T-1"},"title":null,"aliases":["T-1"],"model":null,"pendingWorkspace":null},"content":null},
+                \\{"operationId":"not-an-operation","record":{},"content":null}]}
+            , "GEN", generation);
+            defer std.testing.allocator.free(payload);
+            try draft_import.invoke_fn(draft_import.context, .{ .request = .{ .id = "draft-import", .command = commands.drafts_import_legacy, .payload = payload }, .source = source }, responder);
+            try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"outcomes\"") != null);
+            // The item that does not decode never reaches the host.
+            try std.testing.expectEqual(@as(usize, 1), drafts_harness.imported);
+        }
         const people = native_dispatcher.async_registry.find(commands.inbox_list_people).?;
         for ([_]struct { []const u8, bool }{
             .{ "{\"generation\":\"GEN\",\"binding\":\"4\",\"requestId\":\"9\"}", true },
@@ -9708,14 +10178,14 @@ test "Dispatcher validates authority before domain calls and preserves committed
         std.mem.indexOf(u8, empty_model, "\"permission_denied\"") != null,
     );
     try std.testing.expectEqual(@as(usize, 2), harness.account_calls);
-    const image_revision = workbench.currentRevision();
+    const image_revision = control.currentRevision();
     const retired_image_setting = native_dispatcher.dispatch(
         "{\"id\":\"image-setting\",\"command\":\"metawork.models.configureMetaskImageSelection\",\"payload\":{\"modelId\":\"other-image\",\"expectedSelectionRevision\":\"0\",\"expectedCatalogGeneration\":\"0\"}}",
         source,
         &response,
     );
     try std.testing.expect(std.mem.indexOf(u8, retired_image_setting, "\"permission_denied\"") != null);
-    try std.testing.expectEqual(image_revision, workbench.currentRevision());
+    try std.testing.expectEqual(image_revision, control.currentRevision());
     try std.testing.expectEqual(@as(usize, 2), harness.account_calls);
     const forwarded_selection = native_dispatcher.dispatch(
         "{\"id\":\"refresh-models\",\"command\":\"metawork.models.refreshCatalog\",\"payload\":{}}",
@@ -9733,7 +10203,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     const reset_request = try std.fmt.bufPrint(
         &reset_request_storage,
         "{{\"id\":\"reset-models\",\"command\":\"metawork.models.resetStore\",\"payload\":{{\"expectedRevision\":\"{d}\"}}}}",
-        .{workbench.currentRevision()},
+        .{control.currentRevision()},
     );
     const reset_response = native_dispatcher.dispatch(
         reset_request,
@@ -9748,6 +10218,23 @@ test "Dispatcher validates authority before domain calls and preserves committed
         &response,
     );
     try std.testing.expect(std.mem.indexOf(u8, malformed_reset, "\"handler_failed\"") != null);
+    // A model's effort: an exact payload, and one answer per refusal.
+    var effort_request_storage: [256]u8 = undefined;
+    for ([_]struct { effort: []const u8, answer: []const u8 }{
+        // The fixture model offers no effort.
+        .{ .effort = "\"high\"", .answer = "{\"accepted\":false,\"errorCode\":\"unavailable\"}" },
+        .{ .effort = "\"none\"", .answer = "\"handler_failed\"" },
+        .{ .effort = "\"turbo\"", .answer = "\"handler_failed\"" },
+        .{ .effort = "null", .answer = "\"handler_failed\"" },
+    }) |case| {
+        const effort_request = try std.fmt.bufPrint(
+            &effort_request_storage,
+            "{{\"id\":\"effort\",\"command\":\"metawork.models.setReasoningEffort\",\"payload\":{{\"modelRef\":{{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"}},\"reasoningEffort\":{s}}}}}",
+            .{case.effort},
+        );
+        const answer = native_dispatcher.dispatch(effort_request, source, &response);
+        try std.testing.expect(std.mem.indexOf(u8, answer, case.answer) != null);
+    }
     harness.on_main_thread = false;
     _ = native_dispatcher.dispatch(
         "{\"id\":\"wrong-thread\",\"command\":\"metawork.account.logout\",\"payload\":{}}",
@@ -9832,7 +10319,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         "\"reason\":\"model_selection_changed\"",
     ) != null);
     var workspaces: [1]product_control.WorkspaceProjection = undefined;
-    const after_rejection = try workbench.copyWorkspaceProjections(&workspaces);
+    const after_rejection = try control.copyWorkspaceProjections(&workspaces);
     try std.testing.expectEqual(@as(usize, 1), after_rejection.len);
     try std.testing.expect(!after_rejection[0].project_entry);
 
@@ -9855,10 +10342,10 @@ test "Dispatcher validates authority before domain calls and preserves committed
     );
     var lost_response: [32]u8 = undefined;
     _ = native_dispatcher.dispatch(request, source, &lost_response);
-    try std.testing.expect(workbench.currentRevision() > 0);
+    try std.testing.expect(control.currentRevision() > 0);
     try std.testing.expect(harness.wake_calls >= 2);
-    try std.testing.expectEqual(@as(?u64, workspace_id), try workbench.taskProjectId(1));
-    const after_creation = try workbench.copyWorkspaceProjections(&workspaces);
+    try std.testing.expectEqual(@as(?u64, workspace_id), try control.taskProjectId(1));
+    const after_creation = try control.copyWorkspaceProjections(&workspaces);
     try std.testing.expect(after_creation[0].project_entry);
 
     const approval_requests = [_]struct { payload: []const u8, expected: []const u8 }{
@@ -9873,7 +10360,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"workspaceRoot\":\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"workspaces\":[{") != null);
     try std.testing.expect(std.mem.indexOf(
@@ -10005,8 +10492,8 @@ test "a dropped path stages a whole original without a byte round trip" {
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
     var configuration = fixture.productControlConfiguration();
     configuration.attachment_store = &store;
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
-    var dispatcher = try Dispatcher.init(std.testing.allocator, &workbench, undefined, undefined, .{
+    var control_runtime = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control_runtime, undefined, undefined, .{
         .attachment_input = .native_paths,
         .context = null,
         .wake_fn = Host.wake,
@@ -10024,9 +10511,9 @@ test "a dropped path stages a whole original without a byte round trip" {
     }, .{}, 3);
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control_runtime.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control_runtime.deinit();
         runtime.deinit();
     }
     const native = dispatcher.register(@import("policy.zig").product(.release));
@@ -10076,12 +10563,12 @@ test "a dropped path stages a whole original without a byte round trip" {
         .source = .{ .kind = "native_paths", .paths = [_][]const u8{dropped} },
     }, .{});
     try capture.invoke(native, source, commands.begin_attachment_add, path_begin);
-    try capture.wait(&workbench, &dispatcher, 1);
+    try capture.wait(&control_runtime, &dispatcher, 1);
     try capture.expect("\"status\":\"ready\"");
     try capture.expect("\"displayName\":\"dropped.txt\"");
     try capture.expect("\"sizeBytes\":\"204800\"");
-    try std.testing.expectEqual(@as(usize, original.len), workbench.attachments.used_bytes);
-    const staged = for (workbench.attachments.slots) |slot| {
+    try std.testing.expectEqual(@as(usize, original.len), control_runtime.attachments.used_bytes);
+    const staged = for (control_runtime.attachments.slots) |slot| {
         if (slot) |entry| break entry.file;
     } else return error.TestUnexpectedResult;
     const copied = try store.readAlloc(std.testing.allocator, staged);
@@ -10091,13 +10578,13 @@ test "a dropped path stages a whole original without a byte round trip" {
     // A paste has no path on any platform, so the byte entry stays open on
     // the very same connection that takes its drops as paths.
     try capture.invoke(native, source, commands.begin_attachment_add, "{\"generation\":\"1\",\"batchId\":\"2\",\"source\":{\"kind\":\"file_bytes\",\"files\":[{\"name\":\"pasted.bin\",\"sizeBytes\":\"3\"}]}}");
-    try capture.wait(&workbench, &dispatcher, 2);
+    try capture.wait(&control_runtime, &dispatcher, 2);
     try capture.expect("\"status\":\"accepted\"");
     try capture.invoke(native, source, commands.append_attachment_add, "{\"generation\":\"1\",\"batchId\":\"2\",\"fileIndex\":0,\"offset\":\"0\",\"dataBase64\":\"/wBi\"}");
-    try capture.wait(&workbench, &dispatcher, 3);
+    try capture.wait(&control_runtime, &dispatcher, 3);
     try capture.expect("\"status\":\"accepted\"");
     try capture.invoke(native, source, commands.finish_attachment_add, "{\"generation\":\"1\",\"batchId\":\"2\"}");
-    try capture.wait(&workbench, &dispatcher, 4);
+    try capture.wait(&control_runtime, &dispatcher, 4);
     try capture.expect("\"status\":\"ready\"");
     try capture.expect("\"displayName\":\"pasted.bin\"");
 }
@@ -10158,8 +10645,8 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
     var configuration = fixture.productControlConfiguration();
     configuration.attachment_store = &store;
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
-    var dispatcher = try Dispatcher.init(std.testing.allocator, &workbench, undefined, undefined, .{
+    var control_runtime = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control_runtime, undefined, undefined, .{
         .attachment_input = .native_paths,
         .context = null,
         .wake_fn = Host.wake,
@@ -10177,9 +10664,9 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     }, .{}, 3);
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control_runtime.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control_runtime.deinit();
         runtime.deinit();
     }
     const native = dispatcher.register(@import("policy.zig").product(.release));
@@ -10223,7 +10710,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             }
         }
     };
-    var capture = Capture{ .control = &workbench };
+    var capture = Capture{ .control = &control_runtime };
     defer capture.deinit();
     const key1 = "{\"generation\":\"1\",\"batchId\":\"1\"}";
     try capture.invoke(native, source, commands.cancel_attachment_add, key1);
@@ -10235,37 +10722,37 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try std.testing.expectEqual(@as(usize, 2), capture.calls);
     try capture.invoke(native, source, commands.cancel_attachment_add, key2);
     try std.testing.expectEqual(@as(usize, 2), capture.calls);
-    try capture.wait(&workbench, &dispatcher, 4);
+    try capture.wait(&control_runtime, &dispatcher, 4);
     try capture.expect("\"status\":\"cleaned\"");
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
     var add_wire = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("attachment_add.fixture"), .{});
     defer add_wire.deinit();
     const add_begin = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), add_wire.value.object.get("beginWithRemainingFiles").?, .{});
     const key3 = "{\"generation\":\"1\",\"batchId\":\"3\"}";
     try capture.invoke(native, source, commands.begin_attachment_add, add_begin);
-    try capture.wait(&workbench, &dispatcher, 5);
+    try capture.wait(&control_runtime, &dispatcher, 5);
     try capture.expect("accepted");
     dispatcher.platform.attachment_input = .file_bytes;
     const legacy = native.dispatch("{\"id\":\"r\",\"command\":\"metawork.attachments.finishReceive\",\"payload\":{\"generation\":\"1\",\"batchId\":\"3\"}}", source, &output);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "invalid_transfer") != null);
     dispatcher.platform.attachment_input = .native_paths;
     try capture.invoke(native, source, commands.append_attachment_add, "{\"generation\":\"1\",\"batchId\":\"3\",\"fileIndex\":0,\"offset\":\"0\",\"dataBase64\":\"/wBi\"}");
-    try capture.wait(&workbench, &dispatcher, 6);
+    try capture.wait(&control_runtime, &dispatcher, 6);
     try capture.expect("accepted");
     try capture.invoke(native, source, commands.finish_attachment_add, key3);
-    try capture.wait(&workbench, &dispatcher, 7);
+    try capture.wait(&control_runtime, &dispatcher, 7);
     const expected_ready = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), add_wire.value.object.get("ready").?, .{});
     try capture.expect(expected_ready);
     try capture.invoke(native, source, commands.cancel_attachment_add, key3);
     try capture.expect("\"released\":true");
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
     dispatcher.platform.attachment_input = .file_bytes;
     try capture.invoke(native, .{ .origin = "zero://app", .window_id = 4 }, commands.cancel_attachment_add, key3);
     try capture.expect("EventWindowMismatch");
     try capture.invoke(native, source, commands.begin_attachment_add, "{\"generation\":\"1\",\"batchId\":\"4\",\"source\":{\"kind\":\"native_paths\",\"paths\":[\"C:/tmp/a.txt\"]}}");
     try capture.expect("InvalidBridgePayload");
     try std.testing.expectEqual(@as(u64, 3), dispatcher.receive_high_water);
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
     // All three source adapters reject an oversized batch before any I/O.
     const too_many_paths = [_][]const u8{"/ignored"} ** (attachment_grant.max_batch_files + 1);
     const TooManyFile = struct { name: []const u8 = "a.txt", sizeBytes: []const u8 = "3" };
@@ -10280,9 +10767,9 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         try capture.invoke(native, source, commands.begin_attachment_add, input);
         Host.finish();
         try capture.expect("\"reason\":\"too_many_files\"");
-        try std.testing.expect(workbench.attachments.preparing == null);
-        try std.testing.expect(!workbench.attachmentWriterActive());
-        try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+        try std.testing.expect(control_runtime.attachments.preparing == null);
+        try std.testing.expect(!control_runtime.attachmentWriterActive());
+        try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
         var key_buffer: [80]u8 = undefined;
         const cancel_key = try std.fmt.bufPrint(&key_buffer, "{{\"generation\":\"1\",\"batchId\":\"{d}\"}}", .{index + 5});
         try capture.invoke(native, source, commands.cancel_attachment_add, cancel_key);
@@ -10298,24 +10785,24 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         const begin = try std.fmt.bufPrint(&begin_buffer, "{{\"generation\":\"1\",\"batchId\":\"{d}\",\"source\":{{\"kind\":\"file_bytes\",\"files\":[{{\"name\":\"file{d}.txt\",\"sizeBytes\":\"3\"}}]}}}}", .{ batch, batch });
         var expected_calls = capture.calls + 1;
         try capture.invoke(native, source, commands.begin_attachment_add, begin);
-        try capture.wait(&workbench, &dispatcher, expected_calls);
+        try capture.wait(&control_runtime, &dispatcher, expected_calls);
         try capture.expect("\"status\":\"accepted\"");
         var append_buffer: [180]u8 = undefined;
         const append = try std.fmt.bufPrint(&append_buffer, "{{\"generation\":\"1\",\"batchId\":\"{d}\",\"fileIndex\":0,\"offset\":\"0\",\"dataBase64\":\"YWJj\"}}", .{batch});
         expected_calls = capture.calls + 1;
         try capture.invoke(native, source, commands.append_attachment_add, append);
-        try capture.wait(&workbench, &dispatcher, expected_calls);
+        try capture.wait(&control_runtime, &dispatcher, expected_calls);
         var key_buffer: [80]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buffer, "{{\"generation\":\"1\",\"batchId\":\"{d}\"}}", .{batch});
         expected_calls = capture.calls + 1;
         try capture.invoke(native, source, commands.finish_attachment_add, key);
-        try capture.wait(&workbench, &dispatcher, expected_calls);
+        try capture.wait(&control_runtime, &dispatcher, expected_calls);
         try capture.expect("\"status\":\"ready\"");
     }
     var debt_path_buffer: [80]u8 = undefined;
     var debt_path: ?[]const u8 = null;
     var untouched_id: u64 = 0;
-    for (workbench.attachments.slots) |slot| if (slot) |entry| {
+    for (control_runtime.attachments.slots) |slot| if (slot) |entry| {
         if (std.mem.eql(u8, entry.display_name, "file9.txt")) {
             // A directory at the original path deterministically denies deletion.
             debt_path = try std.fmt.bufPrint(&debt_path_buffer, "0/{s}.txt", .{entry.file.name});
@@ -10332,7 +10819,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try capture.invoke(native, source, commands.cancel_attachment_add, pending_key);
     try std.testing.expect(dispatcher.add_cancel != null);
     try std.testing.expectEqual(calls_before_cancel, capture.calls);
-    var other = Capture{ .control = &workbench, .allow_other_jobs = true };
+    var other = Capture{ .control = &control_runtime, .allow_other_jobs = true };
     defer other.deinit();
     try other.invoke(native, source, commands.cancel_attachment_add, pending_key);
     try other.expect("AttachmentCancelBusy");
@@ -10348,10 +10835,10 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try other.expect("\"status\":\"cleanup_failed\"");
     try other.invoke(native, source, commands.cancel_attachment_add, "{\"generation\":\"1\",\"batchId\":\"9\"}");
     try other.expect("\"status\":\"cleanup_failed\"");
-    try std.testing.expectEqual(@as(usize, 9), workbench.attachments.used_bytes);
-    try std.testing.expectEqual(@as(usize, 1), workbench.attachments.cleanupDebt().count);
-    try std.testing.expect(workbench.attachments.descriptorFor(untouched_id) != null);
-    try std.testing.expectEqual(@as(usize, 1), workbench.attachment_lane.active_count);
+    try std.testing.expectEqual(@as(usize, 9), control_runtime.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 1), control_runtime.attachments.cleanupDebt().count);
+    try std.testing.expect(control_runtime.attachments.descriptorFor(untouched_id) != null);
+    try std.testing.expectEqual(@as(usize, 1), control_runtime.attachment_lane.active_count);
     try std.testing.expectEqual(calls_before_cancel, capture.calls);
 
     // Replacement resets batch allocation; an equal number is a distinct key.
@@ -10366,30 +10853,30 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try other.expect("\"released\":false");
     try std.testing.expectEqual(@as(u64, 1), dispatcher.add_cancel.?.generation);
     try std.testing.expectEqual(@as(u64, 11), dispatcher.add_cancel.?.batch_id);
-    try std.testing.expectEqual(@as(usize, 6), workbench.attachments.used_bytes);
-    try capture.wait(&workbench, &dispatcher, calls_before_cancel + 2);
+    try std.testing.expectEqual(@as(usize, 6), control_runtime.attachments.used_bytes);
+    try capture.wait(&control_runtime, &dispatcher, calls_before_cancel + 2);
     try capture.expect("\"status\":\"cleaned\"");
     try std.testing.expect(dispatcher.add_cancel == null);
-    try std.testing.expect(!workbench.attachmentWriterActive());
-    try std.testing.expectEqual(@as(usize, 3), workbench.attachments.used_bytes);
+    try std.testing.expect(!control_runtime.attachmentWriterActive());
+    try std.testing.expectEqual(@as(usize, 3), control_runtime.attachments.used_bytes);
     try other.invoke(native, source, commands.cancel_attachment_add, "{\"generation\":\"2\",\"batchId\":\"9\"}");
     try other.expect("\"released\":false");
-    try std.testing.expectEqual(@as(usize, 1), workbench.attachments.cleanupDebt().count);
+    try std.testing.expectEqual(@as(usize, 1), control_runtime.attachments.cleanupDebt().count);
     try store.root.deleteDir(std.testing.io, debt_path.?);
-    try std.testing.expect(workbench.attachments.retryCleanup());
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expect(control_runtime.attachments.retryCleanup());
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
     // Once the old job settles, a new batch can start and join its own cancel.
     const before_new = capture.calls;
     try capture.invoke(native, source, commands.begin_attachment_add, "{\"generation\":\"2\",\"batchId\":\"12\",\"source\":{\"kind\":\"file_bytes\",\"files\":[{\"name\":\"new.txt\",\"sizeBytes\":\"3\"}]}}");
     try capture.invoke(native, source, commands.cancel_attachment_add, "{\"generation\":\"2\",\"batchId\":\"12\"}");
-    try capture.wait(&workbench, &dispatcher, before_new + 2);
+    try capture.wait(&control_runtime, &dispatcher, before_new + 2);
     try capture.expect("\"status\":\"cleaned\"");
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
     // Quantity errors win even when the shared original byte budget is full.
-    const old_bytes = workbench.attachments.limits.max_staged_bytes;
-    workbench.attachments.limits.max_staged_bytes = 1;
+    const old_bytes = control_runtime.attachments.limits.max_staged_bytes;
+    control_runtime.attachments.limits.max_staged_bytes = 1;
     var stock: [1]product_control.AttachmentDescriptor = undefined;
-    _ = try workbench.attachments.stageBatch(&.{.{ .display_name = "held", .bytes = "x" }}, &stock);
+    _ = try control_runtime.attachments.stageBatch(&.{.{ .display_name = "held", .bytes = "x" }}, &stock);
     Host.selection_count = 2;
     const one_remaining = [_][]const u8{
         "{\"generation\":\"2\",\"batchId\":\"20\",\"remainingFiles\":1,\"source\":{\"kind\":\"picker\"}}",
@@ -10401,9 +10888,9 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         try capture.invoke(native, source, commands.begin_attachment_add, input);
         Host.finish();
         try capture.expect("\"reason\":\"too_many_files\"");
-        try std.testing.expect(!workbench.attachmentWriterActive());
-        try std.testing.expect(workbench.attachments.preparing == null);
-        try std.testing.expectEqual(@as(usize, 1), workbench.attachments.used_bytes);
+        try std.testing.expect(!control_runtime.attachmentWriterActive());
+        try std.testing.expect(control_runtime.attachments.preparing == null);
+        try std.testing.expectEqual(@as(usize, 1), control_runtime.attachments.used_bytes);
         var cancel_key: [80]u8 = undefined;
         const key = try std.fmt.bufPrint(&cancel_key, "{{\"generation\":\"2\",\"batchId\":\"{d}\"}}", .{batch});
         try capture.invoke(native, source, commands.cancel_attachment_add, key);
@@ -10417,8 +10904,8 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try capture.invoke(native, source, commands.begin_attachment_add, "{\"generation\":\"2\",\"batchId\":\"24\",\"remainingFiles\":1,\"source\":{\"kind\":\"picker\"}}");
     Host.finish();
     try capture.expect("\"status\":\"cancelled\"");
-    try std.testing.expect(try workbench.attachments.releaseChecked(stock[0].id));
-    workbench.attachments.limits.max_staged_bytes = old_bytes;
+    try std.testing.expect(try control_runtime.attachments.releaseChecked(stock[0].id));
+    control_runtime.attachments.limits.max_staged_bytes = old_bytes;
     for ([_][]const u8{ "workspaceFile", "messageFile" }) |fixture_name| {
         const payload = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), add_wire.value.object.get(fixture_name).?, .{});
         try capture.invoke(native, source, commands.begin_attachment_add, payload);
@@ -10427,7 +10914,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         const cancel = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), .{ .generation = "2", .batchId = batch }, .{});
         try capture.invoke(native, source, commands.cancel_attachment_add, cancel);
         try capture.expect("\"status\":\"cleaned\"");
-        try std.testing.expect(workbench.attachments.preparing == null);
+        try std.testing.expect(control_runtime.attachments.preparing == null);
         try std.testing.expect(dispatcher.receive_active == null);
     }
     const Cancel = struct {
@@ -10455,10 +10942,10 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         for ([_]bool{ false, true }, 0..) |published, phase| {
             const batch = 40 + protocol * 2 + phase;
             var product_id: u64 = undefined;
-            var file: @TypeOf(workbench.attachments.slots[0].?.file) = undefined;
+            var file: @TypeOf(control_runtime.attachments.slots[0].?.file) = undefined;
             if (published) {
-                _ = try workbench.attachments.stageBatch(&.{.{ .display_name = "saturated", .bytes = "x" }}, &stock);
-                for (workbench.attachments.slots) |slot| if (slot) |entry| {
+                _ = try control_runtime.attachments.stageBatch(&.{.{ .display_name = "saturated", .bytes = "x" }}, &stock);
+                for (control_runtime.attachments.slots) |slot| if (slot) |entry| {
                     if (entry.id == stock[0].id) {
                         product_id = entry.batch_id;
                         file = entry.file;
@@ -10468,8 +10955,8 @@ test "unified add async jobs join cancellation and freeze their protocol produce
                 _ = try dispatcher.attachment_grants.issueBatch(2, 3, &.{stock[0].id}, &issued, null, Host.uniqueRandom);
                 dispatcher.attachment_grants.tagReceiveBatch(&.{stock[0].id}, batch);
             } else {
-                product_id = try workbench.beginAttachmentReceive(&.{.{ .display_name = "saturated", .size_bytes = 1 }});
-                for (workbench.attachments.slots) |slot| if (slot) |entry| {
+                product_id = try control_runtime.beginAttachmentReceive(&.{.{ .display_name = "saturated", .size_bytes = 1 }});
+                for (control_runtime.attachments.slots) |slot| if (slot) |entry| {
                     if (entry.batch_id == product_id) file = entry.file;
                 };
                 dispatcher.receive_active = .{ .batch_id = batch, .product_id = product_id, .unified = unified };
@@ -10490,7 +10977,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             };
             for (0..2) |_| {
                 try Cancel.expect(&capture, native, source, unified, batch, true);
-                try std.testing.expectEqual(@as(usize, 1), workbench.attachments.used_bytes);
+                try std.testing.expectEqual(@as(usize, 1), control_runtime.attachments.used_bytes);
                 if (published) {
                     var ids: [attachment_grant.max_batch_files]u64 = undefined;
                     try std.testing.expectEqualSlices(u64, &.{stock[0].id}, dispatcher.attachment_grants.receiveBatchIds(2, 3, batch, &ids));
@@ -10506,16 +10993,16 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             var ids: [attachment_grant.max_batch_files]u64 = undefined;
             try std.testing.expectEqual(@as(usize, 0), dispatcher.attachment_grants.receiveBatchIds(2, 3, batch, &ids).len);
             try Cancel.expect(&capture, native, source, unified, batch, true);
-            try std.testing.expectEqual(@as(usize, 1), workbench.attachments.used_bytes);
+            try std.testing.expectEqual(@as(usize, 1), control_runtime.attachments.used_bytes);
             try store.root.deleteDir(std.testing.io, blocker);
-            try std.testing.expect(workbench.attachments.retryCleanup());
+            try std.testing.expect(control_runtime.attachments.retryCleanup());
             try Cancel.expect(&capture, native, source, unified, batch, false);
-            try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+            try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
             try std.testing.expect(!dispatcher.hasAddDebt(2, 3, batch));
             // Legacy cancellation leaves stale metadata for the next bounded
             // admission sweep; no remaining entry may own physical debt.
             for (dispatcher.add_debt) |slot| if (slot) |debt|
-                try std.testing.expect(!workbench.attachmentCleanupPending(debt.product_id, debt.attachment_id));
+                try std.testing.expect(!control_runtime.attachmentCleanupPending(debt.product_id, debt.attachment_id));
         }
     }
     const removed_reference = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), wire.value.object.get("removedWorkspaceReference").?, .{});
@@ -10524,13 +11011,13 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try capture.expect("handler_failed");
     try std.testing.expectEqual(high_water, dispatcher.receive_high_water);
     try std.testing.expect(dispatcher.receive_active == null);
-    try std.testing.expect(!workbench.attachment_lane.isActive());
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
-    workbench.attachment_lane.stopAdmission();
+    try std.testing.expect(!control_runtime.attachment_lane.isActive());
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
+    control_runtime.attachment_lane.stopAdmission();
     try capture.invoke(native, source, commands.begin_attachment_add, "{\"generation\":\"2\",\"batchId\":\"99\",\"source\":{\"kind\":\"file_bytes\",\"files\":[{\"name\":\"a.txt\",\"sizeBytes\":\"3\"}]}}");
     try capture.expect("shutting_down");
     try std.testing.expectEqual(@as(u64, 99), dispatcher.receive_active.?.batch_id);
-    try std.testing.expectEqual(@as(usize, 0), workbench.attachments.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), control_runtime.attachments.used_bytes);
     try capture.invoke(native, source, commands.cancel_attachment_add, "{\"generation\":\"2\",\"batchId\":\"99\"}");
     try capture.expect("\"status\":\"cleaned\"");
     try std.testing.expect(dispatcher.receive_active == null);
@@ -10840,7 +11327,7 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
             try std.testing.expect(value.object.get("management").?.object.contains("assets"));
         }
     }
-    const begin = "{\"id\":\"s\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{\"taskId\":\"1\",\"beforeRunId\":\"5\",\"runLimit\":4,\"management\":\"none\",\"search\":false,\"searchQuery\":\"\",\"searchCursor\":null,\"receipts\":[],\"known\":{\"securityEpoch\":\"0\",\"versions\":{\"context\":\"0\",\"workspaces\":\"0\",\"taskIndex\":\"0\",\"taskPage\":\"0\",\"historyPage\":\"0\",\"management\":\"0\",\"searchIndex\":\"0\"}}}}";
+    const begin = "{\"id\":\"s\",\"command\":\"metawork.app.snapshot\",\"payload\":{\"taskId\":\"1\",\"beforeRunId\":\"5\",\"runLimit\":4,\"management\":\"none\",\"search\":false,\"searchQuery\":\"\",\"searchCursor\":null,\"receipts\":[],\"known\":{\"securityEpoch\":\"0\",\"versions\":{\"context\":\"0\",\"workspaces\":\"0\",\"taskIndex\":\"0\",\"taskPage\":\"0\",\"historyPage\":\"0\",\"management\":\"0\",\"searchIndex\":\"0\"}}}}";
     var descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(begin, source, response), .{});
     defer descriptor.deinit();
     var result = descriptor.value.object.get("result").?.object;
@@ -10850,7 +11337,7 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     while (result.contains("phase")) {
         try std.testing.expect(preparation_steps < @import("snapshot_contract.zig").max_preparation_steps);
         preparation_steps += 1;
-        const request = try std.fmt.bufPrint(&preparation_request, "{{\"id\":\"prepare\",\"command\":\"metawork.workbench.snapshot\",\"payload\":{{\"preparingSnapshotId\":\"{d}\"}}}}", .{id});
+        const request = try std.fmt.bufPrint(&preparation_request, "{{\"id\":\"prepare\",\"command\":\"metawork.app.snapshot\",\"payload\":{{\"preparingSnapshotId\":\"{d}\"}}}}", .{id});
         descriptor.deinit();
         descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, native.dispatch(request, source, response), .{});
         result = descriptor.value.object.get("result").?.object;
@@ -10866,7 +11353,7 @@ test "Product view Dispatcher freezes and transports a complete multi-chunk snap
     var request_storage: [256]u8 = undefined;
     var offset: usize = 0;
     while (offset < bytes) : (offset += product_delivery.snapshot_chunk_bytes) {
-        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"chunk\",\"command\":\"metawork.workbench.snapshot.chunk\",\"payload\":{{\"snapshotId\":\"{d}\",\"offset\":\"{d}\"}}}}", .{ id, offset });
+        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"chunk\",\"command\":\"metawork.app.snapshot.chunk\",\"payload\":{{\"snapshotId\":\"{d}\",\"offset\":\"{d}\"}}}}", .{ id, offset });
         if (offset == 0) {
             const rejected = native.dispatch(request, .{ .origin = source.origin, .window_id = 99 }, response);
             try std.testing.expect(std.mem.indexOf(u8, rejected, "\"handler_failed\"") != null);
@@ -11291,6 +11778,16 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     const choose = "{\"kind\":\"directory\",\"target\":{\"kind\":\"personal\",\"workspaceId\":null,\"expectedWorkspaceEpoch\":null,\"installId\":null}}";
     const native = boundary.register(@import("policy.zig").product(.release));
     const chooser = native.async_registry.find(commands.choose_skill_import).?;
+    const external_uninstall = native.registry.find(commands.uninstall_external_skill).?;
+    const removal = try external_uninstall.invoke_fn(external_uninstall.context, Host.invocation(
+        commands.uninstall_external_skill,
+        std.mem.trim(u8, @embedFile("skill_uninstall_external.fixture"), "\r\n"),
+    ), &output);
+    try std.testing.expect(std.mem.indexOf(u8, removal, "\"reason\":\"busy\"") != null);
+    try std.testing.expectError(error.InvalidBridgePayload, external_uninstall.invoke_fn(external_uninstall.context, Host.invocation(
+        commands.uninstall_external_skill,
+        "{\"skillId\":\"external-review\",\"expectedCatalogRevision\":\"personal-catalog\",\"path\":\"outside\"}",
+    ), &output));
     try chooser.invoke_fn(chooser.context, Host.invocation(commands.choose_skill_import, choose), host.responder());
     try std.testing.expectEqual(@as(usize, 0), host.response_len);
     host.finish();
@@ -11385,8 +11882,8 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     Host.outcome = .opened;
     fixture.fake_core.reset();
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
-    var dispatcher = try Dispatcher.init(std.testing.allocator, &workbench, undefined, undefined, .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
         .context = null,
         .wake_fn = Host.wake,
         .emit_fn = Host.emit,
@@ -11403,12 +11900,12 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     }, .{}, 3);
     defer {
         dispatcher.deinit();
-        workbench.shutdownExecutor();
+        control.shutdownExecutor();
         runtime.shutdown() catch unreachable;
-        workbench.deinit();
+        control.deinit();
         runtime.deinit();
     }
-    try std.testing.expectEqual(@as(u64, 1), try workbench.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
+    try std.testing.expectEqual(@as(u64, 1), try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
     const native = dispatcher.register(@import("policy.zig").product(.release));
     const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
     var output: [4096]u8 = undefined;
@@ -11439,9 +11936,9 @@ test "Workspace opening and removal Bridge validate authority and preserve files
         "{\"id\":\"open\",\"command\":\"metawork.workspaces.open\",\"payload\":{\"workspaceId\":\"99\",\"expectedWorkspaceEpoch\":\"1\"}}",
     }) |stale_open| try std.testing.expect(std.mem.indexOf(u8, native.dispatch(stale_open, source, &output), workspace_unavailable) != null);
     try std.testing.expectEqual(@as(usize, 0), Host.opens);
-    const before_open = workbench.currentRevision();
+    const before_open = control.currentRevision();
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(open_request, source, &output), opened) != null);
-    try std.testing.expectEqual(before_open, workbench.currentRevision());
+    try std.testing.expectEqual(before_open, control.currentRevision());
     try std.testing.expectEqual(@as(usize, 1), Host.opens);
     Host.outcome = .directory_unavailable;
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(open_request, source, &output), directory_unavailable) != null);
@@ -11470,12 +11967,12 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(stale_project, source, &output), changed) != null);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(project_request, source, &output), accepted) != null);
     var project_projections: [1]product_control.WorkspaceProjection = undefined;
-    const project = (try workbench.copyWorkspaceProjections(&project_projections))[0];
+    const project = (try control.copyWorkspaceProjections(&project_projections))[0];
     try std.testing.expect(!project.project_entry);
     try std.testing.expectEqual(@as(u64, 1), project.epoch);
     try std.testing.expect(project.authorization == .available);
-    try std.testing.expectEqual(@as(u64, 1), try workbench.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
-    try std.testing.expect((try workbench.copyWorkspaceProjections(&project_projections))[0].project_entry);
+    try std.testing.expectEqual(@as(u64, 1), try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
+    try std.testing.expect((try control.copyWorkspaceProjections(&project_projections))[0].project_entry);
     const stale = "{\"id\":\"remove\",\"command\":\"metawork.workspaces.remove\",\"payload\":{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"2\"}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(stale, source, &output), changed) != null);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &output), accepted) != null);
@@ -11483,13 +11980,118 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     try std.testing.expectEqual(@as(usize, 4), Host.opens);
     _ = try tmp.dir.statFile(std.testing.io, "project/keep.txt", .{});
     var projections: [1]product_control.WorkspaceProjection = undefined;
-    try std.testing.expectEqual(@as(usize, 0), (try workbench.copyWorkspaceProjections(&projections)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try control.copyWorkspaceProjections(&projections)).len);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &output), unavailable) != null);
-    try std.testing.expectEqual(@as(u64, 1), try workbench.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
+    try std.testing.expectEqual(@as(u64, 1), try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
     // Removing an already missing directory does not require opening it again.
     try tmp.dir.deleteTree(std.testing.io, "project");
     const missing = "{\"id\":\"remove\",\"command\":\"metawork.workspaces.remove\",\"payload\":{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"3\"}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(missing, source, &output), accepted) != null);
+}
+
+test "Task and project pin Bridge receipts follow the Product owner" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"pin\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+    const epoch = control.workspace.facts(workspace_id).?.epoch;
+    try std.testing.expect(control.workspace.facts(workspace_id).?.project_entry);
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    var buffer: [512]u8 = undefined;
+
+    const pin_task = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"pinned\":true}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, pin_task), "handler_failed"));
+    _ = Host.dispatch(native, source, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+    try std.testing.expect(Host.contains(Host.dispatch(native, .{ .origin = "zero://app", .window_id = 4 }, &output, commands.set_task_pinned, pin_task), "handler_failed"));
+    for ([_][]const u8{
+        "{\"taskId\":\"0\",\"pinned\":true}",
+        "{\"taskId\":\"1\",\"pinned\":\"true\"}",
+        "{\"taskId\":\"1\",\"pinned\":true,\"recentOrder\":\"9\"}",
+        "{\"taskId\":\"1\"}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, invalid), "handler_failed"));
+    try std.testing.expect(!try control.taskPinned(task_id));
+    const recent_order = control.testTask(task_id).?.durable.recent_order;
+    const pinned_receipt = try std.fmt.allocPrint(std.testing.allocator, "{{\"applied\":true,\"taskId\":\"{d}\",\"pinned\":true,\"reason\":null}}", .{task_id});
+    defer std.testing.allocator.free(pinned_receipt);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, pin_task), pinned_receipt));
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_task_pinned, pin_task), pinned_receipt));
+    try std.testing.expect(try control.taskPinned(task_id));
+    try std.testing.expectEqual(recent_order, control.testTask(task_id).?.durable.recent_order);
+    try std.testing.expect(Host.contains(
+        Host.dispatch(native, source, &output, commands.set_task_pinned, "{\"taskId\":\"99\",\"pinned\":false}"),
+        "{\"applied\":false,\"taskId\":\"99\",\"pinned\":null,\"reason\":\"task_missing\"}",
+    ));
+
+    const pin_project = try std.fmt.bufPrint(&buffer, "{{\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"pinned\":true}}", .{ workspace_id, epoch });
+    const stale_project = try std.fmt.allocPrint(std.testing.allocator, "{{\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"pinned\":true}}", .{ workspace_id, epoch + 1 });
+    defer std.testing.allocator.free(stale_project);
+    const extra_project = try std.fmt.allocPrint(std.testing.allocator, "{{\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\",\"pinned\":true,\"path\":\"/outside\"}}", .{ workspace_id, epoch });
+    defer std.testing.allocator.free(extra_project);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, extra_project), "handler_failed"));
+    const changed = try std.fmt.allocPrint(std.testing.allocator, "{{\"accepted\":false,\"workspaceId\":\"{d}\",\"reason\":\"workspace_changed\"}}", .{workspace_id});
+    defer std.testing.allocator.free(changed);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, stale_project), changed));
+    try std.testing.expect(!control.workspace.facts(workspace_id).?.project_pinned);
+    const accepted = try std.fmt.allocPrint(std.testing.allocator, "{{\"accepted\":true,\"workspaceId\":\"{d}\",\"reason\":null}}", .{workspace_id});
+    defer std.testing.allocator.free(accepted);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, pin_project), accepted));
+    try std.testing.expect(control.workspace.facts(workspace_id).?.project_pinned);
+
+    // Without its project entry a project cannot be pinned.
+    try control.removeProjectAtEpoch(workspace_id, epoch);
+    const unavailable = try std.fmt.allocPrint(std.testing.allocator, "{{\"accepted\":false,\"workspaceId\":\"{d}\",\"reason\":\"workspace_unavailable\"}}", .{workspace_id});
+    defer std.testing.allocator.free(unavailable);
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, commands.set_project_pinned, pin_project), unavailable));
+    try std.testing.expect(try control.taskPinned(task_id));
 }
 
 test "add debt stock exceeds a message and saturation preserves existing associations" {

@@ -6,7 +6,7 @@ import { Input } from "../../components/ui/input.tsx";
 import { controlFocus } from "../../components/ui/utils.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { isInputMethodKey } from "../../platform/keyboard.ts";
-import type { SearchResult } from "../../workbench/selectors.ts";
+import type { SearchResult } from "../../app-state/selectors.ts";
 
 export function GlobalSearch({
   open,
@@ -174,11 +174,6 @@ export function GlobalSearch({
                   <strong>
                     {result.title || t("task.item", { id: result.taskId })}
                   </strong>
-                  {result.archived && (
-                    <span className="search-archived-label">
-                      {t("task.archived")}
-                    </span>
-                  )}
                   <small>{result.detail}</small>
                 </span>
               </button>

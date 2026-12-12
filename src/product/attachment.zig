@@ -21,7 +21,6 @@ pub const Candidate = struct {
 pub const testing = if (@import("builtin").is_test) @import("attachment/testing.zig") else void;
 pub const image = @import("attachment/image.zig");
 pub const ImagePreparation = image.Decoder;
-pub const ImageSize = image.Size;
 pub const RenderPort = struct {
     context: *anyopaque,
     render_fn: *const fn (*anyopaque, *image.Work) Error!void,
@@ -48,13 +47,18 @@ pub const ArchiveTool = struct {
     }
 };
 // Eight encoded previews plus the user text fit the official prompt ceiling.
-pub const max_image_preview_bytes: usize = 1_400_000;
+pub const max_image_preview_bytes: usize = 560_000;
+pub const max_image_preview_side: u32 = 2000;
 pub const max_image_preview_pixels: usize = 2_100_000;
+// Model images that do not fit as PNG and have no transparency are sent as
+// JPEG at this quality, which keeps a photograph's pixels within the byte
+// budget where PNG would have to shrink it.
+pub const model_image_jpeg_quality: u8 = 85;
 // One chip-sized derivative per staged image, so a thumbnail never reads an
 // original or holds a preview slot. 256 px on the longest side is what a
 // 56-64 px chip and a 120 px inline thumbnail need at 2x device pixels; the
-// byte ceiling is the backstop for high-entropy photographs, since the only
-// available encoder is lossless PNG. Eight of them stay under 1.3 MiB next to
+// byte ceiling is the backstop for high-entropy photographs, since thumbnails
+// stay lossless PNG. Eight of them stay under 1.3 MiB next to
 // the model-input previews this staging already holds.
 pub const max_image_thumbnail_bytes: usize = 160 * 1024;
 pub const max_image_thumbnail_side: u32 = 256;
@@ -118,7 +122,7 @@ pub fn originalExtension(format: Format) []const u8 {
     };
 }
 /// How a sent file is to be read, after where it is.
-const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for DOCX, XLSX and PPTX use ReadOffice with file_path and follow nextCursor; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
+const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for DOCX, XLSX and PPTX call ReadOffice with this file_path as path, start from its overview and read only the parts the task needs; for calculations over many spreadsheet rows use the xlsx Skill; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
 pub const BorrowedPart = union(enum) {
     image: struct { id: u64, format: Format, bytes: []const u8, reference: []const u8 },
     text: struct { id: u64, bytes: []const u8 },
@@ -181,6 +185,18 @@ pub const Runtime = struct {
 
     pub fn deleteTaskFiles(self: *Runtime, task_id: u64) void {
         if (self.file_store) |store_backend| store_backend.deleteTask(task_id);
+    }
+    /// The highest Task number with an entry in the store, or null when the
+    /// store is absent or cannot be read.
+    pub fn highestTaskNumber(self: *Runtime) ?u64 {
+        const store_backend = self.file_store orelse return null;
+        return store_backend.highestTaskNumber() catch null;
+    }
+    /// Removes the files of each Task numbered from `owned_floor` up that
+    /// `referenced` does not name.
+    pub fn cleanupOrphanTaskFiles(self: *Runtime, owned_floor: u64, referenced: []const u64) void {
+        const store_backend = self.file_store orelse return;
+        store_backend.cleanupOrphanTasks(self.allocator, owned_floor, referenced) catch {};
     }
     pub fn init(allocator: std.mem.Allocator, limits: Limits, file_store: ?*FileStore, images: ImagePreparation, archive_tool: ?ArchiveTool) Error!Runtime {
         if (limits.max_files == 0 or limits.max_records < limits.max_files or limits.max_records > record_capacity or limits.max_display_name_bytes == 0 or limits.max_file_bytes == 0 or limits.max_staged_bytes == 0) return error.InvalidLimits;
@@ -693,7 +709,7 @@ pub const Runtime = struct {
     fn installImage(self: *Runtime, entry: *Entry, work: *image.Work) Error!void {
         try self.file_store.?.setExtension(&entry.file, originalExtension(work.format));
         entry.format = work.format;
-        entry.model_format = if (work.passthrough) work.format else .png;
+        entry.model_format = work.model_format;
         entry.preview = work.model;
         entry.thumbnail = work.thumbnail.bytes;
         entry.thumbnail_width = work.thumbnail.size.width;
@@ -1066,7 +1082,7 @@ test "a staged image owns a chip thumbnail and a readable original until it is b
     );
     const id = staged[0].id;
     const thumbnail = runtime.thumbnailFor(id).?;
-    try std.testing.expectEqual(.png, (try @import("image_container").inspect(thumbnail.bytes)).format);
+    try std.testing.expectEqual(.png, (try @import("metawork_image_metadata").read(thumbnail.bytes)).format);
     try std.testing.expectEqual(@as(u32, 8), thumbnail.width);
     try std.testing.expectEqual(@as(u32, 4), thumbnail.height);
     // The derivative is its own allocation, never an alias of the model input.
@@ -1208,10 +1224,10 @@ test "static originals are borrowed byte for byte with their model format; anima
             try std.testing.expectEqual(ready[0].format.?, model.format);
             try std.testing.expectEqualSlices(u8, bytes, model.bytes);
         } else {
-            const info = try @import("image_container").inspect(model.bytes);
+            const info = try @import("metawork_image_metadata").read(model.bytes);
             try std.testing.expectEqual(Format.png, model.format);
             try std.testing.expectEqual(.png, info.format);
-            try std.testing.expect(!info.animated and info.pixels() <= max_image_preview_pixels);
+            try std.testing.expect(!info.animated and info.size.pixels() <= max_image_preview_pixels);
             try std.testing.expect(model.bytes.len <= max_image_preview_bytes);
         }
     }
@@ -1220,7 +1236,7 @@ test "static originals are borrowed byte for byte with their model format; anima
 test "trailing data and a decodable JPEG without EOI produce only bounded PNG pixels" {
     const missing_eoi = testing.jpeg[0 .. testing.jpeg.len - 2];
     const Decoder = struct {
-        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!ImageSize {
+        fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             try std.testing.expectEqual(max_image_preview_pixels, budget);
             // Model a Native decoder that accepts the JPEG scan without its end marker.
             const input = if (std.mem.eql(u8, bytes, missing_eoi)) testing.jpeg else bytes;
@@ -1241,9 +1257,9 @@ test "trailing data and a decodable JPEG without EOI produce only bounded PNG pi
         defer borrowed.consume();
         const model = parts[0].image;
         try std.testing.expectEqual(Format.png, model.format);
-        const info = try @import("image_container").inspect(model.bytes);
+        const info = try @import("metawork_image_metadata").read(model.bytes);
         try std.testing.expectEqual(.png, info.format);
-        try std.testing.expectEqual(model.bytes.len, info.container_end);
+        try std.testing.expectEqual(model.bytes.len, info.encoded_len);
         try std.testing.expect(std.mem.indexOf(u8, model.bytes, "SECRET-KEY") == null);
     }
 }
@@ -1270,7 +1286,7 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     chunk[9] = 0;
     std.mem.writeInt(u32, chunk[8 + payload_len ..][0..4], std.hash.Crc32.hash(chunk[4..][0 .. 4 + payload_len]), .big);
     @memcpy(large[ihdr_end + chunk.len ..], testing.png[ihdr_end..]);
-    try std.testing.expectEqual(large.len, (try @import("image_container").inspect(large)).container_end);
+    try std.testing.expectEqual(large.len, (try @import("metawork_image_metadata").read(large)).encoded_len);
     var ds: [2]Descriptor = undefined;
     const staged = try rt.stageBatch(&.{.{ .display_name = "padded", .bytes = large }}, &ds);
     var parts: [1]BorrowedPart = undefined;
@@ -1282,7 +1298,7 @@ test "oversize static bytes transcode and a decoder refusal rejects the whole ba
     borrowed.consume();
 
     const Refusal = struct {
-        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!ImageSize {
+        fn decode(_: ?*anyopaque, _: []const u8, _: []u8, _: usize) anyerror!@import("metawork_image_pixels").Size {
             return error.ImageDecodeFailed;
         }
     };

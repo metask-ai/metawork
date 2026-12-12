@@ -6,6 +6,64 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
+- `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
+- 执行链路修订号从 11 升到 12；没有新的历史库迁移。
+- Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
+
+## [0.3.7] - 2026-12-10
+
+### Added
+
+- 可以在模型详情里选择推理强度，只对 Metask `/v1/models` 在 `capabilities.reasoning` 里声明了至少两档的模型显示。档位按模型记住，所有 Task 共用，存在 `reasoning-efforts.json`；每轮 Run 开始前通过 AgentCore `set_reasoning_effort` 生效。
+- 主动反馈附上 `logs.zip`（日志目录里的全部 `.log`，超过上传上限时不附并注明），报告带上日志 session 标识；从任务里发起的还带任务和运行编号。
+- 新增 `scripts/read-logs.mjs`：把日志目录或 `logs.zip` 里各进程的日志合成一条时间线，可以筛选，并标出被丢弃的记录和序号缺口。
+- 新增日志事件 `input.waiting`（消息已收下、还没开始运行时在等什么）和 `task.recovery_started`。
+- 技能页可以卸载共享 `.agents/skills` 里的个人技能，确认框说明对其他客户端的影响；内置技能仍然只能启用或停用。
+
+### Changed
+
+- 已有 Task 的 MCP 选择改为跟随用户配置，不再跟随可用性：服务暂时连不上、目录过期、OAuth 续期中或 `reauth_required` 时，保留选择和会话授权。缺席期间有新工具加入，仍整张替换，缺席服务的授权随之丢失。
+- 去掉启动时的「上次异常退出」弹窗。开着自动上报时，上次非正常退出静默上报一次（来源 `crash` 或新增的 `abnormal_exit`），不带令牌和日志，开发构建不发。反馈入口统一命名。
+- 反馈默认不附会话，去掉运行出错后询问是否附上会话的提示。
+- 模型菜单改为贴着按钮弹出的紧凑列表，宽窗口下右侧显示已选模型的详情；只展示 Host 声明的能力。
+- 左栏没有置顶项时隐藏「置顶」分组；全局技能页去掉工作目录下拉框；统一每一轮的结束状态、耗时和过程折叠的展示。
+- Release 草稿的标题只写版本号。
+- 没有新的历史库迁移，schema 仍为 22，执行链路修订号仍为 11；旧版本不读取 `reasoning-efforts.json`。
+
+### Fixed
+
+- 卸载技能时留下的备份不再出现在技能发现中，正常卸载后不再提示目录有问题。
+
+## [0.3.6] - 2026-12-10
+
+### Added
+
+- 新增 Host 工具 `ReadOffice`，分页读取 DOCX、XLSX、PPTX；读取 Office 附件不再需要准备文档创作环境。新增构建依赖 Expat 2.11.0。
+- 对话和项目可以置顶，左栏新增「置顶」分组，置顶由 Host 存进历史库。
+- 反馈可以附上任务会话：模型出错后询问、在「反馈建议」里选择、崩溃上报时勾选，任务顶栏新增「报告问题」。上传前仍先预览，预览截断时注明上传的是完整内容。
+
+### Changed
+
+- 历史库 schema 从 18 升到 22，迁移 0019–0022 分别记录跨档审批切换、Run 预算原因、置顶和环境故障。用过 0.3.6 的数据再用 0.3.5 打开，历史不会加载，新任务也不会保存；回到 0.3.6 后照常。
+- 执行链路修订号从 4 升到 11。
+- MCP 服务的增删、停用和工具放行，从下一轮 Run 起对已有 Task 生效，进行中的 Run 不受影响。
+- Run 预算统一，并计入附件和图片；超出时按原因拒收，保留草稿和图片。
+- 品牌标志和应用图标更新；插件页改为左侧导航，技能分「系统 / 个人」，可以从技能详情带入新对话；左栏「项目」「最近」可以分别折叠。
+- 首次调用工具前，主会话先写一条简短更新，只调用一次工具的任务也一样。
+
+### Fixed
+
+- 运行中切换审批模式，当前 Run 不再中止。
+- MCP Streamable HTTP 只在会话失效或协议损坏时判死连接；判死后显示「连接已断开」，按退避自动重连，MCP 页也可以手动重连。
+- AgentCore 因环境故障熔断时，Run 以「运行环境不可用」结束，并说明是连接器、工作目录还是命令出了问题。
+- AgentCore 状态改放在 `<数据目录>/agentcore`，不再覆盖 `METACODES_HOME`，工具输出不再写进用户主目录。
+- 只有文件、没有文字的草稿可以发送。
+- Foundation HTTP：DNS 解析卡住不再拖住取消和退出；超时按「无网络进度」计算；响应截断不再当作成功；生图、生视频区分「未发出」和「结果未知」。
+- AgentCore 升级至 `0.21.1-fork.1`：kimi 的流不再被误判为中断；请求里的图片超出预算时，替换最旧的图片后继续，不再停下。
+
 ## [0.3.5] - 2026-12-08
 
 ### Added
@@ -798,7 +856,9 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.5...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
+[0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/metask-ai/metawork/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/metask-ai/metawork/compare/v0.3.2...v0.3.3

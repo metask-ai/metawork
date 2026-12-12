@@ -65,7 +65,7 @@ test.after(async () => {
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -460,21 +460,33 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
   const previous = finishedOccurrence({
     taskId: "2",
     taskOutcome: null,
+    taskCause: null,
     plannedAtUnixSeconds: "1799996400",
     triggeredAtUnixSeconds: "1799996400",
   });
   const view = renderDom(element([]));
   const user = userEvent.setup({ document });
-  for (const [result, taskOutcome, taskId, status, active] of [
-    ["claimed", null, null, "正在启动", true],
-    ["submitted", null, "3", "正在运行", true],
-    ["submitted", "completed", "3", "已完成", false],
-    ["skipped", null, previous.taskId, "已跳过", false],
-    ["rejected", null, null, "未能开始", false],
+  for (const [result, taskOutcome, taskId, status, active, taskCause] of [
+    ["claimed", null, null, "正在启动", true, null],
+    ["submitted", null, "3", "正在运行", true, null],
+    ["submitted", "completed", "3", "已完成", false, null],
+    ["submitted", "failed", "3", "运行失败", false, null],
+    // The Task's own reason follows the outcome.
+    [
+      "submitted",
+      "failed",
+      "3",
+      "运行失败 · 运行环境不可用",
+      false,
+      "environment_unavailable",
+    ],
+    ["skipped", null, previous.taskId, "已跳过", false, null],
+    ["rejected", null, null, "未能开始", false, null],
   ]) {
     const occurrence = finishedOccurrence({
       result,
       taskOutcome,
+      taskCause,
       taskId,
       reason: result === "skipped" ? "previous_task_running" : null,
     });
@@ -649,6 +661,7 @@ test("history stays compact and links each available real Task without managemen
             triggeredAtUnixSeconds: "1799996400",
             taskId: "1",
             taskOutcome: "unavailable",
+            taskCause: null,
           }),
           finishedOccurrence({ taskId: "2" }),
           finishedOccurrence({
@@ -656,6 +669,7 @@ test("history stays compact and links each available real Task without managemen
             triggeredAtUnixSeconds: "1800003600",
             taskId: "3",
             taskOutcome: null,
+            taskCause: null,
           }),
         ],
       }),
@@ -779,6 +793,7 @@ test("permission-stopped Schedule explains confirmation and opens the original T
         taskId: "3",
         reason: "permission_required",
         taskOutcome: "stopped",
+        taskCause: null,
       },
     ],
   });
@@ -851,6 +866,7 @@ test("unavailable history is distinct from failure and delay retains its planned
         taskId: "3",
         reason: null,
         taskOutcome: "unavailable",
+        taskCause: null,
       },
     ],
   });
@@ -1308,7 +1324,7 @@ test("Primary tools and plugin categories reuse the Skills, MCP and Scheduled ta
   assert.match(source, /<McpPage[\s\S]*?management=\{snapshot\.mcp\}/);
   assert.doesNotMatch(
     source,
-    /route === "mcp"\s*&&\s*!workbench\.snapshot\.capabilities\.mcpManagement/,
+    /route === "mcp"\s*&&\s*!appState\.snapshot\.capabilities\.mcpManagement/,
   );
 });
 
@@ -1432,6 +1448,7 @@ function finishedOccurrence(overrides = {}) {
     taskId: "3",
     reason: null,
     taskOutcome: "completed",
+    taskCause: null,
     ...overrides,
   };
 }
@@ -1677,6 +1694,7 @@ test("a skipped history entry explains the blocker and links to the previous rea
           finishedOccurrence({
             result: "skipped",
             taskOutcome: null,
+            taskCause: null,
             reason: "previous_task_running",
           }),
         ],

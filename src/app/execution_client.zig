@@ -212,6 +212,15 @@ pub const Options = struct {
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,
+    /// Tests only: the clock the restart policy reads instead of the awake
+    /// clock, so a test can end a hold when it chooses rather than count the
+    /// asks that fit into one.
+    restart_clock: ?RestartClock = null,
+};
+
+pub const RestartClock = struct {
+    context: ?*anyopaque,
+    now_ms_fn: *const fn (?*anyopaque) i64,
 };
 
 pub const StartHook = struct {
@@ -368,7 +377,7 @@ pub const Owner = struct {
             self.current = null;
         }
         // Held back: the answer is the one a process that died would give.
-        if (now(self.io) < self.starts_held_until_ms) {
+        if (now(self) < self.starts_held_until_ms) {
             self.mutex.unlock(self.io);
             return null;
         }
@@ -474,7 +483,7 @@ pub const Owner = struct {
         if (self.quick_losses < quick_losses_allowed) return;
         const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
         const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
-        self.starts_held_until_ms = now(self.io) + hold_ms;
+        self.starts_held_until_ms = now(self) + hold_ms;
         if (self.options.log_sink) |sink| sink.record(.warn, .@"execution.start_held", .{
             .origin = .unknown,
             .quick_losses = self.quick_losses,
@@ -578,7 +587,7 @@ const Generation = struct {
     }
 
     fn startProcess(owner: *Owner, number: u32, start_failure: *execution_host.StartFailure) ?*Generation {
-        const start_ms = now(owner.io);
+        const start_ms = now(owner);
         const self = owner.allocator.create(Generation) catch return null;
         self.* = .{
             .owner = owner,
@@ -647,7 +656,7 @@ const Generation = struct {
             return null;
         }
         self.host.settle = .{ .context = self, .settle_fn = settleReader };
-        self.started_ms = now(owner.io);
+        self.started_ms = now(owner);
         if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
             .process_number = number,
             .pid = self.host.pid,
@@ -697,7 +706,7 @@ const Generation = struct {
         if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
             .process_number = self.number,
             .pid = self.host.pid,
-            .lived_ms = now(owner.io) - self.started_ms,
+            .lived_ms = now(owner) - self.started_ms,
             .reason = std.meta.activeTag(reason),
             .silent_ms = if (reason == .heartbeat_timeout) @as(?i64, reason.heartbeat_timeout) else null,
             .origin = if (stopping) null else @as(?log.Origin, .unknown),
@@ -712,7 +721,7 @@ const Generation = struct {
         owner.mutex.lockUncancelable(owner.io);
         if (owner.current == self) owner.current = null;
         if (!stopping) {
-            owner.noteLossLocked(now(owner.io) - self.started_ms);
+            owner.noteLossLocked(now(owner) - self.started_ms);
             const range: RouteRange = .{
                 .first = self.floor,
                 .end = self.floor + generation_span,
@@ -883,8 +892,11 @@ fn readerMain(self: *Generation) void {
     self.releaseCallees();
 }
 
-fn now(io: std.Io) i64 {
-    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+/// The restart policy's clock: how long a process lived, and until when
+/// starts are held.
+fn now(owner: *const Owner) i64 {
+    if (builtin.is_test) if (owner.options.restart_clock) |clock| return clock.now_ms_fn(clock.context);
+    return std.Io.Timestamp.now(owner.io, .awake).toMilliseconds();
 }
 
 // This clock advances during system sleep. Keep the restart policy and wait
@@ -1282,6 +1294,23 @@ fn performCallback(
             }
             return rpc.encodeOk(method, allocator, result);
         },
+        .mcp_connection_lost => {
+            generation.calls_mutex.lockUncancelable(io);
+            const transport = generation.transports.get(handle) orelse {
+                generation.calls_mutex.unlock(io);
+                return error.InvalidHandle;
+            };
+            // Reported only during an exchange, but the connection's own call
+            // has already returned: a stopping generation may close it and
+            // release the transport now. The member, whose transport owner
+            // keeps the notifier alive, stays for the notification.
+            const member = transport.member;
+            member.retain();
+            generation.calls_mutex.unlock(io);
+            defer member.release();
+            if (member.transport().connection_lost) |lost| lost.notify();
+            return rpc.encodeOk(method, allocator, {});
+        },
         .mcp_install_wake => {
             if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
             return rpc.encodeOk(method, allocator, {});
@@ -1453,7 +1482,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .image => if (value.effects.image) |image| image.transport else null,
         .vision => if (value.effects.vision) |vision| vision.transport else null,
         .video => if (value.effects.video) |video| video.transport else null,
-    } else null) orelse return rpc.encodeOk(method, allocator, .{ .failure = .Unexpected });
+    } else null) orelse return rpc.encodeOk(method, allocator, .{ .evidence = .{ .send = .not_sent }, .outcome = .{ .failure = .Unexpected } });
     // What one answer can carry, less room for the rest of it.
     const limit = owner.options.message_limits.response -| 64 * 1024;
     var capture: StreamCapture = .{ .allocator = allocator, .limit = limit };
@@ -1464,7 +1493,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     callback.watchHttp(&cancellation);
     defer callback.unwatchHttp();
     const wire = request.request;
-    const response = transport.perform(.{
+    const result = transport.performWithEvidence(.{
         .url = wire.url,
         .headers = wire.headers,
         .body = wire.body,
@@ -1472,16 +1501,18 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .require_identity_encoding = wire.require_identity_encoding,
         .stream = if (wire.streams) .{ .context = &capture, .receive_fn = StreamCapture.receive } else null,
         .connect_timeout_ms = wire.connect_timeout_ms,
+        .idle_timeout_ms = wire.idle_timeout_ms,
         .source = wire.source,
-    }, &cancellation, buffer) catch |err| {
+    }, &cancellation, buffer);
+    const response = result.outcome catch |err| {
         const failure: rpc.HttpFailure = switch (err) {
             inline else => |tag| @field(rpc.HttpFailure, @errorName(tag)),
         };
-        return rpc.encodeOk(method, allocator, .{ .failure = failure });
+        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = failure } });
     };
     if (capture.failed or capture.bytes.len >= limit and capture.received)
-        return rpc.encodeOk(method, allocator, .{ .failure = .ResponseTooLarge });
-    return rpc.encodeOk(method, allocator, .{ .response = .{
+        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = .ResponseTooLarge } });
+    return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .response = .{
         .status = response.status,
         .body = response.body,
         .stream = if (capture.received) .{
@@ -1489,7 +1520,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
             .content_length = capture.content_length,
             .bytes = capture.bytes,
         } else null,
-    } });
+    } } });
 }
 
 /// The installation capability the Session named by `handle` gave its Runs.
@@ -1812,6 +1843,7 @@ fn runtimeRestoreSessionRoute(context: ?*anyopaque, options: surface.SessionRest
         .session = wire_session,
         .checkpoint_limits = options.checkpoint_limits,
         .expectation = .{
+            .revoke_session_grants = options.expectation.revoke_session_grants,
             .logical_session_id = options.expectation.logical_session_id,
             .checkpoint_generation = options.expectation.checkpoint_generation,
             .last_run_id = options.expectation.last_run_id,
@@ -1976,30 +2008,6 @@ fn runtimeCreateMcpAdmissionSelection(
     return switch (reply.answer) {
         .err => |err| narrow(Allocating, err),
         .ok => |value| if (value) |selection| try mcp_catalog.selectionFromWire(owner.allocator, selection) else null,
-    };
-}
-
-fn runtimePrepareMcpRestoreSelection(
-    context: ?*anyopaque,
-    original: *const contract.McpRestoreSelection,
-    activation: *const contract.McpActivation,
-    ceiling: []const contract.McpActivationTool,
-) Allocating!*contract.McpSelection {
-    const owner = ownerOf(context);
-    var scratch = std.heap.ArenaAllocator.init(owner.allocator);
-    defer scratch.deinit();
-    const wire_activation = try mcp_catalog.activationToWire(activation, scratch.allocator());
-    const generation = owner.ensure() orelse return error.DependencyUnreachable;
-    defer generation.release();
-    var reply = call(generation, .prepare_mcp_restore_selection, 0, .{
-        .original = mcp_catalog.restoreSelectionToWire(original),
-        .activation = wire_activation,
-        .ceiling = ceiling,
-    }) orelse return error.DependencyUnreachable;
-    defer reply.deinit();
-    return switch (reply.answer) {
-        .err => |err| narrow(Allocating, err),
-        .ok => |value| try mcp_catalog.selectionFromWire(owner.allocator, value),
     };
 }
 
@@ -2330,7 +2338,6 @@ fn runtimeReleaseSkillRestoreInputs(_: ?*anyopaque, inputs: *port.SkillRestoreIn
 
 fn runtimeReleaseRestoreInputs(context: ?*anyopaque, inputs: *port.SessionRestoreInputs) Error!void {
     if (inputs.skill) |skill| try runtimeReleaseSkillRestoreInputs(context, skill);
-    if (inputs.mcp) |selection| selection.deinit();
     inputs.* = undefined;
 }
 
@@ -2346,7 +2353,6 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .restore_admission = runtimeRestoreAdmission,
     .activate_mcp = runtimeActivateMcp,
     .create_mcp_admission_selection = runtimeCreateMcpAdmissionSelection,
-    .prepare_mcp_restore_selection = runtimePrepareMcpRestoreSelection,
     .prepare_mcp_membership = runtimePrepareMcpMembership,
     .apply_mcp_configuration = runtimeApplyMcpConfiguration,
     .probe_mcp = runtimeProbeMcp,
@@ -2431,6 +2437,10 @@ fn sessionSetModel(context: ?*anyopaque, model: []const u8) Error!void {
     return sessionCall(remoteOf(context), .set_model, Error, .{ .model = model });
 }
 
+fn sessionSetReasoningEffort(context: ?*anyopaque, effort: ?surface.ReasoningEffort) Error!void {
+    return sessionCall(remoteOf(context), .set_reasoning_effort, Error, .{ .effort = effort });
+}
+
 fn sessionClearSkillPolicy(context: ?*anyopaque) Allocating!void {
     const remote = remoteOf(context);
     try sessionCall(remote, .clear_skill_policy, Allocating, .{});
@@ -2443,6 +2453,17 @@ fn sessionSkillPolicyMatches(context: ?*anyopaque, lease: *contract.CatalogLease
     const remote = remoteOf(context);
     const name = leaseOf(lease).bind(remote.generation) catch return false;
     return sessionCall(remote, .skill_policy_matches, Error, .{ .lease = name, .policy = policy }) catch false;
+}
+
+fn sessionUpdateMcpSelection(context: ?*anyopaque, selection: ?*const mcp_catalog.Selection) Allocating!void {
+    const remote = remoteOf(context);
+    var scratch = std.heap.ArenaAllocator.init(remote.generation.owner.allocator);
+    defer scratch.deinit();
+    const wire_selection = if (selection) |value|
+        try mcp_catalog.selectionToWire(value, scratch.allocator())
+    else
+        null;
+    return sessionCall(remote, .update_mcp_selection, Allocating, .{ .selection = wire_selection });
 }
 
 fn sessionCaptureRestoreInputs(context: ?*anyopaque) Allocating!port.SessionRestoreInputs {
@@ -2467,7 +2488,6 @@ fn sessionCaptureRestoreInputs(context: ?*anyopaque) Allocating!port.SessionRest
     return .{
         .agent = owner.runtimePort(),
         .skill = skill,
-        .mcp = if (captured.mcp) |value| try mcp_catalog.restoreSelectionFromWire(owner.allocator, value) else null,
         .permission_mode = captured.permission_mode,
         .shell_policy = captured.shell_policy,
         .permission_interaction = captured.permission_interaction,
@@ -2745,8 +2765,10 @@ const session_vtable: port.SessionPort.VTable = .{
     .close_outcome = sessionCloseOutcome,
     .refresh_skill_catalog = sessionRefreshSkillCatalog,
     .set_model = sessionSetModel,
+    .set_reasoning_effort = sessionSetReasoningEffort,
     .clear_skill_policy = sessionClearSkillPolicy,
     .skill_policy_matches = sessionSkillPolicyMatches,
+    .update_mcp_selection = sessionUpdateMcpSelection,
     .capture_restore_inputs = sessionCaptureRestoreInputs,
     .snapshot = sessionSnapshot,
     .update_permission_mode = sessionUpdatePermissionMode,
@@ -2844,6 +2866,13 @@ fn controlSubmitInput(context: ?*anyopaque, run_id: u64, generation: u64, input_
     return reply.answer.ok;
 }
 
+fn controlUpdatePermissionMode(context: ?*anyopaque, run_id: u64, generation: u64, target: control.PermissionMode) control.LivePermissionUpdate {
+    const remote = remoteOf(context);
+    var reply = call(remote.generation, .run_update_permission_mode, remote.handle, .{ .run_id = run_id, .generation = generation, .target = target }) orelse return .unavailable;
+    defer reply.deinit();
+    return reply.answer.ok;
+}
+
 fn controlInputObservation(context: ?*anyopaque, run_id: u64, generation: u64) ?control.InputObservation {
     const remote = remoteOf(context);
     var reply = call(remote.generation, .run_input_observation, remote.handle, .{
@@ -2870,6 +2899,7 @@ const control_vtable: port.RunControl.VTable = .{
     .release = controlRelease,
     .submit_input = controlSubmitInput,
     .input_observation = controlInputObservation,
+    .update_permission_mode = controlUpdatePermissionMode,
     .request_termination = controlRequestTermination,
 };
 

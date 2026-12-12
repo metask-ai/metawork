@@ -4,6 +4,7 @@
     "cause": "event_payload_too_large",
     "diagnosticDisposition": "absent",
     "modelError": null,
+    "environmentFault": null,
     "recordingIncomplete": false,
     "feedback": { "guidance": "none", "reason": null, "offerInputPreparation": true }
   },
@@ -12,6 +13,7 @@
     "cause": "queue_capacity_failure",
     "diagnosticDisposition": "absent",
     "modelError": null,
+    "environmentFault": null,
     "recordingIncomplete": false,
     "feedback": { "guidance": "none", "reason": null, "offerInputPreparation": true }
   }

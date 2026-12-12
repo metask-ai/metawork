@@ -1,5 +1,24 @@
 import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
+  "model_picker.close": "关闭模型菜单",
+  "model_picker.back": "返回模型列表",
+  "model_picker.unknown": "未提供",
+  "model_picker.details": "模型详情",
+  "model_picker.inputs": "支持能力",
+  "model_picker.text": "文字",
+  "model_picker.image": "识图",
+  "model_picker.audio": "理解声音",
+  "model_picker.video": "理解视频",
+  "model_picker.pdf": "读 PDF",
+  "model_picker.reasoning_effort": "推理强度",
+  "model_picker.effort.minimal": "极低",
+  "model_picker.effort.low": "低",
+  "model_picker.effort.medium": "中",
+  "model_picker.effort.high": "高",
+  "model_picker.effort.xhigh": "超高",
+  "model_picker.effort.max": "最高",
+  "model_picker.effort_unavailable": "这个推理强度现在不能设置。",
+  "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
   "task.project_change_not_confirmed":
     "项目归属变更尚未确认，请刷新查看当前归属。",
@@ -11,6 +30,10 @@ export const zhCN: Record<MessageId, string> = {
   "task.move_to_project": "移入项目",
   "task.change_project": "更改项目",
   "task.project_change_failed": "未能更改所属项目，请刷新后重试。",
+  "task.pin_failed": "未能更新置顶，请刷新后重试。",
+  "task.pin_not_confirmed": "置顶变更尚未确认，请刷新查看是否已置顶。",
+  "workspace.pin_failed": "未能更新项目置顶，请刷新后重试。",
+  "workspace.pin_not_confirmed": "项目置顶变更尚未确认，请刷新查看是否已置顶。",
   "task.draft_preserved": "原项目的草稿已保留，当前显示目标项目的草稿。",
   "workspace.search": "搜索工作目录",
   "workspace.show_all": "展开全部目录",
@@ -69,6 +92,15 @@ export const zhCN: Record<MessageId, string> = {
   "run.guidance.review_permissions": "继续前请检查权限设置。",
   "run.guidance.review_image_input":
     "请确认所选模型支持图片输入，再重新添加图片。",
+  "run.guidance.review_connector":
+    "请到连接器页面检查 {name} 的连接，恢复后再发送。",
+  "run.guidance.review_workspace":
+    "请确认项目文件夹没有被移动或删除，然后再发送。",
+  "run.environment_fault.connector": "连接器 {name} 不可用",
+  "run.environment_fault.working_directory": "工作目录不存在或无法进入",
+  "run.environment_fault.command_start": "命令无法启动",
+  "run.environment_fault.other":
+    "运行环境出现重试也无法解决的故障（{tool}：{code}）",
   "run.provider_failure.no_response_title": "无法生成回复",
   "run.provider_failure.partial_title": "回复未能完整生成",
   "run.model_error.open_account": "打开账号设置",
@@ -118,10 +150,6 @@ export const zhCN: Record<MessageId, string> = {
 
   "archive.success": "任务已归档，可在“设置 → 已归档任务”中查看。",
   "archive.undo": "撤销",
-  "archive.view": "查看",
-  "archive.reading": "此任务已归档。恢复后可以继续。",
-  "archive.back": "返回已归档任务",
-  "archive.restore": "恢复任务",
 
   "settings.archived_tasks": "已归档任务",
   "archive.search": "搜索已归档任务",
@@ -353,27 +381,29 @@ export const zhCN: Record<MessageId, string> = {
   "about.current_version": "当前版本",
   "about.visit_website": "前往官网",
   "about.contact_us": "联系我们",
+  "about.about_us": "关于我们",
   "report.entry": "反馈建议",
-  "report.report_problem": "报告问题",
-  "report.report_error": "上报此错误",
+  "report.report_problem": "反馈问题",
+  "report.report_error": "反馈此错误",
   "report.title.suggestion": "反馈建议",
-  "report.title.error": "上报错误",
-  "report.title.bug": "报告问题",
-  "report.title.crash": "MetaWork 上次异常退出",
-  "report.crash_description":
-    "MetaWork 上次没有正常关闭。要把崩溃记录发给 Metask 吗？记录里是调用栈和当时在运行的任务、Run 编号，不含对话内容。",
+  "report.title.error": "反馈错误",
+  "report.title.bug": "反馈问题",
   "report.privacy_note":
-    "报告会带上 MetaWork 版本、系统和 AgentCore 版本。只有在下方勾选附上时，才会发送对话内容。",
+    "报告会带上 MetaWork 版本、系统信息和运行日志。日志不含对话内容、文件路径和密钥。只有在下方勾选附上时，才会发送对话内容。",
+  "report.detail_logs_note":
+    "日志中有详细诊断记录，可能含有文件路径和外部服务返回的原文。",
   "report.description_label": "描述",
   "report.description_placeholder": "遇到了什么问题，或者希望有什么改进？",
   "report.description_optional": "补充说明（可选）",
-  "report.attach_session": "附上本次任务的会话",
+  "report.attach_session": "附上任务「{title}」的会话",
   "report.preparing": "正在准备…",
   "report.preview": "预览",
   "report.send": "发送",
   "report.sending": "正在发送…",
   "report.preview_description":
-    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，凭据已隐藏；不会发送原始会话检查点。发送前请检查。",
+    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，发送前请检查。不会发送原始会话检查点。",
+  "report.preview_truncated":
+    "预览只显示前 {shown} 个字符（共 {total} 个），上传的是完整内容。",
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
   "report.upload_session": "上传",
@@ -394,9 +424,24 @@ export const zhCN: Record<MessageId, string> = {
   "report.result.saved": "报告已保存。",
   "report.result.cancelled": "已取消保存。",
   "report.result.failed": "报告没能准备好。",
-  "report.automatic_errors": "自动上报运行错误",
-  "report.automatic_errors_help":
-    "Run 出错时发送错误类型、错误码、HTTP 状态和请求 ID，以及版本和系统信息。不发送错误消息原文和对话内容。",
+  "report.automatic_errors": "自动发送诊断报告",
+  "report.automatic_errors_summary":
+    "开启后，MetaWork 会在模型错误导致运行失败，或启动时发现上次异常退出时，自动发送诊断报告。",
+  "report.automatic_errors_details": "查看上报内容",
+  "report.automatic_errors_model": "模型错误",
+  "report.automatic_errors_model_fields":
+    "错误类型、错误码、HTTP 状态、请求 ID、尝试次数和所用模型。",
+  "report.automatic_errors_exit": "异常退出",
+  "report.automatic_errors_exit_fields":
+    "上次运行的版本、进程号和启动时间。如有崩溃记录，还会附上故障类型、代码地址，以及被中断的任务和运行编号。",
+  "report.automatic_errors_shared": "每份报告都包含",
+  "report.automatic_errors_shared_fields":
+    "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构。",
+  "report.automatic_errors_excluded":
+    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
+  "report.attach_recent_session": "附上一个任务的会话",
+  "report.no_session": "不附会话",
+  "report.session_task": "任务 {id}",
   "about.developer": "开发者",
   "about.developer_name": "Metask",
   "about.version": "版本",
@@ -467,6 +512,7 @@ export const zhCN: Record<MessageId, string> = {
   "updates.phase.admission": "开始请求",
   "updates.phase.resolve": "查找服务器",
   "updates.phase.connect": "建立连接",
+  "updates.phase.tls": "TLS 握手",
   "updates.phase.send": "发送请求",
   "updates.phase.head": "等待响应",
   "updates.phase.body": "读取响应",
@@ -607,6 +653,11 @@ export const zhCN: Record<MessageId, string> = {
   "task.list": "任务",
   "task.expand_projects": "展开项目",
   "task.collapse_projects": "收起项目",
+  "task.pinned": "置顶",
+  "task.expand_pinned": "展开置顶",
+  "task.collapse_pinned": "收起置顶",
+  "workspace.pin": "置顶",
+  "workspace.unpin": "取消置顶",
   "task.expand_recent": "展开最近会话",
   "task.collapse_recent": "收起最近会话",
   "task.recent": "最近",
@@ -623,9 +674,13 @@ export const zhCN: Record<MessageId, string> = {
   "plugins.search": "搜索插件",
   "plugins.add": "添加",
   "skills.title": "技能",
-  "skills.builtin": "内置",
+  "skills.source_filter": "技能来源",
+  "skills.source.system": "系统",
+  "skills.source.personal": "个人",
+  "skills.system_empty_title": "暂无系统技能",
+  "skills.system_empty_body": "系统提供的技能将在这里显示。",
   "mcp.title": "连接器",
-  "mcp.subtitle": "连接外部工具，并选择新任务可以使用的能力。",
+  "mcp.subtitle": "连接外部工具，并选择任务可以使用的能力。",
   "mcp.clear_search": "清除搜索",
   "mcp.search_placeholder": "搜索连接器和工具",
   "mcp.section.attention": "需要处理",
@@ -638,11 +693,12 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.status.needs_authentication": "需要登录",
   "mcp.status.unreachable": "无法连接",
   "mcp.status.invalid_catalog": "工具目录无效",
+  "mcp.status.disconnected": "连接已断开",
   "mcp.transport.stdio": "本地 · STDIO",
   "mcp.transport.streamable_http": "远程 · HTTP",
   "mcp.access.not_allowed": "未授权",
   "mcp.access.restart_required": "正在连接",
-  "mcp.access.unavailable": "新任务不可用",
+  "mcp.access.unavailable": "任务暂不可用",
   "mcp.banner.applying.title": "正在连接服务",
   "mcp.banner.applying.body": "正在启动连接、完成 MCP 握手并发现工具。",
   "mcp.banner.apply_failed.title": "连接变更未能应用",
@@ -661,7 +717,7 @@ export const zhCN: Record<MessageId, string> = {
     "页面显示最后确认的配置，但在恢复完成前暂停变更。",
   "mcp.banner.outcome_unknown.title": "上一次保存结果不确定",
   "mcp.banner.outcome_unknown.body":
-    "MetaWork 已隐藏未经确认的配置，并暂停新任务使用连接器，直到恢复完成。",
+    "MetaWork 已隐藏未经确认的配置，并暂停任务使用连接器，直到恢复完成。",
   "mcp.banner.runtime_unavailable.title": "连接器工具当前不可用",
   "mcp.banner.runtime_unavailable.body":
     "你仍可查看已保存的配置，普通任务可以继续使用。",
@@ -677,14 +733,14 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.detail.advanced": "高级设置",
   "mcp.detail.display_name": "显示名称",
   "mcp.detail.diagnostic": "需要处理",
-  "mcp.detail.tool_help": "新发现的工具默认不开放给新任务。",
+  "mcp.detail.tool_help": "新发现的工具默认不开放。",
   "mcp.detail.allowed_count": "已授权 {allowed}/{total}",
   "mcp.detail.no_tools": "此服务尚未发布可用工具。",
   "mcp.redacted": "MetaWork 已移除此工具目录中的敏感文本。",
   "mcp.desired.enabled": "已启用",
   "mcp.desired.disabled": "已停用",
   "mcp.existing_tasks_note":
-    "现有任务不会获得后续新增工具；撤销授权会限制其后续访问。",
+    "修改从各任务的下一轮对话开始生效，正在进行的那一轮不受影响。",
   "mcp.add.action": "手动添加",
   "mcp.add.title": "添加连接器",
   "mcp.edit.title": "编辑连接配置",
@@ -760,7 +816,7 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.install.phase.needs_oauth": "请在授权窗口中完成登录。",
   "mcp.install.phase.connecting": "正在连接服务并发现工具…",
   "mcp.install.phase.ready": "安装已完成，已授权安装时发现的工具。",
-  "mcp.install.phase.no_tools": "已连接，当前没有可用于新 Task 的工具。",
+  "mcp.install.phase.no_tools": "已连接，当前没有可用于任务的工具。",
   "mcp.install.phase.failed": "配置失败。",
   "mcp.install.phase.cancelled": "安装已取消。",
   "mcp.install.phase.cancelling": "正在停止安装，已阻止后续阶段。",
@@ -814,12 +870,17 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.next.configure_credentials": "设置凭证",
   "mcp.next.apply_failed.body": "配置已保存，服务尚未加载。",
   "mcp.next.retry_connection.body":
-    "重试已保存的连接，以更新工具和新任务访问权限。",
+    "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",
+  "mcp.next.disconnected.reconnecting.body":
+    "与此服务的连接已断开，正在自动重新连接。正在进行的任务这一轮用不了它，下一轮会用上恢复后的连接。",
+  "mcp.next.disconnected.stopped.body":
+    "与此服务的连接已断开，多次自动重连没有成功，已停止自动重连。",
+  "mcp.next.disconnected.action": "立即重新连接",
   "mcp.next.invalid_catalog.body": "此工具目录无法使用。请删除服务后重新添加。",
   "mcp.next.choose_tools.title": "选择工具",
   "mcp.next.choose_tools.body":
-    "已发现 {count} 个工具，请选择允许新任务使用的工具。",
+    "已发现 {count} 个工具，请选择允许任务使用的工具。",
   "mcp.next.choose_tools.action": "选择工具",
   "mcp.mutation.unchanged": "无需更改配置。",
   "mcp.mutation.saved": "连接器设置已保存。",
@@ -829,13 +890,13 @@ export const zhCN: Record<MessageId, string> = {
     "配置已在其他位置变化，已重新加载最新保存状态。",
   "mcp.mutation.rejected": "MetaWork 无法应用这项变更。",
   "mcp.mutation.indeterminate":
-    "保存结果不确定，MetaWork 已暂停新任务使用连接器。",
+    "保存结果不确定，MetaWork 已暂停任务使用连接器。",
   "mcp.mutation.failed": "未能完成变更，页面保持上一次确认的状态。",
-  "mcp.mutation.enabled": "已为新任务启用服务；已打开的任务保持现有访问权限。",
-  "mcp.mutation.disabled": "已为新任务停用服务；已打开的任务保持现有访问权限。",
+  "mcp.mutation.enabled": "已启用服务，任务从下一轮对话开始可以使用。",
+  "mcp.mutation.disabled": "已停用服务，任务从下一轮对话开始不再使用。",
   "mcp.tool.not_discovered": "当前目录中不存在",
   "mcp.tool.allowed_not_available": "暂不可用",
-  "mcp.tool.toggle": "允许新任务使用 {name}",
+  "mcp.tool.toggle": "允许任务使用 {name}",
   "mcp.detail.allow_all": "允许全部 {count} 个",
   "mcp.confirm.allow_all.title": "放行全部已发现的工具？",
   "mcp.confirm.allow_all.body":
@@ -845,17 +906,17 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.auth.oauth_secret_locked": "凭据提交暂不可用；既有选择可以原样保留。",
   "mcp.confirm.enable.title": "启用这个服务？",
   "mcp.confirm.enable.body":
-    "连接就绪后，这会向新任务开放之前已允许的 {count} 个工具；已打开的任务保持现有访问权限。",
+    "连接就绪后，这会恢复之前已允许的 {count} 个工具，任务从下一轮对话开始可以使用。",
   "mcp.confirm.enable.action": "启用服务",
   "mcp.enablement.label": "{server} 启用状态",
   "mcp.enablement.connection_unavailable":
     "连接配置不可用，请打开详情查看恢复方式。",
   "mcp.enablement.approval_required": "请先打开详情并完成连接。",
-  "mcp.tasks.count": "现有任务：{count}",
+  "mcp.tasks.count": "进行中的任务：{count}",
   "mcp.retained.summary":
-    "为现有任务保留了 {count} 个已停用或删除的服务，新任务不可用。",
+    "{count} 个已停用或删除的服务仍在为进行中的任务保持连接，这一轮结束后断开。",
   "mcp.retained.disabled_body":
-    "现有任务保留已应用配置，重新启用后才应用修改。",
+    "进行中的任务这一轮结束前保留已应用配置，重新启用后才应用修改。",
   "mcp.apply_status.pending": "等待连接",
   "mcp.apply_status.rejected": "变更被拒绝",
   "mcp.apply_status.failed": "变更未应用",
@@ -868,15 +929,23 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.banner.runtime_unknown.body":
     "已暂停连接器变更、工具刷新和授权。请重启 MetaWork 以重新确认连接状态。",
   "mcp.confirm.delete.oauth_body":
-    "删除后停止续期，现有任务在当前授权到期后不可用。",
+    "删除后停止续期，进行中的那一轮在当前授权到期后无法再调用。",
   "mcp.confirm.delete.title": "删除这个连接器？",
   "mcp.confirm.delete.body":
-    "这会移除配置，新任务不再使用该服务。现有任务继续使用当前连接，并遵守工具授权。",
+    "这会移除配置，任务从下一轮对话开始不再使用该服务，正在进行的那一轮可以用到结束。",
   "mcp.confirm.delete.action": "删除连接器",
-  "skills.subtitle": "管理个人或工作目录的技能。",
+  "skills.subtitle": "让常用的工作方法随时可用。",
   "skills.import": "导入技能",
   "skills.import.action": "导入",
   "skills.import_first": "导入第一个技能",
+  "skills.installed": "\u5df2\u5b89\u88c5",
+  "skills.remove": "\u79fb\u9664\u6280\u80fd",
+  "skills.use_in_chat": "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528",
+  "skills.use_failed.skill_unavailable":
+    "暂时无法使用这个技能，请刷新目录后重试。",
+  "skills.use_failed.draft_too_large":
+    "新对话草稿过长，无法再带入这个技能。请缩短草稿后重试。",
+  "skills.use_failed.connection_unavailable": "当前未连接，请稍后重试。",
   "skills.install": "安装",
   "skills.reimport": "重新导入",
   "skills.export": "导出",
@@ -888,10 +957,8 @@ export const zhCN: Record<MessageId, string> = {
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",
   "skills.section.skills": "技能",
-  "skills.enablement.inherit": "使用个人设置",
-  "skills.scope_label": "技能范围",
   "skills.source_directory_error": "技能目录检查失败：{reason}。",
-  "skills.scope.personal": "个人",
+  "skills.import_target.personal": "安装到个人技能",
   "skills.status.pending": "等待验证",
   "skills.status.recovery_required": "需要恢复",
   "skills.restart_recovery_body":
@@ -909,7 +976,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.choose_folder_body":
     "选择根目录或唯一一层子目录含 SKILL.md 的文件夹。",
   "skills.choose_again": "重新选择",
-  "skills.import_error.invalid_scope": "请选择可用的个人或工作目录范围。",
+  "skills.import_error.invalid_scope": "当前无法导入到个人技能，请刷新后重试。",
   "skills.import_error.invalid_preview": "这次确认已失效，请重新选择来源。",
   "skills.import_error.source_unavailable":
     "无法读取所选来源，请检查文件是否存在和访问权限，再重新选择。",
@@ -941,9 +1008,9 @@ export const zhCN: Record<MessageId, string> = {
   "skills.import_error.catalog_loading":
     "技能仍在查询或验证，请等待完成后再次确认。",
   "skills.import_error.workspace_changed":
-    "工作目录授权已改变，请重新选择目录并确认。",
+    "安装目录的授权已改变，请重新选择导入来源。",
   "skills.import_error.workspace_unavailable":
-    "工作目录当前不可用，请恢复目录授权后重试。",
+    "安装目录当前不可用，请检查目录访问权限后重试。",
   "skills.import_error.capacity_reached":
     "当前没有足够的处理容量，请稍后重试。",
   "skills.import_error.shutting_down": "应用正在关闭，本次操作未接纳。",
@@ -983,7 +1050,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.detail.unavailable": "暂时无法读取技能文件。",
   "skills.uninstall_confirm_title": "卸载「{skill}」？",
   "skills.uninstall_confirm":
-    "将从个人技能目录删除由 MetaWork 管理的文件。此操作无法在 MetaWork 中撤销。",
+    ".agents\\skills 是共享目录。卸载会从该目录移除此技能，使用该目录的其他客户端也将无法再从这里加载它。",
   "skills.exported": "已导出 {file}",
   "skills.error.preview": "无法将所选来源验证为技能。",
   "skills.error.mutation": "未能完成技能变更。",
@@ -1078,6 +1145,8 @@ export const zhCN: Record<MessageId, string> = {
   "task.signal.archived": "已归档",
   "task.actions": "任务操作",
   "task.actions_for": "任务“{title}”的操作",
+  "task.pin": "置顶",
+  "task.unpin": "取消置顶",
   "task.rename": "重命名",
   "task.rename_title": "重命名任务",
   "task.rename_name": "任务名称",
@@ -1156,8 +1225,9 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.continuation_cancelled": "已取消后续处理。",
   "mutation.reason.approval_mode_change":
     "审批模式切换已停止本次运行，消息已保留，可重新发送。",
+  "input.size_limit": "本轮输入为 {measured} 字节，上限为 {limit} 字节。",
   "mutation.reason.combined_input_too_large":
-    "多条消息合并后超过单轮输入容量，请拆分发送。",
+    "本轮输入过大，请缩短内容或拆分发送。",
   "mutation.reason.edit_and_rerun":
     "编辑较早的消息后，这条消息已不在对话里，内容已保留，可重新发送。",
   "mutation.reason.rewind_compacted":
@@ -1174,7 +1244,7 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.invalid_input": "消息内容无效，请检查后重新发送。",
   "mutation.reason.resource_limit": "本轮追加输入已达上限，消息未发送。",
   "mutation.reason.checkpoint_budget_required":
-    "本轮上下文容量不足，消息未发送。",
+    "追加消息未发送。无法区分是本轮输入过大还是对话余量不足。",
   "mutation.reason.unsupported_input": "本轮不支持这种补充输入，草稿已保留。",
   "mutation.reason.admission_failed": "当前无法发送，草稿已保留。",
   "run.started": "工作已开始。",
@@ -1258,7 +1328,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.terminal.partial_failed": "工作失败，回复未完整生成",
   "run.conversation_history_excluded":
     "本轮消息仍保留在任务记录中，但未包含在恢复后的模型上下文中。后续消息仍可继续。",
-  "process.complete": "已完成",
   "process.kinds": "{n} 类操作",
   "process.failed": "{n} 项失败",
   "process.unfinished": "{n} 项未完成",
@@ -1357,7 +1426,6 @@ export const zhCN: Record<MessageId, string> = {
   "process.other.count": "已调用 {n} 次",
   "process.other.one": "已调用 {n} 次",
   "run.process.title": "执行详情",
-  "run.process.elapsed": "本轮用时 {duration}",
   "run.process.toggle_tool": "展开或收起 {name} 的详情",
   "run.process.tool_detail": "{name} 的详情",
   "run.process.tools_loading": "正在读取工具调用…",
@@ -1529,7 +1597,7 @@ export const zhCN: Record<MessageId, string> = {
   "task.rail.label": "对话导航",
   "task.rail.turn": "第 {turn} 轮",
   "task.rail.separator": "，",
-  "inspector.mcp_authority": "创建时的连接器",
+  "inspector.mcp_authority": "最近一轮的连接器",
   "inspector.mcp_selected": "已选择工具",
   "inspector.mcp_none": "可用 · 未选择工具",
   "inspector.mcp_unavailable": "不可用",
@@ -1625,11 +1693,11 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.view_all": "查看全部成果（{count}）",
   "outputs.empty": "暂无成果，生成的文件会显示在这里。",
   "task_panel.close": "关闭右侧栏",
-  "approval.action.command": "允许运行这条命令吗？",
-  "approval.action.read": "允许读取《{target}》吗？",
-  "approval.action.write": "允许写入《{target}》吗？",
-  "approval.action.edit": "允许修改《{target}》吗？",
-  "approval.action.web_fetch": "允许访问这个网址吗？",
+  "approval.action.command": "是否授权运行这条命令？",
+  "approval.action.read": "是否授权读取《{target}》？",
+  "approval.action.write": "是否授权写入《{target}》？",
+  "approval.action.edit": "是否授权修改《{target}》？",
+  "approval.action.web_fetch": "是否授权访问这个网址？",
   "approval.manual_mode": "当前为人工审批模式，请确认本次操作。",
   "approval.confirm_request": "请确认是否继续执行本次操作。",
   "approval.tool_not_run": "你拒绝了授权，本次 {tool} 未执行。",
@@ -1637,12 +1705,12 @@ export const zhCN: Record<MessageId, string> = {
   "approval.reviewer_note": "审核意见：",
   "approval.agent_purpose": "Agent 说明：",
   "approval.command": "将执行的命令",
-  "approval.partial_preview":
-    "仅显示部分操作内容，展开“查看具体操作”可查看全文。",
+  "approval.partial_preview": "仅显示部分操作内容，展开“请求信息”可查看全文。",
   "approval.command_effects": "系统未验证这条命令的完整影响。",
-  "approval.command_unavailable": "暂时无法显示命令，请查看具体操作。",
-  "approval.full_request": "查看具体操作",
-  "approval.hide_request": "收起具体操作",
+  "approval.command_unavailable":
+    "暂时无法显示命令，请展开「请求信息」核对参数。",
+  "approval.full_request": "请求信息",
+  "approval.hide_request": "收起请求信息",
   "approval.handoff.rejection_limit":
     "连续审核未通过，请确认本次操作。处理后将恢复自动审批。",
   "approval.handoff.unavailable": "自动审核未能完成，需要你确认。",
@@ -1654,7 +1722,7 @@ export const zhCN: Record<MessageId, string> = {
   "approval.handoff.capacity": "自动审核繁忙，需要你确认。",
   "approval.handoff.input_changed": "自动审核尚未考虑你的新指令，需要你确认。",
   "approval.handoff.state_changed": "授权设置已变化，需要你重新确认。",
-  "approval.allow_tool": "允许 {tool}？",
+  "approval.allow_tool": "是否授权使用 {tool} 工具？",
   "approval.arguments": "参数",
   "approval.deny": "拒绝",
   "approval.allow_once": "允许一次",
@@ -1666,7 +1734,43 @@ export const zhCN: Record<MessageId, string> = {
   "approval.more_allow_options": "更多授权选项",
   "approval.scope_once": "只允许当前这一次操作",
   "approval.scope_session_available": "操作内容必须与本次完全一致。",
-  "approval.session_expiry": "当前会话结束后失效，不会用于新对话。",
+  "approval.session_expiry": "只对当前任务有效，不会用于其他任务。",
+  "approval.handoff.sensitive_location": "涉及敏感位置，需要你确认。",
+  "approval.handoff.unverifiable_target":
+    "无法核对这次操作的目标，需要你确认。",
+  "approval.note.sensitive_location": "这是敏感位置：{place}。",
+  "approval.note.sensitive_search": "搜索范围包含敏感位置：{place}。",
+  "approval.note.sensitive_command": "命令中写到了敏感位置：{place}。",
+  "approval.note.unverifiable_path": "无法核对这个路径是否指向敏感位置。",
+  "approval.note.unverifiable_url": "无法核对这个网址实际访问的网站。",
+  "approval.allow_session_place": "后续读取此位置，直接允许",
+  "approval.deny_session_place": "后续读取此位置，直接拒绝",
+  "approval.allow_session_host": "后续访问 {host}，直接允许",
+  "approval.deny_session_host": "后续访问 {host}，直接拒绝",
+  "approval.scope_place_read":
+    "只限读取这个文件，不包括同一敏感位置里的其他文件。",
+  "approval.scope_place_list":
+    "只限列出这个范围里的文件名，不包括读取文件内容。",
+  "approval.scope_place_search":
+    "只限在这个范围里搜索文件内容，搜索结果会显示匹配到的内容。",
+  "approval.scope_host_session":
+    "只限访问 {host}。允许一个网站，也就允许了它跳转去的网站。",
+  "approval.place.ssh": "SSH 密钥（~/.ssh）",
+  "approval.place.gnupg": "GPG 密钥（~/.gnupg）",
+  "approval.place.aws": "AWS 凭据（~/.aws）",
+  "approval.place.azure": "Azure 凭据（~/.azure）",
+  "approval.place.gcloud": "Google Cloud 凭据",
+  "approval.place.kube": "Kubernetes 配置（~/.kube）",
+  "approval.place.docker": "Docker 登录信息（~/.docker）",
+  "approval.place.gh": "GitHub CLI 令牌",
+  "approval.place.git_credentials": "Git 凭据（~/.git-credentials）",
+  "approval.place.netrc": "登录凭据文件（.netrc）",
+  "approval.place.package_tokens": "软件包仓库令牌（.npmrc、.pypirc）",
+  "approval.place.ai_tools": "其他 AI 工具的凭据和对话",
+  "approval.place.browser_profiles": "浏览器资料（Cookie、密码、浏览记录）",
+  "approval.place.os_credentials": "系统凭据库",
+  "approval.place.metawork_data":
+    "MetaWork 的数据（其他任务的记录、设置和日志）",
   "approval.why_again": "为什么 MetaWork 再次询问",
   "approval.reason_allowed_once": "上次批准仅对当次请求有效。",
   "approval.reason_denied_once": "上次拒绝仅对当次请求有效。",
@@ -1752,6 +1856,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.instructions.contains_credential":
     "文件里含有 MetaWork 保存的凭据，所以不在这里显示。请用其他编辑器打开上面的路径修改。",
   "settings.general_basics": "常规",
+  "settings.privacy_diagnostics": "隐私与诊断",
   "settings.automatic_workspace.title": "自动工作区位置",
   "settings.automatic_workspace.help":
     "新自动工作区会在此位置下继续创建随机目录；已有任务和会话不会移动。",
@@ -1814,9 +1919,9 @@ export const zhCN: Record<MessageId, string> = {
   "settings.models_reset_action": "恢复模型配置",
   "settings.models_reset_dialog_title": "恢复模型配置？",
   "settings.models_reset_dialog_body":
-    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，其中能识别的自定义模型 Key 会从系统凭据库删除；账户、Task、Workspace 与对话会保留。",
+    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，原文件里的自定义模型 Key 仍保留在系统凭据库中；账户、Task、Workspace 与对话会保留。",
   "settings.models_credentials_retained":
-    "可能仍有凭据未清理：原配置文件里有本版本识别不了的自定义模型 Key，它们可能还在系统凭据库中。原文件已另存。",
+    "原配置文件已另存，其中的自定义模型 Key 仍在系统凭据库中。",
   "settings.models_reset_confirm": "恢复并继续",
   "settings.models_reset_pending": "正在恢复…",
   "settings.models_reset_failed": "模型配置恢复结果尚未确认",
@@ -1841,7 +1946,8 @@ export const zhCN: Record<MessageId, string> = {
   "permission.task.help": "显示此会话当前采用的审批模式；可在输入区切换。",
   "permission.task.full_access.help":
     "此会话采用完全访问；跳过常规批准，但 AgentCore 与系统保护仍然有效。",
-  "permission.change.stop_help": "将先停止当前运行，再切换；不会自动重启运行。",
+  "approval.previous_policy": "这项请求按切换前的规则处理。",
+  "permission.change.live_help": "立即生效，正在进行的操作会继续完成。",
   "permission.change.pending": "正在切换审批模式…",
   "permission.change.recovering": "切换未完成，正在恢复原会话…",
   "permission.change.sync_required": "暂时无法确认切换结果，请刷新状态。",
@@ -1954,7 +2060,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.custom_model_image_input.unsupported": "不支持",
   "settings.custom_model_image_input.unknown": "不确定",
   "settings.custom_model_image_input_help":
-    "选“不确定”时按模型名称自动判断，判断不了的按不支持处理。",
+    "选“不确定”时由模型名称自动判断；判断不了时，带图片的消息会提示无法接收图片，可改为“支持”后重试。",
   "settings.custom_model_remove_confirm": "删除模型？",
   "settings.custom_model_remove_description":
     "删除“{model}”后，新任务将无法再选择它。已有任务和历史记录会保留。",
@@ -1987,6 +2093,7 @@ export const zhCN: Record<MessageId, string> = {
   "cause.agent_failure": "Agent 执行失败",
   "cause.provider_failure": "模型服务请求失败",
   "cause.tool_failure": "工具流程未能完成",
+  "cause.environment_unavailable": "运行环境不可用",
   "cause.image_input_unsupported": "当前模型无法接收此图片输入",
   "cause.dependency_contract_failure": "任务运行环境已不兼容",
   "cause.stale_catalog": "技能未开始执行：所选目录已过期",
@@ -1994,6 +2101,18 @@ export const zhCN: Record<MessageId, string> = {
   "cause.invalid_skill_arguments": "此技能无法使用这条消息",
   "cause.skill_policy_violation": "技能未开始执行：当前任务不允许使用",
   "cause.skill_unavailable": "技能未开始执行：当前执行环境不支持该技能",
+  "cause.conversation_too_large": "对话内容太大",
+  "cause.checkpoint_item_too_large":
+    "本轮单项内容超过限制，可能来自技能展开或单次结果",
+  "cause.admission_budget_unknown":
+    "消息未发送。无法确定是本轮输入过大，还是对话剩余空间不足",
+  "cause.max_turns": "达到本轮轮数上限",
+  "run.guidance.compact_conversation":
+    "压缩对话后可继续。如果最近消息仍放不下，可以新建任务。",
+  "run.save_limit": "本次对话超过保存上限，未保存。最近恢复点在第 {run} 轮。",
+  "run.save_limit_no_point":
+    "本次对话超过保存上限，未保存。目前没有可恢复的位置。",
+  "run.compact_conversation": "压缩对话",
   "cause.resource_limit": "任务运行资源已达上限",
   "cause.permission_required": "缺少所需权限，本轮无法继续",
   "account.options_updated":
@@ -2049,8 +2168,10 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.skill_not_found": "所选技能已不在当前任务目录中。",
   "mutation.reason.skill_unavailable": "所选技能已在当前任务中禁用。",
   "mutation.reason.invalid_skill_arguments": "请检查消息内容或更换技能后重试。",
-  "mutation.reason.missing_instruction": "请说明希望 Agent 如何处理所附文本。",
+  "mutation.reason.missing_instruction": "消息文字为空。",
   "mutation.reason.unsupported_attachment": "附件已不可用或无效。",
+  "mutation.reason.mcp_update_failed":
+    "连接器更新失败，这一轮没有开始，请重试。",
   "mutation.reason.capacity_reached":
     "MetaWork 当前容量已满，请结束部分工作后重试。",
   "mutation.reason.shutting_down": "MetaWork 正在关闭，请重启后重试。",
@@ -2132,6 +2253,7 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.open_run": "查看运行",
   "scheduled.occurrence.completed": "已完成",
   "scheduled.occurrence.failed": "运行失败",
+  "scheduled.occurrence.failed_with_cause": "运行失败 · {cause}",
   "scheduled.occurrence.running": "正在运行",
   "scheduled.occurrence.skipped": "已跳过",
   "scheduled.occurrence.rejected": "未能开始",
@@ -2250,7 +2372,7 @@ export const zhCN: Record<MessageId, string> = {
     "授权恢复后会自动重试连接，无需删除并重新添加服务。",
   "mcp.banner.authorization.title": "授权正在进行",
   "mcp.banner.authorization.body":
-    "授权完成前，新的服务连接会等待。已打开的任务继续使用原有工具。",
+    "授权完成前，该服务暂不提供给任务；其他服务不受影响。",
   "mcp.authorization.busy": "另一个 OAuth 授权正在进行。",
   "mcp.authorization.started": "OAuth 授权已开始。",
   "mcp.authorization.rejected": "无法启动 OAuth 授权。",

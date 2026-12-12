@@ -58,18 +58,10 @@ pub const Stores = struct {
         ));
         if (self.mcp_configuration) |*store| store.quarantine_move = mcp_platform.quarantineMove();
 
+        // Lock order: Task history, checkpoints, attachments, then file changes.
         self.task = openedOrNull(sink, .history, history_store.Store.init(io, allocator, paths.workbenchDir()));
         self.task_restore_failed = self.task == null;
-        self.task_restored_history = if (self.task) |*store|
-            store.load(allocator) catch |err| failed: {
-                self.task_restore_failed = true;
-                log.storageOpenFailed(sink, .history, err);
-                break :failed null;
-            }
-        else
-            null;
 
-        // Lock order: Task history, checkpoints, attachments, then file changes.
         self.checkpoint = openedOrNull(sink, .checkpoints, product_task.checkpoint_store.FileStore.init(
             io,
             paths.checkpointsDir(),
@@ -82,6 +74,17 @@ pub const Stores = struct {
             io,
             paths.fileChangeBlobsDir(),
         ));
+
+        // The blob stores are open before history is read: a history first
+        // published here owns no directory they already hold.
+        self.task_restored_history = if (self.task) |*store|
+            store.load(allocator, self.newHistoryFloor()) catch |err| failed: {
+                self.task_restore_failed = true;
+                log.storageOpenFailed(sink, .history, err);
+                break :failed null;
+            }
+        else
+            null;
 
         self.scheduled_task_restore_error = null;
         self.scheduled_task = schedule_persistence.FileStore.init(io, paths.workbenchDir()) catch |err| failed: {
@@ -153,6 +156,14 @@ pub const Stores = struct {
         if (self.mcp_configuration) |*store| store.deinit();
         if (self.automatic_workspace_configuration) |*store| store.deinit();
         self.* = .{ .allocator = allocator };
+    }
+
+    fn newHistoryFloor(self: *Stores) u64 {
+        var reservation: product_task.history.TaskNumberReservation = .{};
+        reservation.claim(if (self.checkpoint) |*store| store.highestTaskNumber() catch null else null);
+        reservation.claim(if (self.attachments) |*store| store.highestTaskNumber() catch null else null);
+        reservation.claim(if (self.file_change) |*store| store.highestTaskNumber() catch null else null);
+        return reservation.newHistoryFloor();
     }
 
     pub fn releaseTaskRestore(self: *Stores) void {
@@ -348,4 +359,272 @@ test "SQLite history records applied migrations and attributes a failed commit t
         try changes.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
         try std.testing.expectEqual(2, changes.count);
     }
+}
+
+/// A data directory launched the way App launches it: real stores, real
+/// history, a Product Control that recovers and cleans up.
+const RecoveryFixture = struct {
+    const AttachmentFile = @typeInfo(@typeInfo(@TypeOf(product_control.AttachmentFileStore.put)).@"fn".return_type.?).error_union.payload;
+    const SignedOut = struct {
+        fn visit(_: *anyopaque, _: *anyopaque, _: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {}
+    };
+
+    /// One blob of each kind under one Task number.
+    const Blobs = struct {
+        checkpoint: product_task.checkpoint_store.Identity,
+        file_change: product_task.file_change_store.Identity,
+        attachment: AttachmentFile,
+    };
+
+    paths: app_paths.Paths = undefined,
+    root: [:0]u8,
+
+    fn init(fixture: *RecoveryFixture, temporary: *std.testing.TmpDir) !void {
+        const a = std.testing.allocator;
+        fixture.* = .{ .root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a) };
+        errdefer a.free(fixture.root);
+        try initTestPaths(&fixture.paths, fixture.root);
+    }
+
+    fn deinit(fixture: *RecoveryFixture) void {
+        fixture.paths.deinit();
+        std.testing.allocator.free(fixture.root);
+    }
+
+    /// A history this build cannot open: one of its migrations applied
+    /// under another name.
+    fn writeUnreadableHistory(fixture: *RecoveryFixture) !void {
+        const sqlite = @import("metawork_storage_sqlite");
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        try std.Io.Dir.cwd().createDirPath(io, fixture.paths.workbenchDir());
+        const path = try std.fs.path.join(a, &.{ fixture.paths.workbenchDir(), history_store.file_name });
+        defer a.free(path);
+        var changed = product_control.history_migrations[0];
+        changed.name = "different_first_migration";
+        const db = try sqlite.Database.create(io, a, .{ .file = path }, &.{changed});
+        try db.destroy();
+    }
+
+    /// Written while nothing holds the stores, as an earlier launch would.
+    fn writeBlobs(fixture: *RecoveryFixture, task_id: u64) !Blobs {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var checkpoints = try product_task.checkpoint_store.FileStore.init(io, fixture.paths.checkpointsDir());
+        defer checkpoints.deinit();
+        var writer = try checkpoints.begin(task_id, 64);
+        defer writer.deinit();
+        const bytes = "earlier checkpoint";
+        try writer.write(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const checkpoint = try writer.commit(1, digest, bytes.len);
+
+        var changes = try product_task.file_change_store.FileStore.init(io, fixture.paths.fileChangeBlobsDir());
+        defer changes.deinit();
+        const file_change = try changes.put(task_id, 1, 1, "@@ -1 +1 @@\n-old\n+new\n", 1024);
+
+        var attachments = try product_control.AttachmentFileStore.init(io, a, fixture.paths.attachmentsDir());
+        defer attachments.deinit();
+        var attachment = try attachments.put("earlier attachment");
+        try attachments.move(&attachment, task_id);
+        return .{ .checkpoint = checkpoint, .file_change = file_change, .attachment = attachment };
+    }
+
+    fn launch(fixture: *RecoveryFixture, stores: *Stores, control: *product_control.Runtime) !void {
+        stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null);
+        errdefer stores.deinit();
+        try product_control.TestSupport.initHistoryFixture(std.testing.allocator, control, .{}, .{
+            .task_persistence = .{
+                .enabled = stores.task != null,
+                .context = stores,
+                .restore_fn = takeTaskRestore,
+                .restore_failed = stores.task_restore_failed,
+                .restore_incompatible = if (stores.task) |store| store.incompatible else false,
+                .credentials_fn = taskStoreCredentials,
+                .generation_commit_fn = commitTaskStoreGeneration,
+                .resolve_commit_fn = resolveTaskStoreCommit,
+                .instance_fn = taskStoreInstance,
+                .recover_fn = recoverTaskStore,
+            },
+            .checkpoint_store = .{
+                .file_store = if (stores.checkpoint) |*store| store else null,
+                .open_failed = stores.checkpoint_open_failed,
+            },
+            .attachment_store = if (stores.attachments) |*store| store else null,
+            .file_change_store = .{ .file_store = if (stores.file_change) |*store| store else null },
+        });
+        control.setAccountProjectionCredentials(.{ .context = stores, .visit_fn = SignedOut.visit });
+    }
+
+    /// Whether each blob is still whole where it was written: checkpoint,
+    /// file change, attachment.
+    fn kept(stores: *Stores, blobs: Blobs) ![3]bool {
+        const checkpoint = if (stores.checkpoint.?.verify(blobs.checkpoint)) |_| true else |_| false;
+        const file_change = if (stores.file_change.?.verify(blobs.file_change, 1024)) |_| true else |_| false;
+        const attachment = if (stores.attachments.?.readAlloc(std.testing.allocator, blobs.attachment)) |bytes| whole: {
+            defer std.testing.allocator.free(bytes);
+            break :whole std.mem.eql(u8, bytes, "earlier attachment");
+        } else |_| false;
+        return .{ checkpoint, file_change, attachment };
+    }
+};
+
+test "SQLite history recovery leaves the set-aside history's blobs through the next launch" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    try fixture.writeUnreadableHistory();
+    const set_aside = try fixture.writeBlobs(1);
+    {
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expect(stores.task_restore_failed);
+        try std.testing.expectEqual(.recovered, control.recoverTaskHistory(control.currentRevision()));
+    }
+    var stores: Stores = undefined;
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try fixture.launch(&stores, control);
+    defer stores.deinit();
+    defer control.deinit();
+    try std.testing.expect(!stores.task_restore_failed);
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    // The recovered history owns from 2 up; 1 stays with the history set aside.
+    try std.testing.expectEqual(@as(u64, 2), control.task_runtime.owned_task_floor);
+    try std.testing.expectEqual([3]bool{ true, true, true }, try RecoveryFixture.kept(&stores, set_aside));
+}
+
+test "SQLite history first published owns no Task number already on disk" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    // The history file is gone, its Task 5's blobs are not. An entry of any
+    // kind claims its number.
+    const residual = try fixture.writeBlobs(5);
+    const stray = try std.fs.path.join(a, &.{ fixture.paths.fileChangeBlobsDir(), "12" });
+    defer a.free(stray);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = stray, .data = "stray" });
+    // The second launch is the first one stopped before it handed out any
+    // number: the floor was published, the numbers are reserved again.
+    for (0..2) |_| {
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expect(!stores.task_restore_failed);
+        try std.testing.expectEqual(@as(u64, 13), control.task_runtime.owned_task_floor);
+        try std.testing.expectEqual(@as(u64, 13), control.task_runtime.next_task_id);
+        try std.testing.expectEqual([3]bool{ true, true, true }, try RecoveryFixture.kept(&stores, residual));
+    }
+}
+
+test "SQLite history recovered while a blob store is unread owns no Task number" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    try fixture.writeUnreadableHistory();
+    const set_aside = try fixture.writeBlobs(1);
+    {
+        // Another holder keeps the file-change store from opening.
+        var holder = try product_task.file_change_store.FileStore.init(std.testing.io, fixture.paths.fileChangeBlobsDir());
+        defer holder.deinit();
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expect(stores.file_change == null);
+        try std.testing.expectEqual(.recovered, control.recoverTaskHistory(control.currentRevision()));
+        try std.testing.expectEqual(product_task.history.no_owned_tasks, control.task_runtime.owned_task_floor);
+    }
+    var stores: Stores = undefined;
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try fixture.launch(&stores, control);
+    defer stores.deinit();
+    defer control.deinit();
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual(product_task.history.no_owned_tasks, control.task_runtime.owned_task_floor);
+    try std.testing.expectEqual([3]bool{ true, true, true }, try RecoveryFixture.kept(&stores, set_aside));
+}
+
+test "SQLite history owning every number cleans up a deleted Task's blobs as before" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    {
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expectEqual(@as(u64, 1), control.task_runtime.owned_task_floor);
+    }
+    // Task 3 of this history was deleted, its blobs were not.
+    const orphan = try fixture.writeBlobs(3);
+    var stores: Stores = undefined;
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try fixture.launch(&stores, control);
+    defer stores.deinit();
+    defer control.deinit();
+    try std.testing.expectEqual([3]bool{ false, false, false }, try RecoveryFixture.kept(&stores, orphan));
+}
+
+test "SQLite history startup keeps the blobs of Tasks it holds but cannot restore" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    {
+        // Task 300 is a record this build cannot read, kept as it is; Task
+        // 301 is known only by a failure record. Both are this history's.
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, fixture.paths.workbenchDir());
+        var store = try history_store.Store.init(std.testing.io, a, fixture.paths.workbenchDir());
+        defer store.deinit();
+        var published = (try store.load(a, 1)).?;
+        published.deinit();
+        var failures = [_]product_task.history.TaskFailureWire{.{ .task_id = 301, .recent_order = 301, .reason = "payload_checksum" }};
+        var candidate: product_task.history.Candidate = .{
+            .value = .{ .next_workspace_id = 1, .next_workspace_recent_order = 1, .next_task_id = 302, .next_task_recent_order = 302, .workspaces = &.{}, .tasks = &.{}, .failures = &failures },
+            .preserved = .{ .retained = &.{.{ .kind = .task, .id = 300, .order = 300, .payload = "{\"future\":true}" }} },
+        };
+        try std.testing.expectEqual(product_task.history.Commit.committed, store.commit(&candidate, true));
+    }
+    const unreadable = try fixture.writeBlobs(300);
+    const failed = try fixture.writeBlobs(301);
+    var stores: Stores = undefined;
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try fixture.launch(&stores, control);
+    defer stores.deinit();
+    defer control.deinit();
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual([2][3]bool{ .{ true, true, true }, .{ true, true, true } }, [2][3]bool{
+        try RecoveryFixture.kept(&stores, unreadable),
+        try RecoveryFixture.kept(&stores, failed),
+    });
 }

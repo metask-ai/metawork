@@ -49,11 +49,11 @@ pub fn fixtureIo() std.Io {
 // tasks.run is synchronous: a fresh catalog wait returns no Run identity.
 // Only successful direct-admission fixtures wait and retry that public command;
 // sendInput tests below exercise one-shot reception and Host-owned preparation.
-pub fn runPreparedTask(workbench: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
+pub fn runPreparedTask(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
     for (0..5000) |_| {
-        return workbench.runTask(task_id, input) catch |err| switch (err) {
+        return control.runTask(task_id, input) catch |err| switch (err) {
             error.CatalogLoading => {
-                try workbench.drainAgentEvents();
+                try control.drainAgentEvents();
                 try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
                 continue;
             },
@@ -175,6 +175,7 @@ pub const Plan = enum {
     /// A held Run that has already reported a tool in flight.
     controlled_executing_tools,
     ui_wait,
+    ui_then_complete,
     ui_wait_twice,
     ui_wait_repeated,
     ask_question,
@@ -424,8 +425,14 @@ pub const FakeSession = struct {
     permission_mode_code: u32 = wire.PERMISSION_DEFAULT,
     policy_generation: u64 = 1,
     forced_permission_mode_status: ?u32 = null,
+    pending_permission_mode_code: ?u32 = null,
+    reject_terminal_permission_publication: bool = false,
     model: [256]u8 = [_]u8{0} ** 256,
     model_len: usize = 0,
+    /// The effort `set_reasoning_effort` left, as named on the wire; null
+    /// is the provider's default, where create and restore leave it.
+    reasoning_effort: [16]u8 = @splat(0),
+    reasoning_effort_len: ?usize = null,
     /// Observe the immutable credential supplied at the ABI boundary without
     /// retaining its bytes. Only synthetic test credentials are used here.
     credential_digest: [32]u8 = @splat(0),
@@ -439,8 +446,25 @@ pub const FakeSession = struct {
     message_count: usize = 0,
     compact_boundary: usize = 0,
 
+    /// Called with the Session lock held at a permission publication boundary.
+    pub fn publishPendingPermissionMode(self: *FakeSession) void {
+        const mode = self.pending_permission_mode_code orelse return;
+        self.pending_permission_mode_code = null;
+        self.permission_mode_code = mode;
+        self.policy_generation += 1;
+        self.permission_session_granted = false;
+    }
+
     pub fn lock(self: *FakeSession) void {
         self.mutex.lockUncancelable(fixtureIo());
+    }
+
+    /// The effort the Session's next provider request would carry.
+    pub fn reasoningEffort(self: *FakeSession) ?[]const u8 {
+        self.lock();
+        defer self.unlock();
+        const len = self.reasoning_effort_len orelse return null;
+        return self.reasoning_effort[0..len];
     }
 
     pub fn unlock(self: *FakeSession) void {
@@ -496,6 +520,12 @@ pub const FakeCore = struct {
     // Retired handles remain address-stable for stale-handle assertions.
     sessions: [128]FakeSession = [_]FakeSession{.{}} ** 128,
     next_plan: Plan = .immediate,
+    /// The `environment_fault` event a `tool_loop` Run reports before it
+    /// ends, as AgentCore's breaker does.
+    tool_loop_fault: ?[]const u8 = null,
+    refused_usage: u64 = 4096,
+    refused_required: u64 = 8192,
+    expected_state_dir: ?[]const u8 = null,
     runtime_created: usize = 0,
     runtime_destroyed: usize = 0,
     runtime_destroy_busy_attempts: usize = 0,
@@ -551,6 +581,8 @@ pub const FakeCore = struct {
     last_shell_policy_code: ?u32 = null,
     last_created_provider_kind_code: ?u32 = null,
     last_created_protocol_kind_code: ?u32 = null,
+    created_budget: ?wire.DurableBudgetProfileV1 = null,
+    restored_budget: ?wire.DurableBudgetProfileV1 = null,
     last_restored_provider_kind_code: ?u32 = null,
     last_restored_protocol_kind_code: ?u32 = null,
     skill_run_seen: bool = false,
@@ -568,12 +600,16 @@ pub const FakeCore = struct {
     session_destroy_probe: ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } = null,
     session_destroy_failures: usize = 0,
     permission_mode_updates: usize = 0,
+    after_live_permission_update: ?*const fn () void = null,
     runtime_destroy_failures: usize = 0,
     session_create_failures: usize = 0,
     forced_session_create_status: ?u32 = null,
     malformed_session_create_handle: bool = false,
     forced_skill_update_status: ?u32 = null,
     forced_set_model_status: ?u32 = null,
+    forced_reasoning_effort_status: ?u32 = null,
+    /// Accepted `set_reasoning_effort` calls, whatever their value.
+    reasoning_effort_updates: usize = 0,
     forced_mcp_update_status: ?u32 = null,
     forced_mcp_refresh_status: ?u32 = null,
     forced_mcp_apply_status: ?u32 = null,
@@ -608,6 +644,8 @@ pub const FakeCore = struct {
     allow_prompt: bool = false,
     forced_checkpoint_restore_degraded: bool = false,
     checkpoint_generation: u64 = 0,
+    persist_synthetic_session_rule: bool = false,
+    reject_restore_rule_refresh: bool = false,
     checkpoint_payload: []const u8 = "fixture-checkpoint",
     malformed_checkpoint_result: bool = false,
     malformed_checkpoint_description: bool = false,
@@ -635,6 +673,14 @@ pub const FakeCore = struct {
     permission_tool_namespace: []const u8 = "builtin",
     permission_tool_name: []const u8 = "Bash",
     permission_session_choices: bool = true,
+    permission_hard_to_undo: bool = false,
+    /// The choice the Host last answered a permission callback with.
+    last_permission_choice: ?sdk.protocol.PermissionChoice = null,
+    /// Answers that asked Core to remember them for the Session.
+    session_choice_answers: usize = 0,
+    /// Permission answers decoded so far; `last_permission_choice` is the
+    /// latest of them.
+    decoded_permission_answers: usize = 0,
     ui_unavailable_callbacks: usize = 0,
     ui_fatal_callbacks: usize = 0,
     permission_response_valid: bool = false,
@@ -1148,9 +1194,14 @@ pub fn runtimeCreate(
     std.debug.assert(config.?.enable_teams == 0);
     std.debug.assert(config.?.preview == 0);
     std.debug.assert(config.?.progress_updates == 0);
-    std.debug.assert(config.?.settings == null);
     fake_core.lock();
     defer fake_core.unlock();
+    if (fake_core.expected_state_dir) |expected| {
+        const settings = config.?.settings orelse return wire.STATUS_INVALID_ARGUMENT;
+        const path = sdk.borrowedBytes(settings.state_dir) catch return wire.STATUS_INVALID_ARGUMENT;
+        if (settings.struct_size != @sizeOf(wire.RuntimeSettingsV1) or !std.mem.eql(u8, expected, path))
+            return wire.STATUS_INVALID_ARGUMENT;
+    } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
     fake_core.image_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[0] else null;
     fake_core.delivery_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[1] else null;
@@ -1178,9 +1229,27 @@ pub fn runtimeCreate(
     return wire.STATUS_OK;
 }
 
+fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
+    const budget = optional orelse return true;
+    return budget.struct_size == @sizeOf(wire.DurableBudgetProfileV1) and budget.reserved0 == 0 and
+        std.mem.allEqual(u64, &budget.reserved, 0) and budget.soft_bytes < budget.hard_bytes;
+}
+
+/// A noninteractive Session allows the read-only Host tools; an interactive
+/// one routes every read, fetch and Host read to the callback instead.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
-    return rules.allow_count == 2 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
+    if (rules.deny_count != 0) return false;
+    if (rules.allow_count == 2) {
+        return rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and
+            std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0;
+    }
+    const routed = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice" };
+    if (rules.allow_count != 0 or rules.ask_count < routed.len or rules.ask == null) return false;
+    for (routed, rules.ask.?[0..routed.len]) |name, view| {
+        if (!std.mem.eql(u8, sdk.borrowedBytes(view) catch "", name)) return false;
+    }
+    return true;
 }
 
 pub fn runtimeDestroy(
@@ -1267,8 +1336,7 @@ pub fn sessionCreate(
     if ((bound_catalog != null and !policy_valid) or
         (bound_catalog == null and host.skill_policy != null) or
         !validHostRules(host.permission_rules) or
-        !mcp_selection_valid or
-        host.durable_budget != null)
+        !mcp_selection_valid or !validHostBudget(host.durable_budget))
     {
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
@@ -1281,6 +1349,7 @@ pub fn sessionCreate(
     }
     fake_core.lock();
     defer fake_core.unlock();
+    fake_core.created_budget = if (host.durable_budget) |budget| budget.* else null;
     if (fake_core.forced_session_create_status) |status| {
         fake_core.forced_session_create_status = null;
         out_session.?.* = if (fake_core.malformed_session_create_handle) @ptrCast(&fake_core) else null;
@@ -1525,6 +1594,63 @@ pub fn sessionDestroy(
     return wire.STATUS_OK;
 }
 
+pub fn sessionSetReasoningEffort(
+    handle: ?*wire.SessionHandle,
+    request: wire.BytesViewV1,
+    out_result: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result) |out| out.* = .{ .ptr = null, .len = 0 };
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    fake_core.lock();
+    const forced_status = fake_core.forced_reasoning_effort_status;
+    fake_core.forced_reasoning_effort_status = null;
+    fake_core.unlock();
+    if (forced_status) |status| {
+        diagnostic(out_error);
+        return status;
+    }
+    const session: *FakeSession = @ptrCast(@alignCast(handle orelse {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }));
+    const bytes = sdk.borrowedBytes(request) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    var scratch: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const parsed = std.json.parseFromSliceLeaky(struct { reasoning_effort: ?[]const u8 }, fba.allocator(), bytes, .{}) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    const known = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    if (parsed.reasoning_effort) |value| for (known) |name| {
+        if (std.mem.eql(u8, name, value)) break;
+    } else {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    session.lock();
+    defer session.unlock();
+    if (!session.in_use or session.destroyed) {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
+    if (session.running or session.compacting) {
+        diagnostic(out_error);
+        return wire.STATUS_BUSY;
+    }
+    if (parsed.reasoning_effort) |value| {
+        @memcpy(session.reasoning_effort[0..value.len], value);
+        session.reasoning_effort_len = value.len;
+    } else session.reasoning_effort_len = null;
+    fake_core.lock();
+    fake_core.reasoning_effort_updates += 1;
+    fake_core.unlock();
+    return wire.STATUS_OK;
+}
+
 pub fn sessionSetModel(
     handle: ?*wire.SessionHandle,
     value: wire.BytesViewV1,
@@ -1617,14 +1743,23 @@ pub fn sessionBindSkillPolicy(
     return wire.STATUS_OK;
 }
 
+const checkpoint_with_session_rule = "fixture-checkpoint-with-synthetic-session-rule";
+
 pub fn sessionUpdatePermissionRules(
-    _: ?*wire.SessionHandle,
-    _: ?*const wire.PermissionRuleSetV1,
+    handle: ?*wire.SessionHandle,
+    rules: ?*const wire.PermissionRuleSetV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
     if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
-    diagnostic(out_error);
-    return wire.STATUS_INVALID_STATE;
+    const session: *FakeSession = @ptrCast(@alignCast(handle orelse return wire.STATUS_INVALID_ARGUMENT));
+    if (!validHostRules(rules)) return wire.STATUS_INVALID_ARGUMENT;
+    session.lock();
+    defer session.unlock();
+    if (session.running or session.compacting) return wire.STATUS_BUSY;
+    if (fake_core.reject_restore_rule_refresh) return wire.STATUS_INVALID_STATE;
+    session.permission_session_granted = false;
+    session.policy_generation += 1;
+    return wire.STATUS_OK;
 }
 
 pub fn runtimeRefreshMcp(
@@ -1746,13 +1881,14 @@ pub fn sessionRestore(
     if (runtime == null or callbacks == null or out_session == null or out_report == null or
         input.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
         input.limits == null or source.struct_size != @sizeOf(wire.CheckpointSourceV1) or
-        source.read == null or host.struct_size != @sizeOf(wire.SessionHostConfigV1))
+        source.read == null or host.struct_size != @sizeOf(wire.SessionHostConfigV1) or !validHostBudget(host.durable_budget))
     {
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
     }
 
     fake_core.lock();
+    fake_core.restored_budget = if (host.durable_budget) |budget| budget.* else null;
     fake_core.checkpoint_restores += 1;
     fake_core.last_restored_provider_kind_code = host.provider_kind_code;
     fake_core.last_restored_protocol_kind_code = host.protocol_kind_code;
@@ -1777,6 +1913,8 @@ pub fn sessionRestore(
     }
 
     var source_buffer: [5]u8 = undefined;
+    var marker_bytes: usize = 0;
+    var is_rule_checkpoint = true;
     while (true) {
         var read_len: u64 = 0;
         const io_status = source.read.?(
@@ -1794,7 +1932,14 @@ pub fn sessionRestore(
             diagnostic(out_error);
             return wire.STATUS_CHECKPOINT_IO;
         }
+        if (is_rule_checkpoint) {
+            const end = marker_bytes + @as(usize, @intCast(read_len));
+            is_rule_checkpoint = end <= checkpoint_with_session_rule.len and
+                std.mem.eql(u8, checkpoint_with_session_rule[marker_bytes..end], source_buffer[0..@intCast(read_len)]);
+            marker_bytes = end;
+        }
     }
+    const has_grant = is_rule_checkpoint and marker_bytes == checkpoint_with_session_rule.len;
 
     const key = sdk.borrowedBytes(host.api_key) catch {
         diagnostic(out_error);
@@ -1820,6 +1965,7 @@ pub fn sessionRestore(
         session.* = .{
             .in_use = true,
             .restored = true,
+            .permission_session_granted = has_grant,
             .permission_mode_code = host.permission_mode_code,
             .prompt_profile = fake_core.restored_prompt_profile,
             .credential_digest = credentialDigest(key),
@@ -1835,14 +1981,14 @@ pub fn sessionRestore(
         const encoded = (if (restore_degraded)
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.restore-report/v1\",\"health\":\"degraded\",\"session_id\":\"{s}\",\"checkpoint_generation\":{d},\"policy_generation\":1,\"catalog_generation\":0,\"skill\":{{\"disposition\":\"unavailable\",\"checkpoint_enabled\":1,\"restored_enabled\":0,\"invalidated\":1}},\"permission\":{{\"restored_rules\":0,\"invalidated_rules\":1}},\"mcp\":{{\"restored_bindings\":0,\"invalidated_bindings\":1}},\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}",
-                .{ id, generation },
+                "{{\"schema\":\"agentcore.restore-report/v1\",\"health\":\"degraded\",\"session_id\":\"{s}\",\"checkpoint_generation\":{d},\"policy_generation\":1,\"catalog_generation\":0,\"skill\":{{\"disposition\":\"unavailable\",\"checkpoint_enabled\":1,\"restored_enabled\":0,\"invalidated\":1}},\"permission\":{{\"restored_rules\":{d},\"invalidated_rules\":1}},\"mcp\":{{\"restored_bindings\":0,\"invalidated_bindings\":1}},\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}",
+                .{ id, generation, @intFromBool(has_grant) },
             )
         else
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.restore-report/v1\",\"health\":\"complete\",\"session_id\":\"{s}\",\"checkpoint_generation\":{d},\"policy_generation\":1,\"catalog_generation\":0,\"skill\":{{\"disposition\":\"not_bound\",\"checkpoint_enabled\":0,\"restored_enabled\":0,\"invalidated\":0}},\"permission\":{{\"restored_rules\":0,\"invalidated_rules\":0}},\"mcp\":{{\"restored_bindings\":0,\"invalidated_bindings\":0}},\"issues\":[]}}",
-                .{ id, generation },
+                "{{\"schema\":\"agentcore.restore-report/v1\",\"health\":\"complete\",\"session_id\":\"{s}\",\"checkpoint_generation\":{d},\"policy_generation\":1,\"catalog_generation\":0,\"skill\":{{\"disposition\":\"not_bound\",\"checkpoint_enabled\":0,\"restored_enabled\":0,\"invalidated\":0}},\"permission\":{{\"restored_rules\":{d},\"invalidated_rules\":0}},\"mcp\":{{\"restored_bindings\":0,\"invalidated_bindings\":0}},\"issues\":[]}}",
+                .{ id, generation, @intFromBool(has_grant) },
             )) catch {
             diagnostic(out_error);
             return wire.STATUS_OUT_OF_MEMORY;
@@ -2055,6 +2201,7 @@ pub fn sessionExportCheckpoint(
     }
     session.lock();
     const unavailable = !session.in_use or session.destroyed or session.running or session.compacting;
+    const has_grant = session.permission_session_granted;
     session.unlock();
     if (unavailable) {
         diagnostic(out_error);
@@ -2066,7 +2213,7 @@ pub fn sessionExportCheckpoint(
     const malformed = fake_core.malformed_checkpoint_result;
     fake_core.malformed_checkpoint_result = false;
     const generation = fake_core.checkpoint_generation;
-    const payload = fake_core.checkpoint_payload;
+    const payload = if (fake_core.persist_synthetic_session_rule and has_grant) checkpoint_with_session_rule else fake_core.checkpoint_payload;
     fake_core.checkpoint_exports += 1;
     if (fake_core.checkpoint_export_controlled) {
         fake_core.checkpoint_export_controlled = false;
@@ -2526,7 +2673,7 @@ pub fn sessionRunInput(
 
     const ui_request_count: usize = if (plan == .ui_wait_repeated) fake_core.repeated_permission_count else 1;
     for (0..ui_request_count) |_| {
-        if ((plan == .ui_wait or plan == .ui_wait_twice or plan == .ui_wait_repeated) and
+        if ((plan == .ui_wait or plan == .ui_then_complete or plan == .ui_wait_twice or plan == .ui_wait_repeated) and
             !(plan == .ui_wait_twice and session.permission_session_granted) or
             plan == .malformed_ui_callback or
             plan == .wrong_ui_request_run_id or plan == .wrong_ui_request_session_id or
@@ -2599,6 +2746,14 @@ pub fn sessionRunInput(
                 var provenance_failed = false;
                 const response_valid = switch (decoded_response.value) {
                     .permission => |permission| blk: {
+                        fake_core.lock();
+                        fake_core.last_permission_choice = permission.permission;
+                        fake_core.decoded_permission_answers += 1;
+                        switch (permission.permission) {
+                            .allow_session, .deny_session => fake_core.session_choice_answers += 1,
+                            else => {},
+                        }
+                        fake_core.unlock();
                         const valid = std.mem.eql(
                             u8,
                             permission.request_id,
@@ -2674,10 +2829,15 @@ pub fn sessionRunInput(
         !session.allow_finish and !session.abort_requested)
         session.wait();
     const aborted = session.abort_requested;
+    if (!session.reject_terminal_permission_publication) session.publishPendingPermissionMode();
+    session.pending_permission_mode_code = null;
     session.running = false;
     session.broadcast();
     session.unlock();
 
+    if (plan == .tool_loop) if (fake_core.tool_loop_fault) |json| {
+        if (!emitInputEvent(session, handle, run_id, json)) return wire.STATUS_CALLBACK_FAILED;
+    };
     if (plan == .callback_failed or plan == .controlled_callback_failed) {
         diagnostic(out_error);
         return wire.STATUS_CALLBACK_FAILED;
@@ -2697,8 +2857,8 @@ pub fn sessionRunInput(
                 wire.RUN_CHECKPOINT_BUDGET_REQUIRED
             else
                 wire.RUN_CHECKPOINT_NONE;
-            result.durable_usage_bytes = 4096;
-            result.required_checkpoint_bytes = 8192;
+            result.durable_usage_bytes = fake_core.refused_usage;
+            result.required_checkpoint_bytes = fake_core.refused_required;
         }
         diagnostic(out_error);
         return wire.STATUS_CHECKPOINT_BUDGET_REQUIRED;
@@ -3195,7 +3355,12 @@ pub fn sessionUpdatePermissionMode(handle: ?*wire.SessionHandle, code: u32, out_
     session.lock();
     defer session.unlock();
     if (!session.in_use or session.destroyed) return wire.STATUS_INVALID_STATE;
-    if (session.running or session.compacting) return wire.STATUS_BUSY;
+    if (session.compacting) return wire.STATUS_BUSY;
+    if (session.running) {
+        session.pending_permission_mode_code = if (code == session.permission_mode_code) null else code;
+        if (fake_core.after_live_permission_update) |after_update| after_update();
+        return wire.STATUS_OK;
+    }
     if (session.forced_permission_mode_status) |status| {
         session.forced_permission_mode_status = null;
         return status;
@@ -3277,7 +3442,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_run_policy = unopenedSessionJsonRequest,
     .reload_hooks = unopenedSessionJsonRequest,
-    .set_reasoning_effort = unopenedSessionJsonRequest,
+    .set_reasoning_effort = sessionSetReasoningEffort,
     .set_route = unopenedSessionJsonRequest,
     .set_additional_directories = unopenedSessionJsonRequest,
     .poll_events = unopenedSessionOperation,
@@ -3564,6 +3729,7 @@ fn permissionRequestJson(
     const namespace = fake_core.permission_tool_namespace;
     const name = fake_core.permission_tool_name;
     const session_choices = fake_core.permission_session_choices;
+    const hard_to_undo = fake_core.permission_hard_to_undo;
     fake_core.unlock();
     const binding = if (std.mem.eql(u8, namespace, "builtin"))
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -3574,8 +3740,8 @@ fn permissionRequestJson(
     std.json.Stringify.value(arguments, .{}, &writer) catch return error.NoSpaceLeft;
     return std.fmt.bufPrint(
         storage,
-        "{{\"type\":\"permission\",\"hard_to_undo\":false,\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
-        .{ session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
+        "{{\"type\":\"permission\",\"hard_to_undo\":{},\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
+        .{ hard_to_undo, session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
     );
 }
 
@@ -3917,17 +4083,17 @@ pub fn productControlConfiguration() product_control.Configuration {
 }
 
 pub fn installProductControlExecution(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
 ) !void {
-    return installProductControlExecutionGeneration(workbench, 1);
+    return installProductControlExecutionGeneration(control, 1);
 }
 
 pub fn installProductControlExecutionGeneration(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     generation: u64,
 ) !void {
     try product_control.TestSupport.configureMetaskSourceWithCredential(
-        workbench,
+        control,
         generation,
         "fixture-secret",
     );
@@ -3946,13 +4112,13 @@ pub fn productControlTaskInput() product_control.TaskCreateInput {
 }
 
 pub fn waitProductControlSnapshot(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     needle: []const u8,
 ) !void {
     var output: [512 * 1024]u8 = undefined;
     for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const snapshot = try workbench.writeAggregateFixture(&output);
+        try control.drainAgentEvents();
+        const snapshot = try control.writeAggregateFixture(&output);
         if (std.mem.indexOf(u8, snapshot, needle) != null) return;
         std.Thread.yield() catch {};
     }

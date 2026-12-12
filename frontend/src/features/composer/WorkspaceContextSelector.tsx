@@ -65,6 +65,51 @@ export function WorkspaceContextSelector({
   if (automatic) menuOptions.push(automatic);
   const selected = options.find((item) => item.id === selectedId);
 
+  function renderOption(item: WorkspaceOption) {
+    return (
+      <Combobox.Item
+        className={`selection-menu-item${item.id === openLocalFolder ? " composer-workspace-open-folder" : ""}`}
+        key={item.id}
+        value={item.id}
+        title={item.path}
+        disabled={item.disabled || item.authorization !== "available"}
+      >
+        <Combobox.ItemIndicator className="selection-menu-indicator">
+          <Icon name="check" />
+        </Combobox.ItemIndicator>
+        <span className="selection-menu-item-copy">
+          <span className="selection-menu-item-label">
+            <span className="selection-menu-item-leading">
+              {item.id === openLocalFolder ? (
+                <span className="composer-workspace-picker-icon">
+                  <Icon name="folder-open" />
+                </span>
+              ) : (
+                <Icon
+                  name={
+                    item.id === automaticWorkspaceOptionId
+                      ? "folder-x"
+                      : "workspace"
+                  }
+                />
+              )}
+            </span>
+            <span>{item.label}</span>
+          </span>
+        </span>
+        {item.authorization !== "available" && (
+          <span className="selection-menu-item-trailing">
+            {t(
+              item.authorization === "removing"
+                ? "workspace.removing_short"
+                : "workspace.access_required_short",
+            )}
+          </span>
+        )}
+      </Combobox.Item>
+    );
+  }
+
   return (
     <div
       className="composer-workspace-context"
@@ -118,50 +163,13 @@ export function WorkspaceContextSelector({
                 <p role="status">{t("workspace.no_matches")}</p>
               )}
               <Combobox.List>
-                {menuOptions.map((item) => (
-                  <Combobox.Item
-                    className="selection-menu-item"
-                    key={item.id}
-                    value={item.id}
-                    title={item.path}
-                    disabled={
-                      item.disabled || item.authorization !== "available"
-                    }
-                  >
-                    <Combobox.ItemIndicator className="selection-menu-indicator">
-                      <Icon name="check" />
-                    </Combobox.ItemIndicator>
-                    <span className="selection-menu-item-copy">
-                      <span className="selection-menu-item-label">
-                        <span className="selection-menu-item-leading">
-                          {item.id === openLocalFolder ? (
-                            <span className="composer-workspace-picker-icon">
-                              <Icon name="folder-open" />
-                            </span>
-                          ) : (
-                            <Icon
-                              name={
-                                item.id === automaticWorkspaceOptionId
-                                  ? "folder-x"
-                                  : "workspace"
-                              }
-                            />
-                          )}
-                        </span>
-                        <span>{item.label}</span>
-                      </span>
-                    </span>
-                    {item.authorization !== "available" && (
-                      <span className="selection-menu-item-trailing">
-                        {t(
-                          item.authorization === "removing"
-                            ? "workspace.removing_short"
-                            : "workspace.access_required_short",
-                        )}
-                      </span>
-                    )}
-                  </Combobox.Item>
-                ))}
+                <div className="composer-workspace-directories">
+                  {visible.map(renderOption)}
+                </div>
+                <div className="composer-workspace-actions">
+                  {renderOption(openFolder)}
+                  {automatic && renderOption(automatic)}
+                </div>
               </Combobox.List>
             </Combobox.Popup>
           </Combobox.Positioner>

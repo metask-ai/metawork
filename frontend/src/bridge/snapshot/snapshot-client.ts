@@ -13,9 +13,9 @@ import {
   cloneViewScope,
   sameViewScope,
   type ViewScope,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
 } from "../contracts.ts";
-import { decodeWorkbenchSnapshot } from "../decode-contracts.ts";
+import { decodeAppSnapshot } from "../decode-contracts.ts";
 
 type SnapshotJson =
   | null
@@ -43,13 +43,13 @@ function invalidSnapshot(diagnostic: string): never {
 
 function positiveInteger(value: unknown, name: string) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)
-    invalidSnapshot(`Invalid Workbench snapshot ${name}`);
+    invalidSnapshot(`Invalid App snapshot ${name}`);
   return value;
 }
 
 function nonNegativeInteger(value: unknown, name: string) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-    invalidSnapshot(`Invalid Workbench snapshot ${name}`);
+    invalidSnapshot(`Invalid App snapshot ${name}`);
   return value;
 }
 
@@ -65,15 +65,15 @@ function descriptor(value: unknown) {
 
 function chunk(value: unknown): SnapshotChunk {
   if (typeof value !== "object" || value === null || Array.isArray(value))
-    invalidSnapshot("Invalid Workbench snapshot chunk");
+    invalidSnapshot("Invalid App snapshot chunk");
   const item = value as Record<string, unknown>;
   if (
     Object.keys(item).sort().join(",") !==
     ["snapshotId", "offset", "bytes", "data"].sort().join(",")
   )
-    invalidSnapshot("Invalid Workbench snapshot chunk fields");
+    invalidSnapshot("Invalid App snapshot chunk fields");
   if (typeof item.snapshotId !== "string" || typeof item.data !== "string")
-    invalidSnapshot("Invalid Workbench snapshot chunk value");
+    invalidSnapshot("Invalid App snapshot chunk value");
   return {
     snapshotId: item.snapshotId,
     offset: nonNegativeInteger(item.offset, "chunk offset"),
@@ -87,7 +87,7 @@ function decodeBase64(value: string) {
   try {
     binary = atob(value);
   } catch {
-    invalidSnapshot("Invalid Workbench snapshot chunk encoding");
+    invalidSnapshot("Invalid App snapshot chunk encoding");
   }
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1)
@@ -95,11 +95,11 @@ function decodeBase64(value: string) {
   return bytes;
 }
 
-export async function fetchWorkbenchSnapshot(
+export async function fetchAppSnapshot(
   invoke: SnapshotInvoke,
   scope: ViewScope = initialViewScope,
   cache: ViewCache = new ViewCache(),
-): Promise<WorkbenchSnapshot> {
+): Promise<AppSnapshot> {
   const requested = cloneViewScope(scope);
   const captured = cache.capture(requested);
   let response = await invoke(commands.snapshot, {
@@ -117,13 +117,13 @@ export async function fetchWorkbenchSnapshot(
     try {
       pending = decodeSnapshotPreparing(response, "$snapshotPreparing");
     } catch {
-      invalidSnapshot("Invalid Workbench snapshot preparation");
+      invalidSnapshot("Invalid App snapshot preparation");
     }
     if (
       ++steps > maxSnapshotPreparationSteps ||
       (preparingId !== null && pending.snapshotId !== preparingId)
     )
-      invalidSnapshot("Workbench snapshot preparation identity or step limit");
+      invalidSnapshot("App snapshot preparation identity or step limit");
     preparingId = pending.snapshotId;
     response = await invoke(commands.snapshot, {
       preparingSnapshotId: preparingId,
@@ -131,12 +131,12 @@ export async function fetchWorkbenchSnapshot(
   }
   const current = descriptor(response);
   if (preparingId !== null && current.snapshotId !== preparingId)
-    invalidSnapshot("Workbench snapshot preparation identity mismatch");
+    invalidSnapshot("App snapshot preparation identity mismatch");
   if (
     current.bytes > maxSnapshotBytes ||
     current.chunkBytes > maxSnapshotChunkBytes
   )
-    invalidSnapshot("Workbench snapshot exceeds the negotiated bounds");
+    invalidSnapshot("App snapshot exceeds the negotiated bounds");
 
   const assembled = new Uint8Array(current.bytes);
   for (let offset = 0; offset < current.bytes; offset += current.chunkBytes) {
@@ -152,10 +152,10 @@ export async function fetchWorkbenchSnapshot(
       next.offset !== offset ||
       next.bytes !== expectedBytes
     )
-      invalidSnapshot("Workbench snapshot chunk identity mismatch");
+      invalidSnapshot("App snapshot chunk identity mismatch");
     const decoded = decodeBase64(next.data);
     if (decoded.length !== expectedBytes)
-      invalidSnapshot("Workbench snapshot chunk length mismatch");
+      invalidSnapshot("App snapshot chunk length mismatch");
     assembled.set(decoded, offset);
   }
 
@@ -163,17 +163,17 @@ export async function fetchWorkbenchSnapshot(
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(assembled);
   } catch {
-    invalidSnapshot("Workbench snapshot is not valid UTF-8");
+    invalidSnapshot("App snapshot is not valid UTF-8");
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    invalidSnapshot("Workbench snapshot is not valid JSON");
+    invalidSnapshot("App snapshot is not valid JSON");
   }
   try {
     const candidate = cache.materialize(parsed, requested, captured);
-    const next = decodeWorkbenchSnapshot(candidate.wire);
+    const next = decodeAppSnapshot(candidate.wire);
     if (!sameViewScope(next.scope, requested))
       invalidSnapshot("Product view scope mismatch");
     candidate.install(next);

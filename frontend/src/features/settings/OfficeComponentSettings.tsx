@@ -4,6 +4,7 @@ import type {
   ComponentAction,
   OfficeComponentView,
 } from "../../bridge/office-component.ts";
+import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";
 
 export function OfficeComponentSettings({
@@ -74,51 +75,65 @@ export function OfficeComponentSettings({
       <div className="settings-section-heading">
         <h2 id="component-heading">{t("components.title")}</h2>
       </div>
-      <h3>Office Python</h3>
-      {failed ? (
-        <>
-          <p role="status">{t("components.unavailable")}</p>
-          <button type="button" onClick={() => setRefresh((n) => n + 1)}>
-            {t("components.reload")}
-          </button>
-        </>
-      ) : view ? (
-        <>
-          <p>
-            {t("components.detail", {
-              version: view.version,
-              python: view.python,
-              download: number(view.bytes),
-              installed: number(view.installedBytes),
-            })}
-          </p>
-          <p role="status">
-            {t(`components.phase.${view.phase}`)}
-            {view.reason && ` · ${t(`components.reason.${view.reason}`)}`}
-          </p>
-          {view.phase === "downloading" && (
-            <div>
-              <progress
-                aria-label={t("components.phase.downloading")}
-                value={view.received}
-                max={view.bytes}
-              />
-              <span>
-                {number(view.received)} / {number(view.bytes)} B
-              </span>
-            </div>
-          )}
-          <button
-            type="button"
-            disabled={pending}
-            onClick={() => void change(action)}
-          >
-            {t(`components.action.${action}`)}
-          </button>
-        </>
-      ) : (
-        <p role="status">{t("components.loading")}</p>
-      )}
+      <div className="settings-group">
+        <h3 className="settings-group-label">Office Python</h3>
+        <div className="settings-preference-list">
+          <div className="settings-row">
+            {failed ? (
+              <>
+                <p role="status">{t("components.unavailable")}</p>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setRefresh((n) => n + 1)}
+                >
+                  {t("components.reload")}
+                </Button>
+              </>
+            ) : view ? (
+              <>
+                <div className="min-w-0">
+                  <span className="settings-row-label">
+                    {t("components.detail", {
+                      version: view.version,
+                      python: view.python,
+                      download: number(view.bytes),
+                      installed: number(view.installedBytes),
+                    })}
+                  </span>
+                  <p role="status">
+                    {t(`components.phase.${view.phase}`)}
+                    {view.reason &&
+                      ` · ${t(`components.reason.${view.reason}`)}`}
+                  </p>
+                  {view.phase === "downloading" && (
+                    <p>
+                      <progress
+                        aria-label={t("components.phase.downloading")}
+                        value={view.received}
+                        max={view.bytes}
+                      />{" "}
+                      <span>
+                        {number(view.received)} / {number(view.bytes)} B
+                      </span>
+                    </p>
+                  )}
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={pending}
+                  onClick={() => void change(action)}
+                >
+                  {t(`components.action.${action}`)}
+                </Button>
+              </>
+            ) : (
+              <p role="status">{t("components.loading")}</p>
+            )}
+          </div>
+        </div>
+      </div>
     </section>
   );
 }

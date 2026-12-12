@@ -5,6 +5,7 @@ import type {
   RunView,
 } from "../../bridge/contracts.ts";
 import { translate, type Locale } from "../../i18n/runtime.ts";
+import { formatDateTime } from "../../i18n/formatters.ts";
 
 const nonTerminalPhases = new Set<RunPhase>([
   "queued",
@@ -85,10 +86,7 @@ export function formatRunTimestamp(
         ? Math.ceil(delta / divisor)
         : Math.floor(delta / divisor);
   return {
-    absolute: new Intl.DateTimeFormat(formatterLocale, {
-      dateStyle: "medium",
-      timeStyle: "short",
-    }).format(date),
+    absolute: formatDateTime(locale, date),
     dateTime: date.toISOString(),
     relative:
       absoluteDelta < 60 * 1000

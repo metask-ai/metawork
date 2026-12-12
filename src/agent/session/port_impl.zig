@@ -81,7 +81,6 @@ fn restoreInputsPort(runtime: *root.Runtime, value: root.SessionRestoreInputs) p
     return .{
         .agent = runtimePort(runtime),
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
-        .mcp = value.mcp,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
         .permission_interaction = value.permission_interaction,
@@ -91,7 +90,6 @@ fn restoreInputsPort(runtime: *root.Runtime, value: root.SessionRestoreInputs) p
 fn restoreInputsOwned(value: *const port.SessionRestoreInputs) root.SessionRestoreInputs {
     return .{
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
-        .mcp = value.mcp,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
         .permission_interaction = value.permission_interaction,
@@ -120,6 +118,11 @@ const control_vtable: port.RunControl.VTable = .{
     .submit_input = struct {
         fn call(context: ?*anyopaque, run_id: u64, generation: u64, input_id: u64, text: []const u8) session_control.InputSubmission {
             return blockOf(context).session.submitControlledInput(run_id, generation, input_id, text);
+        }
+    }.call,
+    .update_permission_mode = struct {
+        fn call(context: ?*anyopaque, run_id: u64, generation: u64, target: session_control.PermissionMode) session_control.LivePermissionUpdate {
+            return blockOf(context).session.updateRunPermissionMode(run_id, generation, target);
         }
     }.call,
     .input_observation = struct {
@@ -167,6 +170,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).setModel(model);
         }
     }.call,
+    .set_reasoning_effort = struct {
+        fn call(context: ?*anyopaque, effort: ?surface.ReasoningEffort) surface.Error!void {
+            return sessionOf(context).setReasoningEffort(effort);
+        }
+    }.call,
     .clear_skill_policy = struct {
         fn call(context: ?*anyopaque) (surface.Error || std.mem.Allocator.Error)!void {
             return sessionOf(context).clearSkillPolicy();
@@ -175,6 +183,11 @@ const session_vtable: port.SessionPort.VTable = .{
     .skill_policy_matches = struct {
         fn call(context: ?*anyopaque, lease: *catalog.Lease, policy: surface.SkillPolicyInput) bool {
             return sessionOf(context).skillPolicyMatches(lease, policy);
+        }
+    }.call,
+    .update_mcp_selection = struct {
+        fn call(context: ?*anyopaque, selection: ?*const mcp_catalog.Selection) (surface.Error || std.mem.Allocator.Error)!void {
+            return sessionOf(context).updateMcpSelection(selection);
         }
     }.call,
     .capture_restore_inputs = struct {
@@ -380,16 +393,6 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             allowlists: []const mcp_catalog.ServerAllowlist,
         ) (surface.Error || std.mem.Allocator.Error)!?*mcp_catalog.Selection {
             return runtimeOf(context).createMcpAdmissionSelection(activation, allowlists);
-        }
-    }.call,
-    .prepare_mcp_restore_selection = struct {
-        fn call(
-            context: ?*anyopaque,
-            original: *const mcp_catalog.RestoreSelection,
-            activation: *const mcp_catalog.Activation,
-            ceiling: []const mcp_catalog.ActivationTool,
-        ) (surface.Error || std.mem.Allocator.Error)!*mcp_catalog.Selection {
-            return runtimeOf(context).prepareMcpRestoreSelection(original, activation, ceiling);
         }
     }.call,
     .prepare_mcp_membership = struct {

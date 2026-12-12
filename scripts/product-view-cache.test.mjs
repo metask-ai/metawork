@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ViewCache } from "../frontend/src/bridge/snapshot/view-cache.ts";
-import { fetchWorkbenchSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
 import { viewBlockNames } from "../frontend/src/bridge/contracts.ts";
-import { decodeWorkbenchSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeAppSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
@@ -21,7 +21,7 @@ function seed(cache) {
     fixture.scope,
     captured,
   );
-  const snapshot = decodeWorkbenchSnapshot(candidate.wire);
+  const snapshot = decodeAppSnapshot(candidate.wire);
   candidate.install(snapshot);
   return snapshot;
 }
@@ -37,9 +37,9 @@ test("Product block reuse transports only confirmed bodies and preserves stable 
   const previous = seed(cache);
   const wire = reused();
   let source;
-  const snapshot = await fetchWorkbenchSnapshot(
+  const snapshot = await fetchAppSnapshot(
     async (command, payload) => {
-      if (command === "metawork.workbench.snapshot") {
+      if (command === "metawork.app.snapshot") {
         assert.deepEqual(payload.known, {
           securityEpoch: fixture.securityEpoch,
           versions: fixture.blockVersions,
@@ -130,7 +130,7 @@ test("Product cache clears across security epochs, reconnect and a clear during 
     fixture.scope,
     cache.capture(fixture.scope),
   );
-  next.install(decodeWorkbenchSnapshot(next.wire));
+  next.install(decodeAppSnapshot(next.wire));
   assert.equal(cache.capture(fixture.scope).known.securityEpoch, "42");
   assert.throws(
     () =>
@@ -146,9 +146,9 @@ test("Product cache never installs a malformed decoded candidate", async () => {
   wire.blockVersions.context = "101";
   const source = Buffer.from(JSON.stringify(wire));
   await assert.rejects(
-    fetchWorkbenchSnapshot(
+    fetchAppSnapshot(
       async (command) =>
-        command === "metawork.workbench.snapshot"
+        command === "metawork.app.snapshot"
           ? {
               snapshotId: "13",
               bytes: source.length,
@@ -201,7 +201,7 @@ test("Product search reuse is bound to exact query, cursor and security epoch", 
     wire.scope,
     cache.capture(wire.scope),
   );
-  candidate.install(decodeWorkbenchSnapshot(candidate.wire));
+  candidate.install(decodeAppSnapshot(candidate.wire));
   assert.notEqual(cache.capture(wire.scope).known.versions.searchIndex, "0");
   assert.equal(
     cache.capture({ ...wire.scope, searchQuery: "other" }).known.versions

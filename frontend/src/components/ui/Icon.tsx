@@ -1,6 +1,7 @@
 import {
   Activity,
   Archive,
+  ArchiveRestore,
   ArrowLeft,
   ArrowRight,
   ArrowDown,
@@ -21,6 +22,8 @@ import {
   FolderX,
   FileText,
   Pencil,
+  Pin,
+  PinOff,
   FileDiff,
   Layers3,
   LayoutGrid,
@@ -29,6 +32,7 @@ import {
   LoaderCircle,
   LogOut,
   MessageSquare,
+  MessageSquareWarning,
   Minus,
   PanelLeft,
   PanelRight,
@@ -70,6 +74,7 @@ type IconName =
   | "restore"
   | "activity"
   | "archive"
+  | "archive-restore"
   | "sidebar-right"
   | "file-tree"
   | "loading"
@@ -118,12 +123,15 @@ type IconName =
   | "trash"
   | "test"
   | "edit"
+  | "pin"
+  | "pin-off"
   | "scheduled-tasks"
   | "mcp"
   | "calendar-days"
   | "play"
   | "radar"
-  | "sunrise";
+  | "sunrise"
+  | "report";
 
 const icons: Record<IconName, LucideIcon> = {
   "folder-open": FolderOpen,
@@ -138,6 +146,7 @@ const icons: Record<IconName, LucideIcon> = {
   restore: Copy,
   activity: Activity,
   archive: Archive,
+  "archive-restore": ArchiveRestore,
   "sidebar-right": PanelRight,
   "file-tree": ListTree,
   loading: LoaderCircle,
@@ -184,12 +193,15 @@ const icons: Record<IconName, LucideIcon> = {
   trash: Trash2,
   test: Plug,
   edit: Pencil,
+  pin: Pin,
+  "pin-off": PinOff,
   "scheduled-tasks": Clock3,
   mcp: Plug,
   "calendar-days": CalendarDays,
   play: Play,
   radar: Radar,
   sunrise: Sunrise,
+  report: MessageSquareWarning,
 };
 
 export function Icon({ name }: { name: IconName }) {

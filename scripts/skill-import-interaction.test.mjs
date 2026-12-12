@@ -170,6 +170,11 @@ test("Skill details show the description and safely format the readable body", a
     ),
   );
   const definition = [
+    "---",
+    "name: review",
+    "description: Private definition metadata",
+    "---",
+    "",
     "# Review",
     "",
     "## Before editing",
@@ -217,7 +222,8 @@ test("Skill details show the description and safely format the readable body", a
   const external = await screen.findByRole("dialog", { name: "pptx" });
   assert.ok(within(external).getByText("Create and edit presentations."));
   assert.equal(within(external).queryByText("/pptx"), null);
-  assert.equal(external.querySelector("details, footer"), null);
+  assert.equal(external.querySelector("details"), null);
+  assert.ok(within(external).getByRole("button", { name: "Use in chat" }));
   assert.equal(detail.mock.callCount(), 0);
   await user.keyboard("{Escape}");
   await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
@@ -226,6 +232,7 @@ test("Skill details show the description and safely format the readable body", a
   const managed = await screen.findByRole("dialog", { name: "review" });
   const content = within(managed);
   assert.ok(content.getByText("Review a project."));
+  assert.equal(content.queryByText(/Private definition metadata/), null);
   assert.ok(await content.findByRole("heading", { name: "Before editing" }));
   assert.equal(
     content.getAllByRole("heading", { name: /^review$/i }).length,
@@ -240,7 +247,7 @@ test("Skill details show the description and safely format the readable body", a
   );
 });
 
-test("Skill details keep enablement and uninstall in the footer and move file actions into the menu", async (ctx) => {
+test("Skill details keep removal and chat actions in the footer and management in the menu", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
@@ -296,10 +303,14 @@ test("Skill details keep enablement and uninstall in the footer and move file ac
   const footer = within(dialog.querySelector("footer"));
   assert.deepEqual(
     footer.getAllByRole("button").map((button) => button.textContent.trim()),
-    ["Disable", "Uninstall"],
+    ["Uninstall", "Use in chat"],
   );
-  await user.click(footer.getByRole("button", { name: "Disable" }));
-  await footer.findByRole("button", { name: "Enable" });
+  const more = within(dialog).getByRole("button", { name: "More actions" });
+  await user.click(more);
+  await user.click(await screen.findByRole("menuitem", { name: "Disable" }));
+  await user.click(more);
+  await screen.findByRole("menuitem", { name: "Enable" });
+  await user.keyboard("{Escape}");
   assert.deepEqual(setEnabled.mock.calls[0].arguments, [
     { scope: "personal" },
     "review",
@@ -307,7 +318,6 @@ test("Skill details keep enablement and uninstall in the footer and move file ac
     "personal",
     "1",
   ]);
-  const more = within(dialog).getByRole("button", { name: "More actions" });
   await user.click(more);
   await user.click(await screen.findByRole("menuitem", { name: "Export" }));
   await within(dialog).findByText(/Exported review.skill/);
@@ -356,7 +366,11 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   });
   const cancel = within(confirmation).getByRole("button", { name: "Cancel" });
   assert.equal(detail.contains(confirmation), false);
-  assert.ok(within(confirmation).getByText(/removed from your personal/));
+  assert.ok(
+    within(confirmation).getByText(
+      /shared \.agents\/skills directory.*Other clients/,
+    ),
+  );
   await waitFor(() =>
     assert.ok(document.activeElement === cancel, "Expected focus on Cancel"),
   );
@@ -377,6 +391,42 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   );
   await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
   assert.deepEqual(uninstall.mock.calls[0].arguments, [asset.installId]);
+});
+
+test("Personal external Skills can be uninstalled without an install record", async (ctx) => {
+  const asset = JSON.parse(
+    await readFile("src/product/skill/external_personal.fixture", "utf8"),
+  );
+  const uninstall = ctx.mock.method(
+    BridgeClient.prototype,
+    "uninstallExternalSkill",
+    async () => ({
+      accepted: true,
+      installId: "07070707070707070707070707070707",
+      verificationPending: true,
+      reason: null,
+    }),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillManagement.assets = [asset];
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /external review/i }));
+  const detail = await screen.findByRole("dialog", { name: asset.displayName });
+  await user.click(within(detail).getByRole("button", { name: "Uninstall" }));
+  const confirmation = await screen.findByRole("alertdialog");
+  assert.ok(
+    within(confirmation).getByText(
+      /shared \.agents\/skills directory.*Other clients/,
+    ),
+  );
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Uninstall" }),
+  );
+  assert.deepEqual(uninstall.mock.calls[0].arguments, [
+    asset.skillId,
+    "personal",
+  ]);
 });
 
 test("A late enablement failure stays with the Skill that initiated it", async (ctx) => {
@@ -404,7 +454,8 @@ test("A late enablement failure stays with the Skill that initiated it", async (
     return within(await screen.findByRole("dialog", { name }));
   };
   const first = await open("docx");
-  await user.click(first.getByRole("button", { name: "Disable" }));
+  await user.click(first.getByRole("button", { name: "More actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Disable" }));
   await user.keyboard("{Escape}");
   const second = await open("pptx");
   await act(async () => reject(new Error("Host request failed")));
@@ -415,10 +466,88 @@ test("A late enablement failure stays with the Skill that initiated it", async (
   assert.match(reopened.getByRole("alert").textContent, /“docx”/);
 });
 
+test("Using a skill that the catalog cannot offer explains why and keeps the draft", async (ctx) => {
+  const asset = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillManagement.assets = [asset];
+    snapshot.skillCatalog = {
+      availability: "ready",
+      revision: "personal",
+      selectionRevision: "1",
+      redacted: false,
+      issues: [],
+      skills: [],
+    };
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /docx.*documents/ }));
+  const detail = await screen.findByRole("dialog", { name: "docx" });
+  await user.click(within(detail).getByRole("button", { name: "Use in chat" }));
+  assert.match(
+    (await within(detail).findByRole("alert")).textContent,
+    /This skill is not available yet/,
+  );
+  assert.ok(screen.getByRole("dialog", { name: "docx" }));
+  assert.equal(
+    screen.queryByRole("button", { name: "Remove selected Skill" }),
+    null,
+  );
+});
+
+test("Using a skill opens an unsent new draft with the selected skill", async (ctx) => {
+  const asset = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  const start = ctx.mock.method(
+    BridgeClient.prototype,
+    "createTask",
+    async () => {
+      throw new Error("Must not send");
+    },
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillManagement.assets = [asset];
+    snapshot.skillCatalog = {
+      availability: "ready",
+      revision: "personal",
+      selectionRevision: "1",
+      redacted: false,
+      issues: [],
+      skills: [
+        {
+          skillId: asset.skillId,
+          skillPolicyKey: asset.skillPolicyKey,
+          invocationName: asset.invocationName,
+          displayName: asset.displayName,
+          description: asset.description,
+          argumentNames: [],
+          maxValues: 0,
+          enabled: true,
+        },
+      ],
+    };
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: /docx.*documents/ }));
+  const detail = await screen.findByRole("dialog", { name: "docx" });
+  await user.click(within(detail).getByRole("button", { name: "Use in chat" }));
+  await screen.findByRole("button", { name: "Remove selected Skill" });
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(start.mock.callCount(), 0);
+});
+
 async function fixture(ctx, configure = () => {}) {
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -450,7 +579,7 @@ async function fixture(ctx, configure = () => {}) {
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: () => () => {},
+    onAppRevision: () => () => {},
     connect: async () => "1",
     disconnect: async () => {},
     ping: async () => {},
@@ -507,7 +636,16 @@ async function fixture(ctx, configure = () => {}) {
   fireEvent.click(
     await screen.findByRole("button", { name: "Plugins", exact: true }),
   );
-  await screen.findByRole("heading", { name: "Plugins", level: 1 });
+  await screen.findByRole("heading", { name: "Skills", level: 1 });
+  if (
+    snapshot.skillManagement.assets.length &&
+    !snapshot.skillManagement.assets.some(
+      (asset) => asset.sourceKind !== "builtin",
+    )
+  )
+    fireEvent.click(
+      screen.getByRole("button", { name: "System", exact: true }),
+    );
   return { snapshot, refreshes };
 }
 
@@ -533,7 +671,7 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
   );
 });
 
-test("Management switches between personal and directory policies using the displayed revisions", async (ctx) => {
+test("Skills management stays personal with an authorized work directory", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
       "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
@@ -546,7 +684,6 @@ test("Management switches between personal and directory policies using the disp
     async () => ({ applied: true, selectionRevision: "4", reason: null }),
   );
   await fixture(ctx, (snapshot) => {
-    snapshot.workspaces[1].skillCatalog.revision = "project-revision";
     snapshot.skillManagement.assets = [
       builtin,
       {
@@ -556,28 +693,64 @@ test("Management switches between personal and directory policies using the disp
       },
     ];
   });
-  const selector = await screen.findByRole("combobox", { name: "Skill scope" });
-  await screen.findByRole("button", { name: /docx/ });
-  fireEvent.change(selector, { target: { value: "99" } });
-  const projectSkill = await screen.findByRole("button", {
-    name: /Project Skill/,
-  });
-  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
-  fireEvent.click(projectSkill);
-  const detail = within(
-    await screen.findByRole("dialog", { name: "Project Skill" }),
-  );
-  fireEvent.click(detail.getByRole("button", { name: "Disable" }));
+  const personalSkill = await screen.findByRole("button", { name: /docx/ });
+  assert.equal(screen.queryByRole("combobox"), null);
+  assert.equal(screen.queryByRole("button", { name: /Project Skill/ }), null);
+  fireEvent.click(personalSkill);
+  const detail = within(await screen.findByRole("dialog", { name: /docx/ }));
+  fireEvent.click(detail.getByRole("button", { name: "More actions" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Disable" }));
   await waitFor(() =>
     assert.deepEqual(change.mock.calls[0].arguments, [
-      { scope: "project", workspaceId: "99", expectedWorkspaceEpoch: "8" },
+      { scope: "personal" },
       builtin.skillPolicyKey,
       "disabled",
-      "project-revision",
+      "personal",
       builtin.selectionRevision,
     ]),
   );
 });
+test("Personal imports remain separate from system skills and search follows the selected source", async (ctx) => {
+  const builtin = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "utf8",
+    ),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillCatalog.issues = [];
+    snapshot.skillManagement.assets = [
+      builtin,
+      {
+        ...builtin,
+        sourceKind: "local_directory",
+        installId: "personal-demo",
+        skillId: "personal-demo",
+        skillPolicyKey: "personal-demo",
+        invocationName: "weekly",
+        displayName: "Weekly report",
+        managementState: "ready",
+      },
+    ];
+  });
+  assert.equal(
+    screen
+      .getByRole("button", { name: "Personal", exact: true })
+      .getAttribute("aria-pressed"),
+    "true",
+  );
+  await screen.findByRole("button", { name: /Weekly report/ });
+  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
+  const search = screen.getByRole("searchbox");
+  fireEvent.change(search, { target: { value: "Weekly" } });
+  fireEvent.click(screen.getByRole("button", { name: "System", exact: true }));
+  assert.equal(screen.queryByRole("button", { name: /Weekly report/ }), null);
+  assert.equal(screen.queryByRole("button", { name: /docx/ }), null);
+  fireEvent.change(search, { target: { value: "" } });
+  await screen.findByRole("button", { name: /docx/ });
+  assert.equal(screen.queryByRole("button", { name: /Weekly report/ }), null);
+});
+
 test("The standard personal directory still reports a root error after removing compatibility controls", async (ctx) => {
   await fixture(ctx, (snapshot) => {
     snapshot.skillManagement.personalSourceDiscovery = [
@@ -893,4 +1066,40 @@ test("A rolled-back operation remains visible even when the new asset was remove
     );
   });
   assert.ok(await screen.findByText(/demo failed verification.*rolled back/));
+});
+
+test("System catalog lists built-in skills together without name-based groups", async (ctx) => {
+  const base = JSON.parse(
+    await readFile(
+      "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+      "utf8",
+    ),
+  );
+  await fixture(ctx, (snapshot) => {
+    snapshot.skillCatalog.issues = [];
+    snapshot.skillManagement.assets = [
+      "everyday-schedule",
+      "creative-video-subtitles",
+      "custom-system-tool",
+    ].map((id) => ({
+      ...base,
+      installId: null,
+      sourceKind: "builtin",
+      managementState: "externally_managed",
+      invocationName: id,
+      displayName: id,
+      skillId: id,
+      skillPolicyKey: id,
+    }));
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "System", exact: true }));
+  const list = screen.getByRole("list", { name: "Skills" });
+  for (const name of [
+    /everyday-schedule/,
+    /creative-video-subtitles/,
+    /custom-system-tool/,
+  ]) {
+    assert.ok(within(list).getByRole("button", { name }));
+  }
 });

@@ -247,7 +247,7 @@ const Server = struct {
             if (self.log_sink) |sink| {
                 const until = logging.deadline(self.io, 50);
                 sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
-                logging.flush(until);
+                _ = logging.flush(until);
             }
         }
         hardExit(@intFromEnum(exit));
@@ -682,6 +682,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .checkpoint_limits = request.checkpoint_limits,
                 .source = source.source(),
                 .expectation = .{
+                    .revoke_session_grants = request.expectation.revoke_session_grants,
                     .logical_session_id = request.expectation.logical_session_id,
                     .checkpoint_generation = request.expectation.checkpoint_generation,
                     .last_run_id = request.expectation.last_run_id,
@@ -711,18 +712,6 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
             else
                 null;
             return reply(self, method, wire_selection);
-        },
-        .prepare_mcp_restore_selection => {
-            const original = mcp_catalog.restoreSelectionFromWire(self.allocator, request.original) catch
-                self.fail(.resource_unavailable);
-            defer original.deinit();
-            const activation = mcp_catalog.activationFromWire(self.allocator, self.io, request.activation) catch
-                self.fail(.resource_unavailable);
-            defer activation.deinit();
-            const selection = runtime.prepareMcpRestoreSelection(original, activation, request.ceiling) catch |err|
-                return replyError(self, err);
-            defer selection.deinit();
-            return reply(self, method, mcp_catalog.selectionToWire(selection, arena) catch self.fail(.resource_unavailable));
         },
         .apply_mcp_configuration => return applyMcp(self, request, arena),
         .query_skill_catalog => {
@@ -852,6 +841,7 @@ fn answerSession(
         .close => reply(self, method, shapes.CloseOutcome.from(session.closeOutcome(request.interruption))),
         .clear_skill_policy => reply(self, method, session.clearSkillPolicy()),
         .set_model => reply(self, method, session.setModel(request.model)),
+        .set_reasoning_effort => reply(self, method, session.setReasoningEffort(request.effort)),
         .snapshot => reply(self, method, session.snapshot()),
         .update_permission_mode => reply(self, method, session.updatePermissionMode(request.expected, request.target)),
         .conversation_bounds => reply(self, method, session.conversationBounds()),
@@ -907,7 +897,6 @@ fn answerSession(
                     (inputs.agent.borrowSkillRestoreInputs(skill) orelse self.fail(.resource_unavailable)).policy.granted_skill_ids
                 else
                     null,
-                .mcp = if (inputs.mcp) |value| mcp_catalog.restoreSelectionToWire(value) else null,
                 .permission_mode = inputs.permission_mode,
                 .shell_policy = inputs.shell_policy,
                 .permission_interaction = inputs.permission_interaction,
@@ -921,6 +910,16 @@ fn answerSession(
             resolveLease(self, request.lease).?,
             request.policy,
         )),
+        .update_mcp_selection => updated: {
+            // The copy carries the owner and generation the UI half was
+            // given; the Runtime checks both before AgentCore sees it.
+            const selection = if (request.selection) |wire_selection|
+                mcp_catalog.selectionFromWire(self.allocator, wire_selection) catch self.fail(.resource_unavailable)
+            else
+                null;
+            defer if (selection) |value| value.deinit();
+            break :updated reply(self, method, session.updateMcpSelection(selection));
+        },
         .copy_pending_ui_request => copied: {
             const value = session.copyPendingUiRequest(arena) catch |err|
                 break :copied replyError(self, err);
@@ -987,6 +986,10 @@ fn answerSession(
                 request.text,
             ));
         },
+        .run_update_permission_mode => updated: {
+            const control = self.registry.controlOf(entry) orelse break :updated reply(self, method, .busy);
+            break :updated reply(self, method, control.vtable.?.update_permission_mode(control.context, request.run_id, request.generation, request.target));
+        },
         .run_input_observation => observed: {
             const control = self.registry.controlOf(entry) orelse self.fail(.protocol_violation);
             break :observed reply(self, method, control.vtable.?.input_observation(
@@ -1010,7 +1013,6 @@ fn answerSession(
         .restore_admission,
         .activate_mcp,
         .create_mcp_admission_selection,
-        .prepare_mcp_restore_selection,
         .apply_mcp_configuration,
         .probe_mcp,
         .query_skill_catalog,
@@ -1156,6 +1158,17 @@ fn callBackChecked(
     request: rpc.Request(callback),
     withdrawn: ?Withdrawn,
 ) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
+    return callBackTracked(self, callback, handle, request, withdrawn, null);
+}
+
+fn callBackTracked(
+    self: *Server,
+    comptime callback: rpc.Callback,
+    handle: u64,
+    request: rpc.Request(callback),
+    withdrawn: ?Withdrawn,
+    queued: ?*bool,
+) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
     const bytes = rpc.encodeRequest(callback, self.allocator, handle, request) catch self.fail(.resource_unavailable);
     defer {
         std.crypto.secureZero(u8, bytes);
@@ -1170,6 +1183,7 @@ fn callBackChecked(
         self.callbacks.discardUnsent(correlation);
         return if (submitted == .closed) error.LinkClosed else error.CallbackUnavailable;
     }
+    if (queued) |sent| sent.* = true;
     var withdrawal: Withdrawal = undefined;
     const claimed = if (withdrawn) |value| watched: {
         withdrawal = .{ .server = self, .correlation = correlation, .signal = value };
@@ -1220,7 +1234,17 @@ const RemoteTransport = struct {
             .tool_request_fn = toolRequest,
             .notify_fn = notify,
             .close_fn = close,
+            .connection_lost = .{ .context = self, .notify_fn = connectionLost },
         }, deinit);
+    }
+
+    /// The UI half holds the transport and the facts it keeps about it.
+    fn connectionLost(context: *anyopaque) void {
+        const self: *RemoteTransport = @ptrCast(@alignCast(context));
+        if (callBack(self.server, .mcp_connection_lost, self.id, .{}, null)) |answer| {
+            var value = answer;
+            value.deinit();
+        }
     }
 
     fn open(context: *anyopaque, purpose: mcp_connector.Purpose, era: mcp_connector.Era, timeout_ms: u32) mcp_connector.OpenOutcome {
@@ -1474,7 +1498,8 @@ const RunEffects = struct {
     ) contract.http_transport.Error!contract.http_transport.Response {
         const side = sideOf(context);
         const self = side.effects;
-        var answer = callBack(self.server, .media_perform, self.handle, .{
+        var queued = false;
+        var answer = callBackTracked(self.server, .media_perform, self.handle, .{
             .run_id = self.run_id,
             .tool = side.tool,
             .request = .{
@@ -1485,12 +1510,17 @@ const RunEffects = struct {
                 .require_identity_encoding = request.require_identity_encoding,
                 .streams = request.stream != null,
                 .connect_timeout_ms = request.connect_timeout_ms,
+                .idle_timeout_ms = request.idle_timeout_ms,
                 .source = request.source,
             },
             .response_capacity = response_buffer.len,
-        }, .http(cancellation)) orelse return error.Unexpected;
+        }, .http(cancellation), &queued) catch {
+            if (request.evidence) |facts| facts.* = .{ .send = if (queued) .may_have_been_sent else .not_sent };
+            return error.Unexpected;
+        };
         defer answer.deinit();
-        const response = switch (answer.value) {
+        if (request.evidence) |facts| facts.* = answer.value.evidence;
+        const response = switch (answer.value.outcome) {
             .failure => |failure| return httpError(failure),
             .response => |value| value,
         };

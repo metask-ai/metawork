@@ -12,6 +12,7 @@ const sdk = @import("metask_agentcore");
 const wire = sdk.types;
 const control = @import("control.zig");
 const multimodal = @import("multimodal.zig");
+pub const permission_facts = @import("permission_facts.zig");
 const image_generation = @import("../image_generation.zig");
 const image_http = @import("agent_http_transport");
 const catalog = @import("agent_catalog");
@@ -142,6 +143,10 @@ pub const InstructionDocument = struct {
     truncated: bool,
 };
 
+/// The reasoning effort a Session's later provider requests carry. Null
+/// leaves the provider's default. AgentCore's `none` is never asked for.
+pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
+
 /// The documents a Session's next Run is to carry. A missing one carries no
 /// section, so an empty value restores the base profile.
 pub const Instructions = struct {
@@ -255,6 +260,19 @@ pub const OperationIdFloor = struct {
 };
 
 pub const SessionOpenOptions = struct {
+    pub const DurableBudget = struct {
+        hard_bytes: u64,
+        soft_bytes: u64,
+        input_cap_bytes: u64,
+        provider_request_cap_bytes: u64,
+        provider_result_cap_bytes: u64,
+        tool_result_cap_bytes: u64,
+        mcp_result_cap_bytes: u64,
+        audit_reserve_bytes: u64,
+        terminal_reserve_bytes: u64,
+    };
+
+    durable_budget: ?DurableBudget = null,
     /// Which Task this Session belongs to, and at which binding epoch.
     ///
     /// Product's own identity for the Session, given once at creation and
@@ -312,16 +330,21 @@ pub const SessionSnapshot = struct {
     input: InputObservation = .{},
 };
 
+pub const PermissionFacts = permission_facts.Facts;
+
 pub const PendingUiRequest = struct {
     session_id: u64,
     run_id: u64,
     request_id: u64,
     input_adopted_count: u32 = 0,
     json: []u8,
+    /// What the Agent established about the request's target while it waits.
+    facts: PermissionFacts = .{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *PendingUiRequest) void {
         self.allocator.free(self.json);
+        self.facts.deinit(self.allocator);
         self.* = undefined;
     }
 };

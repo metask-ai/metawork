@@ -9,7 +9,7 @@ const wire = sdk.types;
 
 // Accepting a new Core ABI revision requires explicit product approval.
 comptime {
-    if (sdk.types.ABI_REVISION != 31) @compileError("MetaWork expects AgentCore ABI revision 31");
+    if (sdk.types.ABI_REVISION != 34) @compileError("MetaWork expects AgentCore ABI revision 34");
 }
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -81,10 +81,158 @@ const host_rules = blk: {
     break :blk rules;
 };
 
+/// The Host rules every Session of one Runtime opens with, fixed for the
+/// Runtime's life so they never change mid-Session (a rule update would clear
+/// Core's Session grants and its policy). Both sets deny built-in Write and
+/// Edit on the protected paths.
+///
+/// An interactive Session also routes every read, search, fetch and Host
+/// read into the permission callback with whole-tool ask rules, plus every
+/// command that names a sensitive location in its text, so MetaWork decides
+/// them (Core alone would allow them in `accept_edits` and `full_access`).
+/// The ask rules replace the read-only Host tools' allow, which an ask would
+/// beat anyway. A command rule matches only the spelling it names; it routes
+/// calls, it is not a boundary.
+///
+/// A noninteractive Session cannot wait for an answer (any ask ends its Run),
+/// so it keeps the read-only Host tools allowed and routes nothing.
+const PermissionRules = struct {
+    text: []u8 = &.{},
+    deny: []wire.BytesViewV1 = &.{},
+    ask: []wire.BytesViewV1 = &.{},
+    interactive: wire.PermissionRuleSetV1 = routed_rules,
+    noninteractive: wire.PermissionRuleSetV1 = host_rules,
+
+    const write_tools = [_][]const u8{ "Write", "Edit" };
+    /// Every tool whose target MetaWork establishes and decides.
+    const routed_tools = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", vision_tool.name, contract.read_office.name };
+    const routed_rules = blk: {
+        var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+        rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+        break :blk rules;
+    };
+
+    fn init(
+        allocator: std.mem.Allocator,
+        patterns: []const []const u8,
+        command_words: []const []const u8,
+    ) std.mem.Allocator.Error!PermissionRules {
+        var anchored: [patterns_capacity][]const u8 = undefined;
+        var buffers: [patterns_capacity][max_pattern_bytes]u8 = undefined;
+        var count: usize = 0;
+        var text_bytes: usize = 0;
+        for (patterns) |pattern| {
+            if (count == patterns_capacity) break;
+            const value = anchoredPattern(&buffers[count], pattern) orelse continue;
+            anchored[count] = value;
+            count += 1;
+            for (write_tools) |tool| text_bytes += tool.len + "()".len + value.len;
+        }
+        var words: [command_words_capacity][]const u8 = undefined;
+        var word_count: usize = 0;
+        for (command_words) |word| {
+            if (word_count == command_words_capacity) break;
+            if (!commandWordFits(word)) continue;
+            words[word_count] = word;
+            word_count += 1;
+            text_bytes += "Bash(**)".len + word.len;
+        }
+        for (routed_tools) |tool| text_bytes += tool.len;
+        const text = try allocator.alloc(u8, text_bytes);
+        errdefer allocator.free(text);
+        const deny = try allocator.alloc(wire.BytesViewV1, count * write_tools.len);
+        errdefer allocator.free(deny);
+        const ask = try allocator.alloc(wire.BytesViewV1, routed_tools.len + word_count);
+        var used: usize = 0;
+        for (anchored[0..count], 0..) |value, index| {
+            for (write_tools, 0..) |tool, tool_index| {
+                const rule = std.fmt.bufPrint(text[used..], "{s}({s})", .{ tool, value }) catch unreachable;
+                deny[index * write_tools.len + tool_index] = sdk.bytesView(rule);
+                used += rule.len;
+            }
+        }
+        for (routed_tools, 0..) |tool, index| {
+            @memcpy(text[used..][0..tool.len], tool);
+            ask[index] = sdk.bytesView(text[used..][0..tool.len]);
+            used += tool.len;
+        }
+        for (words[0..word_count], routed_tools.len..) |word, index| {
+            const rule = std.fmt.bufPrint(text[used..], "Bash(*{s}*)", .{word}) catch unreachable;
+            ask[index] = sdk.bytesView(rule);
+            used += rule.len;
+        }
+        std.debug.assert(used == text.len);
+        var interactive = routed_rules;
+        interactive.deny = if (deny.len == 0) null else deny.ptr;
+        interactive.deny_count = deny.len;
+        interactive.ask = ask.ptr;
+        interactive.ask_count = ask.len;
+        var noninteractive = host_rules;
+        noninteractive.deny = if (deny.len == 0) null else deny.ptr;
+        noninteractive.deny_count = deny.len;
+        return .{ .text = text, .deny = deny, .ask = ask, .interactive = interactive, .noninteractive = noninteractive };
+    }
+
+    fn deinit(self: *PermissionRules, allocator: std.mem.Allocator) void {
+        allocator.free(self.ask);
+        allocator.free(self.deny);
+        allocator.free(self.text);
+        self.* = .{};
+    }
+
+    fn forInteraction(self: *const PermissionRules, interaction: contract.surface.PermissionInteraction) *const wire.PermissionRuleSetV1 {
+        return switch (interaction) {
+            .interactive => &self.interactive,
+            .noninteractive => &self.noninteractive,
+        };
+    }
+
+    /// A word the command rule syntax carries as written: a parenthesis
+    /// would end the specifier, and a `*` would widen it.
+    fn commandWordFits(word: []const u8) bool {
+        if (word.len == 0 or word.len > max_pattern_bytes) return false;
+        for (word) |byte| if (byte == '(' or byte == ')' or byte == '*' or byte < 0x20) return false;
+        return true;
+    }
+
+    const command_words_capacity = 128;
+    const patterns_capacity = 16;
+    const max_pattern_bytes = 4096;
+
+    /// `//` and the pattern from its root, with `/` separators. On Windows
+    /// AgentCore's `//` is the root of the target's own drive, written
+    /// without the drive letter, so the letter is dropped (the rule then holds
+    /// for that path on every drive). Null for a pattern that has no root to
+    /// anchor at (relative, UNC) or that the rule syntax cannot carry (a
+    /// parenthesis would end the specifier).
+    fn anchoredPattern(buffer: *[max_pattern_bytes]u8, pattern: []const u8) ?[]const u8 {
+        var rest = pattern;
+        if (std.mem.startsWith(u8, rest, "\\\\?\\")) rest = rest[4..];
+        if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and (rest[2] == '\\' or rest[2] == '/'))
+            rest = rest[2..]
+        else if (rest.len == 0 or rest[0] != '/' or (rest.len > 1 and (rest[1] == '/' or rest[1] == '\\')))
+            return null;
+        if (std.mem.indexOfAny(u8, rest, "()") != null) return null;
+        if (rest.len + 1 > buffer.len) return null;
+        buffer[0] = '/';
+        for (rest, buffer[1 .. rest.len + 1]) |byte, *target| target.* = if (byte == '\\') '/' else byte;
+        return buffer[0 .. rest.len + 1];
+    }
+};
+
 const max_mcp_configuration_applies: usize = 128;
+
+fn wireBudget(profile: SessionOpenOptions.DurableBudget) wire.DurableBudgetProfileV1 {
+    var budget = std.mem.zeroes(wire.DurableBudgetProfileV1);
+    budget.struct_size = @sizeOf(wire.DurableBudgetProfileV1);
+    inline for (std.meta.fields(SessionOpenOptions.DurableBudget)) |field|
+        @field(budget, field.name) = @field(profile, field.name);
+    return budget;
+}
 
 pub const Runtime = struct {
     log_sink: ?@import("metawork_log_contract").Sink,
+    permission_rules: PermissionRules = .{},
     image_test: ?root.ImageGenerationTestOptions = null,
     image_budget: image.Budget = .{ .limit = 0 },
     image_results_created: std.atomic.Value(usize) = .init(0),
@@ -180,6 +328,8 @@ pub const Runtime = struct {
             return error.InvalidLimits;
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
+        var permission_rules = try PermissionRules.init(allocator, limits.protected_write_patterns, limits.sensitive_command_words);
+        errdefer permission_rules.deinit(allocator);
         const sessions = try allocator.alloc(?*Session, limits.max_sessions);
         errdefer allocator.free(sessions);
         @memset(sessions, null);
@@ -206,6 +356,13 @@ pub const Runtime = struct {
 
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+        if (limits.state_dir) |state_dir| {
+            if (!std.fs.path.isAbsolute(state_dir)) return error.InvalidLimits;
+            settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+            settings.state_dir = sdk.bytesView(state_dir);
+            runtime_config.settings = &settings;
+        }
         var builtin_views: [capabilities.builtins.len]wire.BytesViewV1 = undefined;
         for (capabilities.builtins, 0..) |builtin, index|
             builtin_views[index] = sdk.bytesView(capabilities.wireName(builtin));
@@ -290,6 +447,7 @@ pub const Runtime = struct {
 
         self.* = .{
             .log_sink = limits.log_sink,
+            .permission_rules = permission_rules,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
             .io = io,
@@ -803,8 +961,6 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
         }
 
-        const restore_selection = try self.captureMcpRestoreSelectionLocked(selection);
-        errdefer if (restore_selection) |saved| saved.deinit();
         session.lock();
         defer session.unlock();
         if (session.credential_updates_in_progress != 0) return error.SessionNotIdle;
@@ -837,48 +993,13 @@ pub const Runtime = struct {
             return error.SessionPoisoned;
         }
         return switch (status) {
-            .ok => {
-                if (session.mcp_restore_selection) |saved| saved.deinit();
-                session.mcp_restore_selection = restore_selection;
-            },
+            .ok => {},
             .busy => error.SessionNotIdle,
             .mcp_not_refreshed => error.McpNotRefreshed,
             .invalid_mcp_selection => error.InvalidMcpSelection,
             .checkpoint_budget_required => error.McpCheckpointBudgetRequired,
             .out_of_memory, .core_error, .resource_limit => error.McpSelectionUpdateFailed,
             else => unreachable,
-        };
-    }
-
-    /// The caller holds sessions_mutex and has validated this live selection.
-    fn captureMcpRestoreSelectionLocked(self: *Runtime, selection: ?*const McpSelection) (Error || std.mem.Allocator.Error)!?*root.McpRestoreSelection {
-        return if (selection) |value| mcp_catalog.captureRestoreSelection(self.allocator, self.mcp_owner_id, value, self.mcp_servers.expectedServers()) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return mapMcpCatalogError(err);
-        } else null;
-    }
-
-    /// The Host supplies its current admission ceiling. A ready Core
-    /// catalog alone does not prove that a connection or tool is still granted.
-    pub fn prepareMcpRestoreSelection(self: *Runtime, original: *const root.McpRestoreSelection, activation: *const McpActivation, ceiling: []const root.McpActivationTool) (Error || std.mem.Allocator.Error)!*McpSelection {
-        self.sessions_mutex.lockUncancelable(self.io);
-        defer self.sessions_mutex.unlock(self.io);
-        if (self.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
-        if (!self.acceptsMcpGeneration(activation.catalogGeneration())) return error.StaleMcpSelection;
-        // Runtime descriptors prove source identity; today's Product ceiling
-        // supplies grants. The initial descriptor's allowlist may predate a
-        // later explicit tool grant and is not a current permission record.
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const expected = try arena.allocator().dupe(mcp_catalog.ExpectedServer, self.mcp_servers.expectedServers());
-        for (expected) |*server| {
-            var allowed: std.ArrayList([]const u8) = .empty;
-            for (ceiling) |tool| if (std.mem.eql(u8, server.id, tool.server_id)) try allowed.append(arena.allocator(), tool.name);
-            server.allowed_tools = allowed.items;
-        }
-        return mcp_catalog.restoreSelectionForActivation(self.allocator, self.mcp_owner_id, original, activation, expected, ceiling) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return mapMcpCatalogError(err);
         };
     }
 
@@ -988,8 +1109,6 @@ pub const Runtime = struct {
             if (!self.acceptsMcpGeneration(mcp_catalog.selectionGeneration(selection)))
                 return error.StaleMcpSelection;
         }
-        const mcp_restore_selection = try self.captureMcpRestoreSelectionLocked(options.mcp_selection);
-        errdefer if (mcp_restore_selection) |saved| saved.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1032,7 +1151,6 @@ pub const Runtime = struct {
             .permission_interaction = options.permission_interaction,
             .shell_policy = options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
-            .mcp_restore_selection = mcp_restore_selection,
             .control_block = control_block,
             .next_run_id = options.operation_id_floor.last_run_id,
             .next_compact_id = options.operation_id_floor.last_compact_id,
@@ -1051,6 +1169,7 @@ pub const Runtime = struct {
         callbacks.on_event = Session.onEvent;
         callbacks.on_ui_request = Session.onUiRequest;
         callbacks.release_response = Session.releaseUiResponse;
+        callbacks.flags = session_wire.callback_flags;
         var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
         host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
         var model_declarations: ModelDeclarationStorage = .{};
@@ -1071,7 +1190,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = &host_rules;
+        host_config.permission_rules = self.permission_rules.forInteraction(options.permission_interaction);
         const raw_mcp_selection = if (options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(options.mcp_selection)
         else
@@ -1080,7 +1199,8 @@ pub const Runtime = struct {
             &raw_mcp_selection
         else
             null;
-        host_config.durable_budget = null;
+        const budget = if (options.durable_budget) |profile| wireBudget(profile) else null;
+        host_config.durable_budget = if (budget) |*value| value else null;
         // MetaWork persists finalized Conversation checkpoints. AgentCore's
         // active-Run journal remains disabled until a crash-recovery policy is
         // defined for its intent/result evidence.
@@ -1243,11 +1363,6 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
             }
         }
-        const mcp_restore_selection = self.captureMcpRestoreSelectionLocked(session_options.mcp_selection) catch |err| {
-            self.sessions_mutex.unlock(self.io);
-            return err;
-        };
-        defer if (!session_installed) if (mcp_restore_selection) |saved| saved.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1289,7 +1404,6 @@ pub const Runtime = struct {
             .permission_interaction = session_options.permission_interaction,
             .shell_policy = session_options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
-            .mcp_restore_selection = mcp_restore_selection,
             .control_block = control_block,
             .next_run_id = session_options.operation_id_floor.last_run_id,
             .next_compact_id = session_options.operation_id_floor.last_compact_id,
@@ -1304,6 +1418,7 @@ pub const Runtime = struct {
         callbacks.on_event = Session.onEvent;
         callbacks.on_ui_request = Session.onUiRequest;
         callbacks.release_response = Session.releaseUiResponse;
+        callbacks.flags = session_wire.callback_flags;
         var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
         host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
         var model_declarations: ModelDeclarationStorage = .{};
@@ -1324,7 +1439,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = &host_rules;
+        host_config.permission_rules = self.permission_rules.forInteraction(session_options.permission_interaction);
         const raw_mcp_selection = if (session_options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(session_options.mcp_selection)
         else
@@ -1333,7 +1448,8 @@ pub const Runtime = struct {
             &raw_mcp_selection
         else
             null;
-        host_config.durable_budget = null;
+        const budget = if (session_options.durable_budget) |profile| wireBudget(profile) else null;
+        host_config.durable_budget = if (budget) |*value| value else null;
         host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
         host_config.allowed_tools = if (allowed_views.len == 0) null else allowed_views.ptr;
         host_config.allowed_tool_count = allowed_views.len;
@@ -1628,6 +1744,7 @@ pub const Runtime = struct {
         self.retired_mcp_servers.deinit(self.allocator);
         self.allocator.free(self.session_reservations);
         self.allocator.free(self.sessions);
+        self.permission_rules.deinit(self.allocator);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -1870,4 +1987,43 @@ test "model declarations fill the canonical capability table in AgentCore's toke
     configureModelDeclarations(&empty_host, &nothing, &storage);
     try std.testing.expect(empty_host.model_capabilities == null);
     try std.testing.expectEqual(@as(u64, 0), empty_host.model_capability_count);
+}
+
+test "protected write patterns anchor at the filesystem root, drive letter dropped" {
+    var buffer: [PermissionRules.max_pattern_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("//Users/me/Data/*", PermissionRules.anchoredPattern(&buffer, "C:\\Users\\me\\Data/*").?);
+    try std.testing.expectEqualStrings("//Users/me/Data/mcp/**", PermissionRules.anchoredPattern(&buffer, "\\\\?\\C:\\Users\\me\\Data/mcp/**").?);
+    try std.testing.expectEqualStrings("//Users/me/Library/Application Support/MetaWork/*", PermissionRules.anchoredPattern(&buffer, "/Users/me/Library/Application Support/MetaWork/*").?);
+    // No root to anchor at, or a parenthesis that would end the specifier.
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "relative/*") == null);
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "\\\\server\\share\\*") == null);
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "//double/*") == null);
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "C:\\Users\\Me (Work)\\*") == null);
+
+    var rules = try PermissionRules.init(std.testing.allocator, &.{ "C:\\D/*", "relative", "/e/**" }, &.{});
+    defer rules.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 4), rules.interactive.deny_count);
+    try std.testing.expectEqual(@as(u64, 4), rules.noninteractive.deny_count);
+    const expected = [_][]const u8{ "Write(//D/*)", "Edit(//D/*)", "Write(//e/**)", "Edit(//e/**)" };
+    for (expected, rules.deny) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
+
+    var none = try PermissionRules.init(std.testing.allocator, &.{}, &.{});
+    defer none.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 0), none.interactive.deny_count);
+}
+
+test "an interactive Session routes reads, fetches and named locations; a noninteractive one routes nothing" {
+    var rules = try PermissionRules.init(std.testing.allocator, &.{"C:\\D/*"}, &.{ ".ssh", "User Data", "bad(word", "", "wide*" });
+    defer rules.deinit(std.testing.allocator);
+    const interactive = rules.forInteraction(.interactive);
+    try std.testing.expectEqual(@as(u64, 0), interactive.allow_count);
+    try std.testing.expectEqual(@as(u64, 2), interactive.deny_count);
+    const expected_ask = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice", "Bash(*.ssh*)", "Bash(*User Data*)" };
+    try std.testing.expectEqual(@as(u64, expected_ask.len), interactive.ask_count);
+    for (expected_ask, interactive.ask.?[0..interactive.ask_count]) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
+
+    const noninteractive = rules.forInteraction(.noninteractive);
+    try std.testing.expectEqual(@as(u64, 0), noninteractive.ask_count);
+    try std.testing.expectEqual(host_rules.allow_count, noninteractive.allow_count);
+    try std.testing.expectEqual(@as(u64, 2), noninteractive.deny_count);
 }

@@ -5,7 +5,7 @@ import {
   type ViewBlockName,
   type ViewScope,
   type ViewVersions,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
 } from "../contracts.ts";
 import { decodeViewVersions } from "../decode-contracts.ts";
 import {
@@ -20,12 +20,9 @@ type Entry = {
   version: string;
   value: unknown;
   bytes: number;
-  decoded: Partial<WorkbenchSnapshot>;
+  decoded: Partial<AppSnapshot>;
 };
-const decodedFields: Record<
-  ViewBlockName,
-  readonly (keyof WorkbenchSnapshot)[]
-> = {
+const decodedFields: Record<ViewBlockName, readonly (keyof AppSnapshot)[]> = {
   context: [
     "automaticWorkspaceRoot",
     "capabilities",
@@ -153,7 +150,7 @@ export class ViewCache {
       versions,
       epoch,
       reused,
-      install: (decoded: WorkbenchSnapshot) => {
+      install: (decoded: AppSnapshot) => {
         for (const name of reused)
           Object.assign(decoded, captured.entries.get(name)!.decoded);
         if (captured.generation !== this.generation)

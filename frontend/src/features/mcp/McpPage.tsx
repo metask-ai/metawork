@@ -78,6 +78,7 @@ const attentionStatuses = new Set<McpServer["runtimeStatus"]>([
   "needs_authentication",
   "unreachable",
   "invalid_catalog",
+  "disconnected",
 ]);
 
 export function filterMcpServers(
@@ -1673,6 +1674,25 @@ export function McpPage({
         </Button>,
       );
 
+    if (server.runtimeStatus === "disconnected")
+      return nextActionCard(
+        t("mcp.status.disconnected"),
+        t(
+          server.connectionRecovery === "stopped"
+            ? "mcp.next.disconnected.stopped.body"
+            : "mcp.next.disconnected.reconnecting.body",
+        ),
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={refreshLocked}
+          onClick={() => void refreshCatalog()}
+        >
+          {t("mcp.next.disconnected.action")}
+        </Button>,
+        server.safeDiagnostic ? <p>{server.safeDiagnostic}</p> : undefined,
+      );
+
     if (server.runtimeStatus !== "ready") {
       const needsApply =
         server.runtimeStatus === "not_loaded" &&
@@ -1929,9 +1949,9 @@ export function McpPage({
           <header className="mcp-header">
             <div>
               <h1 id="mcp-title" ref={title} tabIndex={-1}>
-                {t(pluginNavigation ? "plugins.title" : "mcp.title")}
+                {t("mcp.title")}
               </h1>
-              <p>{t(pluginNavigation ? "plugins.subtitle" : "mcp.subtitle")}</p>
+              <p>{t("mcp.subtitle")}</p>
             </div>
             {!unavailable && !frozenWithoutDesired && (
               <div className="mcp-header-actions">

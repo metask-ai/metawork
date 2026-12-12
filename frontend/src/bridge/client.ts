@@ -24,11 +24,33 @@ import {
   type FeedbackResult,
 } from "./feedback.ts";
 import {
+  decodeHostSettings,
+  decodeSettingsResult,
+  type HostSettings,
+  type SettingsChange,
+  type SettingsResult,
+} from "./settings.ts";
+import {
+  decodeDraftImport,
+  decodeDraftRead,
+  decodeDraftsDescription,
+  decodeDraftWrite,
+  type DraftImportOutcome,
+  type DraftRead,
+  type DraftSlot,
+  type DraftsDescription,
+  type DraftValue,
+  type DraftWriteOutcome,
+  type WireHandoffRecord,
+  type WireNewDraft,
+} from "./drafts.ts";
+import {
   decodeSkillScope,
   decodeRunProcessPage,
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeSendInputResult,
+  decodeTaskPinnedResult,
   decodeTaskProjectResult,
 } from "./decode-contracts.ts";
 import {
@@ -72,6 +94,7 @@ import type {
   InboxFileOpen,
   InboxSendResult,
   InboxPeople,
+  ReasoningEffort,
 } from "./contracts.ts";
 import {
   assertCancelAccepted,
@@ -94,7 +117,9 @@ import {
   decodeInboxSendResult,
   decodeInboxPeople,
   decodeExecutionCommandResult,
+  decodeReasoningEffortResult,
   decodeCatalogRefreshResult,
+  decodeProjectPinResult,
   decodeWorkspaceRemovalResult,
   decodeSkillCatalogRefreshResult,
   decodeHostSignalEvent,
@@ -143,7 +168,7 @@ import {
 } from "./decode-contracts.ts";
 import { RendererBridgeContractError } from "./contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
-import { fetchWorkbenchSnapshot } from "./snapshot/snapshot-client.ts";
+import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
 export {
   RendererBridgeContractError,
@@ -204,6 +229,7 @@ export class BridgeClient {
   private nextRunProcessRequest = 1n;
   private nextInboxRequest = 1n;
   private nextFeedbackRequest = 1n;
+  private nextDraftRequest = 1n;
   private readonly previewImages = new PreviewImagePool();
   private readonly previews = new FilePreviewLoader(
     (command, payload) => this.invoke(command, payload),
@@ -250,11 +276,11 @@ export class BridgeClient {
   get attachmentInputMode() {
     return this.attachmentConnection?.mode;
   }
-  onWorkbenchRevision(
+  onAppRevision(
     consume: (revision: string, securityEpoch: string) => void,
     reject: (error: unknown) => void,
   ) {
-    return this.bridge().on<unknown>(events.workbench, (value) => {
+    return this.bridge().on<unknown>(events.app, (value) => {
       try {
         const notification = decodeRevisionNotification(value);
         if (notification.generation !== this.attachmentConnection?.generation)
@@ -341,7 +367,7 @@ export class BridgeClient {
     );
   }
   fetchSnapshot(scope: ViewScope) {
-    return fetchWorkbenchSnapshot(
+    return fetchAppSnapshot(
       (command, payload) => this.invoke(command, payload),
       scope,
       this.viewCache,
@@ -515,7 +541,7 @@ export class BridgeClient {
    * Uploads one report, or with `archive` asks where to save it as a zip.
    * An attached transcript is staged on the Host in bounded parts first, so
    * its size is limited by the Host, not by one Bridge message. A report
-   * without a transcript also works before any Workbench connection, which
+   * without a transcript also works before any App connection, which
    * is how a failed connection is reported.
    */
   async submitFeedback(
@@ -543,6 +569,9 @@ export class BridgeClient {
       );
     }
     if (report.crash) payload.crash = true;
+    if (report.automatic) payload.automatic = true;
+    if (report.taskId) payload.taskId = report.taskId;
+    if (report.runId) payload.runId = report.runId;
     const result = decodeFeedbackResult(
       await this.invoke(
         commands.feedbackSubmit,
@@ -577,10 +606,102 @@ export class BridgeClient {
     }
     return String(offset);
   }
-  /** The size of the previous launch's crash record, when there is one. */
+  /**
+   * The size of the previous launch's crash summary while no report has
+   * taken it, and whether the logs a report carries hold detailed ones.
+   */
   async describeFeedback(): Promise<FeedbackDescription> {
     return decodeFeedbackDescription(
       await this.invoke(commands.feedbackDescribe, {}),
+    );
+  }
+  /** The settings the user decides, as the Host keeps them. */
+  async describeSettings(): Promise<HostSettings> {
+    return decodeHostSettings(await this.invoke(commands.settingsDescribe, {}));
+  }
+  /** Records one change; the reply carries the settings as recorded. */
+  async updateSettings(change: SettingsChange): Promise<SettingsResult> {
+    return decodeSettingsResult(
+      await this.invoke(commands.settingsUpdate, { ...change }),
+    );
+  }
+  /**
+   * Transition T6: hands the Host the values an older release kept in this
+   * WebView's storage. The Host fills only what the user has not decided.
+   */
+  async importLegacySettings(
+    values: Partial<{
+      displayLanguage: Locale;
+      automaticErrorReports: boolean;
+      modelSetupIntroduced: boolean;
+    }>,
+  ): Promise<SettingsResult> {
+    return decodeSettingsResult(
+      await this.invoke(commands.settingsImportLegacy, { ...values }),
+    );
+  }
+  /** Which drafts the Host keeps for this history, and every handoff record. */
+  async describeDrafts(): Promise<DraftsDescription> {
+    return decodeDraftsDescription(
+      await this.invoke(commands.draftsDescribe, {}),
+    );
+  }
+  private draftRequest() {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextDraftRequest > 18446744073709551615n)
+      throw new Error("Draft request identity exhausted");
+    return {
+      generation: connection.generation,
+      requestId: String(this.nextDraftRequest++),
+    };
+  }
+  async readDraft<S extends DraftSlot>(
+    slot: S,
+  ): Promise<DraftRead<DraftValue<S>>> {
+    const { generation, requestId } = this.draftRequest();
+    return decodeDraftRead(
+      slot,
+      await this.invoke(commands.draftsRead, { generation, requestId, slot }),
+      requestId,
+    );
+  }
+  /** Replaces one draft; null removes it. */
+  async writeDraft<S extends DraftSlot>(
+    slot: S,
+    value: DraftValue<S> | null,
+  ): Promise<DraftWriteOutcome> {
+    const { generation, requestId } = this.draftRequest();
+    return decodeDraftWrite(
+      await this.invoke(commands.draftsWrite, {
+        generation,
+        requestId,
+        slot,
+        value: value as unknown as NativeSdkJson,
+      }),
+      requestId,
+    );
+  }
+  /**
+   * Transition: hands the Host the handoff drafts an older release kept in
+   * this WebView. Each comes back by operation id; one left out did not
+   * decode.
+   */
+  async importLegacyDrafts(
+    items: {
+      operationId: string;
+      record: WireHandoffRecord;
+      content: WireNewDraft | null;
+    }[],
+  ): Promise<Map<string, DraftImportOutcome>> {
+    const { generation, requestId } = this.draftRequest();
+    return decodeDraftImport(
+      await this.invoke(commands.draftsImportLegacy, {
+        generation,
+        requestId,
+        items: items as unknown as NativeSdkJson,
+      }),
+      requestId,
     );
   }
   /** The members a new conversation can start with; read on request only. */
@@ -827,7 +948,7 @@ export class BridgeClient {
   async ping() {
     return decodePingResponse(
       await this.invoke(commands.ping, {
-        source: "workbench-renderer",
+        source: "app-renderer",
       }),
     );
   }
@@ -847,6 +968,12 @@ export class BridgeClient {
   async addProject(): Promise<WorkspaceChoice> {
     return decodeWorkspaceChoice(
       await this.bridge().invoke(commands.addProject, {}),
+    );
+  }
+  async setTaskPinned(taskId: string, pinned: boolean) {
+    return decodeTaskPinnedResult(
+      await this.invoke(commands.setTaskPinned, { taskId, pinned }),
+      taskId,
     );
   }
   async setTaskProject(taskId: string, projectId: string | null) {
@@ -877,6 +1004,20 @@ export class BridgeClient {
       await this.invoke(commands.removeProject, {
         workspaceId,
         expectedWorkspaceEpoch,
+      }),
+      workspaceId,
+    );
+  }
+  async setProjectPinned(
+    workspaceId: string,
+    expectedWorkspaceEpoch: string,
+    pinned: boolean,
+  ) {
+    return decodeProjectPinResult(
+      await this.invoke(commands.setProjectPinned, {
+        workspaceId,
+        expectedWorkspaceEpoch,
+        pinned,
       }),
       workspaceId,
     );
@@ -981,6 +1122,17 @@ export class BridgeClient {
   async uninstallSkill(installId: string) {
     return decodeSkillMutationResult(
       await this.invoke(commands.uninstallSkill, { installId }),
+    );
+  }
+  async uninstallExternalSkill(
+    skillId: string,
+    expectedCatalogRevision: string,
+  ) {
+    return decodeSkillMutationResult(
+      await this.invoke(commands.uninstallExternalSkill, {
+        skillId,
+        expectedCatalogRevision,
+      }),
     );
   }
   async retrySkillVerification(installId: string) {
@@ -1251,6 +1403,17 @@ export class BridgeClient {
   async refreshModelsCatalog() {
     return decodeExecutionCommandResult(
       await this.invoke(commands.modelsRefreshCatalog, {}),
+    );
+  }
+  async setModelReasoningEffort(
+    modelRef: { sourceId: string; modelId: string },
+    reasoningEffort: ReasoningEffort,
+  ) {
+    return decodeReasoningEffortResult(
+      await this.invoke(commands.modelsSetReasoningEffort, {
+        modelRef,
+        reasoningEffort,
+      }),
     );
   }
   async resetModelsStore(expectedRevision: string) {

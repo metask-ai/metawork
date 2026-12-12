@@ -266,11 +266,30 @@ export type ModelsErrorCode =
   | "operation_in_progress"
   | "local_resource_exhausted"
   | "credentials_retained";
+export const reasoningEfforts = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type ReasoningEffort = (typeof reasoningEfforts)[number];
+/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+export type ReasoningEffortChoice = {
+  efforts: ReasoningEffort[];
+  selected: ReasoningEffort | null;
+};
+export type ReasoningEffortResult = {
+  accepted: boolean;
+  errorCode: "none" | "unavailable" | "persistence_failed";
+};
 export type CatalogModelView = {
   id: string;
   displayName: string;
   metadata: ModelMetadata;
   metadataProvenance: ModelMetadataProvenance;
+  reasoningEffort: ReasoningEffortChoice | null;
 };
 export type ModelsView = {
   availability: ModelsCatalogState;
@@ -864,6 +883,8 @@ export type ScheduledTaskView = {
       | "dependency_contract_failure"
       | "unavailable"
       | null;
+    /** Why the Task Run ended, by the Task's own cause names. */
+    taskCause: RunCause | null;
   }>;
 };
 export type ScheduledTaskMutation = {
@@ -945,6 +966,7 @@ export const runCauses = [
   "agent_failure",
   "provider_failure",
   "tool_failure",
+  "environment_unavailable",
   "image_input_unsupported",
   "dependency_contract_failure",
   "stale_catalog",
@@ -952,6 +974,10 @@ export const runCauses = [
   "invalid_skill_arguments",
   "skill_policy_violation",
   "skill_unavailable",
+  "conversation_too_large",
+  "checkpoint_item_too_large",
+  "admission_budget_unknown",
+  "max_turns",
   "resource_limit",
 ] as const;
 export type RunCause = (typeof runCauses)[number];
@@ -989,6 +1015,9 @@ export const runGuidances = [
   "review_changes",
   "review_permissions",
   "review_image_input",
+  "compact_conversation",
+  "review_connector",
+  "review_workspace",
   "none",
 ] as const;
 export const runProviderReasons = [
@@ -999,6 +1028,7 @@ export type RunFeedback = {
   guidance: (typeof runGuidances)[number];
   reason: (typeof runProviderReasons)[number] | null;
   offerInputPreparation: boolean;
+  retryUnsent?: true;
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1016,12 +1046,27 @@ export type RunModelError = {
   hostTruncated: boolean;
   source: "metask" | "custom_provider" | null;
 };
+export const runEnvironmentFaultKinds = [
+  "connector",
+  "working_directory",
+  "command_start",
+  "other",
+] as const;
+/** The fault that tripped AgentCore's environment-fault breaker, as it named
+ * the tool and code. A connector is named by its MCP namespace. */
+export type RunEnvironmentFault = {
+  kind: (typeof runEnvironmentFaultKinds)[number];
+  connectorNamespace: string | null;
+  tool: string;
+  code: string;
+};
 export type RunTerminal = {
   recordingIncomplete: boolean;
   outcome: RunOutcome;
   cause: RunCause | null;
   diagnosticDisposition: "absent" | "withheld";
   modelError: RunModelError | null;
+  environmentFault: RunEnvironmentFault | null;
   feedback: RunFeedback;
 };
 export type RunOutput = {
@@ -1263,6 +1308,7 @@ export type PendingUi = {
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
     | null;
+  previousPolicy?: true;
   availableChoices: PermissionChoice[];
   policyGeneration: string;
   canonicalArgumentsDigest: string;
@@ -1277,7 +1323,40 @@ export type PendingUi = {
         target: string;
       }
     | null;
+  /** What a remembered answer covers when MetaWork offers its own scope. */
+  remember: PermissionRemember | null;
+  /** Why MetaWork leaves the request to a person, when it knows. */
+  reason: PermissionReason | null;
 };
+/** A place whose reading MetaWork leaves to a person. */
+export type SensitivePlace =
+  | "ssh"
+  | "gnupg"
+  | "aws"
+  | "azure"
+  | "gcloud"
+  | "kube"
+  | "docker"
+  | "gh"
+  | "git_credentials"
+  | "netrc"
+  | "package_tokens"
+  | "ai_tools"
+  | "browser_profiles"
+  | "os_credentials"
+  | "metawork_data";
+export type PermissionRemember =
+  | {
+      kind: "sensitive_read";
+      place: SensitivePlace;
+      /** read: one file's contents; list: names under a root (Glob); search: contents under a root (Grep). */
+      access: "read" | "list" | "search";
+      target: string | null;
+    }
+  | { kind: "domain"; host: string };
+export type PermissionReason =
+  | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }
+  | { kind: "unverifiable_path" | "unverifiable_url" };
 export type PermissionChoice =
   "deny_once" | "deny_session" | "allow_once" | "allow_session";
 export type PermissionReviewCause =
@@ -1290,7 +1369,9 @@ export type PermissionReviewCause =
   | "invalid_response"
   | "capacity"
   | "input_changed"
-  | "state_changed";
+  | "state_changed"
+  | "sensitive_location"
+  | "unverifiable_target";
 export type PermissionReview = {
   outcome: "allow_once" | "deny" | "needs_user" | "failed" | "not_started";
   cause: PermissionReviewCause | null;
@@ -1299,7 +1380,8 @@ export type PermissionReview = {
 export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
-  answeredBy: "user" | "reviewer" | null;
+  answeredBy: "user" | "reviewer" | "policy" | null;
+  reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
   runId: string;
@@ -1362,7 +1444,7 @@ export type TaskApprovalChange = {
 export type TaskApprovalResult = TaskApprovalResultWire &
   (
     | {
-        outcome: "completed";
+        outcome: "verifying" | "completed";
         reason: null;
       }
     | {
@@ -1419,6 +1501,7 @@ export const sendInputReasons = [
   "schedule_failed",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
+export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;
   taskId: string;
@@ -1430,6 +1513,7 @@ export type SendInputResult = {
   | {
       outcome: "rejected";
       reason: SendInputReason;
+      inputSize?: InputSizeLimit;
     }
 );
 export type InputSubmission = {
@@ -1440,6 +1524,7 @@ export type InputSubmission = {
   afterOutputCount: number;
 };
 export type WaitingInputView = {
+  inputSize?: InputSizeLimit;
   submission: InputSubmission;
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
@@ -1499,6 +1584,7 @@ export type TaskView = {
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;
   compactBlocker: TaskActionBlocker | null;
+  checkpointLimitAtRun?: string | null;
   inputReady: boolean;
   inputAcceptance: {
     available: boolean;
@@ -1535,7 +1621,8 @@ export type TaskView = {
     state: "committed" | "outcome_unknown";
   } | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
-  mcpAuthority: TaskMcpAuthority;
+  /** Null until this process creates the Session or a Run replaces its MCP selection. */
+  mcpAuthority: TaskMcpAuthority | null;
   skillCatalog: SkillCatalogView;
   lifecycle: "open" | "closing";
   deletionStatus: "idle" | "deleting" | "failed";
@@ -1678,8 +1765,10 @@ export type TaskSummary = Pick<
   | "activeOperation"
   | "unreadCompletionRunId"
 > & {
+  lastReplyAtUnixMs?: string;
   archiveBlocker: TaskActionBlocker | null;
   deleteBlocker: TaskActionBlocker | null;
+  pinned: boolean;
   historyReadOnly: boolean;
   activeCompactPhase: CompactView["phase"] | null;
   lastCompactPhase: CompactView["phase"] | null;
@@ -1708,7 +1797,7 @@ export const emptyViewVersions: ViewVersions = {
   management: "0",
   searchIndex: "0",
 };
-export type WorkbenchSnapshot = {
+export type AppSnapshot = {
   updates: UpdateView;
   inbox: InboxView;
   revision: string;
@@ -1887,6 +1976,7 @@ export type WorkspaceView = {
   epoch: string;
   kind: "manual" | "automatic";
   projectEntry: boolean;
+  projectPinned: boolean;
   displayName: string;
   canonicalRoot: string;
   redacted: boolean;
@@ -1973,8 +2063,8 @@ export type SkillManagementSummary = Pick<
 >;
 export type SkillManagementView = {
   importOperation: SkillImportOperation | null;
-  availability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
-  enablementAvailability: WorkbenchSnapshot["capabilities"]["skillManagementHealth"];
+  availability: AppSnapshot["capabilities"]["skillManagementHealth"];
+  enablementAvailability: AppSnapshot["capabilities"]["skillManagementHealth"];
   assets: {
     installId: string | null;
     sourceKind: "local_package" | "local_directory" | "builtin" | "external";
@@ -2052,7 +2142,9 @@ export const mcpRuntimeStatusValues = [
   "needs_authentication",
   "unreachable",
   "invalid_catalog",
+  "disconnected",
 ] as const;
+export const mcpConnectionRecoveryValues = ["reconnecting", "stopped"] as const;
 export const mcpNewTaskAccessValues = [
   "available",
   "not_allowed",
@@ -2207,6 +2299,8 @@ export type McpManagementView = {
     applyStatus: (typeof mcpApplyStatusValues)[number];
     desiredEnabled: boolean;
     runtimeStatus: (typeof mcpRuntimeStatusValues)[number];
+    /** Automatic reconnection of a `disconnected` server; null otherwise. */
+    connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
     safeDiagnostic: string;
     connectionTest: {
@@ -2332,6 +2426,24 @@ export type McpConnectionTestResult = {
     | "rejected"
     | "unavailable";
 };
+export type TaskPinnedResult =
+  | { applied: true; taskId: string; pinned: boolean; reason: null }
+  | {
+      applied: false;
+      taskId: string;
+      pinned: null;
+      reason: "task_missing" | "task_unavailable" | "shutting_down";
+    };
+export type ProjectPinResult = {
+  accepted: boolean;
+  workspaceId: string;
+  reason:
+    | "workspace_unavailable"
+    | "workspace_changed"
+    | "workspace_removing"
+    | "capacity_reached"
+    | null;
+};
 export type TaskProjectResult =
   | { applied: true; taskId: string; projectId: string | null; reason: null }
   | {
@@ -2431,6 +2543,7 @@ export type TaskRunReason =
   | "invalid_skill_arguments"
   | "missing_instruction"
   | "unsupported_attachment"
+  | "mcp_update_failed"
   | "capacity_reached"
   | "shutting_down";
 export type TaskRunResult =

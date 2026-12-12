@@ -7,7 +7,7 @@ import type {
   ModelSetupReason,
   ModelSetupAction,
   ModelSetupNotice as Notice,
-} from "../../workbench/model-setup.ts";
+} from "../../app-state/model-setup.ts";
 
 const actionLabels: Record<ModelSetupAction, MessageId> = {
   start: "model_setup.start",

@@ -1,12 +1,12 @@
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const models_ports = @import("product_models_ports");
-const product_identity = @import("metawork_product_identity");
+const app_identity = @import("metawork_app_identity");
 
 // This exact service identity predates the Execution owner split. Keep it
 // stable so existing credentials remain addressable without making Execution
 // depend on Account's credential-store implementation.
-const custom_provider_service = product_identity.customProviderCredentialService();
+const custom_provider_service = app_identity.customProviderCredentialService();
 
 /// Application-owned platform adapter for Product Models credentials.
 /// It owns no registry state. User-entered Custom Provider bytes arrive only

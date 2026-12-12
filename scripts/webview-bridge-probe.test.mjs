@@ -43,9 +43,9 @@ test("Renderer bridge failures retain typed Host error details", async () => {
   };
 
   await assert.rejects(
-    () => invokeWebViewBridge(webview, "metawork.workbench.snapshot.chunk", {}),
+    () => invokeWebViewBridge(webview, "metawork.app.snapshot.chunk", {}),
     (error) => {
-      assert.equal(error.bridgeCommand, "metawork.workbench.snapshot.chunk");
+      assert.equal(error.bridgeCommand, "metawork.app.snapshot.chunk");
       assert.deepEqual(error.bridgeResponseError, {
         code: "handler_failed",
         message: "StaleSnapshot",
@@ -61,7 +61,7 @@ test("Renderer bridge rejects malformed probe responses", async () => {
     () =>
       invokeWebViewBridge(
         { evaluate: async () => null },
-        "metawork.workbench.snapshot",
+        "metawork.app.snapshot",
         {},
       ),
     /invalid Renderer response/,

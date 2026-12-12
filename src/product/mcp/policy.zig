@@ -1,6 +1,6 @@
-//! Workbench-owned Product MCP policy and state-transition kernel.
+//! Product Control-owned Product MCP policy and state-transition kernel.
 //! This module derives decisions from Product MCP configuration/state and may
-//! prepare owned Agent allowlists, but owns no Workbench, worker, timer, or effect.
+//! prepare owned Agent allowlists, but owns no Product Control, worker, timer, or effect.
 
 const std = @import("std");
 const lifecycle = @import("metawork_agent_contract");
@@ -276,7 +276,6 @@ pub fn installCommittedDesiredState(
     management: *const mcp_configuration.ManagementPort,
     admission: mcp_state.McpAdmissionAuthority,
 ) void {
-    for (mcp.task_references.items) |*reference| reference.reconcile(management.desiredRegistry() orelse unreachable);
     reconcilePendingReauthorizations(
         mcp,
         management.desiredRegistry() orelse unreachable,

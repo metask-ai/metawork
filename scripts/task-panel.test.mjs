@@ -1,7 +1,7 @@
 import {
-  initialWorkbenchState,
-  workbenchReducer,
-} from "../frontend/src/workbench/store.ts";
+  initialAppState,
+  appReducer,
+} from "../frontend/src/app-state/store.ts";
 import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
@@ -141,13 +141,13 @@ const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 // Complete asynchronous setup before registering tests so root cleanup cannot
 // dispose Vite/JSDOM while later tests are still being registered.
-const workbenchFixture = JSON.parse(
+const appSnapshotFixture = JSON.parse(
   await readFile(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+    "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
     "utf8",
   ),
 );
-const taskInformationModels = workbenchFixture.models;
+const taskInformationModels = appSnapshotFixture.models;
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -169,6 +169,7 @@ function terminal(
     cause,
     diagnosticDisposition,
     recordingIncomplete: false,
+    environmentFault: null,
     modelError: null,
     feedback: {
       guidance: "none",
@@ -922,7 +923,7 @@ test("Task only renders a permission card when the current request needs a user"
     assert.equal(document.body.textContent.includes(pendingUi.args), false);
     if (visible) {
       fireEvent.click(
-        screen.getByRole("button", { name: "View operation details" }),
+        screen.getByRole("button", { name: "Request information" }),
       );
       assert.ok(document.body.textContent.includes(pendingUi.args));
     }
@@ -1120,15 +1121,15 @@ test("a streamed snapshot renders only the changing Run across history and the c
       }),
     ],
   });
-  let state = initialWorkbenchState;
+  let state = initialAppState;
   function accept(version) {
     const fresh = structuredClone(page);
     if (version === "2") fresh.runs.at(-1).output.provisional += " second";
-    state = workbenchReducer(state, {
+    state = appReducer(state, {
       type: "snapshot.accepted",
       receivedAt: Number(version),
       snapshot: {
-        ...initialWorkbenchState.snapshot,
+        ...initialAppState.snapshot,
         revision: version,
         taskPage: {
           task: fresh,
@@ -2902,10 +2903,98 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
   );
   assert.equal(view.container.querySelectorAll(".run-outputs-link").length, 1);
   assert.equal(view.container.querySelectorAll(".run-outputs-entry").length, 0);
-  assert.equal(
-    view.container.querySelector('.message-info-bar[data-role="assistant"]'),
-    null,
+  const outputLink = view.container.querySelector(".run-outputs-link");
+  const metadata = view.container.querySelector(
+    '.message-info-bar[data-role="assistant"]',
   );
+  assert.ok(
+    outputLink.compareDocumentPosition(metadata) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.equal(
+    metadata.querySelector(".message-info-model").textContent,
+    "fixture-model",
+  );
+  assert.equal(metadata.querySelector(".message-info-copy"), null);
+});
+
+test("failed runs without a response show recorded finish time and model below the notice", () => {
+  const finishedAt = Date.UTC(2026, 8, 11, 10, 25);
+  const failed = {
+    phase: "failed",
+    terminal: terminal("failed", "provider_failure"),
+    output: { ...run().output, response: "", responseKind: null },
+  };
+  const execution = run().execution;
+  const value = task({
+    modelIntent: {
+      modelRef: { sourceId: "metask", modelId: "next-model" },
+      selectionRevision: "1",
+      state: "committed",
+    },
+    runs: [
+      run({ id: "1" }),
+      run({
+        ...failed,
+        id: "2",
+        execution: { ...execution, model: "" },
+        finishedAtUnixMs: String(finishedAt),
+      }),
+      run({
+        ...failed,
+        id: "3",
+        execution: { ...execution, model: "older-failed-model" },
+        finishedAtUnixMs: null,
+      }),
+      run({
+        ...failed,
+        id: "4",
+        execution: { ...execution, model: "latest-failed-model" },
+        finishedAtUnixMs: String(finishedAt),
+      }),
+      run({
+        ...failed,
+        id: "5",
+        execution: { ...execution, model: "" },
+        finishedAtUnixMs: null,
+      }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const resultInfo = (id) =>
+    view.container.querySelector(
+      `[data-run-id="${id}"] .message-info-bar[data-role="assistant"]`,
+    );
+  const timeOnly = resultInfo("2");
+  const modelOnly = resultInfo("3");
+  const latest = resultInfo("4");
+  const notice = view.container.querySelector(
+    '[data-run-id="4"] .run-terminal-feedback',
+  );
+  assert.equal(latest.previousElementSibling, notice);
+  assert.ok(notice.querySelector(".ai-activity"));
+  assert.equal(latest.dataset.latest, "true");
+  assert.equal(resultInfo("1").dataset.latest, "false");
+  assert.equal(resultInfo("5"), null);
+  assert.equal(
+    latest.querySelector("time").dateTime,
+    new Date(finishedAt).toISOString(),
+  );
+  assert.equal(
+    latest.querySelector(".message-info-model").textContent,
+    "latest-failed-model",
+  );
+  assert.ok(timeOnly.querySelector("time"));
+  assert.equal(timeOnly.querySelector(".message-info-model"), null);
+  assert.equal(modelOnly.querySelector("time"), null);
+  assert.equal(
+    modelOnly.querySelector(".message-info-model").textContent,
+    "older-failed-model",
+  );
+  assert.equal(modelOnly.querySelector(".message-info-metadata").tabIndex, 0);
+  for (const footer of [timeOnly, modelOnly, latest]) {
+    assert.equal(footer.querySelector(".message-info-copy"), null);
+  }
 });
 
 test("reply footer uses the product tooltip for the finished time", async (context) => {
@@ -3732,7 +3821,7 @@ test("restored terminal notices stay silent and only observed active-to-terminal
   );
 });
 
-test("completed empty response has one compact explanation without a generic completion title", () => {
+test("completed empty response shows completion and a compact explanation", () => {
   const value = task({
     runs: [
       run({
@@ -3750,8 +3839,30 @@ test("completed empty response has one compact explanation without a generic com
     ],
   });
   const html = renderTaskContent(value, "zh-CN");
+  assert.match(html, /class="run-terminal-heading">已完成/);
   assert.match(html, />本轮未返回回复</);
   assert.doesNotMatch(html, />工作已完成</);
+});
+
+test("a plain completed reply shows the completion title and recorded time above its answer", () => {
+  const reply = run({ elapsedMs: "5085" });
+  const element = (value, revision) =>
+    taskContentElement(task({ runs: [value] }), revision, {}, "zh-CN");
+  const view = render(element(reply, "1"));
+  const heading = () => view.container.querySelector(".run-terminal-heading");
+  const answer = screen.getByText(reply.output.response);
+  assert.equal(heading().textContent, "已完成 · 0:05");
+  assert.ok(
+    heading().compareDocumentPosition(answer) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.equal(view.container.querySelector(".run-process-fold"), null);
+
+  view.rerender(element({ ...reply, elapsedMs: "0" }, "2"));
+  assert.equal(heading().textContent, "已完成 · 0:00");
+
+  view.rerender(element({ ...reply, elapsedMs: null }, "3"));
+  assert.equal(heading().textContent, "已完成");
 });
 
 test("partial output and terminal failure render one composite notice", () => {
@@ -3780,6 +3891,64 @@ test("partial output and terminal failure render one composite notice", () => {
     markup.indexOf('class="message-info-bar" data-role="assistant"') <
       markup.indexOf('class="ai-activity"'),
   );
+});
+
+test("budget refusal offers compaction and exact resend, and save pressure has a separate notice", () => {
+  for (const cause of ["conversation_too_large", "admission_budget_unknown"]) {
+    const root = run({
+      phase: "failed",
+      submission: {
+        operationId: "original",
+        receivedAtUnixMs: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+        presentationOrder: "1",
+      },
+      terminal: {
+        ...terminal("failed", cause),
+        feedback: {
+          guidance: "compact_conversation",
+          reason: null,
+          offerInputPreparation: false,
+          retryUnsent: true,
+        },
+      },
+    });
+    const value = task({
+      runs: [root],
+      compactBlocker: null,
+      checkpointLimitAtRun: "7",
+    });
+    for (const locale of ["en-US", "zh-CN"]) {
+      const html = renderTaskContent(value, locale, {
+        onCompact() {},
+        onRetryInput() {},
+        onDiscardInputRetry() {},
+        synchronized: true,
+        retryAvailable: true,
+      });
+      for (const id of [
+        "run.compact_conversation",
+        "input.retry_original",
+        "input.discard_retry",
+      ])
+        assert.ok(html.includes(translate(locale, id)), id);
+      assert.ok(
+        html.includes(translate(locale, "run.save_limit", { run: "7" })),
+      );
+      assert.ok(!html.includes(translate(locale, "run.review_draft")));
+      const blocked = renderTaskContent(
+        { ...value, compactBlocker: "task_busy" },
+        locale,
+        { onCompact() {} },
+      );
+      assert.ok(
+        !blocked.includes(
+          ">" + translate(locale, "run.compact_conversation") + "<",
+        ),
+      );
+    }
+  }
 });
 
 test("typed Agent failures render accurate recovery guidance", () => {
@@ -3922,7 +4091,11 @@ test("provider failure details open for the exact historical Run", async () => {
   render(taskContentElement(value));
   const menu = screen.getByRole("button", { name: "Run actions" });
   assert.ok(screen.queryByText("View run details") === null);
-  assert.equal(screen.queryByText("historical-model"), null);
+  assert.equal(screen.queryByRole("dialog"), null);
+  const historicalInfo = screen
+    .getByText("historical-model")
+    .closest(".message-info-bar");
+  assert.equal(historicalInfo?.dataset.latest, "false");
   await user.click(menu);
   await user.click(
     await screen.findByRole("menuitem", { name: "View run details" }),
@@ -3936,7 +4109,7 @@ test("provider failure details open for the exact historical Run", async () => {
   assert.match(diagnostics.textContent, /provider_failure/);
   assert.doesNotMatch(diagnostics.textContent, /fixture-model/);
   await user.click(screen.getByRole("button", { name: "Close" }));
-  assert.equal(screen.queryByText("historical-model"), null);
+  assert.equal(screen.queryByRole("dialog"), null);
   await waitFor(() => assert.ok(document.activeElement === menu));
   assert.equal(translate("zh-CN", "inspector.diagnostic_run"), "运行 ID");
 });
@@ -4025,6 +4198,7 @@ test("model error notices keep service text in technical details and leave setti
         phase: "failed",
         terminal: {
           ...terminal("failed", "provider_failure"),
+          environmentFault: null,
           modelError: detail,
           feedback: {
             guidance: "account_settings",
@@ -4125,6 +4299,7 @@ test("model error categories explain the failure in both locales without service
               },
               terminal: {
                 ...terminal("failed", "provider_failure"),
+                environmentFault: null,
                 modelError: {
                   ...detail,
                   category,
@@ -4182,6 +4357,7 @@ test("payment guidance offers settings only for a Metask account without claimin
               fileChanges: { observation: "incomplete", changes: [] },
               terminal: {
                 ...terminal("failed", "provider_failure"),
+                environmentFault: null,
                 modelError: {
                   ...detail,
                   category: "payment_required",
@@ -4304,6 +4480,7 @@ test("historical settings navigation survives while retry stays current and sync
         phase: "failed",
         terminal: {
           ...terminal("failed", "provider_failure"),
+          environmentFault: null,
           modelError: detail,
           feedback: {
             guidance: "account_settings",
@@ -4364,6 +4541,7 @@ function failedRunWithError(id, modelError, feedback, partial = false) {
     },
     terminal: {
       ...terminal("failed", "provider_failure"),
+      environmentFault: null,
       modelError,
       feedback,
     },
@@ -4416,7 +4594,7 @@ test("Bridge-valid Metask busy, balance and Custom 401 failures share their card
     },
   ];
   for (const { error, feedback, action, reason } of scenarios) {
-    const state = structuredClone(workbenchFixture);
+    const state = structuredClone(appSnapshotFixture);
     const sourceTask = state.tasks[0];
     Object.assign(sourceTask, {
       currentRunId: "0",
@@ -4430,6 +4608,7 @@ test("Bridge-valid Metask busy, balance and Custom 401 failures share their card
       finishedAtUnixMs: "1764801000000",
       terminal: {
         ...terminal("failed", "provider_failure"),
+        environmentFault: null,
         modelError: error,
         feedback,
       },
@@ -4583,6 +4762,113 @@ test("Metask balance failures name the first-party reason and recharge only with
       }
     }
   }
+});
+
+function environmentBreakerRun(id, environmentFault, guidance) {
+  return run({
+    id,
+    phase: "failed",
+    output: {
+      commentary: [],
+      response: "",
+      responseKind: null,
+      provisional: "",
+      redacted: false,
+      provisionalRedacted: false,
+    },
+    terminal: {
+      ...terminal("failed", "environment_unavailable"),
+      environmentFault,
+      feedback: { guidance, reason: null, offerInputPreparation: true },
+    },
+  });
+}
+
+test("an environment-breaker Run names the connector or folder and opens Connectors", () => {
+  const connector = {
+    kind: "connector",
+    connectorNamespace: "metateam",
+    tool: "mcp__metateam__0123456789abcdef",
+    code: "instance_unavailable",
+  };
+  for (const [known, name] of [
+    [true, "MetaTeam"],
+    // A connector removed since keeps its namespace as its name.
+    [false, "metateam"],
+  ]) {
+    const opened = [];
+    const view = render(
+      taskContentElement(
+        task({
+          runs: [environmentBreakerRun("9", connector, "review_connector")],
+        }),
+        "1",
+        {
+          synchronized: true,
+          onOpenConnectors: () => opened.push(true),
+          connectorName: (namespace) =>
+            known && namespace === "metateam" ? "MetaTeam" : null,
+        },
+      ),
+    );
+    const notice = view.container.querySelector(".run-terminal-feedback");
+    assert.ok(
+      notice.textContent.includes(
+        translate("en-US", "run.environment_fault.connector", { name }),
+      ),
+    );
+    assert.ok(
+      notice.textContent.includes(
+        translate("en-US", "run.guidance.review_connector", { name }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate("en-US", "inbox.open_connectors"),
+      }),
+    );
+    assert.deepEqual(opened, [true]);
+    view.unmount();
+  }
+
+  const folder = render(
+    taskContentElement(
+      task({
+        runs: [
+          environmentBreakerRun(
+            "9",
+            {
+              kind: "working_directory",
+              connectorNamespace: null,
+              tool: "Bash",
+              code: "working_dir_unavailable",
+            },
+            "review_workspace",
+          ),
+        ],
+      }),
+      "1",
+      { synchronized: true, onOpenConnectors() {} },
+    ),
+  );
+  const notice = folder.container.querySelector(".run-terminal-feedback");
+  assert.ok(
+    notice.textContent.includes(
+      translate("en-US", "run.environment_fault.working_directory"),
+    ),
+  );
+  assert.ok(
+    notice.textContent.includes(
+      translate("en-US", "run.guidance.review_workspace"),
+    ),
+  );
+  assert.equal(
+    screen.queryByRole("button", {
+      name: translate("en-US", "inbox.open_connectors"),
+    }),
+    null,
+  );
+  folder.unmount();
 });
 
 test("recharge stays unavailable while disconnected or an Account command is in flight", async () => {
@@ -4748,6 +5034,7 @@ test("tool records never assert successful effects and only retry advice promote
                 tools: [technicalTool({ state, isError: state === "failed" })],
                 terminal: {
                   ...terminal("failed", "provider_failure"),
+                  environmentFault: null,
                   modelError: {
                     ...detail,
                     category: recovery === "wait" ? "rate_limited" : "timeout",
@@ -4797,6 +5084,7 @@ test("supplemental model errors retain the primary failure and do not offer acco
         phase: "failed",
         terminal: {
           ...terminal("failed", "event_pipeline_failure"),
+          environmentFault: null,
           modelError: detail,
         },
       }),
@@ -6221,6 +6509,7 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
             order: "1",
             redacted: false,
             kind: "permission",
+            ...(state === "idle" ? { previousPolicy: true } : {}),
             toolNamespace: "builtin",
             tool: "Bash",
             toolBinding: "builtin:Bash",
@@ -6242,10 +6531,17 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
         }),
       ),
     );
-    assert.equal(screen.queryByRole("status"), null);
+    if (state === "idle") {
+      assert.match(
+        screen.getByRole("status").textContent,
+        /rules in effect before the mode changed/,
+      );
+    } else {
+      assert.equal(screen.queryByRole("status"), null);
+    }
     assert.equal(screen.queryByText(/could not finish/), null);
     const user = userEvent.setup({ document: dom.window.document });
-    screen.getByRole("button", { name: "View operation details" }).focus();
+    screen.getByRole("button", { name: "Request information" }).focus();
     await user.keyboard("{Enter}");
     if (state === "needs_user") assert.ok(screen.getByText(/could not finish/));
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
@@ -6268,7 +6564,13 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
   }
 });
 
-test("permission actions keep all and only available session choices in one menu", async () => {
+test("permission actions expose all and only Host choices without granting on render", async () => {
+  const labels = {
+    deny_once: "Deny",
+    allow_once: "Allow once",
+    allow_session: "Allow future identical operations",
+    deny_session: "Deny future identical operations",
+  };
   for (const sessionChoices of [
     [],
     ["allow_session"],
@@ -6276,6 +6578,7 @@ test("permission actions keep all and only available session choices in one menu
     ["allow_session", "deny_session"],
   ]) {
     const responses = [];
+    const availableChoices = ["deny_once", "allow_once", ...sessionChoices];
     const view = render(
       localizedView(
         createElement(ApprovalPanel, {
@@ -6284,7 +6587,10 @@ test("permission actions keep all and only available session choices in one menu
             tool: "GenerateImage",
             presentation: null,
             args: '{"prompt":"Starry sky"}',
-            availableChoices: ["deny_once", "allow_once", ...sessionChoices],
+            candidate: sessionChoices.length
+              ? { ruleId: "image-rule", scope: "exact_arguments" }
+              : null,
+            availableChoices,
           },
           task: {
             uiHistory: [],
@@ -6297,52 +6603,203 @@ test("permission actions keep all and only available session choices in one menu
         }),
       ),
     );
-    for (const label of ["Deny", "Allow once"]) {
-      const button = screen.getByRole("button", { name: label });
+    assert.deepEqual(
+      responses,
+      [],
+      "rendering the primary action must not grant permission",
+    );
+    assert.equal(screen.queryByRole("menuitem"), null);
+    for (const [choice, label] of Object.entries(labels)) {
+      const button = screen.queryByRole("button", { name: label, exact: true });
+      assert.equal(Boolean(button), availableChoices.includes(choice));
+      if (!button) continue;
       assert.equal(
-        button.classList.contains("approval-split-main"),
-        label === "Allow once" && sessionChoices.length > 0,
+        button.title,
+        label,
+        "single-line labels retain their full accessible text",
       );
       assert.equal(
-        button
-          .closest(".approval-action-cluster")
-          ?.querySelector(".approval-split-trigger") != null,
-        label === "Allow once" && sessionChoices.length > 0,
+        button.classList.contains("approval-primary"),
+        choice ===
+          (sessionChoices.includes("allow_session")
+            ? "allow_session"
+            : "allow_once"),
+      );
+      fireEvent.click(button);
+      assert.deepEqual(responses.at(-1), {
+        kind: "permission",
+        permission: choice,
+      });
+    }
+    assert.equal(
+      view.container.querySelector(".approval-session-scope") !== null,
+      sessionChoices.length > 0,
+    );
+    if (sessionChoices.length) {
+      assert.ok(
+        screen.getByText(
+          translate("en-US", "approval.scope_session_available"),
+        ),
+      );
+      assert.ok(
+        screen.getByText(translate("en-US", "approval.session_expiry")),
       );
     }
     assert.equal(
-      view.container.querySelectorAll(".approval-split-trigger").length,
-      sessionChoices.length > 0 ? 1 : 0,
+      view.container.querySelectorAll(".approval-primary").length,
+      1,
     );
-    const user = userEvent.setup({ document: dom.window.document });
-    if (sessionChoices.length) {
-      fireEvent.click(
-        screen.getByRole("button", { name: "More approval options" }),
-      );
-      assert.equal(
-        (await screen.findAllByRole("menuitem")).length,
-        sessionChoices.length,
-      );
-      assert.equal(
-        screen.queryByRole("menuitem", {
-          name: "Allow future identical operations",
-        }) !== null,
-        sessionChoices.includes("allow_session"),
-      );
-      assert.equal(
-        screen.queryByRole("menuitem", {
-          name: "Deny future identical operations",
-        }) !== null,
-        sessionChoices.includes("deny_session"),
-      );
-      await user.keyboard("{Escape}");
-    }
-    screen.getByRole("button", { name: "Allow once" }).focus();
-    await user.keyboard("{Enter}");
-    assert.deepEqual(responses, [
-      { kind: "permission", permission: "allow_once" },
-    ]);
     cleanup();
+  }
+});
+
+test("permission actions withhold Session choices without a valid candidate", () => {
+  for (const candidate of [null, undefined]) {
+    const responses = [];
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "missing-candidate",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate,
+            availableChoices: [
+              "deny_once",
+              "allow_once",
+              "deny_session",
+              "allow_session",
+            ],
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond: (payload) => responses.push(payload),
+        }),
+      ),
+    );
+    assert.equal(
+      view.container.querySelectorAll("button.approval-choice").length,
+      2,
+    );
+    assert.equal(
+      screen.queryByRole("button", { name: /future identical operations/ }),
+      null,
+    );
+    assert.equal(view.container.querySelector(".approval-session-scope"), null);
+    assert.equal(
+      screen
+        .getByRole("button", { name: "Allow once" })
+        .classList.contains("approval-primary"),
+      true,
+    );
+    assert.deepEqual(responses, []);
+    cleanup();
+  }
+});
+
+test("permission actions remeasure card width and option text without changing the decision", async (ctx) => {
+  let availableWidth = 650;
+  let optionWidth = 90;
+  let resize;
+  const previousObserver = globalThis.ResizeObserver;
+  const previousWidth = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientWidth",
+  );
+  const originalRectangle = HTMLElement.prototype.getBoundingClientRect;
+  globalThis.ResizeObserver = class {
+    constructor(callback) {
+      resize = callback;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      return this.classList.contains("approval-actions") ? availableWidth : 0;
+    },
+  });
+  ctx.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    return this.parentElement?.classList.contains("approval-measure")
+      ? new dom.window.DOMRect(0, 0, optionWidth, 36)
+      : originalRectangle.call(this);
+  });
+  const decisions = [];
+  const pending = {
+    requestId: "adaptive-permission",
+    tool: "GenerateImage",
+    presentation: null,
+    args: "",
+    candidate: null,
+    availableChoices: ["deny_once", "allow_once"],
+  };
+  const element = (args = "") =>
+    localizedView(
+      createElement(ApprovalPanel, {
+        pending: { ...pending, args },
+        task: {
+          uiHistory: [],
+          restorePermission: null,
+          permissionReviewState: "idle",
+        },
+        busy: false,
+        responsePhase: "idle",
+        respond: (payload) => decisions.push(payload),
+      }),
+    );
+  try {
+    const view = render(element());
+    const frame = view.container.querySelector(".approval-frame");
+    assert.equal(frame.dataset.layout, "compact");
+    assert.notEqual(
+      document.activeElement,
+      view.container.querySelector(".approval-primary"),
+    );
+    availableWidth = 360;
+    await act(async () => resize());
+    assert.equal(frame.dataset.layout, "vertical");
+    availableWidth = 650;
+    await act(async () => resize());
+    assert.equal(frame.dataset.layout, "compact");
+    view.rerender(element('{"prompt":"Starry sky"}'));
+    assert.equal(frame.dataset.layout, "horizontal");
+    optionWidth = 360;
+    await act(async () => resize());
+    assert.equal(
+      frame.dataset.layout,
+      "vertical",
+      "long options must stack before labels can wrap",
+    );
+    optionWidth = 90;
+    await act(async () => resize());
+    assert.equal(frame.dataset.layout, "horizontal");
+    assert.deepEqual(
+      decisions,
+      [],
+      "layout changes must never submit permission",
+    );
+    assert.equal(
+      within(frame).getAllByRole("button", { name: "Allow once" }).length,
+      1,
+      "hidden measurements must not expose duplicate accessible controls",
+    );
+  } finally {
+    cleanup();
+    globalThis.ResizeObserver = previousObserver;
+    if (previousWidth)
+      Object.defineProperty(
+        HTMLElement.prototype,
+        "clientWidth",
+        previousWidth,
+      );
+    else delete HTMLElement.prototype.clientWidth;
   }
 });
 
@@ -6413,12 +6870,11 @@ test("permission intervention never exposes internal Run identity", () => {
     markup,
     /Your confirmation|detail-field-label|Only this operation|npm test/,
   );
-  assert.match(markup, /data-variant="primary"/);
-  assert.equal((markup.match(/data-variant="primary"/g) ?? []).length, 1);
+  assert.equal((markup.match(/approval-primary/g) ?? []).length, 1);
   assert.doesNotMatch(markup, /8472|work item/i);
 });
 
-test("permission intervention keeps session choices in split menus and explains repeats", async () => {
+test("permission intervention exposes Session scope before deciding and explains repeats", async () => {
   const responses = [];
   const user = userEvent.setup({ document: dom.window.document });
   const pending = {
@@ -6494,14 +6950,18 @@ test("permission intervention keeps session choices in split menus and explains 
 
   assert.ok(screen.getByRole("button", { name: "Deny" }));
   assert.ok(screen.getByRole("button", { name: "Allow once" }));
-  assert.equal(
-    screen.queryByRole("button", { name: /future identical operations/ }),
-    null,
+  assert.ok(
+    screen.getByRole("button", { name: "Allow future identical operations" }),
   );
+  assert.ok(
+    screen.getByRole("button", { name: "Deny future identical operations" }),
+  );
+  assert.ok(
+    screen.getByText(translate("en-US", "approval.scope_session_available")),
+  );
+  assert.ok(screen.getByText(translate("en-US", "approval.session_expiry")));
   assert.equal(screen.queryByRole("note"), null);
-  await user.click(
-    screen.getByRole("button", { name: "View operation details" }),
-  );
+  await user.click(screen.getByRole("button", { name: "Request information" }));
   assert.match(
     screen.getByRole("note").textContent,
     /matches the previous session rule/,
@@ -6511,10 +6971,7 @@ test("permission intervention keeps session choices in split menus and explains 
     /match this request exactly/,
   );
 
-  await user.click(
-    screen.getByRole("button", { name: "More approval options" }),
-  );
-  const sessionAllow = await screen.findByRole("menuitem", {
+  const sessionAllow = screen.getByRole("button", {
     name: "Allow future identical operations",
   });
   await user.click(sessionAllow);
@@ -6525,19 +6982,52 @@ test("permission intervention keeps session choices in split menus and explains 
   cleanup();
 });
 
-test("permission controls preserve 44px targets and stack at narrow width", async () => {
-  const stylesheet = await readFile(
-    join(process.cwd(), "frontend", "src", "index.css"),
-    "utf8",
-  );
-  assert.match(
-    stylesheet,
-    /\.approval-split-trigger\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s,
-  );
-  assert.match(
-    stylesheet,
-    /@media \(max-width: 480px\)[\s\S]*?\.ai-intervention-actions\s*\{[^}]*grid-template-columns:\s*1fr;/,
-  );
+test("permission actions disable every decision while sending or awaiting Host confirmation", () => {
+  for (const [busy, responsePhase, disabled] of [
+    [true, "idle", true],
+    [false, "sending", true],
+    [false, "awaiting_snapshot", true],
+    [false, "failed", false],
+  ]) {
+    const responses = [];
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "response-in-flight",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate: { ruleId: "image-rule", scope: "exact_arguments" },
+            availableChoices: [
+              "deny_once",
+              "allow_once",
+              "allow_session",
+              "deny_session",
+            ],
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy,
+          responsePhase,
+          respond: (payload) => responses.push(payload),
+        }),
+      ),
+    );
+    const buttons = [
+      ...view.container.querySelectorAll("button.approval-choice"),
+    ];
+    assert.equal(buttons.length, 4);
+    for (const button of buttons) {
+      assert.equal(button.disabled, disabled);
+      fireEvent.click(button);
+    }
+    assert.equal(responses.length, disabled ? 0 : 4);
+    cleanup();
+  }
 });
 
 test("Escape dismissal and focus return preserve the real Task Panel opener", () => {
@@ -7731,7 +8221,7 @@ function recentTaskButton(name) {
     .getAllByRole("button", { name })
     .find((candidate) =>
       candidate.matches(
-        ".task-list > [id] > .task-list-entry > .task-list-item",
+        ".task-list > [id] > .task-sidebar-group-content > .task-list-entry > .task-list-item",
       ),
     );
   assert.ok(button, "Task must have an entrance in Recent");
@@ -7769,7 +8259,7 @@ async function renderAppFixture(
   const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
   let snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -7831,7 +8321,7 @@ async function renderAppFixture(
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       onRevision = callback;
       return () => {};
     },
@@ -7880,7 +8370,7 @@ test("Projects collapse independently, preserve the active task and restore the 
   assert.ok(list && list.querySelectorAll(".task-project").length > 0);
   collapse.focus();
   await user.keyboard("{Enter}");
-  assert.equal(list.hidden, true);
+  assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.ok(screen.getByRole("button", { name: "Add project", exact: true }));
   assert.ok(recentTaskButton(/First task/));
@@ -7903,10 +8393,10 @@ test("Projects collapse independently, preserve the active task and restore the 
   const restoredList = document.getElementById(
     expand.getAttribute("aria-controls"),
   );
-  assert.equal(restoredList.hidden, true);
+  assert.equal(restoredList.getAttribute("aria-hidden"), "true");
   expand.focus();
   await user.keyboard(" ");
-  assert.equal(restoredList.hidden, false);
+  assert.equal(restoredList.getAttribute("aria-hidden"), "false");
   assert.equal(
     window.localStorage.getItem("metawork.panel.workspaces.projectsCollapsed"),
     "false",
@@ -7924,7 +8414,7 @@ test("Recent conversations collapse without closing the task and retain the choi
   assert.ok(list && list.querySelectorAll(".task-list-entry").length > 0);
   collapse.focus();
   await user.keyboard("{Enter}");
-  assert.equal(list.hidden, true);
+  assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.match(
     document.querySelector(".commandbar-task").textContent,
@@ -10261,7 +10751,7 @@ test("automatic handoffs explain the actual cause before the user decides", () =
     );
     assert.ok(screen.getByText("npm test"));
     fireEvent.click(
-      screen.getByRole("button", { name: "View operation details" }),
+      screen.getByRole("button", { name: "Request information" }),
     );
     assert.ok(screen.getByText(reason));
     assert.equal(screen.getAllByText(reason).length, 1);
@@ -10422,19 +10912,8 @@ test("file Session approval names the tool and target in both locales and submit
     );
     assert.ok(screen.getByText(source.pendingUi.candidate.target));
     assert.equal(
-      screen.queryByText(
-        translate(locale, "approval.scope_file_session", { tool: "Write" }),
-      ),
-      null,
-    );
-    assert.equal(
       screen.queryByText(translate(locale, "approval.scope_session_available")),
       null,
-    );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.more_allow_options"),
-      }),
     );
     assert.ok(
       screen.getByText(
@@ -10443,7 +10922,7 @@ test("file Session approval names the tool and target in both locales and submit
     );
     assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     fireEvent.click(
-      await screen.findByRole("menuitem", {
+      screen.getByRole("button", {
         name: translate(locale, "approval.allow_session_file"),
       }),
     );
@@ -10452,11 +10931,6 @@ test("file Session approval names the tool and target in both locales and submit
     ]);
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.more_allow_options"),
-      }),
-    );
-    fireEvent.click(
-      await screen.findByRole("menuitem", {
         name: translate(locale, "approval.deny_session_file"),
       }),
     );
@@ -10465,6 +10939,292 @@ test("file Session approval names the tool and target in both locales and submit
       permission: "deny_session",
     });
     cleanup();
+  }
+});
+
+test("same-operation Session approval says on the card that it stays with this task, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const source = {
+      runs: [run()],
+      currentRunId: "7",
+      permissionReviewState: "needs_user",
+    };
+    setRepeatedPermissionSource(source);
+    source.uiHistory = [];
+    source.pendingUi.availableChoices = [
+      "deny_once",
+      "deny_session",
+      "allow_once",
+      "allow_session",
+    ];
+    render(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale,
+            setLocale() {},
+            t: (id, values) => translate(locale, id, values),
+          },
+        },
+        createElement(ApprovalPanel, {
+          pending: source.pendingUi,
+          task: source,
+          busy: false,
+          responsePhase: "idle",
+          respond() {},
+        }),
+      ),
+    );
+    assert.ok(
+      screen.getByText(translate(locale, "approval.scope_session_available")),
+    );
+    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
+    assert.ok(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.allow_session"),
+      }),
+    );
+    cleanup();
+  }
+});
+
+function renderPermissionCard(locale, source, respond = () => {}) {
+  return render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale,
+          setLocale() {},
+          t: (id, values) => translate(locale, id, values),
+        },
+      },
+      createElement(ApprovalPanel, {
+        pending: source.pendingUi,
+        task: source,
+        busy: false,
+        responsePhase: "idle",
+        respond,
+      }),
+    ),
+  );
+}
+
+function sensitivePermissionSource(pendingUi) {
+  const source = {
+    runs: [run()],
+    currentRunId: "7",
+    permissionReviewState: "needs_user",
+  };
+  setRepeatedPermissionSource(source);
+  source.uiHistory = [];
+  Object.assign(source.pendingUi, pendingUi);
+  return source;
+}
+
+test("a sensitive read names the place and remembers only that location for the task, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const source = sensitivePermissionSource({
+      tool: "Read",
+      presentation: { kind: "read", target: "~/.ssh/config" },
+      availableChoices: [
+        "deny_once",
+        "allow_once",
+        "allow_session",
+        "deny_session",
+      ],
+      remember: {
+        kind: "sensitive_read",
+        place: "ssh",
+        access: "read",
+        target: "C:/Users/me/.ssh/config",
+      },
+      reason: { kind: "sensitive_location", place: "ssh" },
+    });
+    const decisions = [];
+    renderPermissionCard(locale, source, (payload) => decisions.push(payload));
+    const place = translate(locale, "approval.place.ssh");
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.note.sensitive_location", { place }),
+      ),
+    );
+    assert.ok(screen.getByText(translate(locale, "approval.scope_place_read")));
+    assert.ok(screen.getByText("C:/Users/me/.ssh/config"));
+    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
+    assert.equal(
+      screen.queryByText(translate(locale, "approval.scope_session_available")),
+      null,
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.allow_session_place"),
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.deny_session_place"),
+      }),
+    );
+    assert.deepEqual(decisions, [
+      { kind: "permission", permission: "allow_session" },
+      { kind: "permission", permission: "deny_session" },
+    ]);
+    cleanup();
+  }
+});
+
+test("a remembered location says whether it covers listing names or searching contents, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const [tool, access] of [
+      ["Glob", "list"],
+      ["Grep", "search"],
+    ]) {
+      renderPermissionCard(
+        locale,
+        sensitivePermissionSource({
+          tool,
+          args: '{"pattern":"*","path":"C:/Users/me/.ssh"}',
+          availableChoices: [
+            "deny_once",
+            "allow_once",
+            "allow_session",
+            "deny_session",
+          ],
+          remember: {
+            kind: "sensitive_read",
+            place: "ssh",
+            access,
+            target: "C:/Users/me/.ssh",
+          },
+          reason: { kind: "sensitive_location", place: "ssh" },
+        }),
+      );
+      assert.ok(
+        screen.getByText(translate(locale, `approval.scope_place_${access}`)),
+      );
+      for (const other of ["read", "list", "search"].filter(
+        (value) => value !== access,
+      ))
+        assert.equal(
+          screen.queryByText(
+            translate(locale, `approval.scope_place_${other}`),
+          ),
+          null,
+        );
+      cleanup();
+    }
+  }
+});
+
+test("a search reaching a sensitive place and a command naming one say so, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const place = translate(locale, "approval.place.browser_profiles");
+    renderPermissionCard(
+      locale,
+      sensitivePermissionSource({
+        tool: "Grep",
+        args: '{"pattern":"x","path":"C:/Users/me"}',
+        reason: { kind: "sensitive_location", place: "browser_profiles" },
+        remember: null,
+        availableChoices: ["deny_once", "allow_once"],
+        candidate: null,
+      }),
+    );
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.note.sensitive_search", { place }),
+      ),
+    );
+    cleanup();
+    renderPermissionCard(
+      locale,
+      sensitivePermissionSource({
+        reason: { kind: "sensitive_command", place: "aws" },
+        remember: null,
+      }),
+    );
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.note.sensitive_command", {
+          place: translate(locale, "approval.place.aws"),
+        }),
+      ),
+    );
+    cleanup();
+    for (const kind of ["unverifiable_path", "unverifiable_url"]) {
+      renderPermissionCard(
+        locale,
+        sensitivePermissionSource({
+          reason: { kind },
+          remember: null,
+          availableChoices: ["deny_once", "allow_once"],
+          candidate: null,
+        }),
+      );
+      assert.ok(screen.getByText(translate(locale, `approval.note.${kind}`)));
+      assert.equal(
+        screen.queryByText(translate(locale, "approval.session_expiry")),
+        null,
+      );
+      cleanup();
+    }
+  }
+});
+
+test("a fetch remembers its host for the task and says the host's redirects come with it, in both locales", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const source = sensitivePermissionSource({
+      tool: "WebFetch",
+      presentation: { kind: "web_fetch", target: "https://docs.example.com/a" },
+      availableChoices: [
+        "deny_once",
+        "allow_once",
+        "allow_session",
+        "deny_session",
+      ],
+      remember: { kind: "domain", host: "docs.example.com" },
+      reason: null,
+    });
+    const decisions = [];
+    renderPermissionCard(locale, source, (payload) => decisions.push(payload));
+    assert.ok(
+      screen.getByText(
+        translate(locale, "approval.scope_host_session", {
+          host: "docs.example.com",
+        }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(locale, "approval.allow_session_host", {
+          host: "docs.example.com",
+        }),
+      }),
+    );
+    assert.deepEqual(decisions, [
+      { kind: "permission", permission: "allow_session" },
+    ]);
+    cleanup();
+  }
+});
+
+test("automatic review hands a sensitive location or an unverifiable target to the user with its own reason", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const cause of ["sensitive_location", "unverifiable_target"]) {
+      const source = sensitivePermissionSource({
+        reason: { kind: "sensitive_location", place: "ssh" },
+        remember: null,
+      });
+      source.approvalMode = "auto_review";
+      source.permissionReviewExplanation = { cause, reason: null };
+      renderPermissionCard(locale, source);
+      assert.ok(
+        screen.getByText(translate(locale, `approval.handoff.${cause}`)),
+      );
+      cleanup();
+    }
   }
 });
 
@@ -11102,7 +11862,7 @@ for (const initiallyOpen of [false, true]) {
     ctx.mock.timers.reset();
     await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
     await userEvent.setup({ document }).keyboard("{Escape}");
-    await waitFor(() => assert.equal(document.activeElement, reply));
+    await waitFor(() => assert.ok(document.activeElement === reply));
     assert.equal(screen.queryByRole("dialog"), null);
     assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
     assert.equal(original.options.signal.aborted, true);
@@ -11141,12 +11901,15 @@ test("reply image slow double click after reflow leaves the panel open and reads
   assert.equal(panel.dataset.rightPanelOpen, "true");
   assert.equal(requests().length, 1);
   click(2, reply.closest(".reply-media"));
-  assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+  const dialog = screen.getByRole("dialog", { name: "scene.png" });
   assert.equal(requests().length, 2);
   assert.deepEqual(requests()[0].target, requests()[1].target);
   ctx.mock.timers.reset();
+  await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
   await userEvent.setup({ document }).keyboard("{Escape}");
-  await waitFor(() => assert.equal(document.activeElement, reply));
+  // A focus check that misses is retried. Comparing the nodes in assert
+  // would format both whole DOM and React trees on every miss.
+  await waitFor(() => assert.ok(document.activeElement === reply));
   assert.equal(requests()[0].options.signal.aborted, false);
   assert.equal(requests()[1].options.signal.aborted, true);
   assert.equal(panel.dataset.rightPanelOpen, "true");
@@ -12059,6 +12822,10 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
   assert.equal(folds.length, 1);
   const fold = screen.getByRole("button", { name: "已完成 2:06" });
   assert.equal(fold.getAttribute("aria-expanded"), "false");
+  assert.equal(
+    fold.querySelector(".run-terminal-heading").textContent,
+    "已完成 · 2:06",
+  );
   assert.equal(screen.queryByText("正在生成图片"), null);
   assert.equal(screen.queryByText("正在核对图片"), null);
   assert.equal(view.container.querySelector(".reply-image"), imageNode);

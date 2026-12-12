@@ -60,6 +60,43 @@ pub fn decodeCoreEvent(
     return parsed;
 }
 
+/// Session callbacks open AgentCore's extended observations for
+/// `environment_fault`. Every other extended kind is accepted and dropped at
+/// the callback: a refused observation would end the Run and poison the
+/// Session, and some (`config_changed` after a mode change) arrive with no
+/// Run. Diagnostic `diag_*` observations stay closed.
+pub const callback_flags: u64 = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+/// What the Session does with an extended observation it opened.
+pub const ExtendedObservation = enum {
+    /// Recorded on the Run, never queued for Product.
+    environment_fault,
+    /// Accepted and discarded where it arrives.
+    dropped,
+};
+
+pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
+    return switch (event) {
+        .unknown => null,
+        .known => |known| switch (known) {
+            .environment_fault => .environment_fault,
+            .stream_begin,
+            .set_current_tool,
+            .clear_current_tool,
+            .ui_request_pending,
+            .ui_request_resolved,
+            .policy_decision,
+            .context_projection,
+            .config_changed,
+            .session_lifecycle,
+            .agent_lifecycle,
+            .tasks_changed,
+            => .dropped,
+            else => null,
+        },
+    };
+}
+
 pub const DegradableCoreEvent = enum {
     file_changes,
     other,
@@ -101,13 +138,6 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
         .unknown => |unknown| validUtf8(&.{ unknown.tag, unknown.payload_json }),
         .known => |known| switch (known) {
             .notification,
-            .stream_begin,
-            .clear_current_tool,
-            .ui_request_resolved,
-            .config_changed,
-            .session_lifecycle,
-            .agent_lifecycle,
-            .tasks_changed,
             .diag_turn_begin,
             .diag_turn_end,
             .diag_model_request,
@@ -119,13 +149,22 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .diag_cache_break,
             .diag_continuation,
             .diag_run_end,
-            .context_projection,
-            .policy_decision,
-            .environment_fault,
-            .ui_request_pending,
-            .set_current_tool,
             .goal_updated,
             => false,
+            // Opened by `callback_flags` and discarded unread.
+            .stream_begin,
+            .set_current_tool,
+            .clear_current_tool,
+            .ui_request_pending,
+            .ui_request_resolved,
+            .policy_decision,
+            .context_projection,
+            .config_changed,
+            .session_lifecycle,
+            .agent_lifecycle,
+            .tasks_changed,
+            => true,
+            .environment_fault => |fault| validUtf8(&.{ fault.tool, fault.code, fault.detail }),
             .input_adopted => true,
             .text_chunk, .thinking_chunk => |text| std.unicode.utf8ValidateSlice(text),
             .tool_start => |tool| validUtf8(&.{ tool.id, tool.name, tool.input }),
@@ -321,11 +360,42 @@ test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
     );
 }
 
-test "AgentCore unopened Goal and disabled callback events are refused" {
+test "AgentCore unopened Goal and diagnostic callback events are refused" {
     for ([_][]const u8{
-        "{\"clear_current_tool\":null}",
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
+        "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
     }) |encoded| try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(std.testing.allocator, encoded));
+}
+
+test "opened extended observations decode and say how the Session treats them" {
+    try std.testing.expectEqual(wire.CALLBACK_FLAG_EXTENDED_EVENTS, callback_flags);
+    for ([_][]const u8{
+        "{\"stream_begin\":null}",
+        "{\"set_current_tool\":{\"name\":\"Read\"}}",
+        "{\"clear_current_tool\":null}",
+        "{\"config_changed\":{\"mode\":\"default\"}}",
+        "{\"session_lifecycle\":{\"created\":\"0123456789abcdef01234567\"}}",
+        "{\"agent_lifecycle\":{\"spawned\":{\"id\":\"job_1\",\"agent_type\":\"Explore\",\"desc\":\"look around\",\"foreground\":true}}}",
+        "{\"tasks_changed\":{\"invalidated\":{}}}",
+        "{\"context_projection\":{\"kind\":\"large_tool_result_truncation\",\"changed_items\":1,\"bytes_before\":10,\"bytes_after\":5,\"active_messages\":3,\"cause\":\"pressure\"}}",
+        "{\"ui_request_pending\":{\"tool_use_id\":\"tu_3\",\"request_json\":\"{}\"}}",
+        "{\"ui_request_resolved\":null}",
+        "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tool-1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"permission_chain\",\"allowed\":true}}",
+    }) |encoded| {
+        var parsed = try decodeCoreEvent(std.testing.allocator, encoded);
+        defer parsed.deinit();
+        try std.testing.expectEqual(ExtendedObservation.dropped, extendedObservation(parsed.value).?);
+    }
+    var fault = try decodeCoreEvent(std.testing.allocator, "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"working_dir_unavailable\",\"detail\":\"gone\",\"count\":1,\"limit\":3}}");
+    defer fault.deinit();
+    try std.testing.expectEqual(ExtendedObservation.environment_fault, extendedObservation(fault.value).?);
+    var text = try decodeCoreEvent(std.testing.allocator, "{\"text_chunk\":\"hello\"}");
+    defer text.deinit();
+    try std.testing.expectEqual(@as(?ExtendedObservation, null), extendedObservation(text.value));
+    try std.testing.expectError(
+        error.InvalidPayload,
+        decodeCoreEvent(std.testing.allocator, "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":[203],\"detail\":\"gone\",\"count\":1,\"limit\":3}}"),
+    );
 }
 
 test "degradable event classifier accepts only one valid file_changes envelope" {

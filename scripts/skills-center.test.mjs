@@ -109,8 +109,6 @@ function render(props = {}) {
       },
       createElement(SkillsPage, {
         management: readyManagement,
-        scope: { kind: "personal" },
-        scopeLabel: "Personal",
         sourceDiscovery: null,
         catalog: {
           revision: "personal-catalog-1",
@@ -122,6 +120,9 @@ function render(props = {}) {
         disabled: false,
         onQuery() {},
         onRefresh() {},
+        onUseSkill() {
+          return "skill_unavailable";
+        },
         async onSetEnabled() {
           return { applied: true, selectionRevision: "4", reason: null };
         },
@@ -185,7 +186,7 @@ function render(props = {}) {
 test("Skills center renders a compact local management surface", () => {
   const markup = render();
   assert.match(markup, /<h1[^>]*tabindex="-1"[^>]*>Skills<\/h1>/);
-  assert.match(markup, /Manage Skills for your account or working directory/);
+  assert.match(markup, /Keep useful ways of working close at hand/);
   assert.match(markup, /aria-label="Search skills"/);
   assert.match(markup, />Import</);
   assert.match(markup, /Review code changes/);
@@ -198,7 +199,7 @@ test("Skills center renders a compact local management surface", () => {
   assert.doesNotMatch(markup, />\/<|installed/i);
 });
 
-test("Skills center labels only Host-identified built-in skills", () => {
+test("Skills center does not repeat source badges beside skill names", () => {
   const builtin = {
     ...assets[0],
     installId: null,
@@ -218,11 +219,8 @@ test("Skills center labels only Host-identified built-in skills", () => {
   const markup = render({
     management: { ...readyManagement, assets: [assets[0], builtin, external] },
   });
-  assert.match(
-    markup,
-    /Built-in document editor<\/strong><span class="skill-row-builtin">Built-in<\/span>/,
-  );
-  assert.equal((markup.match(/class="skill-row-builtin"/g) ?? []).length, 1);
+  assert.match(markup, /External document editor/);
+  assert.doesNotMatch(markup, /skill-row-builtin|>Built-in<\/span>/);
 });
 
 test("Skills center distinguishes physical recovery from catalog verification", () => {

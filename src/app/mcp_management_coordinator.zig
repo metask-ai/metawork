@@ -681,6 +681,7 @@ const ConfigurationApplyJob = struct {
     input: ?agent.McpRuntimeInput,
     authorizations: mcp_platform.HttpAuthorizations,
     processes: mcp_platform.StdioObservations,
+    connections: mcp_platform.ConnectionObservations,
     allowlists: []agent.McpServerAllowlist,
     budget: ?*mcp_platform.CatalogBudget = null,
     existing_member_count: usize = 0,
@@ -786,6 +787,7 @@ const ConfigurationApplyJob = struct {
         if (self.input) |*input| input.deinit();
         self.authorizations.deinit();
         self.processes.deinit();
+        self.connections.deinit();
         if (!self.product_state_installed) {
             self.manifest.deinit();
             self.preparation.deinit();
@@ -881,6 +883,7 @@ pub const Coordinator = struct {
     installation_elapsed: u32 = 0,
     connection_test_job: ?*ConnectionTestJob = null,
     active_processes: ?mcp_platform.StdioObservations = null,
+    active_connections: ?mcp_platform.ConnectionObservations = null,
     process_attempt: u64 = 0,
     configuration_apply_job: ?*ConfigurationApplyJob = null,
     apply_pending: bool = false,
@@ -1176,6 +1179,7 @@ pub const Coordinator = struct {
         var environment = self.host_environment;
         environment.process_attempt = self.process_attempt;
         environment.process_notifier = .{ .context = self.host.context, .notify_fn = self.host.notify_fn };
+        environment.connection_notifier = .{ .context = self.host.context, .notify_fn = self.host.notify_fn };
         var runtime_build = try mcp_platform.buildRuntime(self.io, self.allocator, &credentials, environment);
         defer runtime_build.deinit();
         const empty_processes: mcp_platform.StdioObservations = .{ .allocator = self.allocator };
@@ -1185,6 +1189,10 @@ pub const Coordinator = struct {
         var processes = try (self.active_processes orelse empty_processes).compose(runtime_build.processes orelse empty_processes, step.member_ids, step.candidate_id);
         var processes_owned = true;
         defer if (processes_owned) processes.deinit();
+        const empty_connections: mcp_platform.ConnectionObservations = .{ .allocator = self.allocator };
+        var connections = try (self.active_connections orelse empty_connections).compose(runtime_build.connections orelse empty_connections, step.member_ids, step.candidate_id);
+        var connections_owned = true;
+        defer if (connections_owned) connections.deinit();
         var input = try self.agent.prepareMcpMembership(generation, if (runtime_build.input) |*value| value else null, step.member_ids);
         var input_owned = true;
         defer if (input_owned) input.deinit();
@@ -1212,6 +1220,7 @@ pub const Coordinator = struct {
             .input = input,
             .authorizations = authorizations,
             .processes = processes,
+            .connections = connections,
             .allowlists = allowlists,
             .budget = self.host_environment.catalog_budget,
             .existing_member_count = step.member_ids.len - @intFromBool(step.target.kind == .add),
@@ -1222,6 +1231,7 @@ pub const Coordinator = struct {
         };
         // Ownership has moved even if thread creation fails.
         processes_owned = false;
+        connections_owned = false;
         preparation_owned = false;
         input_owned = false;
         authorizations_owned = false;
@@ -1576,6 +1586,15 @@ pub const Coordinator = struct {
         if (!self.stopping) if (self.active_processes) |processes| for (processes.slots) |slot| {
             changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
         };
+        // After the process facts: a crash both ends the process and retires
+        // its connection, and Product shows the process diagnostic for it.
+        if (!self.stopping) if (self.active_connections) |connections| for (connections.slots) |slot| {
+            const observation = slot.take() orelse continue;
+            changed = (self.control.observeMcpConnectionLoss(observation.server_id, observation.source) catch |err| failed: {
+                if (self.log_sink) |sink| sink.record(.warn, .@"mcp.connection_observation_unavailable", .{ .@"error" = err, .origin = log.Origin.internal });
+                break :failed false;
+            }) or changed;
+        };
 
         if (self.configuration_apply_job) |apply_job| {
             if (apply_job.finished.load(.acquire)) {
@@ -1599,6 +1618,9 @@ pub const Coordinator = struct {
                             if (self.active_processes) |*old| old.deinit();
                             self.active_processes = apply_job.processes;
                             apply_job.processes = .{ .allocator = self.allocator };
+                            if (self.active_connections) |*old| old.deinit();
+                            self.active_connections = apply_job.connections;
+                            apply_job.connections = .{ .allocator = self.allocator };
 
                             apply_job.product_state_installed = true;
                             apply_job.result = .pending;
@@ -1687,6 +1709,8 @@ pub const Coordinator = struct {
         }
         if (self.active_processes) |*processes| processes.stopNotifications();
         if (self.configuration_apply_job) |job| job.processes.stopNotifications();
+        if (self.active_connections) |*connections| connections.stopNotifications();
+        if (self.configuration_apply_job) |job| job.connections.stopNotifications();
 
         self.cancelConfirmation();
         self.apply_pending = false;
@@ -1720,6 +1744,7 @@ pub const Coordinator = struct {
         self.shutdown();
         std.debug.assert(self.flow == null);
         if (self.active_processes) |*processes| processes.deinit();
+        if (self.active_connections) |*connections| connections.deinit();
         self.* = undefined;
     }
 
@@ -2667,7 +2692,7 @@ test "MCP management reports apply preparation, probe and observation failures" 
         agent_runtime.shutdown() catch {};
         agent_runtime.deinit();
     }
-    var workbench_owner = try test_control.Runtime.init(
+    var control_owner = try test_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         agent_runtime.runtimePort(),
@@ -2695,10 +2720,10 @@ test "MCP management reports apply preparation, probe and observation failures" 
     );
     preparation_owned = false;
     manifest_owned = false;
-    defer workbench_owner.deinit();
+    defer control_owner.deinit();
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        (try workbench_owner.createMcpHttpServer(0, .{
+        (try control_owner.createMcpHttpServer(0, .{
             .display_name = "Remote",
             .url = "https://mcp.example.test/mcp",
         })).outcome,
@@ -2719,7 +2744,7 @@ test "MCP management reports apply preparation, probe and observation failures" 
     var coordinator = Coordinator.init(
         failing.allocator(),
         std.testing.io,
-        workbench_owner.mcpManagementPort(),
+        control_owner.mcpManagementPort(),
         agent_runtime.runtimePort(),
         &credential_store,
         &authorizations,
@@ -2737,12 +2762,12 @@ test "MCP management reports apply preparation, probe and observation failures" 
     try std.testing.expectError(error.OutOfMemory, coordinator.applyConfiguration(.automatic));
     try std.testing.expectEqual(
         mcp_types.McpConfigurationApplyState.failed,
-        product_mcp.testing.state(&workbench_owner.mcp.?).configuration_apply_state,
+        product_mcp.testing.state(&control_owner.mcp.?).configuration_apply_state,
     );
-    const state = product_mcp.testing.state(&workbench_owner.mcp.?);
+    const state = product_mcp.testing.state(&control_owner.mcp.?);
     try std.testing.expect(state.admission == .ready);
     try std.testing.expect(state.admission.ready.selection == null);
-    try std.testing.expectEqual(.current, workbench_owner.inspectMcpDesiredConfiguration().?.runtime_alignment);
+    try std.testing.expectEqual(.current, control_owner.inspectMcpDesiredConfiguration().?.runtime_alignment);
     for (0..3) |_| {
         try std.testing.expect(!coordinator.drain());
         try std.testing.expect(coordinator.configuration_apply_job == null);
@@ -2791,7 +2816,7 @@ test "MCP management reports apply preparation, probe and observation failures" 
 
     // The details page can still request a connection test after a committed disable.
     records.count = 0;
-    try std.testing.expectEqual(.saved, try workbench_owner.setMcpServerEnabled(1, .{ .server_id = id, .enabled = false }));
+    try std.testing.expectEqual(.saved, try control_owner.setMcpServerEnabled(1, .{ .server_id = id, .enabled = false }));
     try std.testing.expectEqual(.rejected, try coordinator.testConnection(2, id));
     try std.testing.expect(coordinator.connection_test_job == null);
     try std.testing.expectEqual(1, records.count);
@@ -2967,7 +2992,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
         agent_runtime.deinit();
     }
     var identity_generator: IdentityGenerator = .{};
-    var workbench_owner = try test_control.Runtime.init(
+    var control_owner = try test_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         agent_runtime.runtimePort(),
@@ -3005,10 +3030,10 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     );
     preparation_owned = false;
     manifest_owned = false;
-    defer workbench_owner.deinit();
+    defer control_owner.deinit();
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        (try workbench_owner.createMcpOauthHttpServer(0, .{
+        (try control_owner.createMcpOauthHttpServer(0, .{
             .display_name = "Remote",
             .url = "https://mcp.example.test/mcp",
             .client = .dynamic_registration,
@@ -3025,7 +3050,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     var coordinator = Coordinator.init(
         std.testing.allocator,
         std.testing.io,
-        workbench_owner.mcpManagementPort(),
+        control_owner.mcpManagementPort(),
         agent_runtime.runtimePort(),
         &credential_store,
         &active_authorizations,
@@ -3046,7 +3071,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     defer coordinator.deinit();
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        (try workbench_owner.createMcpOauthHttpServer(1, .{
+        (try control_owner.createMcpOauthHttpServer(1, .{
             .display_name = "Remote to cancel",
             .url = "https://mcp.example.test/mcp",
             .client = .dynamic_registration,
@@ -3055,7 +3080,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     const cancelled_server_id = "mcp-7d7d7d7d7d7d7d7d7d7d";
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        (try workbench_owner.createMcpOauthHttpServer(2, .{
+        (try control_owner.createMcpOauthHttpServer(2, .{
             .display_name = "Remote with uncertain cancel",
             .url = "https://mcp.example.test/mcp",
             .client = .dynamic_registration,
@@ -3100,7 +3125,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     host_context.finish();
     try std.testing.expect(coordinator.flow == null);
     try std.testing.expectEqual(@as(usize, 5), fake_http.calls.load(.acquire));
-    try std.testing.expect(workbench_owner.mcpAuthorizationOperation() == null);
+    try std.testing.expect(control_owner.mcpAuthorizationOperation() == null);
     try std.testing.expectEqual(@as(usize, 1), host_context.confirmations.load(.acquire));
     try std.testing.expect(host_context.saw_replacement_notice);
 
@@ -3117,7 +3142,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
         coordinator.cancelAuthorization(cancelled_operation_id),
     );
     try std.testing.expect(coordinator.flow == null);
-    try std.testing.expect(workbench_owner.mcpAuthorizationOperation() == null);
+    try std.testing.expect(control_owner.mcpAuthorizationOperation() == null);
     try std.testing.expectEqual(@as(usize, 2), host_context.confirmations.load(.acquire));
 
     fake_http.registration_failure.store(2, .release);
@@ -3132,7 +3157,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
         coordinator.cancelAuthorization(uncertain_start.started),
     );
     try std.testing.expect(coordinator.flow == null);
-    try std.testing.expect(workbench_owner.mcpAuthorizationOperation() == null);
+    try std.testing.expect(control_owner.mcpAuthorizationOperation() == null);
     try std.testing.expectEqual(@as(usize, 3), host_context.confirmations.load(.acquire));
 
     fake_http.registration_failure.store(1, .release);
@@ -3160,7 +3185,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     try std.testing.expect(coordinator.drain());
     host_context.finish();
     try std.testing.expect(coordinator.flow == null);
-    try std.testing.expect(workbench_owner.mcpAuthorizationOperation() == null);
+    try std.testing.expect(control_owner.mcpAuthorizationOperation() == null);
     try std.testing.expectEqual(@as(usize, 2), host_context.opens);
     _ = coordinator.drain();
     try std.testing.expectEqual(@as(usize, 2), host_context.opens);
@@ -3209,7 +3234,7 @@ test "MCP Application coordinator completes dynamic registration and OAuth loopb
     try std.testing.expect(coordinator.flow.?.durable_operation_id != null);
     coordinator.shutdown();
     try std.testing.expect(coordinator.flow == null);
-    try std.testing.expect(workbench_owner.mcpAuthorizationOperation() == null);
+    try std.testing.expect(control_owner.mcpAuthorizationOperation() == null);
     try std.testing.expectEqual(@as(usize, 8), host_context.confirmations.load(.acquire));
 }
 
@@ -3373,7 +3398,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     }
     var identity_generator: IdentityGenerator = .{};
     var locator_generator: LocatorGenerator = .{};
-    var workbench_owner = try test_control.Runtime.init(
+    var control_owner = try test_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         agent_runtime.runtimePort(),
@@ -3392,10 +3417,10 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     );
     preparation_owned = false;
     manifest_owned = false;
-    defer workbench_owner.deinit();
+    defer control_owner.deinit();
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        (try workbench_owner.createMcpOauthHttpServer(0, .{
+        (try control_owner.createMcpOauthHttpServer(0, .{
             .display_name = "Suno",
             .url = SunoLike.endpoint,
             .client = .dynamic_registration,
@@ -3413,7 +3438,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     var coordinator = Coordinator.init(
         std.testing.allocator,
         std.testing.io,
-        workbench_owner.mcpManagementPort(),
+        control_owner.mcpManagementPort(),
         agent_runtime.runtimePort(),
         &credential_store,
         &active_authorizations,
@@ -3457,7 +3482,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
 
     // Signing in again saves the grant. The registered client is reused.
     try std.testing.expect(try coordinator.authorizeOauth(coordinator.control.inspectMcpDesiredConfiguration().?.desired_generation.?, server_id) == .started);
-    try std.testing.expectEqual(@as(usize, 0), workbench_owner.mcp.?.state.authorization_failures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), control_owner.mcp.?.state.authorization_failures.items.len);
     waitForCoordinatorJob(&coordinator);
     try std.testing.expect(coordinator.drain());
     host_context.finish();
@@ -3472,7 +3497,7 @@ test "MCP Application coordinator asks a Suno-like server for every scope" {
     try std.testing.expect(coordinator.flow == null);
     try records.expect(1, .@"mcp.authorization_finished", .info, .{ .mcp_server_id = server_id, .step = "token_exchange", .reason = null, .outcome = "succeeded", .http_status = null, .origin = null });
     try std.testing.expectEqual(@as(usize, 1), suno.registrations.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), workbench_owner.mcp.?.state.authorization_failures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), control_owner.mcp.?.state.authorization_failures.items.len);
     {
         const generation = coordinator.control.inspectMcpDesiredConfiguration().?.desired_generation.?;
         const registry = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try coordinator.control.writeMcpDesiredConfiguration(generation, registry_storage), .{});
@@ -3594,7 +3619,7 @@ test "MCP Application coordinator signs in to an AceDataCloud-like server that n
         agent_runtime.deinit();
     }
     var identity_generator: IdentityGenerator = .{};
-    var workbench_owner = try test_control.Runtime.init(
+    var control_owner = try test_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         agent_runtime.runtimePort(),
@@ -3613,10 +3638,10 @@ test "MCP Application coordinator signs in to an AceDataCloud-like server that n
     );
     preparation_owned = false;
     manifest_owned = false;
-    defer workbench_owner.deinit();
+    defer control_owner.deinit();
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        (try workbench_owner.createMcpOauthHttpServer(0, .{
+        (try control_owner.createMcpOauthHttpServer(0, .{
             .display_name = "Suno by AceDataCloud",
             .url = AceDataLike.endpoint,
             .client = .dynamic_registration,
@@ -3630,7 +3655,7 @@ test "MCP Application coordinator signs in to an AceDataCloud-like server that n
     var coordinator = Coordinator.init(
         std.testing.allocator,
         std.testing.io,
-        workbench_owner.mcpManagementPort(),
+        control_owner.mcpManagementPort(),
         agent_runtime.runtimePort(),
         &credential_store,
         &active_authorizations,
@@ -3669,7 +3694,7 @@ test "MCP Application coordinator signs in to an AceDataCloud-like server that n
     try std.testing.expect(coordinator.drain());
     try std.testing.expect(coordinator.flow == null);
     try std.testing.expect(acedata.token_resource_ok.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), workbench_owner.mcp.?.state.authorization_failures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), control_owner.mcp.?.state.authorization_failures.items.len);
     const registry_storage = try std.testing.allocator.alloc(u8, mcp_configuration.max_store_bytes);
     defer std.testing.allocator.free(registry_storage);
     const generation = coordinator.control.inspectMcpDesiredConfiguration().?.desired_generation.?;

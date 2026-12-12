@@ -1,4 +1,25 @@
 export const enUS = {
+  "model_picker.close": "Close model menu",
+  "model_picker.back": "Back to models",
+  "model_picker.unknown": "Not provided",
+  "model_picker.details": "Model details",
+  "model_picker.inputs": "Capabilities",
+  "model_picker.text": "Text",
+  "model_picker.image": "Images",
+  "model_picker.audio": "Audio",
+  "model_picker.video": "Video",
+  "model_picker.pdf": "PDF",
+  "model_picker.reasoning_effort": "Reasoning effort",
+  "model_picker.effort.minimal": "Minimal",
+  "model_picker.effort.low": "Low",
+  "model_picker.effort.medium": "Medium",
+  "model_picker.effort.high": "High",
+  "model_picker.effort.xhigh": "Extra high",
+  "model_picker.effort.max": "Max",
+  "model_picker.effort_unavailable":
+    "This reasoning effort can't be set right now.",
+  "model_picker.effort_not_saved":
+    "The reasoning effort wasn't saved; the previous one still applies.",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":
@@ -13,6 +34,13 @@ export const enUS = {
   "task.change_project": "Change project",
   "task.project_change_failed":
     "Could not change the project. Refresh and try again.",
+  "task.pin_failed": "Could not update the pin. Refresh and try again.",
+  "task.pin_not_confirmed":
+    "The pin change is not confirmed. Refresh to check whether it is pinned.",
+  "workspace.pin_failed":
+    "Could not update the project pin. Refresh and try again.",
+  "workspace.pin_not_confirmed":
+    "The project pin change is not confirmed. Refresh to check whether it is pinned.",
   "task.draft_preserved":
     "Your original draft was kept. You are viewing the destination project’s draft.",
   "workspace.search": "Search directories",
@@ -93,6 +121,16 @@ export const enUS = {
   "run.guidance.review_permissions": "Check the permissions before continuing.",
   "run.guidance.review_image_input":
     "Confirm that the selected model supports image input, then add the images again.",
+  "run.guidance.review_connector":
+    "Check {name} on the Connectors page, then send again.",
+  "run.guidance.review_workspace":
+    "Make sure the project folder hasn't been moved or deleted, then send again.",
+  "run.environment_fault.connector": "Connector {name} is unavailable",
+  "run.environment_fault.working_directory":
+    "The working folder is missing or cannot be opened",
+  "run.environment_fault.command_start": "The command could not start",
+  "run.environment_fault.other":
+    "The environment hit a fault that retrying can't fix ({tool}: {code})",
   "run.provider_failure.no_response_title": "Could not generate a response",
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
@@ -147,10 +185,6 @@ export const enUS = {
   "run.model_error.empty": "(empty)",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
-  "archive.view": "View",
-  "archive.reading": "This task is archived. Restore it to continue.",
-  "archive.back": "Back to archived tasks",
-  "archive.restore": "Restore task",
 
   "settings.archived_tasks": "Archived tasks",
   "archive.search": "Search archived tasks",
@@ -403,28 +437,30 @@ export const enUS = {
   "about.current_version": "Current version",
   "about.visit_website": "Visit website",
   "about.contact_us": "Contact us",
+  "about.about_us": "About us",
   "report.entry": "Send feedback",
   "report.report_problem": "Report a problem",
   "report.report_error": "Report this error",
   "report.title.suggestion": "Send feedback",
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
-  "report.title.crash": "MetaWork quit unexpectedly",
-  "report.crash_description":
-    "MetaWork did not close normally last time. Send the crash record to Metask? It holds the call stack and the Task and Run numbers that were running, not your conversation.",
   "report.privacy_note":
-    "The report includes the MetaWork version, system and AgentCore version. Your conversation is only sent if you attach it below.",
+    "The report includes the MetaWork version, system details and MetaWork's logs. The logs contain no conversation, file paths or keys. Your conversation is only sent if you attach it below.",
+  "report.detail_logs_note":
+    "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
   "report.description_label": "Description",
   "report.description_placeholder":
     "What happened, or what would you like to see?",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach this Task's conversation",
+  "report.attach_session": "Attach the conversation of “{title}”",
   "report.preparing": "Preparing…",
   "report.preview": "Preview",
   "report.send": "Send",
   "report.sending": "Sending…",
   "report.preview_description":
-    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with credentials hidden; the raw session checkpoint is not sent. Check it before you send it.",
+    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with the account and model credentials MetaWork stores hidden. Other keys in file contents or command output can't be recognized, so check it before you send it. The raw session checkpoint is not sent.",
+  "report.preview_truncated":
+    "The preview shows the first {shown} of {total} characters. The full conversation is uploaded.",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
   "report.upload_session": "Upload",
@@ -446,9 +482,24 @@ export const enUS = {
   "report.result.saved": "The report was saved.",
   "report.result.cancelled": "Saving was cancelled.",
   "report.result.failed": "The report could not be prepared.",
-  "report.automatic_errors": "Report run errors automatically",
-  "report.automatic_errors_help":
-    "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
+  "report.automatic_errors": "Send diagnostic reports automatically",
+  "report.automatic_errors_summary":
+    "When enabled, MetaWork sends a diagnostic report if a model error ends a run or if it detects an unexpected exit at the next startup.",
+  "report.automatic_errors_details": "See what is sent",
+  "report.automatic_errors_model": "Model errors",
+  "report.automatic_errors_model_fields":
+    "Error type, error code, HTTP status, request ID, number of attempts, and the model used.",
+  "report.automatic_errors_exit": "Unexpected exits",
+  "report.automatic_errors_exit_fields":
+    "The previous launch's version, process ID, and start time. When a crash was recorded, the report also includes the fault type, code addresses, and IDs of the interrupted task and run.",
+  "report.automatic_errors_shared": "Every report includes",
+  "report.automatic_errors_shared_fields":
+    "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
+  "report.automatic_errors_excluded":
+    "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
+  "report.attach_recent_session": "Attach a Task's conversation",
+  "report.no_session": "Don't attach",
+  "report.session_task": "Task {id}",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
@@ -531,6 +582,7 @@ export const enUS = {
   "updates.phase.admission": "starting the request",
   "updates.phase.resolve": "finding the server",
   "updates.phase.connect": "connecting",
+  "updates.phase.tls": "negotiating TLS",
   "updates.phase.send": "sending the request",
   "updates.phase.head": "waiting for a reply",
   "updates.phase.body": "reading the reply",
@@ -691,6 +743,11 @@ export const enUS = {
   "task.list": "Tasks",
   "task.expand_projects": "Expand projects",
   "task.collapse_projects": "Collapse projects",
+  "task.pinned": "Pinned",
+  "task.expand_pinned": "Expand pinned",
+  "task.collapse_pinned": "Collapse pinned",
+  "workspace.pin": "Pin project",
+  "workspace.unpin": "Unpin project",
   "task.expand_recent": "Expand recent conversations",
   "task.collapse_recent": "Collapse recent conversations",
   "task.recent": "Recent",
@@ -707,9 +764,13 @@ export const enUS = {
   "plugins.search": "Search plugins",
   "plugins.add": "Add",
   "skills.title": "Skills",
-  "skills.builtin": "Built-in",
+  "skills.source_filter": "Skill source",
+  "skills.source.system": "System",
+  "skills.source.personal": "Personal",
+  "skills.system_empty_title": "No system skills",
+  "skills.system_empty_body": "Skills provided by the system will appear here.",
   "mcp.title": "Connectors",
-  "mcp.subtitle": "Connect external tools and choose what new tasks can use.",
+  "mcp.subtitle": "Connect external tools and choose what tasks can use.",
   "mcp.clear_search": "Clear search",
   "mcp.search_placeholder": "Search connectors and tools",
   "mcp.section.attention": "Needs attention",
@@ -722,11 +783,12 @@ export const enUS = {
   "mcp.status.needs_authentication": "Sign-in required",
   "mcp.status.unreachable": "Cannot connect",
   "mcp.status.invalid_catalog": "Invalid tool catalog",
+  "mcp.status.disconnected": "Disconnected",
   "mcp.transport.stdio": "Local · STDIO",
   "mcp.transport.streamable_http": "Remote · HTTP",
   "mcp.access.not_allowed": "Not allowed",
   "mcp.access.restart_required": "Connecting",
-  "mcp.access.unavailable": "Unavailable to new tasks",
+  "mcp.access.unavailable": "Unavailable to tasks",
   "mcp.banner.applying.title": "Connecting to services",
   "mcp.banner.applying.body":
     "Launching connections, checking the MCP handshake, and discovering tools.",
@@ -748,7 +810,7 @@ export const enUS = {
     "The last known configuration is shown, but changes are paused until recovery completes.",
   "mcp.banner.outcome_unknown.title": "The last save result is unknown",
   "mcp.banner.outcome_unknown.body":
-    "MetaWork has hidden the unconfirmed configuration and paused connector access for new tasks until recovery is complete.",
+    "MetaWork has hidden the unconfirmed configuration and paused connector access for tasks until recovery is complete.",
   "mcp.banner.runtime_unavailable.title":
     "Connector tools are currently unavailable",
   "mcp.banner.runtime_unavailable.body":
@@ -767,15 +829,14 @@ export const enUS = {
   "mcp.detail.advanced": "Advanced settings",
   "mcp.detail.display_name": "Display name",
   "mcp.detail.diagnostic": "Needs attention",
-  "mcp.detail.tool_help":
-    "Newly discovered tools are off by default for new tasks.",
+  "mcp.detail.tool_help": "Newly discovered tools are off by default.",
   "mcp.detail.allowed_count": "Allowed {allowed}/{total}",
   "mcp.detail.no_tools": "This server has not published any usable tools.",
   "mcp.redacted": "MetaWork removed sensitive text from this catalog.",
   "mcp.desired.enabled": "Enabled",
   "mcp.desired.disabled": "Disabled",
   "mcp.existing_tasks_note":
-    "Existing tasks cannot gain newly added tools. Revoked permissions restrict future access.",
+    "Changes apply to every task from its next turn. A turn in progress keeps its current tools.",
   "mcp.add.action": "Add manually",
   "mcp.add.title": "Add a connector",
   "mcp.edit.title": "Edit connection settings",
@@ -863,7 +924,7 @@ export const enUS = {
   "mcp.install.phase.ready":
     "Installation completed. The tools discovered during installation were authorized.",
   "mcp.install.phase.no_tools":
-    "Connected. There are currently no tools available to new tasks.",
+    "Connected. There are currently no tools available to tasks.",
   "mcp.install.phase.failed": "Configuration failed.",
   "mcp.install.phase.cancelled": "Installation cancelled.",
   "mcp.install.phase.cancelling":
@@ -928,13 +989,18 @@ export const enUS = {
   "mcp.next.apply_failed.body":
     "The settings are saved. The server has not loaded.",
   "mcp.next.retry_connection.body":
-    "Retry the saved connection to update tools and new-task access.",
+    "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",
+  "mcp.next.disconnected.reconnecting.body":
+    "The connection to this server was lost and is reconnecting automatically. A task already running can't use it this turn; its next turn will use the restored connection.",
+  "mcp.next.disconnected.stopped.body":
+    "The connection to this server was lost. Several automatic attempts failed, so reconnecting has stopped.",
+  "mcp.next.disconnected.action": "Reconnect now",
   "mcp.next.invalid_catalog.body":
     "This tool catalog cannot be used. Remove the server and add it again.",
   "mcp.next.choose_tools.title": "Choose tools",
   "mcp.next.choose_tools.body":
-    "{count} tools were discovered. Choose which ones new tasks may use.",
+    "{count} tools were discovered. Choose which ones tasks may use.",
   "mcp.next.choose_tools.action": "Choose tools",
   "mcp.mutation.unchanged": "No configuration change was needed.",
   "mcp.mutation.saved": "Connector settings saved.",
@@ -944,16 +1010,16 @@ export const enUS = {
     "The configuration changed elsewhere. The latest saved state was reloaded.",
   "mcp.mutation.rejected": "MetaWork could not apply this change.",
   "mcp.mutation.indeterminate":
-    "The save result is unknown. MetaWork has paused connector access for new tasks.",
+    "The save result is unknown. MetaWork has paused connector access for tasks.",
   "mcp.mutation.failed":
     "The change could not be completed. The last confirmed state is unchanged.",
   "mcp.mutation.enabled":
-    "Server enabled for new tasks. Open tasks keep their current access.",
+    "Server enabled. Tasks can use it from their next turn.",
   "mcp.mutation.disabled":
-    "Server disabled for new tasks. Open tasks keep their current access.",
+    "Server disabled. Tasks stop using it from their next turn.",
   "mcp.tool.not_discovered": "Not in current catalog",
   "mcp.tool.allowed_not_available": "Currently unavailable",
-  "mcp.tool.toggle": "Allow {name} for new tasks",
+  "mcp.tool.toggle": "Allow tasks to use {name}",
   "mcp.detail.allow_all": "Allow all {count}",
   "mcp.confirm.allow_all.title": "Allow every discovered tool?",
   "mcp.confirm.allow_all.body":
@@ -964,18 +1030,18 @@ export const enUS = {
     "Credential submission is temporarily unavailable. An existing selection can be preserved.",
   "mcp.confirm.enable.title": "Enable this server?",
   "mcp.confirm.enable.body":
-    "When the connection is ready, this restores the previous tool access ({count} selected) for new tasks. Open tasks keep their current access.",
+    "When the connection is ready, this restores the previous tool access ({count} selected). Tasks can use them from their next turn.",
   "mcp.confirm.enable.action": "Enable server",
   "mcp.enablement.label": "{server} enabled",
   "mcp.enablement.connection_unavailable":
     "Connection settings are unavailable. Open details to review recovery options.",
   "mcp.enablement.approval_required":
     "Open details and finish connecting this server first.",
-  "mcp.tasks.count": "Task references: {count}",
+  "mcp.tasks.count": "Tasks in progress: {count}",
   "mcp.retained.summary":
-    "Services kept for existing tasks: {count}. They are unavailable to new tasks.",
+    "Disabled or deleted services still connected for tasks in progress: {count}. They disconnect when that turn ends.",
   "mcp.retained.disabled_body":
-    "Existing tasks keep the applied configuration. Changes apply when this service is enabled again.",
+    "A task in progress keeps the applied configuration until its turn ends. Changes apply when this service is enabled again.",
   "mcp.apply_status.pending": "Waiting to connect",
   "mcp.apply_status.rejected": "Change rejected",
   "mcp.apply_status.failed": "Change not applied",
@@ -989,15 +1055,24 @@ export const enUS = {
   "mcp.banner.runtime_unknown.body":
     "Connector changes, tool refresh, and authorization are paused. Restart MetaWork to check the connection state.",
   "mcp.confirm.delete.oauth_body":
-    "Renewal stops after deletion. Existing tasks lose access when the current authorization expires.",
+    "Renewal stops after deletion. A turn in progress loses access when the current authorization expires.",
   "mcp.confirm.delete.title": "Delete this connector?",
   "mcp.confirm.delete.body":
-    "This removes the configuration and prevents new tasks from using this service. Existing tasks keep their current connection, subject to tool permissions.",
+    "This removes the configuration. Tasks stop using this service from their next turn; a turn in progress can use it until it ends.",
   "mcp.confirm.delete.action": "Delete connector",
-  "skills.subtitle": "Manage Skills for your account or working directory.",
+  "skills.subtitle": "Keep useful ways of working close at hand.",
   "skills.import": "Import Skill",
   "skills.import.action": "Import",
   "skills.import_first": "Import your first Skill",
+  "skills.installed": "Installed",
+  "skills.remove": "Remove skill",
+  "skills.use_in_chat": "Use in chat",
+  "skills.use_failed.skill_unavailable":
+    "This skill is not available yet. Refresh the catalog and try again.",
+  "skills.use_failed.draft_too_large":
+    "The new conversation draft is too long to add this skill. Shorten the draft and try again.",
+  "skills.use_failed.connection_unavailable":
+    "MetaWork is not connected right now. Try again in a moment.",
   "skills.install": "Install",
   "skills.reimport": "Reimport",
   "skills.export": "Export",
@@ -1010,11 +1085,9 @@ export const enUS = {
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
   "skills.section.skills": "Skills",
-  "skills.enablement.inherit": "Use personal setting",
-  "skills.scope_label": "Skill scope",
   "skills.source_directory_error":
     "Could not check the Skill directory: {reason}.",
-  "skills.scope.personal": "Personal",
+  "skills.import_target.personal": "Install to Personal Skills",
   "skills.status.pending": "Pending verification",
   "skills.status.recovery_required": "Recovery required",
   "skills.restart_recovery_body":
@@ -1034,7 +1107,7 @@ export const enUS = {
     "Choose a folder with SKILL.md at its root or in one wrapper folder.",
   "skills.choose_again": "Choose again",
   "skills.import_error.invalid_scope":
-    "Choose an available personal or working directory scope.",
+    "Importing to Personal Skills is unavailable. Refresh and try again.",
   "skills.import_error.invalid_preview":
     "This confirmation has expired or is no longer valid. Choose the source again.",
   "skills.import_error.source_unavailable":
@@ -1070,9 +1143,9 @@ export const enUS = {
   "skills.import_error.catalog_loading":
     "Skills are still being checked or verified. Wait, then confirm again.",
   "skills.import_error.workspace_changed":
-    "Working directory authorization has changed. Choose the directory and confirm again.",
+    "Access to the installation folder has changed. Choose the import source again.",
   "skills.import_error.workspace_unavailable":
-    "The working directory is unavailable. Restore folder authorization and try again.",
+    "The installation folder is unavailable. Check folder access and try again.",
   "skills.import_error.capacity_reached":
     "There is not enough processing capacity right now. Try again later.",
   "skills.import_error.shutting_down":
@@ -1117,7 +1190,7 @@ export const enUS = {
   "skills.detail.unavailable": "The Skill file is temporarily unavailable.",
   "skills.uninstall_confirm_title": "Uninstall “{skill}”?",
   "skills.uninstall_confirm":
-    "Its managed files will be removed from your personal Skill directory. This cannot be undone from MetaWork.",
+    "Uninstalling removes this Skill from the shared .agents/skills directory. Other clients that use this directory will no longer be able to load it from there.",
   "skills.exported": "Exported {file}",
   "skills.error.preview": "This source could not be validated as a Skill.",
   "skills.error.mutation": "The Skill change could not be completed.",
@@ -1221,6 +1294,8 @@ export const enUS = {
   "task.signal.archived": "Archived",
   "task.actions": "Task actions",
   "task.actions_for": "Actions for “{title}”",
+  "task.pin": "Pin conversation",
+  "task.unpin": "Unpin conversation",
   "task.rename": "Rename",
   "task.rename_title": "Rename task",
   "task.rename_name": "Task name",
@@ -1311,8 +1386,10 @@ export const enUS = {
   "mutation.reason.continuation_cancelled": "Further processing was cancelled.",
   "mutation.reason.approval_mode_change":
     "The approval mode change stopped this run. The message was kept so you can resend it.",
+  "input.size_limit":
+    "This input uses {measured} bytes. The limit is {limit} bytes.",
   "mutation.reason.combined_input_too_large":
-    "The combined messages exceed the input limit. Send them separately.",
+    "This input exceeds the limit for one run. Shorten it or send it in parts.",
   "mutation.reason.edit_and_rerun":
     "Editing an earlier message took this one out of the conversation. It was kept so you can resend it.",
   "mutation.reason.rewind_compacted":
@@ -1337,7 +1414,7 @@ export const enUS = {
   "mutation.reason.resource_limit":
     "This run’s additional input limit was reached. The message was not sent.",
   "mutation.reason.checkpoint_budget_required":
-    "This run has insufficient context capacity. The message was not sent.",
+    "The additional message was not sent. The run input or the remaining conversation space may be the limit.",
   "mutation.reason.unsupported_input":
     "This additional input is unsupported. Your draft is preserved.",
   "mutation.reason.admission_failed":
@@ -1437,7 +1514,6 @@ export const enUS = {
   "run.terminal.partial_failed": "Work failed before the response was complete",
   "run.conversation_history_excluded":
     "This message remains in the task history, but is not included in the restored model context. You can still continue with a new message.",
-  "process.complete": "Completed",
   "process.kinds": "{n} kinds of actions",
   "process.failed": "{n} failed",
   "process.unfinished": "{n} unfinished",
@@ -1536,7 +1612,6 @@ export const enUS = {
   "process.other.count": "{n} tool calls",
   "process.other.one": "{n} tool call",
   "run.process.title": "Execution details",
-  "run.process.elapsed": "Turn time {duration}",
   "run.process.toggle_tool": "Show or hide details for {name}",
   "run.process.tool_detail": "Details for {name}",
   "run.process.tools_loading": "Loading tool calls…",
@@ -1728,7 +1803,7 @@ export const enUS = {
   "task.rail.label": "Conversation navigation",
   "task.rail.turn": "Turn {turn}",
   "task.rail.separator": ", ",
-  "inspector.mcp_authority": "Connectors at creation",
+  "inspector.mcp_authority": "Connectors in the latest turn",
   "inspector.mcp_selected": "Tools selected",
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
@@ -1851,13 +1926,13 @@ export const enUS = {
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
   "approval.partial_preview":
-    "Only part of this operation is shown. Open operation details to see it in full.",
+    "Only part of this operation is shown. Open Request information to see it in full.",
   "approval.command_effects":
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
-    "The command is unavailable. View operation details.",
-  "approval.full_request": "View operation details",
-  "approval.hide_request": "Hide operation details",
+    "The command is unavailable. Open Request information to review its arguments.",
+  "approval.full_request": "Request information",
+  "approval.hide_request": "Hide request information",
   "approval.handoff.rejection_limit":
     "Repeated review denials require your decision for this operation. Automatic review resumes afterward.",
   "approval.handoff.unavailable":
@@ -1876,7 +1951,7 @@ export const enUS = {
     "Automatic review has not considered your new instructions. Please confirm.",
   "approval.handoff.state_changed":
     "Permission settings changed. Please confirm again.",
-  "approval.allow_tool": "Allow {tool}?",
+  "approval.allow_tool": "Allow using {tool}?",
   "approval.arguments": "Arguments",
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
@@ -1890,8 +1965,49 @@ export const enUS = {
   "approval.scope_once": "Only this operation",
   "approval.scope_session_available":
     "The full operation details must match this request exactly.",
-  "approval.session_expiry":
-    "Expires when this session ends. Does not apply to new conversations.",
+  "approval.session_expiry": "Applies only to this task, never to other tasks.",
+  "approval.handoff.sensitive_location":
+    "This involves a sensitive location. Please confirm.",
+  "approval.handoff.unverifiable_target":
+    "MetaWork can't verify this operation's target. Please confirm.",
+  "approval.note.sensitive_location": "This is a sensitive location: {place}.",
+  "approval.note.sensitive_search":
+    "The search covers a sensitive location: {place}.",
+  "approval.note.sensitive_command":
+    "The command names a sensitive location: {place}.",
+  "approval.note.unverifiable_path":
+    "MetaWork can't verify whether this path leads to a sensitive location.",
+  "approval.note.unverifiable_url":
+    "MetaWork can't verify which site this address actually reaches.",
+  "approval.allow_session_place": "Allow future reads of this location",
+  "approval.deny_session_place": "Deny future reads of this location",
+  "approval.allow_session_host": "Allow future visits to {host}",
+  "approval.deny_session_host": "Deny future visits to {host}",
+  "approval.scope_place_read":
+    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_list":
+    "Only listing file names in this location is covered, not reading their contents.",
+  "approval.scope_place_search":
+    "Only searching file contents in this location is covered. Results show the matching content.",
+  "approval.scope_host_session":
+    "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
+  "approval.place.ssh": "SSH keys (~/.ssh)",
+  "approval.place.gnupg": "GPG keys (~/.gnupg)",
+  "approval.place.aws": "AWS credentials (~/.aws)",
+  "approval.place.azure": "Azure credentials (~/.azure)",
+  "approval.place.gcloud": "Google Cloud credentials",
+  "approval.place.kube": "Kubernetes configuration (~/.kube)",
+  "approval.place.docker": "Docker sign-in (~/.docker)",
+  "approval.place.gh": "GitHub CLI token",
+  "approval.place.git_credentials": "Git credentials (~/.git-credentials)",
+  "approval.place.netrc": "Sign-in file (.netrc)",
+  "approval.place.package_tokens": "Package registry tokens (.npmrc, .pypirc)",
+  "approval.place.ai_tools": "Other AI tools' credentials and conversations",
+  "approval.place.browser_profiles":
+    "Browser profiles (cookies, passwords, history)",
+  "approval.place.os_credentials": "System credential store",
+  "approval.place.metawork_data":
+    "MetaWork data (other tasks' records, settings and logs)",
   "approval.why_again": "Why MetaWork is asking again",
   "approval.reason_allowed_once":
     "The previous approval applied only to that request.",
@@ -1988,6 +2104,7 @@ export const enUS = {
   "settings.instructions.contains_credential":
     "The file contains a credential MetaWork stores, so it is not shown here. Open the path above in another editor to change it.",
   "settings.general_basics": "Basics",
+  "settings.privacy_diagnostics": "Privacy and diagnostics",
   "settings.automatic_workspace.title": "Automatic Workspace location",
   "settings.automatic_workspace.help":
     "New automatic workspaces use a new random folder inside this location. Existing tasks and conversations do not move.",
@@ -2052,9 +2169,9 @@ export const enUS = {
   "settings.models_reset_action": "Recover model configuration",
   "settings.models_reset_dialog_title": "Recover model configuration?",
   "settings.models_reset_dialog_body":
-    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared and the custom model keys it can identify are removed from the system credential store; your account, Tasks, Workspaces, and conversations stay intact.",
+    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared; the custom model keys it names stay in the system credential store, and your account, Tasks, Workspaces, and conversations stay intact.",
   "settings.models_credentials_retained":
-    "Some credentials may not have been cleaned up: the original configuration named custom model keys this version could not identify, and they may still be in the system credential store. The original file was saved aside.",
+    "The original configuration was saved aside. The custom model keys it names are still in the system credential store.",
   "settings.models_reset_confirm": "Recover and continue",
   "settings.models_reset_pending": "Recovering…",
   "settings.models_reset_failed":
@@ -2084,8 +2201,10 @@ export const enUS = {
     "Shows the current mode of this conversation. Change it in the composer.",
   "permission.task.full_access.help":
     "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
-  "permission.change.stop_help":
-    "Stops the current run before switching; the run will not restart automatically.",
+  "approval.previous_policy":
+    "This request uses the rules in effect before the mode changed.",
+  "permission.change.live_help":
+    "Takes effect right away. Operations already in progress continue.",
   "permission.change.pending": "Changing approval mode…",
   "permission.change.recovering":
     "The change did not complete. Restoring the original conversation…",
@@ -2207,7 +2326,7 @@ export const enUS = {
   "settings.custom_model_image_input.unsupported": "Not supported",
   "settings.custom_model_image_input.unknown": "Not sure",
   "settings.custom_model_image_input_help":
-    "With “Not sure”, MetaWork decides from the model name and treats unknown models as text-only.",
+    "With “Not sure”, MetaWork decides from the model name. When it cannot tell, a message with images reports that the model cannot accept them; choose “Supported” and try again.",
   "settings.custom_model_remove_confirm": "Remove model?",
   "settings.custom_model_remove_description":
     "After removing “{model}”, it will no longer be selectable for new tasks. Existing tasks and their history will be kept.",
@@ -2244,6 +2363,7 @@ export const enUS = {
   "cause.agent_failure": "Agent execution failed",
   "cause.provider_failure": "Model service request failed",
   "cause.tool_failure": "The tool process could not complete",
+  "cause.environment_unavailable": "The runtime environment is unavailable",
   "cause.image_input_unsupported":
     "The current model could not accept this image input",
   "cause.dependency_contract_failure": "Task runtime became incompatible",
@@ -2257,6 +2377,19 @@ export const enUS = {
     "Skill execution did not start because it is not allowed in this task",
   "cause.skill_unavailable":
     "Skill execution did not start because it is unavailable in the current execution environment",
+  "cause.conversation_too_large": "Conversation size limit reached",
+  "cause.checkpoint_item_too_large":
+    "One item exceeded the limit during this run, such as an expanded skill or a single result",
+  "cause.admission_budget_unknown":
+    "Message not sent. Either the input is too large or the conversation has too little space left",
+  "cause.max_turns": "Maximum turns reached for this run",
+  "run.guidance.compact_conversation":
+    "Compact the conversation to continue. Start a new task if recent messages still do not fit.",
+  "run.save_limit":
+    "The conversation exceeded the save limit. The last recovery point is run {run}.",
+  "run.save_limit_no_point":
+    "The conversation exceeded the save limit. No recovery point is available.",
+  "run.compact_conversation": "Compact conversation",
   "cause.resource_limit": "Task runtime resource limit reached",
   "cause.permission_required":
     "The run could not continue without the required permission",
@@ -2334,10 +2467,11 @@ export const enUS = {
     "The selected skill is disabled for this task.",
   "mutation.reason.invalid_skill_arguments":
     "Review the message or choose another Skill, then try again.",
-  "mutation.reason.missing_instruction":
-    "Describe what you want the Agent to do with the attached text.",
+  "mutation.reason.missing_instruction": "The message text is empty.",
   "mutation.reason.unsupported_attachment":
     "The attachment is no longer available or valid.",
+  "mutation.reason.mcp_update_failed":
+    "Connectors could not be updated, so this turn did not start. Try again.",
   "mutation.reason.capacity_reached":
     "MetaWork is at capacity. Finish or close some work, then try again.",
   "mutation.reason.shutting_down":
@@ -2425,6 +2559,7 @@ export const enUS = {
   "scheduled.open_run": "View run",
   "scheduled.occurrence.completed": "Completed",
   "scheduled.occurrence.failed": "Run failed",
+  "scheduled.occurrence.failed_with_cause": "Run failed · {cause}",
   "scheduled.occurrence.running": "Running",
   "scheduled.occurrence.skipped": "Skipped",
   "scheduled.occurrence.rejected": "Could not start",
@@ -2560,7 +2695,7 @@ export const enUS = {
     "Authorization will be recovered before this connection is retried automatically.",
   "mcp.banner.authorization.title": "Authorization in progress",
   "mcp.banner.authorization.body":
-    "New server connections wait until authorization finishes. Existing tasks keep their current tools.",
+    "Until authorization finishes, this service is not offered to tasks. Other services are not affected.",
   "mcp.authorization.busy": "Another OAuth authorization is in progress.",
   "mcp.authorization.started": "OAuth authorization started.",
   "mcp.authorization.rejected": "OAuth authorization could not start.",

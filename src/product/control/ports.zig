@@ -234,6 +234,7 @@ pub const McpManagementPort = struct {
     cancel_installation_fn: *const fn (*anyopaque, []const u8, u64) anyerror!mcp_contract.ManagementOutcome,
     release_installation_fn: *const fn (*anyopaque, u64) void,
     observe_process_fn: *const fn (*anyopaque, mcp_contract.ProcessObservation) anyerror!bool,
+    observe_connection_loss_fn: *const fn (*anyopaque, []const u8, [32]u8) anyerror!bool,
     inspect_fn: *const fn (*anyopaque) ?mcp_contract.ManagementInspection,
     write_desired_fn: *const fn (*anyopaque, u64, []u8) anyerror![]const u8,
     begin_connection_test_fn: *const fn (*anyopaque, []const u8) anyerror!void,
@@ -293,6 +294,9 @@ pub const McpManagementPort = struct {
 
     pub fn observeMcpProcess(self: McpManagementPort, observation: mcp_contract.ProcessObservation) !bool {
         return self.observe_process_fn(self.context, observation);
+    }
+    pub fn observeMcpConnectionLoss(self: McpManagementPort, server_id: []const u8, source: [32]u8) !bool {
+        return self.observe_connection_loss_fn(self.context, server_id, source);
     }
     pub fn inspectMcpDesiredConfiguration(self: McpManagementPort) ?mcp_contract.ManagementInspection {
         return self.inspect_fn(self.context);

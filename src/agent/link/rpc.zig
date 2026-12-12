@@ -78,7 +78,7 @@ pub const Method = enum(u16) {
     run_request_termination = 32,
     activate_mcp = 33,
     create_mcp_admission_selection = 34,
-    prepare_mcp_restore_selection = 35,
+    // 35 named prepare_mcp_restore_selection until revision 9; never reuse.
     apply_mcp_configuration = 36,
     probe_mcp = 37,
     capture_restore_inputs = 38,
@@ -89,6 +89,11 @@ pub const Method = enum(u16) {
     refresh_skill_catalog = 41,
     skill_policy_matches = 42,
     set_instructions = 43,
+    run_update_permission_mode = 44,
+    /// Replaces an idle Session's MCP selection; null names none.
+    update_mcp_selection = 45,
+    /// Sets an idle Session's reasoning effort; null names the default.
+    set_reasoning_effort = 46,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -99,7 +104,6 @@ pub const Method = enum(u16) {
             .restore_admission,
             .activate_mcp,
             .create_mcp_admission_selection,
-            .prepare_mcp_restore_selection,
             .apply_mcp_configuration,
             .probe_mcp,
             .query_skill_catalog,
@@ -141,6 +145,10 @@ pub const Callback = enum(u16) {
     video_commit = 12,
     vision_read = 13,
     office_read = 14,
+    /// AgentCore retired a connection on this transport after a FATAL
+    /// exchange; only a catalog refresh opens a replacement. Names the
+    /// transport.
+    mcp_connection_lost = 15,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -175,6 +183,7 @@ pub const HttpRequest = struct {
     require_identity_encoding: bool,
     streams: bool,
     connect_timeout_ms: u32,
+    idle_timeout_ms: u32,
     source: []const u8,
 };
 
@@ -199,15 +208,18 @@ comptime {
     }
 }
 
-pub const HttpOutcome = union(enum) {
-    response: struct {
-        status: u16,
-        body: []const u8,
-        /// A streamed response, read whole by the Host, for the Run's
-        /// receiver to read once the request is over.
-        stream: ?struct { content_type: ?[]const u8, content_length: ?u64, bytes: []const u8 },
+pub const HttpOutcome = struct {
+    evidence: contract.http_transport.Evidence,
+    outcome: union(enum) {
+        response: struct {
+            status: u16,
+            body: []const u8,
+            /// A streamed response, read whole by the Host, for the Run's
+            /// receiver to read once the request is over.
+            stream: ?struct { content_type: ?[]const u8, content_length: ?u64, bytes: []const u8 },
+        },
+        failure: HttpFailure,
     },
-    failure: HttpFailure,
 };
 
 /// That a Run may ask the Host to install an MCP server, for this Task. The
@@ -240,7 +252,6 @@ pub const McpActivationOutcome = union(enum) {
 /// already names.
 pub const RestoreInputs = struct {
     skill: ?[]const []const u8,
-    mcp: ?mcp_catalog.RestoreSelectionWire,
     permission_mode: control.PermissionMode,
     shell_policy: control.ShellPolicy,
     permission_interaction: surface.PermissionInteraction,
@@ -299,6 +310,7 @@ pub const SessionRestoreRoute = struct {
 };
 
 pub const RestoreExpectation = struct {
+    revoke_session_grants: bool = false,
     logical_session_id: []const u8,
     checkpoint_generation: u64,
     last_run_id: u64,
@@ -398,7 +410,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_open => struct { purpose: mcp_connector.Purpose, era: mcp_connector.Era, timeout_ms: u32 },
         .mcp_request => struct { bytes: []const u8, timeout_ms: u32, tool: bool },
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
-        .mcp_close, .mcp_release, .mcp_install_wake => Empty,
+        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => Empty,
         .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
@@ -414,7 +426,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_open => McpOpened,
         .mcp_request => McpExchanged,
         .mcp_notify => ?mcp_connector.Failure,
-        .mcp_close, .mcp_release, .mcp_install_wake => void,
+        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => void,
         .mcp_install_put => contract.McpInstallationResult,
         .office_read => contract.read_office.Outcome,
         .vision_read => contract.view_image.Read,
@@ -444,6 +456,7 @@ fn MethodRequest(comptime method: Method) type {
         .restore_admission => struct { releasing_route_id: ?u64 },
         .close => struct { interruption: control.ExternalInterruption },
         .set_model => struct { model: []const u8 },
+        .set_reasoning_effort => struct { effort: ?surface.ReasoningEffort },
         .update_permission_mode => struct { expected: control.PermissionMode, target: control.PermissionMode },
         .rewind_to_user_message => struct { position: u64 },
         .set_instructions => surface.Instructions,
@@ -464,6 +477,7 @@ fn MethodRequest(comptime method: Method) type {
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
+        .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
         .run_submit_input => struct { run_id: u64, generation: u64, input_id: u64, text: []const u8 },
         .run_request_termination => struct { run_id: u64, generation: u64, signal: control.TerminationSignal },
         .activate_mcp, .capture_restore_inputs => Empty,
@@ -471,15 +485,11 @@ fn MethodRequest(comptime method: Method) type {
             activation: mcp_catalog.ActivationWire,
             allowlists: []const mcp_catalog.ServerAllowlist,
         },
-        .prepare_mcp_restore_selection => struct {
-            original: mcp_catalog.RestoreSelectionWire,
-            activation: mcp_catalog.ActivationWire,
-            ceiling: []const mcp_catalog.ActivationTool,
-        },
         .apply_mcp_configuration, .probe_mcp => McpMembership,
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
+        .update_mcp_selection => struct { selection: ?mcp_catalog.SelectionWire },
     };
 }
 
@@ -492,6 +502,7 @@ fn MethodResponse(comptime method: Method) type {
         .stop_event_delivery,
         .clear_skill_policy,
         .set_model,
+        .set_reasoning_effort,
         .update_credential,
         .request_termination,
         .cancel_prepared_run,
@@ -515,16 +526,16 @@ fn MethodResponse(comptime method: Method) type {
         .copy_pending_ui_request => shapes.PendingUiRequest,
         .export_checkpoint => ExportResponse,
         .run_execute => shapes.TerminalResult,
+        .run_update_permission_mode => control.LivePermissionUpdate,
         .run_submit_input => control.InputSubmission,
         .run_input_observation => ?control.InputObservation,
         .run_request_termination => control.TerminationRequestResult,
         .activate_mcp, .probe_mcp => McpActivationOutcome,
         .create_mcp_admission_selection => ?mcp_catalog.SelectionWire,
-        .prepare_mcp_restore_selection => mcp_catalog.SelectionWire,
         .apply_mcp_configuration => surface.McpConfigurationApplyOutcome,
         .capture_restore_inputs => RestoreInputs,
         .query_skill_catalog => SkillAcquisition,
-        .release_skill_catalog, .refresh_skill_catalog => void,
+        .release_skill_catalog, .refresh_skill_catalog, .update_mcp_selection => void,
         .skill_policy_matches => bool,
     };
 }
@@ -689,6 +700,7 @@ pub fn openOptionsToWire(
             try mcp_catalog.selectionToWire(selection, scratch)
         else
             null,
+        .durable_budget = value.durable_budget,
         .operation_id_floor = value.operation_id_floor,
     };
 }
@@ -730,6 +742,7 @@ pub fn openOptionsFromWire(
             .skill_catalog = skill_lease,
             .skill_policy = value.skill_policy,
             .mcp_selection = selection,
+            .durable_budget = value.durable_budget,
             .operation_id_floor = value.operation_id_floor,
         },
         .selection = selection,
@@ -797,6 +810,25 @@ test "a request carries its method and handle ahead of its body" {
     defer arena.deinit();
     const value = try decodeRequest(.set_model, arena.allocator(), received.body);
     try testing.expectEqualStrings("fixture", value.model);
+}
+
+test "a reasoning effort crosses to the execution half, and so does asking for the default" {
+    for ([_]?surface.ReasoningEffort{ .max, .minimal, null }) |effort| {
+        const bytes = try encodeRequest(.set_reasoning_effort, testing.allocator, 9, .{ .effort = effort });
+        defer testing.allocator.free(bytes);
+        const received = try decodeRequestHeader(bytes);
+        try testing.expectEqual(Method.set_reasoning_effort, received.method);
+        try testing.expectEqual(@as(u64, 9), received.handle);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const value = try decodeRequest(.set_reasoning_effort, arena.allocator(), received.body);
+        try testing.expectEqual(effort, value.effort);
+    }
+    const accepted = try encodeOk(.set_reasoning_effort, testing.allocator, {});
+    defer testing.allocator.free(accepted);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = (try decodeResponse(.set_reasoning_effort, arena.allocator(), accepted)).ok;
 }
 
 test "a Run's selected Skill crosses with its parts" {
@@ -869,6 +901,44 @@ test "user instruction documents cross whole, both at their limit, and the answe
         @as(error_code.LinkError, error.InstructionsUpdateFailed),
         (try decodeResponse(.set_instructions, arena.allocator(), refused)).err,
     );
+}
+
+test "an MCP selection replacement crosses with its owner, generation and selectors, or as none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const selectors = [_]mcp_catalog.Selector{
+        .{ .binding_identity = @splat(7), .tool_name = "echo" },
+        .{ .binding_identity = @splat(9), .tool_name = "search" },
+    };
+    const published = [_]mcp_catalog.ActivationTool{
+        .{ .server_id = "fixture", .name = "echo" },
+        .{ .server_id = "second", .name = "search" },
+    };
+    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published };
+    for ([_]?mcp_catalog.SelectionWire{ sent, null }) |selection| {
+        const bytes = try encodeRequest(.update_mcp_selection, testing.allocator, 4, .{ .selection = selection });
+        defer testing.allocator.free(bytes);
+        const received = try decodeRequestHeader(bytes);
+        try testing.expectEqual(Method.update_mcp_selection, received.method);
+        try testing.expect(received.method.namesSession());
+        const value = try decodeRequest(.update_mcp_selection, arena.allocator(), received.body);
+        if (selection) |expected| {
+            const actual = value.selection.?;
+            try testing.expectEqual(expected.owner_id, actual.owner_id);
+            try testing.expectEqual(expected.generation, actual.generation);
+            try testing.expectEqual(@as(usize, 2), actual.selectors.len);
+            try testing.expectEqualSlices(u8, &expected.selectors[1].binding_identity, &actual.selectors[1].binding_identity);
+            try testing.expectEqualStrings("search", actual.selectors[1].tool_name);
+            try testing.expectEqualStrings("second", actual.published_tools[1].server_id);
+        } else try testing.expect(value.selection == null);
+    }
+    // A refusal keeps its own cause, so Product can tell a refresh window
+    // from a stale or rejected selection.
+    for ([_]error_code.LinkError{ error.McpRefreshInProgress, error.StaleMcpSelection, error.InvalidMcpSelection, error.McpSelectionUpdateFailed, error.SessionPoisoned }) |cause| {
+        const refused = try encodeError(testing.allocator, cause);
+        defer testing.allocator.free(refused);
+        try testing.expectEqual(cause, (try decodeResponse(.update_mcp_selection, arena.allocator(), refused)).err);
+    }
 }
 
 test "a method number this build does not declare is refused, not guessed" {
@@ -1000,6 +1070,17 @@ test "a callback is read with the callback set, and a control frame says which i
         mcp_connector.Failure.cancelled,
         (try decodeResponse(Callback.mcp_request, arena.allocator(), answer)).ok.failure,
     );
+
+    // A retired connection is reported by the transport it ran on.
+    const lost = try encodeRequest(Callback.mcp_connection_lost, testing.allocator, 4, .{});
+    defer testing.allocator.free(lost);
+    const lost_header = try decodeHeader(Callback, lost);
+    try testing.expectEqual(Callback.mcp_connection_lost, lost_header.method);
+    try testing.expectEqual(@as(u64, 4), lost_header.handle);
+    _ = try decodeRequest(Callback.mcp_connection_lost, arena.allocator(), lost_header.body);
+    const lost_answer = try encodeOk(Callback.mcp_connection_lost, testing.allocator, {});
+    defer testing.allocator.free(lost_answer);
+    try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
 
     for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);

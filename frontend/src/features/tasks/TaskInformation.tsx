@@ -178,18 +178,20 @@ export function TaskInformation({
                   )}
                 </>
               )}
-              <div>
-                <dt>{t("inspector.mcp_authority")}</dt>
-                <dd>
-                  {t(
-                    task.mcpAuthority.kind === "unavailable"
-                      ? "inspector.mcp_unavailable"
-                      : task.mcpAuthority.selection === "selected"
-                        ? "inspector.mcp_selected"
-                        : "inspector.mcp_none",
-                  )}
-                </dd>
-              </div>
+              {task.mcpAuthority && (
+                <div>
+                  <dt>{t("inspector.mcp_authority")}</dt>
+                  <dd>
+                    {t(
+                      task.mcpAuthority.kind === "unavailable"
+                        ? "inspector.mcp_unavailable"
+                        : task.mcpAuthority.selection === "selected"
+                          ? "inspector.mcp_selected"
+                          : "inspector.mcp_none",
+                    )}
+                  </dd>
+                </div>
+              )}
               {permissionProfilesEnabled && (
                 <div>
                   <dt>{t("permission.task.label")}</dt>

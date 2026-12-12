@@ -1,5 +1,5 @@
-//! Workbench-held Product MCP runtime state and freshness authority.
-//! This module owns product state, not Workbench executor workers.
+//! Product Control-held Product MCP runtime state and freshness authority.
+//! This module owns product state, not Product Control executor workers.
 
 const std = @import("std");
 const lifecycle = @import("metawork_agent_contract");
@@ -11,7 +11,7 @@ pub const McpHostCapabilities = struct {
     oauth: bool = false,
 };
 
-/// Successful Workbench initialization consumes `preparation` and
+/// Successful Product Control initialization consumes `preparation` and
 /// `activation`; failure consumes neither. App clears its optional activation
 /// owner only after init returns successfully.
 pub const McpStartupConfiguration = struct {
@@ -444,17 +444,30 @@ pub const McpOauthRuntimeCommit = struct {
     }
 };
 
-/// Process-lifetime Task cap. It owns names and provenance, never credentials.
+/// What one Task's Session holds: each selected tool with the source version
+/// it was selected under. It owns no credential. Replaced when a Run's
+/// admission replaces the Session's selection and released when the Task is
+/// deleted. A member the user disabled, deleted or changed the source of is
+/// kept only while that Task has a Run in progress: an idle Task's next Run
+/// replaces its selection before any tool can be called. A member the user
+/// still configures but cannot be reached for now stays held, idle or not:
+/// the Session keeps its selection and grants, and AgentCore leaves out its
+/// tools in each Run until the server is back.
 pub const McpTaskReference = struct {
     pub const Tool = struct {
         server_id: []const u8,
         name: []const u8,
         fingerprint: [32]u8,
-        allowed: bool = true,
+        /// Set when a Run starts while the user still configures this tool's
+        /// member but it cannot be loaded: AgentCore leaves the tool out of
+        /// that Run, so the Run keeps nothing loaded for it.
+        unloadable_at_run_start: bool = false,
     };
     arena: std.heap.ArenaAllocator,
     task_id: u64,
     tools: []Tool,
+    /// Whether the Task has a Run in progress.
+    in_flight: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, task_id: u64, selection: *const lifecycle.McpSelection, servers: []const mcp_configuration.ServerWire) (std.mem.Allocator.Error || error{InvalidMcpSelection})!McpTaskReference {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -472,20 +485,121 @@ pub const McpTaskReference = struct {
         self.arena.deinit();
         self.* = undefined;
     }
-
-    pub fn reconcile(self: *McpTaskReference, desired: mcp_configuration.RegistryWire) void {
-        for (self.tools) |*tool| {
-            // A deletion preserves the last explicitly committed ceiling.
-            const server = findMcpServer(desired.servers, tool.server_id) orelse continue;
-            tool.allowed = for (server.tools) |name| {
-                if (std.mem.eql(u8, name, tool.name)) break true;
-            } else false;
-            if (std.mem.eql(u8, &tool.fingerprint, &mcp_configuration.runtimeDescriptorFingerprint(server)) and !mcp_configuration.serverRuntimeAuthorizationReady(server)) tool.allowed = false;
-        }
-    }
 };
 
-pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry };
+const membership_digest_domain = "metawork.mcp.membership.v1";
+
+/// The membership digest of no MCP tool.
+pub fn emptyMcpMembershipDigest() [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(membership_digest_domain, &digest, .{});
+    return digest;
+}
+
+/// Digest of an MCP membership: every selected tool with the runtime
+/// descriptor fingerprint of its server, independent of order. A null and an
+/// empty selection share one digest, since both give a Session no MCP tool.
+pub fn mcpMembershipDigest(
+    allocator: std.mem.Allocator,
+    selection: ?*const lifecycle.McpSelection,
+    servers: []const mcp_configuration.ServerWire,
+) (std.mem.Allocator.Error || error{InvalidMcpSelection})![32]u8 {
+    const selected: []const lifecycle.McpActivationTool = if (selection) |value| value.selectedTools() else &.{};
+    const tools = try allocator.alloc(McpTaskReference.Tool, selected.len);
+    defer allocator.free(tools);
+    for (selected, tools) |tool, *entry| {
+        const applied = findMcpServer(servers, tool.server_id) orelse return error.InvalidMcpSelection;
+        entry.* = .{ .server_id = tool.server_id, .name = tool.name, .fingerprint = mcp_configuration.runtimeDescriptorFingerprint(applied) };
+    }
+    return mcpMembershipDigestOf(tools);
+}
+
+/// The membership digest of `tools`, each with the source version it is
+/// held under; sorts `tools` in place.
+pub fn mcpMembershipDigestOf(tools: []McpTaskReference.Tool) [32]u8 {
+    const order = struct {
+        fn lessThan(_: void, left: McpTaskReference.Tool, right: McpTaskReference.Tool) bool {
+            return switch (std.mem.order(u8, left.server_id, right.server_id)) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.lessThan(u8, left.name, right.name),
+            };
+        }
+    };
+    std.mem.sort(McpTaskReference.Tool, tools, {}, order.lessThan);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(membership_digest_domain);
+    for (tools) |tool| {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, tool.server_id.len, .little);
+        hash.update(&length);
+        hash.update(tool.server_id);
+        std.mem.writeInt(u64, &length, tool.name.len, .little);
+        hash.update(&length);
+        hash.update(tool.name);
+        hash.update(&tool.fingerprint);
+    }
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+/// Whether the user still configures `tool` as a Session took it: its
+/// server is in `servers`, enabled, approved for its current connection,
+/// under the same source version, and the tool is still checked. Whether
+/// the server can be reached, its catalog is fresh or its OAuth grant is
+/// usable right now does not count: those are availability, not membership.
+pub fn mcpMembershipKeeps(servers: []const mcp_configuration.ServerWire, tool: McpTaskReference.Tool) bool {
+    const server = findMcpServer(servers, tool.server_id) orelse return false;
+    if (!mcp_configuration.serverEnabled(server) or server.connection_approval == null) return false;
+    if (!std.mem.eql(u8, &mcp_configuration.runtimeDescriptorFingerprint(server), &tool.fingerprint)) return false;
+    for (server.tools) |name| if (std.mem.eql(u8, name, tool.name)) return true;
+    return false;
+}
+
+pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry, connection_lost };
+
+/// AgentCore retired this member's connection after a FATAL exchange and only
+/// a catalog refresh opens a replacement. Kept until a refresh that opened its
+/// connections after the loss shows the server healthy, or the member leaves
+/// the Runtime. Until then, further reports of a lost connection belong to it.
+pub const ConnectionLoss = struct {
+    server_id: []u8,
+    source: [32]u8,
+    /// The request generation of the first refresh that opens connections
+    /// after the loss. Any refresh at least this new that shows the server
+    /// healthy ends the loss, whatever started it and whatever the loss is
+    /// doing: waiting, backing off or exhausted.
+    reported_after: u64,
+    /// The refresh standing in for this loss's next reconnection attempt,
+    /// until it ends. Only its ending without the server healthy counts.
+    recovery_generation: ?u64 = null,
+    /// Reconnection refreshes that ended without the server healthy.
+    attempts: u8 = 0,
+    next_attempt_ms: ?u64 = null,
+    /// Every attempt failed. Only a user refresh reconnects on its own
+    /// again; any later refresh that finds the server healthy still ends it.
+    exhausted: bool = false,
+
+    /// Immediately, then these waits after each failed attempt.
+    pub const retry_delays_ms = [_]u64{ 5_000, 30_000, 120_000, 300_000 };
+    pub const max_attempts: u8 = retry_delays_ms.len + 1;
+};
+
+/// The server is connected in `activation` and its catalog is still fresh:
+/// what the MCP page shows as ready.
+pub fn serverReady(activation: *const lifecycle.McpActivation, server_id: []const u8) bool {
+    for (activation.serverHealth()) |health| {
+        if (!std.mem.eql(u8, health.id, server_id)) continue;
+        if (health.state != .ready) return false;
+        const age = activation.catalogAgeMs() orelse return false;
+        for (activation.catalogServers()) |server|
+            if (std.mem.eql(u8, &server.binding_identity, &health.binding_identity))
+                return server.fresh and age < server.ttl_remaining_ms;
+        return false;
+    }
+    return false;
+}
 
 pub const McpProductState = struct {
     preparation: mcp_configuration.Preparation,
@@ -511,9 +625,16 @@ pub const McpProductState = struct {
     task_references: std.ArrayList(McpTaskReference) = .empty,
     authorization_operation: ?McpAuthorizationOperation = null,
     authorization_failures: std.ArrayList(McpAuthorizationFailureRecord) = .empty,
+    connection_losses: std.ArrayList(ConnectionLoss) = .empty,
     pending_reauthorizations: std.ArrayList(McpPendingReauthorization) = .empty,
     host_capabilities: McpHostCapabilities,
     committed: bool = false,
+
+    pub fn connectionLoss(self: *const McpProductState, server_id: []const u8, source: *const [32]u8) ?*const ConnectionLoss {
+        for (self.connection_losses.items) |*loss|
+            if (std.mem.eql(u8, loss.server_id, server_id) and std.mem.eql(u8, &loss.source, source)) return loss;
+        return null;
+    }
 
     /// Read-only freshness observation. Queries never enqueue work; an expired
     /// admission cannot be projected as ready even if a timer or wake is lost.
@@ -546,6 +667,8 @@ pub const McpProductState = struct {
             operation.deinit(self.preparation.allocator);
         for (self.authorization_failures.items) |*failure| failure.deinit(self.preparation.allocator);
         self.authorization_failures.deinit(self.preparation.allocator);
+        for (self.connection_losses.items) |loss| self.preparation.allocator.free(loss.server_id);
+        self.connection_losses.deinit(self.preparation.allocator);
         for (self.pending_reauthorizations.items) |*pending| pending.deinit();
         self.pending_reauthorizations.deinit(self.preparation.allocator);
         self.admission.deinit();
@@ -729,4 +852,92 @@ test "MCP refresh deadlines retain short TTL and reject missing clocks or overfl
     try std.testing.expectEqual(@as(?u64, null), mcpRefreshDeadlineMs(&.{server}, std.math.maxInt(u64)));
     server.ttl_remaining_ms = 0;
     try std.testing.expectEqual(@as(?u64, null), mcpRefreshDelayMs(&.{server}));
+}
+
+test "MCP membership digest ignores order and follows each server's source version" {
+    const servers_json =
+        \\[{"id":"files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"modern_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://files.example.test/mcp","headers":[]},"auth":{"kind":"none","oauth":null},"connection_approval":{"fingerprint":"fixture"},"tools":["read","write"]},
+        \\ {"id":"search","namespace":"search","display_name":"Search","enabled":true,"negotiation":"modern_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://search.example.test/mcp","headers":[]},"auth":{"kind":"none","oauth":null},"connection_approval":{"fingerprint":"fixture"},"tools":["query"]}]
+    ;
+    const parsed = try std.json.parseFromSlice([]mcp_configuration.ServerWire, std.testing.allocator, servers_json, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const catalog = lifecycle.mcp.catalog;
+    const forward_tools = [_]lifecycle.McpActivationTool{ .{ .server_id = "files", .name = "read" }, .{ .server_id = "search", .name = "query" } };
+    const reverse_tools = [_]lifecycle.McpActivationTool{ forward_tools[1], forward_tools[0] };
+    const forward = try catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &forward_tools });
+    defer forward.deinit();
+    const reverse = try catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 2, .selectors = &.{}, .published_tools = &reverse_tools });
+    defer reverse.deinit();
+    const empty = try catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &.{} });
+    defer empty.deinit();
+
+    const digest = try mcpMembershipDigest(std.testing.allocator, forward, parsed.value);
+    // Order and catalog generation are not membership.
+    try std.testing.expectEqualSlices(u8, &digest, &try mcpMembershipDigest(std.testing.allocator, reverse, parsed.value));
+    // Null and empty both give a Session no MCP tool.
+    try std.testing.expectEqualSlices(u8, &emptyMcpMembershipDigest(), &try mcpMembershipDigest(std.testing.allocator, null, parsed.value));
+    try std.testing.expectEqualSlices(u8, &emptyMcpMembershipDigest(), &try mcpMembershipDigest(std.testing.allocator, empty, parsed.value));
+    try std.testing.expect(!std.mem.eql(u8, &digest, &emptyMcpMembershipDigest()));
+    // A source edit keeps every name and still changes the membership.
+    var edited = [_]mcp_configuration.ServerWire{ parsed.value[0], parsed.value[1] };
+    edited[1].transport.url = "https://search.example.test/v2/mcp";
+    try std.testing.expect(!std.mem.eql(u8, &digest, &try mcpMembershipDigest(std.testing.allocator, forward, &edited)));
+    // A selected server the applied registry does not know fails closed.
+    try std.testing.expectError(error.InvalidMcpSelection, mcpMembershipDigest(std.testing.allocator, forward, parsed.value[0..1]));
+}
+
+test "MCP membership keeps what the user configures, however reachable its server is" {
+    const servers_json =
+        \\[{"id":"files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"modern_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://files.example.test/mcp","headers":[]},"auth":{"kind":"none","oauth":null},"connection_approval":{"fingerprint":"fixture"},"tools":["read","write"]}]
+    ;
+    const parsed = try std.json.parseFromSlice([]mcp_configuration.ServerWire, std.testing.allocator, servers_json, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const base = parsed.value[0];
+    const read: McpTaskReference.Tool = .{ .server_id = "files", .name = "read", .fingerprint = mcp_configuration.runtimeDescriptorFingerprint(base) };
+    try std.testing.expect(mcpMembershipKeeps(&.{base}, read));
+
+    // The user's changes drop it: disabling, stopping an installation,
+    // deleting, unchecking the tool, a connection no longer approved, and an
+    // edited source, which is a new member.
+    var disabled = base;
+    disabled.enabled = false;
+    try std.testing.expect(!mcpMembershipKeeps(&.{disabled}, read));
+    var stopping = base;
+    stopping.installation = .{ .task_id = 1, .run_id = 1, .source_message_id = 1, .revision = 1, .source_origin = "https://files.example.test", .request_refs = &.{}, .phase = .connecting, .stop_pending = true };
+    try std.testing.expect(!mcpMembershipKeeps(&.{stopping}, read));
+    try std.testing.expect(!mcpMembershipKeeps(&.{}, read));
+    var unchecked = base;
+    unchecked.tools = &.{"write"};
+    try std.testing.expect(!mcpMembershipKeeps(&.{unchecked}, read));
+    var unapproved = base;
+    unapproved.connection_approval = null;
+    try std.testing.expect(!mcpMembershipKeeps(&.{unapproved}, read));
+    var edited = base;
+    edited.transport.url = "https://files.example.test/v2/mcp";
+    try std.testing.expect(!mcpMembershipKeeps(&.{edited}, read));
+
+    // Whether its OAuth grant can be used right now is availability: a grant
+    // being renewed, or one the server refused until the user signs in
+    // again, keeps the consent the tool was selected under.
+    var oauth = base;
+    oauth.auth = .{ .kind = "oauth", .oauth = .{
+        .status = "ready",
+        .registration = .{ .kind = "dynamic_registration", .issuer = "https://issuer.example.test", .client_id = "client", .token_endpoint_auth_method = "none", .client_credential_revision = 1, .client_secret_ref = null },
+        .consent = .{ .epoch = 1, .fingerprint = "consent", .resource = "https://files.example.test/mcp", .issuer = "https://issuer.example.test", .scopes = &.{}, .redirect_uri = "http://127.0.0.1/callback", .client_credential_revision = 1 },
+        .grant = .{ .consent_epoch = 1, .token_revision = 1, .access_token_ref = "access", .refresh_token_ref = "refresh", .expires_at_unix_ms = null },
+    } };
+    const oauth_read: McpTaskReference.Tool = .{ .server_id = "files", .name = "read", .fingerprint = mcp_configuration.runtimeDescriptorFingerprint(oauth) };
+    try std.testing.expect(mcpMembershipKeeps(&.{oauth}, oauth_read));
+    var reauth = oauth;
+    var reauth_oauth = oauth.auth.oauth.?;
+    reauth_oauth.status = "reauth_required";
+    reauth_oauth.grant = null;
+    reauth.auth.oauth = reauth_oauth;
+    try std.testing.expect(mcpMembershipKeeps(&.{reauth}, oauth_read));
+    // Signing in again opens a new consent: a new member.
+    var signed_in = oauth;
+    var signed_in_oauth = oauth.auth.oauth.?;
+    signed_in_oauth.consent.?.epoch = 2;
+    signed_in.auth.oauth = signed_in_oauth;
+    try std.testing.expect(!mcpMembershipKeeps(&.{signed_in}, oauth_read));
 }

@@ -1,5 +1,6 @@
-import type { RunView, TaskView } from "./contracts.ts";
+import type { RunView } from "./contracts.ts";
 import {
+  booleanValue,
   enumValue,
   fail,
   object,
@@ -28,7 +29,16 @@ export type FeedbackReport = {
   diagnostics?: FeedbackDiagnostics;
   /** The redacted conversation the user chose to attach. */
   transcript?: string;
+  /** The previous run's crash summary, sent only automatically. */
   crash?: boolean;
+  /**
+   * Sent by MetaWork on its own under the automatic reporting setting: the
+   * Host adds no account and no logs, and it carries nothing the user wrote.
+   */
+  automatic?: true;
+  /** The Task, and Run, the user reported from. */
+  taskId?: string;
+  runId?: string;
 };
 
 export const feedbackStates = [
@@ -49,7 +59,14 @@ export type FeedbackResult = {
   reportId: string | null;
 };
 
-export type FeedbackDescription = { crashBytes: string | null };
+export type FeedbackDescription = {
+  /** The previous run's crash summary, until a report has taken it. */
+  crashBytes: string | null;
+  /** Whether the logs a report carries include detailed diagnostics. */
+  detailLogs: boolean;
+  /** Whether this build sends automatic reports; a development build does not. */
+  automaticReports: boolean;
+};
 
 const reportIdPattern = /^[A-Za-z0-9._:+@/-]{1,64}$/;
 
@@ -70,12 +87,19 @@ export function decodeFeedbackResult(value: unknown): FeedbackResult {
 }
 
 export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
-  const item = object(value, "$", ["crashBytes"]);
+  const item = object(value, "$", [
+    "crashBytes",
+    "detailLogs",
+    "automaticReports",
+  ]);
+  const crashBytes =
+    item.crashBytes === null
+      ? null
+      : u64WireInteger(item.crashBytes, "$.crashBytes");
   return {
-    crashBytes:
-      item.crashBytes === null
-        ? null
-        : u64WireInteger(item.crashBytes, "$.crashBytes"),
+    crashBytes,
+    detailLogs: booleanValue(item.detailLogs, "$.detailLogs"),
+    automaticReports: booleanValue(item.automaticReports, "$.automaticReports"),
   };
 }
 
@@ -106,13 +130,18 @@ export function newFeedbackKey() {
   return crypto.randomUUID();
 }
 
-/** What the user asked to report, and the Task whose session may go along. */
+/**
+ * What the user asked to report. `sessions` are the Tasks whose conversation
+ * the user may attach, none of them chosen to begin with; `taskId` and
+ * `runId` name what the user reported from.
+ */
 export type FeedbackRequest = {
   kind: FeedbackKind;
   diagnostics?: FeedbackDiagnostics;
   model?: string;
-  task?: TaskView;
-  crash?: boolean;
+  sessions?: string[];
+  taskId?: string;
+  runId?: string;
 };
 
 export function runDiagnostics(run: RunView): FeedbackDiagnostics | undefined {

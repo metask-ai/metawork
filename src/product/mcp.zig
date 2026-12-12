@@ -1,6 +1,6 @@
 //! Public surface of the live Product MCP aggregate.
 //! State, policy, view derivation, and refresh-job mechanics are composed
-//! behind Runtime rather than published for Workbench assembly.
+//! behind Runtime rather than published for Product Control assembly.
 
 const ports_module = @import("product_mcp_ports");
 const runtime_module = @import("product_mcp_runtime");
@@ -13,6 +13,10 @@ pub const Runtime = runtime_module.Runtime;
 pub const InstallationObservation = Runtime.InstallationObservation;
 pub const InstallationRetryCandidate = Runtime.InstallationRetryCandidate;
 pub const NewTaskAdmission = runtime_module.NewTaskAdmission;
+pub const TaskTarget = runtime_module.Runtime.TaskTarget;
+pub const TaskPlan = runtime_module.Runtime.TaskPlan;
+/// The membership digest of no MCP tool.
+pub const emptyMembershipDigest = runtime_module.emptyMembershipDigest;
 pub const Startup = runtime_module.Startup;
 pub const Error = runtime_module.Error;
 pub const Capabilities = runtime_module.Capabilities;

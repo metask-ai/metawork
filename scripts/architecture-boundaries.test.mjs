@@ -310,14 +310,23 @@ function foundationImportViolations(file, source) {
  * least one of those. Together they must name every Foundation build module.
  */
 const foundationContracts = [
+  // The fs family is built twice: for its own tests, with fault points, and
+  // as the instance Application composes, without (build.zig).
+  "app_fs_contract",
+  "metawork_fs_contract",
   "metawork_log_contract",
   "metawork_http_contract",
   "metawork_http_sse",
+  "metawork_image_encode",
+  "metawork_image_metadata",
+  "metawork_image_pixels",
   "metawork_oauth_loopback",
   "metawork_oauth_mechanics",
   "metawork_storage_sql",
 ];
 const foundationEngines = [
+  "app_fs_engine",
+  "metawork_fs_engine",
   "metawork_log_engine",
   "metawork_http_memory",
   "metawork_http_transport",
@@ -451,9 +460,150 @@ function foundationForwardingViolations(source) {
 }
 
 /**
+ * The operating-system entry points each Foundation file may declare itself,
+ * by file and library. Every other file reaches the OS through std only, and
+ * a contract never appears here: a system call is an external effect.
+ */
+const foundationSystemSymbols = new Map([
+  ["src/foundation/fs/macos.zig", { c: ["renameatx_np"] }],
+  [
+    "src/foundation/http/resolver.zig",
+    {
+      c: ["pthread_get_stacksize_np"],
+      kernel32: ["CreateThread", "GetCurrentThreadStackLimits"],
+    },
+  ],
+  ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+]);
+
+/** `extern "<library>" fn <name>` declarations, grouped and sorted. */
+function declaredSystemSymbols(source) {
+  const declared = {};
+  for (const [, library, name] of source.matchAll(
+    /\bextern\s+"(\w+)"\s+fn\s+(\w+)/g,
+  ))
+    (declared[library] ??= []).push(name);
+  for (const names of Object.values(declared)) names.sort();
+  return declared;
+}
+
+/** Declarations a file makes beyond, or short of, its registration. */
+function foundationSystemSymbolViolations(file, source, registry) {
+  const declared = declaredSystemSymbols(source);
+  const registered = registry.get(file) ?? {};
+  const violations = [];
+  for (const library of new Set([
+    ...Object.keys(declared),
+    ...Object.keys(registered),
+  ])) {
+    const have = declared[library] ?? [];
+    const allowed = [...(registered[library] ?? [])].sort();
+    for (const name of have)
+      if (!allowed.includes(name)) violations.push(`${library}.${name}`);
+    for (const name of allowed)
+      if (!have.includes(name)) violations.push(`missing ${library}.${name}`);
+  }
+  return violations;
+}
+
+/**
+ * The fs family keeps platform code in its two platform files. Each may use
+ * only the std bindings registered here; the contract and the engine root use
+ * none, so their flow cannot reach the OS around those files.
+ */
+const fsPlatformBindings = new Map([
+  [
+    "src/foundation/fs/windows.zig",
+    [
+      "ntdll.NtCreateFile",
+      "ntdll.NtFlushBuffersFile",
+      "ntdll.NtFsControlFile",
+      "ntdll.NtQueryInformationFile",
+      "ntdll.NtLockFile",
+      "ntdll.NtSetInformationFile",
+      "ntdll.NtUnlockFile",
+    ],
+  ],
+  [
+    "src/foundation/fs/macos.zig",
+    ["c.close", "c.errno", "c.fcntl", "c.flock", "c.fstat", "c.openat"],
+  ],
+]);
+
+/**
+ * Build options a Foundation file may import by name, beyond std, builtin
+ * and members. They carry values, never code.
+ */
+const foundationBuildOptions = new Map([
+  ["src/foundation/fs/engine.zig", ["metawork_fs_options"]],
+]);
+
+/**
+ * The fs engine's step-boundary fault points come from the build option
+ * metawork_fs_options.fault_points. Every module rooted at the engine sets
+ * it, and a module that sets it true reaches no module rooted under src/:
+ * only tests and the fs fixture link an engine that can be cut mid-step.
+ */
+function fsFaultPointViolations(buildSource) {
+  const values = new Map(
+    [
+      ...buildSource.matchAll(
+        /\b(\w+)\.addOption\(bool, "fault_points", (true|false)\)/g,
+      ),
+    ].map(([, options, value]) => [options, value === "true"]),
+  );
+  const attached = new Map(
+    [
+      ...buildSource.matchAll(
+        /\b(\w+)\.addOptions\("metawork_fs_options", (\w+)\)/g,
+      ),
+    ].map(([, module, options]) => [module, values.get(options)]),
+  );
+  const sources = moduleRootSources(buildSource);
+  const violations = [];
+  for (const [module, path] of sources)
+    if (
+      path === "src/foundation/fs/engine.zig" &&
+      attached.get(module) === undefined
+    )
+      violations.push(`${module} sets no fault_points`);
+  for (const edge of moduleImportEdges(buildSource))
+    if (
+      attached.get(edge.target) === true &&
+      (sources.get(edge.owner) ?? "").startsWith("src/")
+    )
+      violations.push(`${edge.owner} -> ${edge.target} with fault points`);
+  return violations;
+}
+
+const fsPlatformCode =
+  /std\.os\.windows|\bntdll\b|std\.c\b|std\.posix\.system|\bextern\s+"/;
+
+function fsPlatformBindingViolations(file, source) {
+  const allowed = fsPlatformBindings.get(file);
+  if (!allowed) {
+    // The engine root selects a platform file; the contract may not.
+    const importsPlatform =
+      file.endsWith("/contract.zig") &&
+      /@import\("(?:windows|macos)\.zig"\)/.test(source);
+    return fsPlatformCode.test(source) || importsPlatform ? [file] : [];
+  }
+  const used = [
+    ...[...source.matchAll(/\bntdll\.(\w+)/g)].map(
+      ([, name]) => `ntdll.${name}`,
+    ),
+    ...[...source.matchAll(/(?<![\w.])c\.([a-z]\w*)\(/g)].map(
+      ([, name]) => `c.${name}`,
+    ),
+  ];
+  return [...new Set(used)].filter((name) => !allowed.includes(name)).sort();
+}
+
+/**
  * Only Application composes an engine: every build edge to an engine starts
  * at a module rooted in src/app.zig or src/app/, or at another Foundation
- * engine. A contract therefore never depends on an engine.
+ * engine. A contract therefore never depends on an engine. Test modules and
+ * fixtures rooted under tests/ compose engines too; they are not owners.
  */
 function foundationEngineImportViolations(buildSource, engines) {
   const sources = moduleRootSources(buildSource);
@@ -464,11 +614,156 @@ function foundationEngineImportViolations(buildSource, engines) {
       return !(
         owner === "src/app.zig" ||
         owner.startsWith("src/app/") ||
+        owner.startsWith("tests/") ||
         engines.includes(edge.owner)
       );
     })
     .map((edge) => `${edge.owner} -> ${edge.target}`);
 }
+
+test("Foundation files declare only their registered system calls", () => {
+  const files = zigFiles(foundationRoot);
+  for (const file of files)
+    assert.deepEqual(
+      foundationSystemSymbolViolations(
+        file,
+        read(file),
+        foundationSystemSymbols,
+      ),
+      [],
+      `${file} must declare exactly its registered system calls`,
+    );
+  for (const file of foundationSystemSymbols.keys())
+    assert.ok(files.includes(file), `${file} is registered but missing`);
+  const sources = moduleRootSources(read("build.zig"));
+  for (const contract of foundationContracts)
+    assert.ok(
+      !foundationSystemSymbols.has(sources.get(contract)),
+      `${contract} is a contract and may not call the system`,
+    );
+});
+
+test("the fs family keeps the operating system in its platform files", () => {
+  const files = zigFiles("src/foundation/fs/");
+  assert.deepEqual(files.sort(), [
+    "src/foundation/fs/contract.zig",
+    "src/foundation/fs/engine.zig",
+    "src/foundation/fs/macos.zig",
+    "src/foundation/fs/windows.zig",
+  ]);
+  for (const file of files)
+    assert.deepEqual(fsPlatformBindingViolations(file, read(file)), [], file);
+  // The engine picks its platform file at compile time and refuses others.
+  assert.match(
+    read("src/foundation/fs/engine.zig"),
+    /else => @compileError\("metawork_fs_engine supports Windows and macOS only"\)/,
+  );
+});
+
+test("no application module can link an fs engine with fault points", () => {
+  assert.deepEqual(fsFaultPointViolations(read("build.zig")), []);
+  // The rule has something to hold: tests link the fault-point engine.
+  assert.match(
+    read("build.zig"),
+    /fs_options\.addOption\(bool, "fault_points", true\);\s*metawork_fs_engine\.addOptions\("metawork_fs_options", fs_options\);/,
+  );
+  const engine =
+    'const metawork_fs_engine = b.createModule(.{ .root_source_file = b.path("src/foundation/fs/engine.zig") });';
+  const app =
+    'const app_files = b.createModule(.{ .root_source_file = b.path("src/app/files.zig") });';
+  const fixture =
+    'const fixture = b.createModule(.{ .root_source_file = b.path("tests/support/fs_fixture.zig") });';
+  const withFaults =
+    'options.addOption(bool, "fault_points", true);\nmetawork_fs_engine.addOptions("metawork_fs_options", options);';
+  const withoutFaults =
+    'options.addOption(bool, "fault_points", false);\nmetawork_fs_engine.addOptions("metawork_fs_options", options);';
+  for (const [source, expected] of [
+    [
+      [
+        engine,
+        app,
+        withFaults,
+        'app_files.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ],
+      ["app_files -> metawork_fs_engine with fault points"],
+    ],
+    [
+      [
+        engine,
+        app,
+        withoutFaults,
+        'app_files.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ],
+      [],
+    ],
+    [
+      [
+        engine,
+        fixture,
+        withFaults,
+        'fixture.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ],
+      [],
+    ],
+    [[engine], ["metawork_fs_engine sets no fault_points"]],
+  ])
+    assert.deepEqual(fsFaultPointViolations(source.join("\n")), expected);
+});
+
+test("the system call and fs platform rules reject synthetic violations", () => {
+  const registry = new Map([
+    ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+  ]);
+  for (const [file, source] of [
+    [
+      "src/foundation/http/transport.zig",
+      'extern "kernel32" fn Sleep(u32) void;',
+    ],
+    [
+      "src/foundation/log/engine.zig",
+      'extern "kernel32" fn OpenProcess() void;\nextern "kernel32" fn TerminateProcess() void;',
+    ],
+    ["src/foundation/log/engine.zig", "const nothing = 0;"],
+    ["src/foundation/log/engine.zig", 'extern "c" fn OpenProcess() void;'],
+  ])
+    assert.notDeepEqual(
+      foundationSystemSymbolViolations(file, source, registry),
+      [],
+      `the registry must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    foundationSystemSymbolViolations(
+      "src/foundation/log/engine.zig",
+      'const Win = struct { extern "kernel32" fn OpenProcess(u32) callconv(.winapi) ?*anyopaque; };',
+      registry,
+    ),
+    [],
+  );
+  for (const [file, source] of [
+    ["src/foundation/fs/contract.zig", "const w = std.os.windows;"],
+    ["src/foundation/fs/contract.zig", 'const p = @import("windows.zig");'],
+    ["src/foundation/fs/engine.zig", "_ = std.c.fcntl(fd, 51);"],
+    ["src/foundation/fs/engine.zig", 'extern "c" fn unlinkat(c_int) c_int;'],
+    ["src/foundation/fs/windows.zig", "_ = w.ntdll.NtDeleteFile(&attributes);"],
+    ["src/foundation/fs/macos.zig", "_ = c.unlinkat(fd, name, 0);"],
+  ])
+    assert.notDeepEqual(
+      fsPlatformBindingViolations(file, source),
+      [],
+      `the fs rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    foundationEngineImportViolations(
+      [
+        'const metawork_fs_engine = b.createModule(.{ .root_source_file = b.path("src/foundation/fs/engine.zig") });',
+        'const product_store = b.createModule(.{ .root_source_file = b.path("src/product/store.zig") });',
+        'product_store.addImport("metawork_fs_engine", metawork_fs_engine);',
+      ].join("\n"),
+      foundationEngines,
+    ),
+    ["product_store -> metawork_fs_engine"],
+  );
+});
 
 test("permission reviewer is an isolated Completion consumer without approval authority", () => {
   const build = read("build.zig");
@@ -583,7 +878,7 @@ test("official update checks require distribution opt-in and stay outside Agent 
   assert.match(build, /artifact == \.automation and automatic_update_checks/);
   assert.match(
     read("src/app.zig"),
-    /\.start\(product_identity\.automatic_update_checks\)/,
+    /\.start\(app_identity\.automatic_update_checks\)/,
   );
   assert.match(read("scripts/package-macos.mjs"), /"--automatic-update-check"/);
   assert.match(
@@ -660,10 +955,10 @@ test("the MetaTeam inbox reads only through Application and keeps the device key
 });
 
 test("artifact identities preserve development and isolate automation namespaces", () => {
-  const identity = read("src/product_identity.zig");
+  const identity = read("src/app/identity.zig");
   const app = read("src/app.zig");
   const paths = read("src/app/paths.zig");
-  const accountCredentials = read("src/product/account/credential_store.zig");
+  const accountCredentials = read("src/app/account_platform_binding.zig");
   const mcpPlatform = read("src/app/mcp_platform.zig");
   const build = read("build.zig");
 
@@ -673,61 +968,48 @@ test("artifact identities preserve development and isolate automation namespaces
     /pub const ArtifactKind = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
   assert.match(identity, /artifact_options\.kind/);
+  // The release identity is the only one written out; the others derive.
   assert.match(
     identity,
-    /automation_runner_bundle_id = bundle_id \+\+ "\.automation"/,
+    /pub const release_bundle_id = "com\.metask\.metawork";/,
   );
-  assert.match(identity, /windows_data_directory_name = "MetaWork"/);
-  assert.match(identity, /macos_data_directory_name = "MetaWork Dev"/);
+  assert.match(identity, /pub const release_data_directory_name = "MetaWork";/);
   assert.match(
     identity,
-    /automation_data_directory_name = "MetaWork Automation"/,
-  );
-  assert.match(
-    identity,
-    /development_account_credential_service = bundle_id \+\+ "\.account"/,
+    /pub const development_bundle_id = release_bundle_id \+\+ "\.dev";/,
   );
   assert.match(
     identity,
-    /automation_account_credential_service = bundle_id \+\+ "\.automation\.account"/,
+    /pub const automation_bundle_id = development_bundle_id \+\+ "\.automation";/,
   );
   assert.match(
     identity,
-    /development_custom_provider_credential_service =[\s\S]*development_account_credential_service \+\+ "\.custom-providers"/,
+    /development_data_directory_name = release_data_directory_name \+\+ " Dev";/,
   );
   assert.match(
     identity,
-    /automation_custom_provider_credential_service =[\s\S]*automation_account_credential_service \+\+ "\.custom-providers"/,
+    /automation_data_directory_name = release_data_directory_name \+\+ " Automation";/,
   );
+  assert.match(identity, /\.release => release_bundle_id \+\+ "\.models",/);
   assert.match(
     identity,
-    /development_mcp_credential_service = bundle_id \+\+ "\.mcp"/,
+    /comptime accountCredentialServiceFor\(tag\) \+\+ "\.custom-providers"/,
   );
-  assert.match(
-    identity,
-    /automation_mcp_credential_service = bundle_id \+\+ "\.automation\.mcp"/,
-  );
-  assert.match(
-    identity,
-    /\.release => @compileError\("MetaWork release identity is not configured"\)/,
-  );
-  assert.match(app, /\.bundle_id = product_identity\.runnerBundleId\(\)/);
-  assert.doesNotMatch(
-    app,
-    /\.bundle_id = product_identity\.automation_runner_bundle_id/,
-  );
-  assert.match(paths, /product_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(app, /\.bundle_id = app_identity\.runnerBundleId\(\)/);
+  assert.match(paths, /app_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(paths, /app_identity\.dataRootSubdirectory\(builtin\.os\.tag\)/);
   assert.doesNotMatch(paths, /@import\("build_options"\)/);
   assert.match(
     accountCredentials,
-    /product_identity\.accountCredentialService\(\)/,
+    /credential_service = app_identity\.accountCredentialService\(\)/,
   );
-  assert.match(mcpPlatform, /product_identity\.mcpCredentialService\(\)/);
+  assert.match(mcpPlatform, /app_identity\.mcpCredentialService\(\)/);
   assert.match(
     build,
     /const ArtifactOption = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
-  assert.match(build, /release identity is not configured/);
+  // -Dartifact=release compiles; nothing packages it before the switch.
+  assert.doesNotMatch(build, /release identity is not configured/);
 });
 
 test("the root test entry discovers Node tests and reaches the Native graph", () => {
@@ -884,7 +1166,7 @@ test("Product Models owns custom providers independently of Account", () => {
     "\n" +
     modelSettings;
   const windowsBringup = read("scripts/run-windows-bringup.mjs");
-  const identity = read("src/product_identity.zig");
+  const identity = read("src/app/identity.zig");
 
   assertNoImports(
     [
@@ -1367,7 +1649,10 @@ test("Foundation members depend only on std, Foundation members and registered t
   // Native SDK and no platform framework.
   for (const file of files)
     assert.deepEqual(
-      foundationNamedImportViolations(read(file), members),
+      foundationNamedImportViolations(read(file), [
+        ...members,
+        ...(foundationBuildOptions.get(file) ?? []),
+      ]),
       [],
       `${file} imports an unexpected module`,
     );
@@ -1393,6 +1678,131 @@ test("Foundation families keep relative imports home and publish no root or forw
   }
   assert.deepEqual(
     foundationEngineImportViolations(read("build.zig"), foundationEngines),
+    [],
+  );
+});
+
+/**
+ * The image metadata reader reads the slice it is given and nothing else:
+ * no allocator, no heap and no file-level mutable state. Zig allocates only
+ * through an allocator, so this and read's one-parameter signature mean
+ * reading metadata never allocates. Comments are ignored.
+ */
+function imageMetadataAllocationViolations(source) {
+  const code = source.replace(/\/\/.*$/gm, "");
+  return [
+    /\bAllocator\b/,
+    /\ballocator\b/,
+    /\bstd\.heap\b/,
+    /\balloc\w*\(/,
+    /^(?:pub )?var /m,
+  ]
+    .filter((pattern) => pattern.test(code))
+    .map(String);
+}
+
+test("the image metadata reader never allocates or keeps state", () => {
+  assert.deepEqual(
+    imageMetadataAllocationViolations(
+      read("src/foundation/image/metadata.zig"),
+    ),
+    [],
+  );
+  for (const source of [
+    "fn f(allocator: std.mem.Allocator) void {}",
+    "const a = std.heap.page_allocator;",
+    "const bytes = try gpa.alloc(u8, 4);",
+    "var cache: [64]u8 = undefined;",
+  ])
+    assert.equal(
+      imageMetadataAllocationViolations(source).length > 0,
+      true,
+      `the rule must reject ${source}`,
+    );
+  assert.deepEqual(
+    imageMetadataAllocationViolations(
+      '// no allocator here\nconst std = @import("std");\nfn f() void {\n    var x: u8 = 0;\n    _ = &x;\n}',
+    ),
+    [],
+  );
+});
+
+/** Module names the image family no longer has. */
+const retiredImageModules = [
+  "image_container",
+  "image_png",
+  "metawork_image_container",
+  "metawork_image_scale",
+  "metawork_image_orient",
+  "metawork_image_png",
+  "metawork_image_jpeg",
+];
+
+test("the image family keeps its retired roots and module names out", () => {
+  assert.equal(existsSync(new URL("src/image/", root)), false);
+  for (const file of [
+    "container.zig",
+    "scale.zig",
+    "orient.zig",
+    "png.zig",
+    "jpeg.zig",
+  ])
+    assert.equal(
+      existsSync(new URL(`src/foundation/image/${file}`, root)),
+      false,
+      file,
+    );
+  const build = read("build.zig");
+  assert.doesNotMatch(build, /src\/image\//);
+  for (const name of retiredImageModules)
+    assert.equal(build.includes(`"${name}"`), false, name);
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    for (const name of retiredImageModules)
+      assert.equal(
+        read(file).includes(`@import("${name}")`),
+        false,
+        `${file} imports ${name}`,
+      );
+});
+
+/**
+ * The image family is reached only through its build modules. In particular
+ * the PNG and JPEG encoders are private files of the encode module: no file
+ * outside the family imports a family file by relative path.
+ */
+function imageRelativeImportViolations(file, source) {
+  if (file.startsWith("src/foundation/image/")) return [];
+  return [...source.matchAll(/@import\("([^"]+\.zig)"\)/g)]
+    .map(([, name]) => name)
+    .filter((name) =>
+      resolveImportPath(file, name).startsWith("src/foundation/image/"),
+    );
+}
+
+test("the image family is reached only through its build modules", () => {
+  for (const file of [...zigFiles("src/"), ...zigFiles("tests/")])
+    assert.deepEqual(imageRelativeImportViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    ["src/app.zig", 'const png = @import("foundation/image/encode/png.zig");'],
+    [
+      "src/product/attachment/image.zig",
+      'const jpeg = @import("../../foundation/image/encode/jpeg.zig");',
+    ],
+    [
+      "tests/integration/x.zig",
+      'const p = @import("../../src/foundation/image/pixels.zig");',
+    ],
+  ])
+    assert.equal(
+      imageRelativeImportViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  assert.deepEqual(
+    imageRelativeImportViolations(
+      "src/foundation/image/encode.zig",
+      'const png = @import("encode/png.zig");',
+    ),
     [],
   );
 });
@@ -1557,7 +1967,7 @@ test("the Foundation import rule rejects owner modules and escaping relative imp
     "metawork_product_control",
     "metawork_app",
     "metawork_automation",
-    "metawork_product_identity",
+    "metawork_app_identity",
     "image_container",
     "native_sdk",
     "metask_agentcore",
@@ -2266,7 +2676,7 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   const view = read("src/product/skill/view.zig");
   const appStores = read("src/app/stores.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  const workbenchRoot = read("src/product/control.zig");
+  const controlRoot = read("src/product/control.zig");
   const projection = read("src/product/control/runtime.zig");
   const taskAttachment = read("src/product/task/attachment.zig");
   const recoveryJob = read("src/product/task/recovery_job.zig");
@@ -2461,7 +2871,7 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   assert.match(appStores, /@import\("metawork_product_skill"\)\.enablement/);
   assert.doesNotMatch(appStores, /workbench_api\.SkillEnablementFileStore/);
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /SkillEnablementFileStore|skill_enablement_store_max_bytes|workbench_skill_enablement/,
   );
   assert.doesNotMatch(projection, /@import\("workbench_skill_management"\)/);
@@ -2476,10 +2886,10 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
     /workbench_api\.Skill(?:SourceKind|Scope|InstallId)/,
   );
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /SkillManagementFileStore|skill_management_store_max_bytes|SkillSourceKind|SkillScope|SkillInstallId|workbench_skill_management/,
   );
-  for (const source of [projection, workbenchRoot])
+  for (const source of [projection, controlRoot])
     assert.doesNotMatch(
       source,
       /@import\("metawork_product_skill"\)\.package|@import\("workbench_skill_package"\)/,
@@ -2577,7 +2987,7 @@ test("Product Task kernels have one physical home without taking the executor", 
   const taskKernelFiles = zigFiles("src/product/task/");
   const projection = read("src/product/control/runtime.zig");
   const executor = read("src/product/control/executor.zig");
-  const workbenchRoot = read("src/product/control.zig");
+  const controlRoot = read("src/product/control.zig");
   const appStores = read("src/app/stores.zig");
   const recoveryJob = read("src/product/task/recovery_job.zig");
 
@@ -2647,7 +3057,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /@import\("(?:workbench_task_|workbench_checkpoint_|workbench_owned_task_execution|product_task_(?:state|policy|view|attachment|agent_session|execution|execution_binding|deletion|recovery|recovery_job|runtime|persistence|checkpoint_record|checkpoint_store))/,
   );
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /\b(?:TaskFileStore|CheckpointFileStore|CheckpointStoreHealth|CheckpointBlobIdentity|task_store_max_bytes)\b/,
   );
   assert.match(appStores, /@import\("metawork_product_task"\)/);
@@ -2950,7 +3360,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /test "Product Control snapshot serializer matches the Renderer contract fixture"/,
   );
   assert.doesNotMatch(
-    workbenchRoot,
+    controlRoot,
     /pub const TaskPersistence(?:Commit|Health)?\b/,
   );
   assert.match(appStores, /product_task\.history\.Commit/);
@@ -2968,8 +3378,8 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
   const ports = read("src/product/mcp/ports.zig");
   const refreshJob = read("src/product/mcp/refresh_job.zig");
   const runtime = read("src/product/mcp/runtime.zig");
-  const workbenchRoot = read("src/product/control.zig");
-  const workbenchProjection = read("src/product/control/runtime.zig");
+  const controlRoot = read("src/product/control.zig");
+  const controlRuntime = read("src/product/control/runtime.zig");
 
   assert.equal(
     existsSync(
@@ -3152,21 +3562,21 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
   );
   assert.match(build, /"Product Control snapshot serializer"/);
   assert.match(
-    workbenchProjection,
+    controlRuntime,
     /const product_mcp = @import\("metawork_product_mcp"\)/,
   );
   assert.match(
-    workbenchProjection,
+    controlRuntime,
     /const mcp_configuration = product_mcp\.contract/,
   );
-  assert.match(workbenchProjection, /const mcp_ports = product_mcp/);
-  assert.match(workbenchProjection, /const mcp_runtime = product_mcp/);
-  assert.match(workbenchProjection, /const mcp_testing = product_mcp\.testing/);
+  assert.match(controlRuntime, /const mcp_ports = product_mcp/);
+  assert.match(controlRuntime, /const mcp_runtime = product_mcp/);
+  assert.match(controlRuntime, /const mcp_testing = product_mcp\.testing/);
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /product_mcp\.(?:configuration|state|policy|view|ports|refresh_job|runtime)|\bMcpProductState\b|\bMcpRefreshJob\b|\bmcp_policy\b/,
   );
-  assert.match(workbenchProjection, /mcp_runtime\.writeProjection/);
+  assert.match(controlRuntime, /mcp_runtime\.writeProjection/);
   for (const name of [
     "selectionForNewTask",
     "recoveryAuthority",
@@ -3179,47 +3589,44 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
     assert.match(runtime, new RegExp(`pub fn ${name}\\b`));
   }
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn mcpAvailability|fn mcpRuntimeServerStatus|fn mcpProjectionRedacted|fn mcpAuthorizationStatus|fn mcpNewTaskAccess/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn validMcpAuthorizationTransition|fn mcpServerMutationBusy|fn mcpPendingReauthorization|fn mcpScopeSetAddsRequirement|fn prepareMcpPendingReauthorization|fn installMcpPendingReauthorization|fn mcpServerToolsForAdmission|fn buildMcpOauthRefreshBinding|fn buildMcpRefreshAllowlists|fn mcpExpectedGenerationMatches|fn replaceMcpAdmission|fn blockMcpAdmissionForCurrentState|fn recoveryMcpGeneration/,
   );
   for (const name of [
     "rearmMcpRefreshTimerNoFail",
     "commitMcpRefreshJobNoFail",
   ]) {
-    assert.match(workbenchProjection, new RegExp(`fn ${name}\\b`));
+    assert.match(controlRuntime, new RegExp(`fn ${name}\\b`));
   }
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn commitMcpMutation|fn mcpAdmissionForTarget|\.prepare(?:Create|Update|Remove|Approve|Capture|Oauth|Begin|Complete|Clear|Require)[A-Z]|\.commitPrepared(?:Mutation|OauthOperationState)/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn executeMcpRefreshJob|fn cancelMcpRefreshJob/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /fn requestMcpCatalogRefresh|fn startPendingMcpCatalogRefresh/,
   );
   assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /agent_runtime\.createMcpAdmissionSelection/,
   );
-  assert.doesNotMatch(workbenchRoot, /workbench_mcp_configuration/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpConfigurationFileStore/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpManagementOutcome/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpRefreshTimer/);
-  assert.doesNotMatch(workbenchRoot, /pub const McpOauthRefreshBinding/);
-  assert.match(workbenchProjection, /mcp: \?mcp_runtime\.Runtime/);
+  assert.doesNotMatch(controlRoot, /workbench_mcp_configuration/);
+  assert.doesNotMatch(controlRoot, /pub const McpConfigurationFileStore/);
+  assert.doesNotMatch(controlRoot, /pub const McpManagementOutcome/);
+  assert.doesNotMatch(controlRoot, /pub const McpRefreshTimer/);
+  assert.doesNotMatch(controlRoot, /pub const McpOauthRefreshBinding/);
+  assert.match(controlRuntime, /mcp: \?mcp_runtime\.Runtime/);
+  assert.doesNotMatch(controlRuntime, /mcp_refresh_job: \?\*McpRefreshJob/);
   assert.doesNotMatch(
-    workbenchProjection,
-    /mcp_refresh_job: \?\*McpRefreshJob/,
-  );
-  assert.doesNotMatch(
-    workbenchProjection,
+    controlRuntime,
     /^\s*mcp_refresh_timer: McpRefreshTimer,/m,
   );
 });
@@ -4361,4 +4768,391 @@ test("execution logging owners only emit classified failures, identifiers and me
     }
   }
   assert.deepEqual([...seen].sort(), Object.keys(allowed).sort());
+});
+
+test("the whole-app protocol and Product Control keep their retired Workbench names out", () => {
+  assert.doesNotMatch(read("src/bridge/commands.zig"), /metawork\.workbench\./);
+  assert.doesNotMatch(read("app.zon"), /metawork\.workbench\./);
+  assert.doesNotMatch(
+    read("src/bridge/revision_delivery.zig"),
+    /metawork:workbench-changed/,
+  );
+  assert.doesNotMatch(
+    read("src/bridge/renderer_errors.zig"),
+    /WorkbenchScopeSupersededError/,
+  );
+  assert.doesNotMatch(read("build.zig"), /workbench-snapshot\.fixture/);
+  assert.equal(
+    existsSync(
+      new URL(
+        "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+        root,
+      ),
+    ),
+    false,
+  );
+  // Product Control is named Product Control; App is the whole interface.
+  // Only the retired names are rejected: the 工作台 page and the workbench/
+  // storage directory keep their names.
+  const retiredWorkbench = new RegExp(
+    [
+      String.raw`\b(?:var|const)\s+workbench\b`,
+      String.raw`\|workbench\|`,
+      String.raw`\bworkbench:\s*(?:\*|\?|product_control\b)`,
+      String.raw`\bworkbench\.[a-z_]`,
+      String.raw`[(&,]\s*workbench\s*[,)]`,
+      String.raw`\.workbench\s*=`,
+      String.raw`\b(?:restarted_|initial_|first_)?workbench_(?:owner|value|live|initialized|input)\b`,
+      String.raw`\b(?:restarted|initial)_workbench\b`,
+      String.raw`Workbench-(?:owned|held)|Workbench seam|Workbench (?:connection|generation)\b`,
+      String.raw`Workbench assembly|grant no Workbench|never Workbench|Workbench remains the (?:only )?owner|Workbench, Product MCP Runtime`,
+    ].join("|"),
+  );
+  for (const kept of [
+    "//! what the workbench shows for existing sessions.",
+    "/// The 工作台 page opens the Task in Workbench's list.",
+    '&.{ self.dataDir(), "workbench" }',
+    "const root = paths.workbenchDir();",
+    "// Attachments live under <data>/workbench/attachments.",
+    "log.storageOpened(sink, .workbench_config, 1, 0);",
+    ".code = .invalid_workbench_state,",
+  ])
+    assert.doesNotMatch(kept, retiredWorkbench, kept);
+  for (const path of [
+    "src/bridge/dispatcher.zig",
+    "src/bridge/handlers.zig",
+    "src/bridge/product_delivery.zig",
+    "src/bridge/snapshot_delivery.zig",
+    "src/app/mcp_management_coordinator.zig",
+    "src/app/mcp_oauth.zig",
+    "src/product/mcp.zig",
+    ...readdirSync(new URL("src/product/mcp/", root))
+      .filter((name) => name.endsWith(".zig"))
+      .map((name) => `src/product/mcp/${name}`),
+    "src/product/skill.zig",
+    "src/product/skill/ports.zig",
+    "src/product/task/view.zig",
+    "tests/product/control_lifecycle_test.zig",
+    "tests/agent/mcp_interop_test.zig",
+    "tests/support/lifecycle_fixture.zig",
+  ])
+    assert.doesNotMatch(read(path), retiredWorkbench, path);
+});
+
+/**
+ * The artifact identity is Application's (src/app/identity.zig). Product
+ * never imports it: Product Control takes the version from its
+ * Configuration, and the credential service names stay in Application.
+ */
+function productIdentityImportViolations(buildSource, files) {
+  const sources = moduleRootSources(buildSource);
+  const violations = moduleImportEdges(buildSource)
+    .filter(
+      (edge) =>
+        sources.get(edge.target) === "src/app/identity.zig" &&
+        (sources.get(edge.owner) ?? "").startsWith("src/product"),
+    )
+    .map((edge) => `${edge.owner} -> ${edge.target}`);
+  for (const [file, source] of files)
+    if (
+      file.startsWith("src/product") &&
+      /@import\("(?:metawork_app_identity|[^"]*app\/identity\.zig)"\)/.test(
+        source,
+      )
+    )
+      violations.push(file);
+  return violations;
+}
+
+test("Product receives the artifact identity from Application's composition", () => {
+  const build = read("build.zig");
+  const files = zigFiles("src/product/").map((file) => [file, read(file)]);
+  assert.deepEqual(productIdentityImportViolations(build, files), []);
+  assert.equal(existsSync(new URL("src/product_identity.zig", root)), false);
+  assert.match(
+    read("src/app.zig"),
+    /\.product_version = app_identity\.version,/,
+  );
+  assert.match(
+    read("src/product/control/runtime.zig"),
+    /update\.Runtime\.init\(configuration\.product_version,/,
+  );
+  assert.deepEqual(
+    productIdentityImportViolations(
+      [
+        'const app_identity = b.createModule(.{ .root_source_file = b.path("src/app/identity.zig") });',
+        'const product_control_runtime = b.createModule(.{ .root_source_file = b.path("src/product/control/runtime.zig") });',
+        'product_control_runtime.addImport("metawork_app_identity", app_identity);',
+      ].join("\n"),
+      [],
+    ),
+    ["product_control_runtime -> app_identity"],
+  );
+  for (const source of [
+    'const identity = @import("metawork_app_identity");',
+    'const identity = @import("../../app/identity.zig");',
+  ])
+    assert.deepEqual(
+      productIdentityImportViolations("", [
+        ["src/product/account/credential_store.zig", source],
+      ]),
+      ["src/product/account/credential_store.zig"],
+      `the rule must reject ${source} in Product`,
+    );
+  assert.deepEqual(
+    productIdentityImportViolations("", [
+      [
+        "src/app/paths.zig",
+        'const app_identity = @import("metawork_app_identity");',
+      ],
+    ]),
+    [],
+  );
+});
+
+/**
+ * Transition T6 (src/app/legacy_preferences_import.zig): only the
+ * Application composition in src/app.zig imports it, so removing it touches
+ * one call site.
+ */
+const legacyPreferenceImport = "src/app/legacy_preferences_import.zig";
+
+function legacyPreferenceImportViolations(file, source) {
+  if (file === "src/app.zig" || file === legacyPreferenceImport) return [];
+  return /@import\("[^"]*legacy_preferences_import\.zig"\)/.test(source)
+    ? [file]
+    : [];
+}
+
+test("transition T6 is imported only by the Application composition", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      legacyPreferenceImportViolations(file, read(file)),
+      [],
+      `${file} may not import ${legacyPreferenceImport}`,
+    );
+  assert.ok(existsSync(new URL(legacyPreferenceImport, root)));
+  assert.match(
+    read("src/app.zig"),
+    /@import\("app\/legacy_preferences_import\.zig"\)/,
+  );
+  for (const [file, source] of [
+    [
+      "src/app/settings.zig",
+      'const legacy = @import("legacy_preferences_import.zig");',
+    ],
+    [
+      "src/bridge/dispatcher.zig",
+      'const legacy = @import("../app/legacy_preferences_import.zig");',
+    ],
+  ])
+    assert.deepEqual(
+      legacyPreferenceImportViolations(file, source),
+      [file],
+      `the T6 rule must reject ${source} in ${file}`,
+    );
+});
+
+/**
+ * Zig source with its `test` blocks removed: test fixtures may spell any
+ * value. Strings, character literals and comments are skipped while
+ * matching braces, so a brace inside them does not end a block early.
+ */
+function zigWithoutTests(source) {
+  let output = "";
+  let index = 0;
+  const testStart = /(^|\n)[ \t]*test\b[^{\n]*\{/g;
+  while (index < source.length) {
+    testStart.lastIndex = index;
+    const match = testStart.exec(source);
+    if (!match) {
+      output += source.slice(index);
+      break;
+    }
+    output += source.slice(index, match.index + match[1].length);
+    let depth = 1;
+    let cursor = match.index + match[0].length;
+    while (cursor < source.length && depth > 0) {
+      const char = source[cursor];
+      if (char === "/" && source[cursor + 1] === "/") {
+        cursor = source.indexOf("\n", cursor);
+        if (cursor === -1) cursor = source.length;
+        continue;
+      }
+      if (char === "\\" && source[cursor + 1] === "\\") {
+        cursor = source.indexOf("\n", cursor);
+        if (cursor === -1) cursor = source.length;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        cursor++;
+        while (cursor < source.length && source[cursor] !== char) {
+          if (source[cursor] === "\\") cursor++;
+          cursor++;
+        }
+        cursor++;
+        continue;
+      }
+      if (char === "{") depth++;
+      else if (char === "}") depth--;
+      cursor++;
+    }
+    index = cursor;
+  }
+  return output;
+}
+
+/**
+ * The development and automation identities derive from the release one
+ * (src/app/identity.zig); production code never spells their values.
+ */
+function spelledIdentityViolations(file, source) {
+  const code = zigWithoutTests(source);
+  const violations = [];
+  for (const [literal] of code.matchAll(
+    /"(?:[^"\\\n]|\\.)*(?:com\.metask\.metawork\.dev|MetaWork (?:Dev|Automation))(?:[^"\\\n]|\\.)*"/g,
+  ))
+    violations.push(`${file}: ${literal}`);
+  return violations;
+}
+
+test("development and automation identities are derived, never spelled", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(spelledIdentityViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    [
+      "src/app/identity.zig",
+      'pub const development_bundle_id = "com.metask.metawork.dev";',
+    ],
+    ["src/app/identity.zig", 'const name = "MetaWork Dev";'],
+    ["src/app/paths.zig", 'const name = "MetaWork Automation";'],
+    [
+      "src/native_sdk_compat/app_single_instance/windows.zig",
+      'const key = literal("Software\\\\Uninstall\\\\com.metask.metawork.dev");',
+    ],
+    [
+      "src/app/mcp_platform.zig",
+      'pub const service = "com.metask.metawork.dev.automation.mcp";',
+    ],
+  ])
+    assert.notDeepEqual(
+      spelledIdentityViolations(file, source),
+      [],
+      `the identity rule must reject ${source} in ${file}`,
+    );
+  for (const source of [
+    'test "pins" {\n    try expect("com.metask.metawork.dev", id);\n    const json = "{\\"x\\":1}";\n}\n',
+    'pub const release_bundle_id = "com.metask.metawork";',
+    "// com.metask.metawork.dev in a comment",
+  ])
+    assert.deepEqual(
+      spelledIdentityViolations("src/app/identity.zig", source),
+      [],
+      `the identity rule must accept ${source}`,
+    );
+});
+
+test("an installed distribution runs as the Bundle ID its installer and signature carry", () => {
+  const identity = read("src/app/identity.zig");
+  const build = read("build.zig");
+  // Runtime: a distribution's runner id must equal app.zon's id.
+  assert.match(
+    identity,
+    /if \(artifact_options\.distribution and !std\.mem\.eql\(u8, runnerBundleIdFor\(artifact_kind\), bundle_id\)\)\s*@compileError\("an installed distribution must run as the Bundle ID app\.zon gives its installer and signature"\)/,
+  );
+  // That refusal is proven: a release distribution before the switch.
+  assert.match(
+    build,
+    /unswitched_release_options\.addOption\(\[\]const u8, "kind", "release"\);[\s\S]*unswitched_release_options\.addOption\(bool, "distribution", true\);[\s\S]*unswitched_release_check\.expect_errors = \.\{ \.contains = "an installed distribution must run as the Bundle ID app\.zon gives its installer and signature" \};/,
+  );
+  // Signature and installer: both carry app.zon's id, checked at packaging.
+  assert.match(
+    read("scripts/package-macos.mjs"),
+    /\["CFBundleIdentifier", localProductIdentity\.bundleId\]/,
+  );
+  assert.match(
+    read("scripts/package-windows.mjs"),
+    /`\.app_id = "\$\{manifest\.identity\.bundleId\}"`/,
+  );
+  // The installed-Host lookup reads the uninstall key of that same app_id.
+  assert.match(
+    read("src/app/single_instance_coordinator.zig"),
+    /installRoot\(product\.bundle_id, &root_buf\)/,
+  );
+  // Local development signs as the development identity.
+  assert.match(
+    read("scripts/dev.mjs"),
+    /options\.identifier \?\? localDevelopmentBundleId/,
+  );
+});
+
+const legacyHandoffImport = "src/product/drafts/legacy_handoff_import.zig";
+
+/**
+ * The handoff drafts import: its file is imported only by the drafts module
+ * root, and only the drafts coordinator and the Bridge command reach it.
+ */
+function legacyHandoffImportViolations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/drafts.zig" &&
+    file !== legacyHandoffImport &&
+    /@import\("[^"]*legacy_handoff_import\.zig"\)/.test(source)
+  )
+    violations.push(`${file} imports ${legacyHandoffImport}`);
+  if (
+    ![
+      "src/product/drafts.zig",
+      legacyHandoffImport,
+      "src/app/drafts_coordinator.zig",
+      "src/app.zig",
+      "src/bridge/dispatcher.zig",
+    ].includes(file) &&
+    /\blegacy_handoff_import\b/.test(source)
+  )
+    violations.push(`${file} reaches legacy_handoff_import`);
+  if (
+    // The module's own comment lists the command among what to remove.
+    ![
+      "src/bridge/commands.zig",
+      "src/bridge/dispatcher.zig",
+      legacyHandoffImport,
+    ].includes(file) &&
+    /metawork\.drafts\.importLegacy|drafts_import_legacy/.test(source)
+  )
+    violations.push(`${file} names the importLegacy command`);
+  return violations;
+}
+
+test("the handoff drafts import is reached only through its command", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      legacyHandoffImportViolations(file, read(file)),
+      [],
+      `${file} may not reach ${legacyHandoffImport}`,
+    );
+  assert.ok(existsSync(new URL(legacyHandoffImport, root)));
+  assert.match(
+    read("src/product/drafts.zig"),
+    /@import\("drafts\/legacy_handoff_import\.zig"\)/,
+  );
+  for (const [file, source] of [
+    [
+      "src/product/drafts/store.zig",
+      'const legacy = @import("legacy_handoff_import.zig");',
+    ],
+    [
+      "src/product/control/runtime.zig",
+      "_ = drafts.legacy_handoff_import.import(store, item);",
+    ],
+    [
+      "src/app/inbox_coordinator.zig",
+      'const name = "metawork.drafts.importLegacy";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyHandoffImportViolations(file, source),
+      [],
+      `the handoff import rule must reject ${source} in ${file}`,
+    );
 });

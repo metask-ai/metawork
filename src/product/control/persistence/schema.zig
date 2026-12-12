@@ -21,6 +21,13 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 16, .name = "run_cause_account_logout", .sql = @embedFile("migrations/0016_run_cause_account_logout.sql") },
     .{ .version = 17, .name = "attachment_original_identity", .sql = @embedFile("migrations/0017_attachment_original_identity.sql") },
     .{ .version = 18, .name = "run_process", .sql = @embedFile("migrations/0018_run_process.sql") },
+    .{ .version = 19, .name = "live_profile_run", .sql = @embedFile("migrations/0019_live_profile_run.sql") },
+    .{ .version = 20, .name = "run_budget_causes", .sql = @embedFile("migrations/0020_run_budget_causes.sql") },
+    .{ .version = 21, .name = "task_project_pinning", .sql = @embedFile("migrations/0021_task_project_pinning.sql") },
+    .{ .version = 22, .name = "run_environment_fault", .sql = @embedFile("migrations/0022_run_environment_fault.sql") },
+    .{ .version = 23, .name = "owned_task_floor", .sql = @embedFile("migrations/0023_owned_task_floor.sql") },
+    .{ .version = 24, .name = "task_permission_grants", .sql = @embedFile("migrations/0024_task_permission_grants.sql") },
+    .{ .version = 25, .name = "permission_reads_and_fetches", .sql = @embedFile("migrations/0025_permission_reads_and_fetches.sql") },
 };
 
 pub const codec = @import("codec.zig");

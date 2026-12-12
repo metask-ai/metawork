@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const native_sdk = @import("native_sdk");
-const product_identity = @import("metawork_product_identity");
+const app_identity = @import("metawork_app_identity");
 
 const path_capacity = 4096;
 
@@ -38,13 +38,22 @@ pub const Paths = struct {
     ) !void {
         self.* = .{ .allocator = allocator };
 
-        const resolved_data = try native_sdk.app_dirs.resolveOne(
+        const resolved_directory = try native_sdk.app_dirs.resolveOne(
             .{ .name = dataDirectoryName(builtin.os.tag) },
             native_sdk.app_dirs.currentPlatform(),
             native_sdk.debug.envFromMap(env_map),
             .data,
             &self.data_buffer,
         );
+        var root_buffer: [path_capacity]u8 = undefined;
+        const resolved_data = if (app_identity.dataRootSubdirectory(builtin.os.tag)) |subdirectory|
+            try native_sdk.app_dirs.join(
+                native_sdk.app_dirs.currentPlatform(),
+                &root_buffer,
+                &.{ resolved_directory, subdirectory },
+            )
+        else
+            resolved_directory;
         const data_dir = try std.Io.Dir.cwd().createDirPathOpen(
             io,
             resolved_data,
@@ -67,7 +76,7 @@ pub const Paths = struct {
         const automatic_workspace = native_sdk.app_dirs.join(
             native_sdk.app_dirs.currentPlatform(),
             &self.automatic_workspace_buffer,
-            &.{ self.dataDir(), "workspaces" },
+            &.{ self.dataDir(), automatic_workspace_directory },
         ) catch null;
         self.automatic_workspace_len = if (automatic_workspace) |value| value.len else null;
 
@@ -153,7 +162,63 @@ pub const Paths = struct {
 };
 
 pub fn dataDirectoryName(os_tag: @TypeOf(builtin.os.tag)) []const u8 {
-    return product_identity.dataDirectoryName(os_tag);
+    return app_identity.dataDirectoryName(os_tag);
+}
+
+/// The automatic Workspace system root's name inside the data directory.
+pub const automatic_workspace_directory = "workspaces";
+
+/// The directories inside the data directory that hold MetaWork's own state:
+/// history, the user's settings, Composer drafts, credentials, MCP
+/// configuration, AgentCore state, the built-in Office Skill, downloaded
+/// installers and fault records. The Agent denies built-in Write and Edit
+/// into each of them, and into every file directly in the data directory.
+/// The automatic Workspace system root
+/// is not among them: Tasks write there. Product's own check covers the
+/// whole data directory less that root, so a directory missing here is still
+/// guarded wherever Product decides.
+pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
+
+/// The directories inside the data directory a Task may not read without a
+/// person: every protected one but the built-in Office Skill, whose
+/// instructions and scripts the model reads by design. A Task's own
+/// attachments, kept under `workbench`, stay readable to it (Product).
+pub const sensitive_data_directories = blk: {
+    var list: [protected_data_directories.len - 1][]const u8 = undefined;
+    var index: usize = 0;
+    for (protected_data_directories) |directory| {
+        if (std.mem.eql(u8, directory, builtin_office_directory)) continue;
+        list[index] = directory;
+        index += 1;
+    }
+    break :blk list;
+};
+
+pub const builtin_office_directory = "builtin-office";
+
+/// The Agent's deny patterns for `data_root`: `<data_root>/*` and
+/// `<data_root>/<directory>/**` for each protected directory. Owned by the
+/// caller, one allocation per pattern.
+pub fn protectedWritePatterns(allocator: std.mem.Allocator, data_root: []const u8) std.mem.Allocator.Error![][]u8 {
+    const patterns = try allocator.alloc([]u8, protected_data_directories.len + 1);
+    var made: usize = 0;
+    errdefer {
+        for (patterns[0..made]) |pattern| allocator.free(pattern);
+        allocator.free(patterns);
+    }
+    const root = std.mem.trimEnd(u8, data_root, "/\\");
+    patterns[0] = try std.fmt.allocPrint(allocator, "{s}/*", .{root});
+    made = 1;
+    for (protected_data_directories) |directory| {
+        patterns[made] = try std.fmt.allocPrint(allocator, "{s}/{s}/**", .{ root, directory });
+        made += 1;
+    }
+    return patterns;
+}
+
+pub fn freeProtectedWritePatterns(allocator: std.mem.Allocator, patterns: [][]u8) void {
+    for (patterns) |pattern| allocator.free(pattern);
+    allocator.free(patterns);
 }
 
 fn resolveCanonicalUserHome(
@@ -196,29 +261,36 @@ fn directoryPermissions() std.Io.File.Permissions {
     return if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
 }
 
+test "every state directory Paths makes is protected; the automatic Workspace root is not" {
+    for ([_][]const u8{ "account", "workbench", "mcp" }) |made| {
+        var found = false;
+        for (protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, made);
+        try std.testing.expect(found);
+    }
+    for (protected_data_directories) |directory|
+        try std.testing.expect(!std.mem.eql(u8, directory, automatic_workspace_directory));
+    const patterns = try protectedWritePatterns(std.testing.allocator, "C:\\Data\\");
+    defer freeProtectedWritePatterns(std.testing.allocator, patterns);
+    try std.testing.expectEqualStrings("C:\\Data/*", patterns[0]);
+    try std.testing.expectEqualStrings("C:\\Data/account/**", patterns[1]);
+    try std.testing.expectEqual(protected_data_directories.len + 1, patterns.len);
+}
+
 test "product and automation data roots are compile-time isolated" {
     try std.testing.expectEqualStrings(
         "com.metask.metawork.dev",
-        product_identity.bundle_id,
+        app_identity.bundle_id,
     );
-    if (product_identity.artifact_kind == .automation) {
-        try std.testing.expectEqualStrings(
-            product_identity.automation_data_directory_name,
-            dataDirectoryName(.macos),
-        );
-        try std.testing.expectEqualStrings(
-            product_identity.automation_data_directory_name,
-            dataDirectoryName(.windows),
-        );
+    for ([_]@TypeOf(builtin.os.tag){ .macos, .windows }) |os| try std.testing.expectEqualStrings(
+        app_identity.dataDirectoryNameFor(app_identity.artifact_kind, os, app_identity.switched_to_release_identity),
+        dataDirectoryName(os),
+    );
+    if (app_identity.artifact_kind == .automation) {
+        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.macos));
+        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.windows));
     } else {
-        try std.testing.expectEqualStrings(
-            product_identity.macos_data_directory_name,
-            dataDirectoryName(.macos),
-        );
-        try std.testing.expectEqualStrings(
-            product_identity.windows_data_directory_name,
-            dataDirectoryName(.windows),
-        );
+        try std.testing.expectEqualStrings("MetaWork Dev", dataDirectoryName(.macos));
+        try std.testing.expectEqualStrings("MetaWork", dataDirectoryName(.windows));
     }
 }
 

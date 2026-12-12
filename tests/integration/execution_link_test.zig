@@ -877,6 +877,97 @@ test "Product with an empty local queue waits for execution to forward preceding
     try std.testing.expectEqual(forwarded.request_id, task.runtime.pending_ui_request_id);
 }
 
+test "a live approval update crosses the execution link with Run identity and returns terminal verification" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--complete-after-approval" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "hold the first request" });
+    const task = control.testTask(task_id).?;
+    const run = &task.durable.runs[0].?;
+    const session = task.runtime.attached().?.binding.owner.?.session;
+    _ = try waitApproval(&wake, session, 1, true);
+    {
+        const handle = run.execution.?.run_control;
+        var stale = handle;
+        stale.generation += 1;
+        var stale_lease = stale.tryAcquireLease() orelse return error.MissingLease;
+        defer stale_lease.deinit();
+        try std.testing.expect(stale_lease.updatePermissionMode(.full_access) == .busy);
+        var lease = handle.tryAcquireLease() orelse return error.MissingLease;
+        defer lease.deinit();
+        const updated = lease.updatePermissionMode(.full_access);
+        try std.testing.expectEqual(@as(?u64, 1), updated.accepted);
+    }
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(run_id, task.runtime.active_operation.run);
+    try control.respondUi(task_id, run_id, 1, .{ .permission = .deny_once });
+    try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
+    try std.testing.expect(run.permission_verification.? == .matched);
+}
+
+test "losing the live approval RPC reply recovers the committed selection without replay" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--hold-runs", "--lose-mode-reply" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(home);
+    var checkpoints = try lifecycle.product_task.checkpoint_store.FileStore.init(io, home);
+    defer checkpoints.deinit();
+    var history_store = try lifecycle.product_task.history.FileStore.init(io, home);
+    defer history_store.deinit();
+    var history: lifecycle.TypedHistory = .{ .file_store = &history_store };
+    defer history.deinit();
+    var configuration = lifecycle.productControlConfiguration();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.task_persistence = history.capability();
+    configuration.directories.canonical_user_home = home;
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    input.trust = .explicitly_trusted;
+    const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try lifecycle.runPreparedTask(&control, id, .{ .text = "hold this turn" });
+    try waitEvents(&owner, 1);
+    try turn(&control, &owner);
+    const task = control.testTask(id).?;
+    const revision = task.durable.approval_revision;
+    _ = try control.setApprovalMode(id, .full_access, task.durable.binding_epoch, revision);
+    try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
+    try std.testing.expect(task.approval_change.?.unknown_history == null);
+    try std.testing.expectEqual(revision, task.durable.approval_revision);
+    var waited: u64 = 0;
+    while (task.approval_change != null) : (waited += wait_tick_ms) {
+        if (waited >= wait_limit_ms) return error.ApprovalRecoveryTimedOut;
+        try turn(&control, &owner);
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+    try std.testing.expectEqual(.outcome_unknown, task.approval_result.?.reason.?);
+    try std.testing.expectEqual(revision, task.durable.approval_revision);
+    try std.testing.expectEqual(.manual, try control.taskApprovalMode(id));
+    try std.testing.expectEqual(.excluded, task.durable.runs[0].?.coverage);
+    try std.testing.expect(task.durable.runs[1] == null);
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+    try std.testing.expect(!(try access.updatePermissionMode(.accept_edits, .accept_edits)).changed);
+}
+
 fn waitApproval(wake: *Wake, session: agent.SessionPort, request_id: u64, forwarded: bool) !agent.SessionPort.PendingUiObservation {
     while (true) {
         wake.event.reset();
@@ -1504,6 +1595,7 @@ const RecordingTransport = struct {
     opens: u32 = 0,
     closes: u32 = 0,
     notified: u32 = 0,
+    lost: u32 = 0,
     saw_cancellation: bool = false,
     destroyed: bool = false,
     messages: std.ArrayList([]u8) = .empty,
@@ -1516,6 +1608,7 @@ const RecordingTransport = struct {
             .tool_request_fn = request,
             .notify_fn = notify,
             .close_fn = close,
+            .connection_lost = .{ .context = self, .notify_fn = connectionLost },
         }, destroy);
     }
 
@@ -1565,6 +1658,13 @@ const RecordingTransport = struct {
         defer self.mutex.unlock(io);
         if (std.mem.eql(u8, bytes, "notified")) self.notified += 1;
         return null;
+    }
+
+    fn connectionLost(context: *anyopaque) void {
+        const self: *RecordingTransport = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.lost += 1;
     }
 
     fn close(context: *anyopaque) void {
@@ -1626,6 +1726,9 @@ test "an MCP server's transport stays in the UI half, and the execution process 
         try std.testing.expectEqual(@as(u32, 1), recorder.opens);
         try std.testing.expectEqual(@as(u32, 1), recorder.closes);
         try std.testing.expectEqual(@as(u32, 1), recorder.notified);
+        // The execution half's lost connection reaches this half's transport
+        // through `mcp_connection_lost`.
+        try std.testing.expectEqual(@as(u32, 1), recorder.lost);
         try std.testing.expect(recorder.saw_cancellation);
 
         // A new process is given the same servers, through the same
@@ -1644,70 +1747,123 @@ test "an MCP server's transport stays in the UI half, and the execution process 
         try recorder.expectMessages(&(exercised ++ exercised));
         try std.testing.expectEqual(@as(u32, 2), recorder.opens);
         try std.testing.expectEqual(@as(u32, 2), recorder.closes);
+        try std.testing.expectEqual(@as(u32, 2), recorder.lost);
         // Still applied, so still held.
         try std.testing.expect(!recorder.destroyed);
     }
     try std.testing.expect(recorder.destroyed);
 }
 
+/// A restart clock that moves only when the test moves it.
+const ManualClock = struct {
+    ms: std.atomic.Value(i64) = .init(0),
+
+    fn read(context: ?*anyopaque) i64 {
+        const self: *ManualClock = @ptrCast(@alignCast(context.?));
+        return self.ms.load(.acquire);
+    }
+
+    fn advance(self: *ManualClock, by_ms: i64) void {
+        _ = self.ms.fetchAdd(by_ms, .acq_rel);
+    }
+
+    fn restartClock(self: *ManualClock) execution_client.RestartClock {
+        return .{ .context = self, .now_ms_fn = read };
+    }
+};
+
+/// Asks an owner whose fixture ends right after agreeing on identity, as any
+/// caller asks for a process.
+const DyingStarts = struct {
+    owner: *execution_client.Owner,
+    root: []const u8,
+
+    /// One ask that starts a process, then the death it ends in, counted.
+    fn askAndLose(self: DyingStarts) !void {
+        const counted = self.quickLosses() + 1;
+        if (self.owner.runtimePort().createSessionRoute(plainSessionOptions(self.root))) |_| return error.ProcessServed else |_| {}
+        var waited: u64 = 0;
+        while (self.quickLosses() != counted) : (waited += wait_tick_ms) {
+            if (waited >= wait_limit_ms) return error.LossNeverCounted;
+            try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+        }
+        _ = self.owner.takeLoss();
+        self.owner.sweep();
+    }
+
+    /// Asks a hold answers: none starts a process, so none is lost.
+    fn askHeld(self: DyingStarts, asks: usize) !void {
+        const started = self.owner.started;
+        for (0..asks) |_| {
+            if (self.owner.runtimePort().createSessionRoute(plainSessionOptions(self.root))) |_| return error.ProcessServed else |_| {}
+        }
+        try std.testing.expectEqual(started, self.owner.started);
+        try std.testing.expect(self.owner.takeLoss() == null);
+    }
+
+    fn quickLosses(self: DyingStarts) u32 {
+        self.owner.mutex.lockUncancelable(io);
+        defer self.owner.mutex.unlock(io);
+        return self.owner.quick_losses;
+    }
+};
+
+fn expectStartHeld(holds: *EventRecorder, count: usize, quick_losses: i64, hold_ms: i64) !void {
+    const record = holds.snapshot();
+    try std.testing.expectEqual(count, record.count);
+    try std.testing.expectEqual(.warn, record.level);
+    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
+    defer row.deinit();
+    try std.testing.expectEqualStrings("unknown", row.value.object.get("origin").?.string);
+    try std.testing.expectEqual(quick_losses, row.value.object.get("quick_losses").?.integer);
+    try std.testing.expectEqual(hold_ms, row.value.object.get("hold_ms").?.integer);
+}
+
 test "a process that dies on every start is not started again on every ask" {
     // Whatever asks for a process -- a catalog refresh after a loss, a
     // schedule, a message -- asks the owner, so the bound has to be there.
     // The caller here asks again as soon as it hears of a loss, which is the
-    // worst any of them does.
+    // worst any of them does. The restart policy reads the test's clock, so a
+    // hold ends when the test moves it, however long a start takes here.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
+    var clock: ManualClock = .{};
     var owner: execution_client.Owner = undefined;
     try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--no-runtime" }, fixture_message_limits, null);
     var holds: EventRecorder = .{ .event = .@"execution.start_held" };
     owner.options.log_sink = log.testing.sink(&holds, EventRecorder.collect);
+    owner.options.restart_clock = clock.restartClock();
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
-    const port = owner.runtimePort();
+    const starts: DyingStarts = .{ .owner = &owner, .root = root };
 
-    const window_ms: i64 = 4_000;
-    const began = std.Io.Timestamp.now(io, .awake);
-    var asks: u32 = 0;
-    while (began.durationTo(.now(io, .awake)).toMilliseconds() < window_ms) : (asks += 1) {
-        if (port.createSessionRoute(.{
-            .task_id = 1,
-            .binding_epoch = 1,
-            .model_binding = .{
-                .target = .{
-                    .provider_id = "fixture-provider",
-                    .protocol = .anthropic_messages,
-                    .base_url = "",
-                    .model = "fixture-model",
-                },
-                .credential = "fixture-secret",
-            },
-            .permission_mode = .default,
-            .shell_policy = .disabled,
-            .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
-            .canonical_user_home = root,
-            .workspace_epoch = "",
-        })) |_| return error.ProcessServed else |_| {}
-        _ = owner.takeLoss();
-        owner.sweep();
-        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    // Unheld, a start follows every ask, and the third quick death in a row
+    // holds the next start for two seconds.
+    for (1..4) |start| {
+        try starts.askAndLose();
+        try std.testing.expectEqual(@as(u32, @intCast(start)), owner.started);
     }
-    // Three quick deaths, then a two-second hold, one more, then a
-    // four-second hold. Unheld, a start follows every ask.
-    try std.testing.expect(owner.started >= 3);
-    try std.testing.expect(owner.started <= 5);
-    try std.testing.expect(asks > 50);
-    const record = holds.snapshot();
-    try std.testing.expect(record.count > 0 and record.count <= owner.started);
-    try std.testing.expectEqual(.warn, record.level);
-    const row = try std.json.parseFromSlice(std.json.Value, allocator, record.fields.json(), .{});
-    defer row.deinit();
-    try std.testing.expectEqualStrings("unknown", row.value.object.get("origin").?.string);
-    try std.testing.expect(row.value.object.get("quick_losses").?.integer >= 3);
-    try std.testing.expect(row.value.object.get("hold_ms").?.integer >= 2000);
+    try expectStartHeld(&holds, 1, 3, 2_000);
+    // Held, no ask starts one until the hold is over, however many come.
+    try starts.askHeld(100);
+    clock.advance(1_999);
+    try starts.askHeld(1);
+    // Over: one start, one more quick death, and a hold twice as long.
+    clock.advance(1);
+    try starts.askAndLose();
+    try std.testing.expectEqual(@as(u32, 4), owner.started);
+    try expectStartHeld(&holds, 2, 4, 4_000);
+    try starts.askHeld(100);
+    clock.advance(3_999);
+    try starts.askHeld(1);
+    clock.advance(1);
+    try starts.askAndLose();
+    try std.testing.expectEqual(@as(u32, 5), owner.started);
+    try expectStartHeld(&holds, 3, 5, 8_000);
 }
 
 // ---------------------------------------------------------------------------

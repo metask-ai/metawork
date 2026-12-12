@@ -1,4 +1,9 @@
-import type { SearchCursor, TaskProjectResult } from "./contracts.ts";
+import type {
+  ProjectPinResult,
+  SearchCursor,
+  TaskPinnedResult,
+  TaskProjectResult,
+} from "./contracts.ts";
 import {
   skillMutationReasons,
   skillImportEffects,
@@ -13,6 +18,8 @@ import {
   modelErrorCategories,
   runGuidances,
   runProviderReasons,
+  runEnvironmentFaultKinds,
+  type RunEnvironmentFault,
   accountAttemptActions,
   accountAttemptOutcomes,
   taskActionBlockers,
@@ -75,6 +82,10 @@ import {
   type AccountView,
   type ModelsView,
   type CatalogModelView,
+  reasoningEfforts,
+  type ReasoningEffort,
+  type ReasoningEffortChoice,
+  type ReasoningEffortResult,
   type NewTaskAdmissionView,
   type ModelMetadata,
   type ModelMetadataProvenance,
@@ -144,6 +155,7 @@ import {
   mcpApplyStatusValues,
   mcpRuntimeAlignmentValues,
   mcpRuntimeStatusValues,
+  mcpConnectionRecoveryValues,
   mcpNewTaskAccessValues,
   mcpAuthorizationStatusValues,
   mcpAuthorizationPhaseValues,
@@ -158,6 +170,7 @@ import {
   type SkillDetailResult,
   type SkillCatalogRefreshResult,
   type TaskView,
+  type TaskMcpAuthority,
   type TaskCreateResult,
   type TaskCompactResult,
   type TaskRestoreResult,
@@ -169,7 +182,7 @@ import {
   type FilePreviewResponse,
   type FileChangeDiffResult,
   type UiRecord,
-  type WorkbenchSnapshot,
+  type AppSnapshot,
   type AutomaticWorkspaceRootMutationResult,
   type WorkspaceChoice,
   type WorkspaceOpenResult,
@@ -488,6 +501,7 @@ const taskRunReasons = [
   "invalid_skill_arguments",
   "missing_instruction",
   "unsupported_attachment",
+  "mcp_update_failed",
   "capacity_reached",
   "shutting_down",
 ] as const;
@@ -1077,6 +1091,18 @@ function decodeSkillManagement(
         asset.canRetry)
     )
       fail(path, "built-in skills cannot expose file management");
+    if (
+      asset.canUninstall &&
+      asset.installId === null &&
+      (availability !== "ready" ||
+        asset.sourceKind !== "external" ||
+        asset.scope.kind !== "personal" ||
+        asset.managementState !== "externally_managed" ||
+        asset.origin?.ecosystem !== "agents" ||
+        asset.origin.scope !== "personal" ||
+        !asset.skillId)
+    )
+      fail(path, "external uninstall requires a personal .agents Skill");
     if (
       asset.managementState === "recovery_required" &&
       (asset.installId === null ||
@@ -1765,6 +1791,28 @@ function decodeCustomProviders(value: unknown, path: string) {
   }
   return customProviders;
 }
+function decodeReasoningEffortChoice(
+  value: unknown,
+  path: string,
+): ReasoningEffortChoice {
+  const choice = object(value, path, ["efforts", "selected"]);
+  const efforts = arrayValue(
+    choice.efforts,
+    `${path}.efforts`,
+    (effort, effortPath) =>
+      enumValue(effort, effortPath, reasoningEfforts) as ReasoningEffort,
+  );
+  if (efforts.length < 2 || new Set(efforts).size !== efforts.length)
+    fail(`${path}.efforts`, "expected two distinct efforts or more");
+  const selected = nullableEnum(
+    choice.selected,
+    `${path}.selected`,
+    reasoningEfforts,
+  ) as ReasoningEffort | null;
+  if (selected !== null && !efforts.includes(selected))
+    fail(`${path}.selected`, "expected one of the offered efforts");
+  return { efforts, selected };
+}
 function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
   const models = arrayValue(value, path, (value, modelPath) => {
     const model = object(value, modelPath, [
@@ -1772,6 +1820,7 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
       "displayName",
       "metadata",
       "metadataProvenance",
+      "reasoningEffort",
     ]);
     return {
       id: stringValue(model.id, `${modelPath}.id`),
@@ -1782,6 +1831,11 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
         `${modelPath}.metadataProvenance`,
         modelMetadataProvenances,
       ) as ModelMetadataProvenance,
+      reasoningEffort: nullableObject(
+        model.reasoningEffort,
+        `${modelPath}.reasoningEffort`,
+        decodeReasoningEffortChoice,
+      ),
     };
   });
   if (new Set(models.map((model) => model.id)).size !== models.length)
@@ -2838,6 +2892,40 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
   return result;
 }
 
+const maxEnvironmentFaultTextBytes = 64;
+
+function decodeEnvironmentFault(
+  value: unknown,
+  path: string,
+): RunEnvironmentFault | null {
+  if (value === null) return null;
+  const item = object(value, path, [
+    "kind",
+    "connectorNamespace",
+    "tool",
+    "code",
+  ]);
+  const text = (name: string, required: boolean) => {
+    const result = stringValue(item[name], `${path}.${name}`);
+    const bytes = new TextEncoder().encode(result).length;
+    if ((required && bytes === 0) || bytes > maxEnvironmentFaultTextBytes)
+      fail(`${path}.${name}`, "environment fault text exceeds its bounds");
+    return result;
+  };
+  const result: RunEnvironmentFault = {
+    kind: enumValue(item.kind, `${path}.kind`, runEnvironmentFaultKinds),
+    connectorNamespace:
+      item.connectorNamespace === null
+        ? null
+        : text("connectorNamespace", true),
+    tool: text("tool", true),
+    code: text("code", false),
+  };
+  if ((result.kind === "connector") !== (result.connectorNamespace !== null))
+    fail(path, "only a connector fault names a connector");
+  return result;
+}
+
 function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
   return value === null
     ? null
@@ -2847,6 +2935,7 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           "cause",
           "diagnosticDisposition",
           "modelError",
+          "environmentFault",
           "recordingIncomplete",
           "feedback",
         ]);
@@ -2855,9 +2944,27 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           "guidance",
           "reason",
           "offerInputPreparation",
+          ...(Object.hasOwn(
+            record(terminalItem.feedback, feedbackPath),
+            "retryUnsent",
+          )
+            ? ["retryUnsent"]
+            : []),
         ]);
+        if (
+          Object.hasOwn(feedback, "retryUnsent") &&
+          (feedback.retryUnsent !== true ||
+            terminalItem.outcome !== "failed" ||
+            !["admission_budget_unknown", "conversation_too_large"].includes(
+              String(terminalItem.cause),
+            ))
+        )
+          fail(feedbackPath, "Retry requires a budget-refused input");
         const result = {
           feedback: {
+            ...(feedback.retryUnsent === true
+              ? { retryUnsent: true as const }
+              : {}),
             guidance: enumValue(
               feedback.guidance,
               feedbackPath + ".guidance",
@@ -2892,8 +2999,41 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             terminalItem.modelError,
             `${path}.modelError`,
           ),
+          environmentFault: decodeEnvironmentFault(
+            terminalItem.environmentFault,
+            `${path}.environmentFault`,
+          ),
         };
         const { guidance, reason } = result.feedback;
+        if (
+          result.environmentFault !== null &&
+          (result.outcome !== "failed" ||
+            result.cause !== "environment_unavailable")
+        )
+          fail(
+            `${path}.environmentFault`,
+            "an environment fault belongs to the environment breaker",
+          );
+        if (
+          (guidance === "review_connector") !==
+            (result.environmentFault?.kind === "connector") ||
+          (guidance === "review_workspace") !==
+            (result.environmentFault?.kind === "working_directory")
+        )
+          fail(feedbackPath, "environment guidance must match its fault");
+        const conversationLimit =
+          (result.cause === "conversation_too_large" &&
+            (result.outcome === "failed" || result.outcome === "stopped")) ||
+          (result.cause === "admission_budget_unknown" &&
+            result.outcome === "failed");
+        if (
+          (guidance === "compact_conversation") !== conversationLimit ||
+          (conversationLimit && result.feedback.offerInputPreparation)
+        )
+          fail(
+            feedbackPath,
+            "Conversation budget guidance must match the terminal outcome",
+          );
         if (
           reason !== null &&
           (result.outcome !== "failed" ||
@@ -3938,6 +4078,8 @@ function decodePermissionReview(
     "capacity",
     "input_changed",
     "state_changed",
+    "sensitive_location",
+    "unverifiable_target",
   ] as const);
   const reason =
     item.reason === null ? null : nonEmptyString(item.reason, `${path}.reason`);
@@ -3955,6 +4097,9 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   const hasAnchor = Object.hasOwn(record(value, path), "afterOutputCount");
   const item = object(value, path, [
     ...(hasAnchor ? ["afterOutputCount"] : []),
+    ...(Object.hasOwn(record(value, path), "reviewAuthority")
+      ? ["reviewAuthority"]
+      : []),
     "requestId",
     "runId",
     "order",
@@ -3985,7 +4130,34 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   const answeredBy = nullableEnum(item.answeredBy, `${path}.answeredBy`, [
     "user",
     "reviewer",
+    "policy",
   ] as const);
+  let reviewAuthority: UiRecord["reviewAuthority"];
+  if ("reviewAuthority" in item) {
+    const authority = object(item.reviewAuthority, path + ".reviewAuthority", [
+      "approvalRevision",
+      "policyGeneration",
+    ]);
+    reviewAuthority = {
+      approvalRevision: positiveWireId(
+        authority.approvalRevision,
+        path + ".reviewAuthority.approvalRevision",
+      ),
+      policyGeneration: positiveWireId(
+        authority.policyGeneration,
+        path + ".reviewAuthority.policyGeneration",
+      ),
+    };
+    if (
+      answeredBy !== "reviewer" ||
+      (permission &&
+        permission.policyGeneration !== reviewAuthority.policyGeneration)
+    )
+      fail(
+        path,
+        "review authority must match the reviewer and request generation",
+      );
+  }
   const reviewReason =
     item.reviewReason === null
       ? null
@@ -3993,7 +4165,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
   if (
     (state === "cancelled") !== (answeredBy === null) ||
     (answeredBy === "reviewer") !== (reviewReason !== null) ||
-    (answeredBy === "reviewer" &&
+    ((answeredBy === "reviewer" || answeredBy === "policy") &&
       state !== "allowed_once" &&
       state !== "denied") ||
     (reviewReason !== null &&
@@ -4026,6 +4198,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     kind,
     state,
     answeredBy,
+    ...(reviewAuthority ? { reviewAuthority } : {}),
     reviewReason,
     agentRequestId,
     permission,
@@ -4098,15 +4271,29 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "args",
       "presentation",
       "availableChoices",
+      ...(Object.hasOwn(value, "previousPolicy") ? ["previousPolicy"] : []),
       "policyGeneration",
       "canonicalArgumentsDigest",
       "candidate",
+      "remember",
+      "reason",
     ]);
     const availableChoices = arrayValue(
       item.availableChoices,
       `${path}.availableChoices`,
       (choice, choicePath) => enumValue(choice, choicePath, permissionChoices),
     );
+    if (
+      "previousPolicy" in item &&
+      (item.previousPolicy !== true ||
+        availableChoices.some(
+          (choice) => choice === "allow_session" || choice === "deny_session",
+        ))
+    )
+      fail(
+        path,
+        "a request from the previous policy only accepts one-time choices",
+      );
     if (availableChoices.length === 0)
       fail(
         `${path}.availableChoices`,
@@ -4154,16 +4341,26 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
             }
             return { ruleId, scope };
           })();
-    if (
-      candidate === null &&
-      availableChoices.some(
-        (choice) => choice === "allow_session" || choice === "deny_session",
-      )
-    )
+    const remember = decodePermissionRemember(
+      item.remember,
+      `${path}.remember`,
+      item.toolNamespace,
+      item.tool,
+    );
+    const sessionChoices = availableChoices.filter(
+      (choice) => choice === "allow_session" || choice === "deny_session",
+    );
+    if (candidate === null && remember === null && sessionChoices.length > 0)
       fail(
         `${path}.availableChoices`,
         "Session choices require a permission candidate",
       );
+    if (remember !== null && sessionChoices.length !== 2)
+      fail(
+        `${path}.availableChoices`,
+        "a remembered scope offers both Session choices",
+      );
+    const reason = decodePermissionReason(item.reason, `${path}.reason`);
     return {
       presentation: decodePermissionPresentation(
         item.presentation,
@@ -4185,6 +4382,9 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       toolBinding: nonEmptyString(item.toolBinding, `${path}.toolBinding`),
       args: stringValue(item.args, `${path}.args`),
       availableChoices,
+      ...(item.previousPolicy === true
+        ? { previousPolicy: true as const }
+        : {}),
       policyGeneration: positiveWireId(
         item.policyGeneration,
         `${path}.policyGeneration`,
@@ -4194,14 +4394,101 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
         `${path}.canonicalArgumentsDigest`,
       ),
       candidate,
+      remember,
+      reason,
     };
   }
   return fail(`${path}.kind`, "unexpected request kind");
 }
+const sensitivePlaces = [
+  "ssh",
+  "gnupg",
+  "aws",
+  "azure",
+  "gcloud",
+  "kube",
+  "docker",
+  "gh",
+  "git_credentials",
+  "netrc",
+  "package_tokens",
+  "ai_tools",
+  "browser_profiles",
+  "os_credentials",
+  "metawork_data",
+] as const;
+const readAccessTools = {
+  read: { builtin: ["Read"], host: ["ViewImage", "ReadOffice"] },
+  list: { builtin: ["Glob"], host: [] },
+  search: { builtin: ["Grep"], host: [] },
+} as const;
+function decodePermissionRemember(
+  value: unknown,
+  path: string,
+  toolNamespace: unknown,
+  tool: unknown,
+): PendingUi["remember"] {
+  if (value === null) return null;
+  const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
+    "sensitive_read",
+    "domain",
+  ] as const);
+  if (kind === "domain") {
+    const item = object(value, path, ["kind", "host"]);
+    if (toolNamespace !== "builtin" || tool !== "WebFetch")
+      fail(path, "a host is remembered for WebFetch only");
+    const host = nonEmptyString(item.host, `${path}.host`);
+    if (!/^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|\[[0-9a-f:.]+\])$/u.test(host))
+      fail(`${path}.host`, "expected a normalized host");
+    return { kind, host };
+  }
+  const item = object(value, path, ["kind", "place", "access", "target"]);
+  const access = enumValue(item.access, `${path}.access`, [
+    "read",
+    "list",
+    "search",
+  ] as const);
+  const tools: readonly string[] =
+    toolNamespace === "builtin" || toolNamespace === "host"
+      ? readAccessTools[access][toolNamespace]
+      : [];
+  if (typeof tool !== "string" || !tools.includes(tool))
+    fail(path, "a location is remembered for the read that asked only");
+  return {
+    kind,
+    place: enumValue(item.place, `${path}.place`, sensitivePlaces),
+    access,
+    target:
+      item.target === null
+        ? null
+        : nonEmptyString(item.target, `${path}.target`),
+  };
+}
+function decodePermissionReason(
+  value: unknown,
+  path: string,
+): PendingUi["reason"] {
+  if (value === null) return null;
+  const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
+    "sensitive_location",
+    "sensitive_command",
+    "unverifiable_path",
+    "unverifiable_url",
+  ] as const);
+  if (kind === "sensitive_location" || kind === "sensitive_command") {
+    const item = object(value, path, ["kind", "place"]);
+    return {
+      kind,
+      place: enumValue(item.place, `${path}.place`, sensitivePlaces),
+    };
+  }
+  object(value, path, ["kind"]);
+  return { kind };
+}
 function decodeTaskMcpAuthority(
   value: unknown,
   path: string,
-): TaskView["mcpAuthority"] {
+): TaskMcpAuthority {
   const item = object(value, path, ["kind", "selection"]);
   const kind = enumValue(item.kind, `${path}.kind`, [
     "ready",
@@ -4241,7 +4528,7 @@ function decodeTaskApprovalResult(
 ): TaskApprovalResult {
   const item = decodeTaskApprovalResultWire(value, path);
   const { revision, outcome, reason } = item;
-  if (outcome === "completed") {
+  if (outcome === "completed" || outcome === "verifying") {
     if (reason !== null) fail(`${path}.reason`, "expected null");
     return { revision, outcome, reason: null };
   }
@@ -4272,6 +4559,9 @@ function decodeTask(
     "inputReady",
     "signal",
     "compactBlocker",
+    ...(Object.hasOwn(record(value, path), "checkpointLimitAtRun")
+      ? ["checkpointLimitAtRun"]
+      : []),
     "inputAcceptance",
     "inputSubmissions",
     "id",
@@ -4382,10 +4672,10 @@ function decodeTask(
       "task_unavailable",
     ] as const,
   );
-  const mcpAuthority = decodeTaskMcpAuthority(
-    item.mcpAuthority,
-    `${path}.mcpAuthority`,
-  );
+  const mcpAuthority =
+    item.mcpAuthority === null
+      ? null
+      : decodeTaskMcpAuthority(item.mcpAuthority, `${path}.mcpAuthority`);
   const runs = arrayValue(item.runs, `${path}.runs`, decodeRun);
   if (new Set(runs.map((run) => run.id)).size !== runs.length)
     fail(path, "duplicate loaded Run");
@@ -4463,7 +4753,8 @@ function decodeTask(
   )
     fail(path, "approval intent must reference the current or next revision");
   if (
-    approvalResult?.outcome === "completed" &&
+    (approvalResult?.outcome === "completed" ||
+      approvalResult?.outcome === "verifying") &&
     approvalResult.revision !== approvalRevision
   )
     fail(path, "completed approval result must match the committed revision");
@@ -4492,6 +4783,8 @@ function decodeTask(
       "capacity",
       "input_changed",
       "state_changed",
+      "sensitive_location",
+      "unverifiable_target",
     ] as const);
     const reason =
       explanation.reason === null
@@ -4517,16 +4810,6 @@ function decodeTask(
     (approvalMode !== "auto_review" && permissionReviewState !== "idle")
   )
     fail(path, "approval mode must match session execution facts");
-  if (
-    runs.some(
-      (run) =>
-        run.terminal === null && run.permissionProfile !== permissionProfile,
-    )
-  )
-    fail(
-      path,
-      "active Run permission provenance must match the current Task profile",
-    );
   const context = decodeConversationContext(item.context, `${path}.context`);
   const compacts = arrayValue(item.compacts, `${path}.compacts`, decodeCompact);
   const lifecycle = enumValue(
@@ -4698,6 +4981,7 @@ function decodeTask(
         "input",
         "state",
         "reason",
+        ...(Object.hasOwn(record(raw, p), "inputSize") ? ["inputSize"] : []),
         ...(record(raw, p).reason === "session_close_failed"
           ? ["blockingTaskId"]
           : []),
@@ -4726,6 +5010,11 @@ function decodeTask(
         fail(p, "Retry requires a failed input");
       return {
         ...decodeSessionBlocker(entry, reason, p),
+        ...decodeInputSize(
+          entry,
+          p,
+          state === "failed" && reason === "combined_input_too_large",
+        ),
         ...(entry.retryAvailable === true
           ? { retryAvailable: true as const }
           : {}),
@@ -4797,8 +5086,11 @@ function decodeTask(
       fail(path, "UI history must reference a projected Run");
     if (
       record.answeredBy === "reviewer" &&
-      (manifest.find((run) => run.id === record.runId)?.permissionProfile !==
-        "approval_required" ||
+      ((record.reviewAuthority
+        ? BigInt(record.reviewAuthority.approvalRevision) >
+          BigInt(approvalRevision)
+        : manifest.find((run) => run.id === record.runId)?.permissionProfile !==
+          "approval_required") ||
         manifest.find((run) => run.id === record.runId)
           ?.permissionInteraction !== "interactive")
     )
@@ -4881,6 +5173,17 @@ function decodeTask(
         : positiveWireId(item.projectId, `${path}.projectId`),
     workspaceId: positiveWireId(item.workspaceId, `${path}.workspaceId`),
     signal: nullableEnum(item.signal, `${path}.signal`, taskNavigationSignals),
+    ...(Object.hasOwn(item, "checkpointLimitAtRun")
+      ? {
+          checkpointLimitAtRun:
+            item.checkpointLimitAtRun === null
+              ? null
+              : decimalString(
+                  item.checkpointLimitAtRun,
+                  path + ".checkpointLimitAtRun",
+                ),
+        }
+      : {}),
     compactBlocker: nullableEnum(
       item.compactBlocker,
       `${path}.compactBlocker`,
@@ -4932,6 +5235,7 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     "epoch",
     "kind",
     "projectEntry",
+    "projectPinned",
     "displayName",
     "canonicalRoot",
     "redacted",
@@ -4947,6 +5251,12 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
   ]);
   const kind = enumValue(item.kind, `${path}.kind`, workspaceKinds);
   const projectEntry = booleanValue(item.projectEntry, `${path}.projectEntry`);
+  const projectPinned = booleanValue(
+    item.projectPinned,
+    `${path}.projectPinned`,
+  );
+  if (projectPinned && !projectEntry)
+    fail(`${path}.projectPinned`, "only a project entry can be pinned");
   const authorization = enumValue(
     item.authorization,
     `${path}.authorization`,
@@ -4976,6 +5286,7 @@ function decodeWorkspace(value: unknown, path: string): WorkspaceView {
     epoch: positiveWireId(item.epoch, `${path}.epoch`),
     kind,
     projectEntry,
+    projectPinned,
     displayName: stringValue(item.displayName, `${path}.displayName`),
     canonicalRoot: stringValue(item.canonicalRoot, `${path}.canonicalRoot`),
     redacted: booleanValue(item.redacted, `${path}.redacted`),
@@ -5203,6 +5514,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         "taskId",
         "reason",
         "taskOutcome",
+        "taskCause",
       ]);
       const result = enumValue(last.result, `${occurrencePath}.result`, [
         "claimed",
@@ -5262,6 +5574,16 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
           occurrencePath,
           "rejected occurrence requires a reason and may reference a Task",
         );
+      const taskCause = nullableEnum(
+        last.taskCause,
+        `${occurrencePath}.taskCause`,
+        runCauses,
+      );
+      if (
+        taskCause !== null &&
+        (taskOutcome === null || taskOutcome === "unavailable")
+      )
+        fail(occurrencePath, "a Task cause requires the Task's outcome");
       return {
         plannedAtUnixSeconds: positiveWireId(
           last.plannedAtUnixSeconds,
@@ -5279,6 +5601,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         taskId,
         reason,
         taskOutcome,
+        taskCause,
       };
     },
   );
@@ -5450,6 +5773,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
         "canAuthorize",
         "desiredEnabled",
         "runtimeStatus",
+        "connectionRecovery",
         "newTaskAccess",
         "safeDiagnostic",
         "connectionTest",
@@ -5737,6 +6061,11 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           `${serverPath}.runtimeStatus`,
           mcpRuntimeStatusValues,
         ),
+        connectionRecovery: nullableEnum(
+          server.connectionRecovery,
+          `${serverPath}.connectionRecovery`,
+          mcpConnectionRecoveryValues,
+        ),
         newTaskAccess: enumValue(
           server.newTaskAccess,
           `${serverPath}.newTaskAccess`,
@@ -5788,12 +6117,23 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
   if (
     availability === "ready" &&
     servers.some((server) =>
-      ["needs_authentication", "unreachable", "invalid_catalog"].includes(
-        server.runtimeStatus,
-      ),
+      [
+        "needs_authentication",
+        "unreachable",
+        "invalid_catalog",
+        "disconnected",
+      ].includes(server.runtimeStatus),
     )
   )
     fail(path, "ready MCP Runtime cannot contain attention states");
+  if (
+    servers.some(
+      (server) =>
+        (server.runtimeStatus === "disconnected") !==
+        (server.connectionRecovery !== null),
+    )
+  )
+    fail(path, "only a disconnected server reports its reconnection");
   if (
     servers.filter(
       (server) => !server.desiredEnabled && server.taskReferenceCount > 0,
@@ -6022,7 +6362,9 @@ function decodeRunManifest(value: unknown, path: string): RunManifest {
   };
 }
 function decodeTaskSummary(value: unknown, path: string): TaskSummary {
-  const item = object(value, path, [
+  const item = record(value, path);
+  const hasReplyTime = Object.hasOwn(item, "lastReplyAtUnixMs");
+  exactKeys(item, path, [
     "id",
     "signal",
     "archiveBlocker",
@@ -6032,6 +6374,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "workspaceId",
     "projectId",
     "archived",
+    "pinned",
     "lifecycle",
     "deletionStatus",
     "historyReadOnly",
@@ -6042,6 +6385,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "lastCompactPhase",
     "latestTerminal",
     "unreadCompletionRunId",
+    ...(hasReplyTime ? ["lastReplyAtUnixMs"] : []),
   ]);
   const operation =
     item.activeOperation === null
@@ -6074,6 +6418,7 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
         : positiveWireId(item.projectId, `${path}.projectId`),
     workspaceId: positiveWireId(item.workspaceId, `${path}.workspaceId`),
     archived: booleanValue(item.archived, `${path}.archived`),
+    pinned: booleanValue(item.pinned, `${path}.pinned`),
     lifecycle: enumValue(item.lifecycle, `${path}.lifecycle`, taskLifecycles),
     deletionStatus: enumValue(item.deletionStatus, `${path}.deletionStatus`, [
       "idle",
@@ -6139,6 +6484,13 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
             `${path}.unreadCompletionRunId`,
           ),
   };
+  if (hasReplyTime) {
+    const timestampPath = `${path}.lastReplyAtUnixMs`;
+    const timestamp = positiveWireId(item.lastReplyAtUnixMs, timestampPath);
+    if (!summary.archived || BigInt(timestamp) > 8640000000000000n)
+      fail(timestampPath, "invalid archived reply timestamp");
+    summary.lastReplyAtUnixMs = timestamp;
+  }
   if (summary.deletionStatus === "deleting" && summary.lifecycle !== "closing")
     fail(path, "invalid deletion facts");
   if (
@@ -6335,7 +6687,7 @@ export function decodeUpdateWebsiteResult(value: unknown) {
     ] as const),
   };
 }
-export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
+export function decodeAppSnapshot(value: unknown): AppSnapshot {
   const view = object(value, "$", [
     "revision",
     "securityEpoch",
@@ -6801,7 +7153,7 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
     "$.taskIndex",
     decodeTaskSummary,
   );
-  let taskPage: WorkbenchSnapshot["taskPage"] = null;
+  let taskPage: AppSnapshot["taskPage"] = null;
   if (view.taskPage !== null) {
     const page = object(view.taskPage, "$.taskPage", [
       "beforeRunId",
@@ -6855,7 +7207,7 @@ export function decodeWorkbenchSnapshot(value: unknown): WorkbenchSnapshot {
   }
   if (scope.taskId === null && taskPage !== null)
     fail("$.taskPage", "unsolicited Task page");
-  let historyPage: WorkbenchSnapshot["historyPage"] = null;
+  let historyPage: AppSnapshot["historyPage"] = null;
   if (view.historyPage !== null) {
     if (!taskPage || scope.beforeRunId === null)
       fail("$.historyPage", "unsolicited history page");
@@ -7156,6 +7508,20 @@ export function decodeAccountCommandResult(
   if (!accepted && attemptId !== null)
     fail("$", "a rejected command cannot expose an attempt");
   return { accepted, errorCode, attemptId };
+}
+export function decodeReasoningEffortResult(
+  value: unknown,
+): ReasoningEffortResult {
+  const item = object(value, "$", ["accepted", "errorCode"]);
+  const accepted = booleanValue(item.accepted, "$.accepted");
+  const errorCode = enumValue(item.errorCode, "$.errorCode", [
+    "none",
+    "unavailable",
+    "persistence_failed",
+  ] as const);
+  if (accepted !== (errorCode === "none"))
+    fail("$", "accepted and errorCode must agree");
+  return { accepted, errorCode };
 }
 export function decodeExecutionCommandResult(
   value: unknown,
@@ -8307,6 +8673,29 @@ export function decodeWorkspaceRemovalResult(
   return { accepted, workspaceId, reason };
 }
 
+export function decodeProjectPinResult(
+  value: unknown,
+  expectedIdentity: string,
+): ProjectPinResult {
+  const item = object(value, "$", ["accepted", "workspaceId", "reason"]);
+  const accepted = booleanValue(item.accepted, "$.accepted");
+  const workspaceId = positiveWireId(item.workspaceId, "$.workspaceId");
+  if (workspaceId !== expectedIdentity)
+    fail("$.workspaceId", "response identity mismatch");
+  const reason =
+    item.reason === null
+      ? null
+      : enumValue(item.reason, "$.reason", [
+          "workspace_unavailable",
+          "workspace_changed",
+          "workspace_removing",
+          "capacity_reached",
+        ] as const);
+  if (accepted !== (reason === null))
+    fail("$", "accepted and reason must agree");
+  return { accepted, workspaceId, reason };
+}
+
 export function decodeCatalogRefreshResult<
   Identity extends "workspaceId" | "taskId",
 >(
@@ -8820,6 +9209,27 @@ function decodeInputSubmission(value: unknown, path: string): InputSubmission {
     afterOutputCount,
   };
 }
+function decodeInputSize(
+  item: Record<string, unknown>,
+  path: string,
+  rejected: boolean,
+) {
+  if (!Object.hasOwn(item, "inputSize")) return {};
+  if (!rejected) fail(path, "Unexpected input size");
+  const size = object(item.inputSize, path + ".inputSize", [
+    "measured",
+    "limit",
+  ]);
+  const measured = positiveU64WireId(
+    size.measured,
+    path + ".inputSize.measured",
+  );
+  const limit = positiveU64WireId(size.limit, path + ".inputSize.limit");
+  if (BigInt(measured) <= BigInt(limit))
+    fail(path, "Input must exceed its limit");
+  return { inputSize: { measured, limit } };
+}
+
 export function decodeSendInputResult(
   value: unknown,
   expectedTaskId: string,
@@ -8831,6 +9241,7 @@ export function decodeSendInputResult(
     "operationId",
     "outcome",
     "reason",
+    ...(Object.hasOwn(record(value, path), "inputSize") ? ["inputSize"] : []),
   ]);
   const taskId = positiveU64WireId(item.taskId, `${path}.taskId`);
   const operationId = inputOperationId(item.operationId, `${path}.operationId`);
@@ -8843,8 +9254,14 @@ export function decodeSendInputResult(
     "accepted",
     "rejected",
   ] as const);
+  const size = decodeInputSize(
+    item,
+    path,
+    outcome === "rejected" && item.reason === "combined_input_too_large",
+  );
   if (outcome === "rejected")
     return {
+      ...size,
       taskId,
       operationId,
       outcome,
@@ -8853,6 +9270,36 @@ export function decodeSendInputResult(
   if (item.reason !== null)
     fail(path, "accepted input cannot have a refusal reason");
   return { taskId, operationId, outcome, reason: null };
+}
+
+export function decodeTaskPinnedResult(
+  value: unknown,
+  expectedTaskId: string,
+): TaskPinnedResult {
+  const item = object(value, "$", ["applied", "taskId", "pinned", "reason"]);
+  const applied = booleanValue(item.applied, "$.applied");
+  const taskId = positiveWireId(item.taskId, "$.taskId");
+  if (taskId !== expectedTaskId) fail("$.taskId", "response identity mismatch");
+  if (applied) {
+    if (item.reason !== null) fail("$.reason", "expected null");
+    return {
+      applied,
+      taskId,
+      pinned: booleanValue(item.pinned, "$.pinned"),
+      reason: null,
+    };
+  }
+  if (item.pinned !== null) fail("$.pinned", "expected null");
+  return {
+    applied,
+    taskId,
+    pinned: null,
+    reason: enumValue(item.reason, "$.reason", [
+      "task_missing",
+      "task_unavailable",
+      "shutting_down",
+    ] as const),
+  };
 }
 
 export function decodeTaskProjectResult(

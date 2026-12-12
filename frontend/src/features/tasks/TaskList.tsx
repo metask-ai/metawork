@@ -24,7 +24,7 @@ import {
   readLocalPreference,
   writeLocalPreference,
 } from "../../platform/local-preferences.ts";
-import { orderedProjects, orderedTasks } from "../../workbench/selectors.ts";
+import { orderedProjects, orderedTasks } from "../../app-state/selectors.ts";
 
 export type TaskMenuAction = "rename" | "archive" | "delete";
 
@@ -46,6 +46,27 @@ function readCollapsedProjects(): Set<string> {
   return new Set();
 }
 
+function SidebarGroup({
+  id,
+  collapsed,
+  children,
+}: {
+  id: string;
+  collapsed: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      id={id}
+      className="task-sidebar-group"
+      aria-hidden={collapsed}
+      inert={collapsed}
+    >
+      <div className="task-sidebar-group-content">{children}</div>
+    </div>
+  );
+}
+
 export function TaskList({
   tasks,
   workspaces,
@@ -54,6 +75,7 @@ export function TaskList({
   onSelectTask,
   onTaskAction,
   onSetProject,
+  onSetTaskPinned,
   renderProjectFeedback,
   onAddProject,
   addProjectNotice,
@@ -69,6 +91,7 @@ export function TaskList({
   onSelectTask: (id: string) => void;
   onTaskAction: (task: TaskSummary, action: TaskMenuAction) => void;
   onSetProject?: (task: TaskSummary, projectId: string | null) => void;
+  onSetTaskPinned?: (task: TaskSummary, pinned: boolean) => void;
   renderProjectFeedback?: (task: TaskSummary) => ReactNode;
   onAddProject?: () => void;
   addProjectNotice?: ReactNode;
@@ -83,6 +106,12 @@ export function TaskList({
   const { t } = useI18n();
   const projectListId = useId();
   const recentListId = useId();
+  const pinnedListId = useId();
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(
+    () =>
+      readLocalPreference("metawork.panel.workspaces.pinnedCollapsed") ===
+      "true",
+  );
   const [projectsCollapsed, setProjectsCollapsed] = useState(
     () =>
       readLocalPreference("metawork.panel.workspaces.projectsCollapsed") ===
@@ -115,6 +144,10 @@ export function TaskList({
   const visibleTasks = orderedTasks(tasks);
   const visibleTaskCount = visibleTasks.length;
   const projects = orderedProjects(workspaces);
+  const pinnedTasks = visibleTasks.filter((task) => task.pinned);
+  const pinnedProjects = projects.filter(
+    (workspace) => workspace.projectPinned,
+  );
 
   const menuTask =
     menuTaskId === null
@@ -276,8 +309,116 @@ export function TaskList({
     );
   }
 
+  function renderProject(workspace: WorkspaceView) {
+    const expanded = !collapsedProjects.has(workspace.id);
+    const itemsId = `${projectListId}-project-${workspace.id}`;
+    const projectTasks = visibleTasks.filter(
+      (task) => task.projectId === workspace.id,
+    );
+    const heading = (
+      <h3>
+        <button
+          type="button"
+          className="task-project-heading focus-ring"
+          aria-expanded={expanded}
+          aria-controls={itemsId}
+          title={
+            workspace.redacted ? workspace.displayName : workspace.canonicalRoot
+          }
+          onClick={() => toggleProject(workspace.id)}
+        >
+          <Icon name="workspace" />
+          <span>{workspace.displayName}</span>
+        </button>
+      </h3>
+    );
+    return (
+      <section
+        key={workspace.id}
+        className="task-project"
+        data-workspace-id={workspace.id}
+        data-drop-target={dropTarget === workspace.id}
+        onDragOver={(event) => dragOver(event, workspace.id)}
+        onDragLeave={(event) => {
+          if (
+            !(event.relatedTarget instanceof Node) ||
+            !event.currentTarget.contains(event.relatedTarget)
+          )
+            setDropTarget(undefined);
+        }}
+        onDrop={(event) => dropProject(event, workspace.id)}
+        aria-label={workspace.displayName}
+      >
+        {renderWorkspaceHeading?.(workspace, heading) ?? heading}
+        {workspace.authorization === "removing" && (
+          <p className="task-list-empty" role="status">
+            {t("workspace.removing_short")}
+          </p>
+        )}
+        {workspace.lastRemovalFailure && (
+          <p className="task-list-empty" role="alert">
+            {t("workspace.remove_close_failed")}
+          </p>
+        )}
+        <div
+          id={itemsId}
+          className="task-project-items"
+          aria-hidden={!expanded}
+          inert={!expanded}
+        >
+          <div className="task-project-items-content">
+            {projectTasks.map((task) => renderTask(task))}
+            {projectTasks.length === 0 && (
+              <p className="task-list-empty">
+                {tasks.some((task) => task.projectId === workspace.id)
+                  ? t("task.archived_hidden")
+                  : t("task.project_empty")}
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <nav className="task-list" aria-label={t("task.list")}>
+      {(pinnedTasks.length > 0 || pinnedProjects.length > 0) && (
+        <section
+          className="task-projects task-pinned-projects"
+          aria-label={t("task.pinned")}
+        >
+          <div className="task-list-heading task-projects-heading">
+            <p className="section-label">{t("task.pinned")}</p>
+            <button
+              type="button"
+              className="icon-button focus-ring"
+              aria-label={t(
+                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
+              )}
+              title={t(
+                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
+              )}
+              aria-expanded={!pinnedCollapsed}
+              aria-controls={pinnedListId}
+              onClick={() => {
+                const next = !pinnedCollapsed;
+                setPinnedCollapsed(next);
+                writeLocalPreference(
+                  "metawork.panel.workspaces.pinnedCollapsed",
+                  String(next),
+                );
+              }}
+            >
+              <Icon name="chevron" />
+            </button>
+          </div>
+          <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
+            {pinnedTasks.map((task) => renderTask(task, true))}
+            {pinnedProjects.map(renderProject)}
+          </SidebarGroup>
+        </section>
+      )}
       {(projects.length > 0 || onAddProject) && (
         <section className="task-projects" aria-label={t("task.projects")}>
           <div className="task-list-heading task-projects-heading">
@@ -322,81 +463,11 @@ export function TaskList({
             </button>
           </div>
           {addProjectNotice}
-          <div id={projectListId} hidden={projectsCollapsed}>
-            {projects.map((workspace) => {
-              const expanded = !collapsedProjects.has(workspace.id);
-              const itemsId = `${projectListId}-project-${workspace.id}`;
-              const projectTasks = visibleTasks.filter(
-                (task) => task.projectId === workspace.id,
-              );
-              const heading = (
-                <h3>
-                  <button
-                    type="button"
-                    className="task-project-heading focus-ring"
-                    aria-expanded={expanded}
-                    aria-controls={itemsId}
-                    title={
-                      workspace.redacted
-                        ? workspace.displayName
-                        : workspace.canonicalRoot
-                    }
-                    onClick={() => toggleProject(workspace.id)}
-                  >
-                    <Icon name="workspace" />
-                    <span>{workspace.displayName}</span>
-                  </button>
-                </h3>
-              );
-              return (
-                <section
-                  key={workspace.id}
-                  className="task-project"
-                  data-workspace-id={workspace.id}
-                  data-drop-target={dropTarget === workspace.id}
-                  onDragOver={(event) => dragOver(event, workspace.id)}
-                  onDragLeave={(event) => {
-                    if (
-                      !(event.relatedTarget instanceof Node) ||
-                      !event.currentTarget.contains(event.relatedTarget)
-                    )
-                      setDropTarget(undefined);
-                  }}
-                  onDrop={(event) => dropProject(event, workspace.id)}
-                  aria-label={workspace.displayName}
-                >
-                  {renderWorkspaceHeading?.(workspace, heading) ?? heading}
-                  {workspace.authorization === "removing" && (
-                    <p className="task-list-empty" role="status">
-                      {t("workspace.removing_short")}
-                    </p>
-                  )}
-                  {workspace.lastRemovalFailure && (
-                    <p className="task-list-empty" role="alert">
-                      {t("workspace.remove_close_failed")}
-                    </p>
-                  )}
-                  <div
-                    id={itemsId}
-                    className="task-project-items"
-                    aria-hidden={!expanded}
-                    inert={!expanded}
-                  >
-                    <div className="task-project-items-content">
-                      {projectTasks.map((task) => renderTask(task))}
-                      {projectTasks.length === 0 && (
-                        <p className="task-list-empty">
-                          {tasks.some((task) => task.projectId === workspace.id)
-                            ? t("task.archived_hidden")
-                            : t("task.project_empty")}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                </section>
-              );
-            })}
-          </div>
+          <SidebarGroup id={projectListId} collapsed={projectsCollapsed}>
+            {projects
+              .filter((workspace) => !workspace.projectPinned)
+              .map(renderProject)}
+          </SidebarGroup>
         </section>
       )}
       <div
@@ -429,7 +500,7 @@ export function TaskList({
           <Icon name="chevron" />
         </button>
       </div>
-      <div id={recentListId} hidden={recentCollapsed}>
+      <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
         {visibleTasks.map((task) => renderTask(task, true))}
         {visibleTaskCount === 0 && (
           <p className="task-list-empty">
@@ -441,7 +512,7 @@ export function TaskList({
             {t("task.history_retained", { count: retainedTaskCount })}
           </p>
         )}
-      </div>
+      </SidebarGroup>
       {onSetProject && (
         <Dialog.Root
           open={Boolean(projectTask && projectTarget?.open)}
@@ -590,6 +661,23 @@ export function TaskList({
                     <Icon name="edit" />
                     {t("task.rename")}
                   </Menu.Item>
+                  {onSetTaskPinned && (
+                    <Menu.Item
+                      disabled={
+                        taskMutationDisabled ||
+                        menuTaskReadOnly ||
+                        menuTask.archived ||
+                        menuTask.lifecycle !== "open" ||
+                        menuTask.deletionStatus === "deleting"
+                      }
+                      onClick={() =>
+                        onSetTaskPinned(menuTask, !menuTask.pinned)
+                      }
+                    >
+                      <Icon name={menuTask.pinned ? "pin-off" : "pin"} />
+                      {t(menuTask.pinned ? "task.unpin" : "task.pin")}
+                    </Menu.Item>
+                  )}
                   <Menu.Item
                     disabled={archiveDisabled(menuTask)}
                     title={

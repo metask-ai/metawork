@@ -1051,6 +1051,41 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
   assert.equal(client.configureMetaskSelection, undefined);
 });
 
+test("a model's reasoning effort is set through Models and its two refusals stay distinct", async () => {
+  const calls = [];
+  const results = [
+    { accepted: true, errorCode: "none" },
+    { accepted: false, errorCode: "unavailable" },
+    { accepted: false, errorCode: "persistence_failed" },
+  ];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return results[calls.length - 1];
+    }),
+  });
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  for (const expected of results)
+    assert.deepEqual(
+      await client.setModelReasoningEffort(kimi, "max"),
+      expected,
+    );
+  assert.deepEqual(calls[0], {
+    command: "metawork.models.setReasoningEffort",
+    payload: { modelRef: kimi, reasoningEffort: "max" },
+  });
+  for (const malformed of [
+    { accepted: true, errorCode: "unavailable" },
+    { accepted: false, errorCode: "custom_provider_persistence_unavailable" },
+    { accepted: true, errorCode: "none", attemptId: null },
+  ]) {
+    const rejecting = new BridgeClient({
+      bridge: bridgeWith(async () => malformed),
+    });
+    await assert.rejects(rejecting.setModelReasoningEffort(kimi, "low"));
+  }
+});
+
 test("Run wire preserves expanded UTF-8 text with JSON escapes", async () => {
   const text = '界\n"'.repeat(52428) + "xxxx";
   assert.equal(new TextEncoder().encode(text).byteLength, 256 * 1024);
@@ -1154,7 +1189,7 @@ test("input timeout and late response never resend or retarget", async () => {
   assert.equal(calls, 1);
 });
 
-test("Workbench security notifications are strict and bound to the connected document", async () => {
+test("App security notifications are strict and bound to the connected document", async () => {
   let listener;
   const client = new BridgeClient({
     bridge: {
@@ -1175,7 +1210,7 @@ test("Workbench security notifications are strict and bound to the connected doc
   await client.connect();
   const observed = [],
     rejected = [];
-  client.onWorkbenchRevision(
+  client.onAppRevision(
     (revision, epoch) => observed.push([revision, epoch]),
     (error) => rejected.push(error),
   );
@@ -1225,6 +1260,19 @@ test("Skill import commands bind targets and revisions without source authority 
   await client.installSkill("7", "3", "replace_directory");
   await client.reimportSkill("8", "1", "update");
   await client.prepareSkillImport("9", "4", null);
+  const externalUninstall = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/bridge/skill_uninstall_external.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  await client.uninstallExternalSkill(
+    externalUninstall.skillId,
+    externalUninstall.expectedCatalogRevision,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.skills.chooseImport",
@@ -1270,6 +1318,10 @@ test("Skill import commands bind targets and revisions without source authority 
     {
       command: "metawork.skills.prepareImport",
       payload: { previewId: "9", preparationRevision: "4", target: null },
+    },
+    {
+      command: "metawork.skills.uninstallExternal",
+      payload: externalUninstall,
     },
   ]);
 });
@@ -1412,6 +1464,40 @@ for (const [method, command] of [
       await assert.rejects(client[method]("1", "7"), /Invalid Host contract/);
     }
   });
+
+test("pin commands send exact targets and decode strict Host results", async () => {
+  const calls = [];
+  let response = { applied: true, taskId: "3", pinned: true, reason: null };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return response;
+    }),
+  });
+  assert.deepEqual(await client.setTaskPinned("3", true), response);
+  response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
+  assert.deepEqual(await client.setProjectPinned("1", "7", false), response);
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.setPinned",
+      payload: { taskId: "3", pinned: true },
+    },
+    {
+      command: "metawork.workspaces.setProjectPinned",
+      payload: { workspaceId: "1", expectedWorkspaceEpoch: "7", pinned: false },
+    },
+  ]);
+  response = { applied: true, taskId: "4", pinned: true, reason: null };
+  await assert.rejects(
+    client.setTaskPinned("3", true),
+    /Invalid Host contract/,
+  );
+  response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };
+  await assert.rejects(
+    client.setProjectPinned("1", "7", true),
+    /Invalid Host contract/,
+  );
+});
 
 test("MCP installation cancellation carries exact identity and strict results", async () => {
   const calls = [];

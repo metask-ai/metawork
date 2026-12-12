@@ -27,6 +27,7 @@ const Occurrence = state.Occurrence;
 const OccurrenceSource = state.OccurrenceSource;
 pub const TaskOutcome = state.OccurrenceTaskOutcome;
 const OccurrenceTaskOutcome = TaskOutcome;
+pub const TaskCause = state.OccurrenceTaskCause;
 pub const FailureReason = state.FailureReason;
 pub const Health = state.Health;
 pub const TextProjection = view.TextProjection;
@@ -375,6 +376,7 @@ pub const TaskLaunch = struct {
 
 pub const TaskTerminal = struct {
     outcome: TaskOutcome,
+    cause: ?TaskCause = null,
     permission_failure_profile: ?PermissionProfile = null,
 };
 
@@ -984,6 +986,21 @@ pub const Runtime = struct {
         return false;
     }
 
+    /// The highest Task number an occurrence record names, 0 for none, or
+    /// null while the stored records could not be read.
+    pub fn highestOccurrenceTaskId(self: *const Runtime) ?u64 {
+        switch (self.persistence_health) {
+            .ready, .unavailable => {},
+            else => return null,
+        }
+        var highest: u64 = 0;
+        for (self.store.items) |entry| {
+            const item = entry orelse continue;
+            for (item.occurrences()) |occurrence| highest = @max(highest, occurrence.task_id);
+        }
+        return highest;
+    }
+
     pub const ContinuationConfirmation = enum { confirmed, pending, failed };
 
     /// Observe after reconciliation, for a continuation already gated by an occurrence.
@@ -1485,14 +1502,26 @@ pub const Runtime = struct {
     }
 
     /// Publishes each definition with what `binding` says of it now, so the
-    /// Renderer shows the same judgment the timer acts on.
+    /// Renderer shows the same judgment the timer acts on. Each occurrence's
+    /// Task cause is read from `tasks` now; the store keeps none.
     pub fn writeProjection(
         self: *const Runtime,
         writer: *std.Io.Writer,
         text: TextProjection,
         binding: ExecutionBinding,
+        tasks: TaskEffects,
     ) ViewError!void {
-        return view.writeProjection(writer, &self.store, text, .{ .context = &binding, .admission_fn = projectedAdmission });
+        return view.writeProjection(writer, &self.store, text, .{ .context = &binding, .admission_fn = projectedAdmission }, .{ .context = &tasks, .cause_fn = projectedCause });
+    }
+
+    /// The cause of the Task's first Run, while that Run still ended the way
+    /// the occurrence recorded. A Task that is gone has none.
+    fn projectedCause(context: ?*const anyopaque, task_id: u64, outcome: TaskOutcome) ?TaskCause {
+        const tasks: *const TaskEffects = @ptrCast(@alignCast(context.?));
+        return switch (tasks.observe(task_id)) {
+            .terminal => |terminal| if (terminal.outcome == outcome) terminal.cause else null,
+            .unavailable, .pending => null,
+        };
     }
 
     fn projectedAdmission(context: ?*const anyopaque, bound: ModelBinding) view.Admission {
@@ -2181,6 +2210,34 @@ test "startup logs a storage block only for a failed schedule store" {
     try std.testing.expectEqual(1, records.count);
 }
 
+test "the highest Task number an occurrence names is known only from readable records" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+    });
+    defer runtime.deinit();
+    try std.testing.expectEqual(@as(?u64, 0), runtime.highestOccurrenceTaskId());
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("Daily brief", "Summarize current work");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 60 } };
+    _ = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(?u64, 42), runtime.highestOccurrenceTaskId());
+
+    const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 8192 };
+    var unread = try Runtime.init(std.testing.allocator, limits, .{ .persistence = .{ .restore_error = error.AccessDenied } });
+    defer unread.deinit();
+    try std.testing.expectEqual(@as(?u64, null), unread.highestOccurrenceTaskId());
+    var damaged: TestEffects = .{ .restored_bytes = "not-json" };
+    var corrupt = try Runtime.init(std.testing.allocator, limits, .{ .persistence = damaged.persistence() });
+    defer corrupt.deinit();
+    try std.testing.expectEqual(@as(?u64, null), corrupt.highestOccurrenceTaskId());
+}
+
 test "failed attention commit reports only the storage block with its cause origin" {
     var records: log.testing.Records = .{};
     var effects: TestEffects = .{};
@@ -2806,6 +2863,57 @@ test "unavailable Task does not block later Schedule completion reconciliation" 
     try std.testing.expect(completed.notification_sent);
     try std.testing.expectEqual(@as(usize, 1), effects.notifications);
     try std.testing.expectEqual(@as(u64, 42), effects.notification_task_id);
+}
+
+/// The `taskCause` the projection gives the definition's latest occurrence.
+fn expectProjectedTaskCause(runtime: *const Runtime, tasks: *TestTasks, expected: ?[]const u8) !void {
+    const Text = struct {
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) ViewError!void {
+            std.json.Stringify.value(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+    };
+    var context: u8 = 0;
+    var buffer: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try runtime.writeProjection(&writer, .{ .context = &context, .write_json_fn = Text.write }, testBinding(), tasks.effects());
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+    defer parsed.deinit();
+    const occurrences = parsed.value.array.items[0].object.get("occurrences").?.array.items;
+    const occurrence = occurrences[occurrences.len - 1].object;
+    // The outcome the occurrence recorded stays, whatever the Task says now.
+    try std.testing.expectEqualStrings("failed", occurrence.get("taskOutcome").?.string);
+    if (expected) |cause|
+        try std.testing.expectEqualStrings(cause, occurrence.get("taskCause").?.string)
+    else
+        try std.testing.expect(occurrence.get("taskCause").? == .null);
+}
+
+test "an occurrence's Task cause is read from its Task when projected, and none once the Task is gone" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{
+        .max_items = 1,
+        .max_projection_bytes = 8192,
+    }, .{
+        .timer = effects.timer(),
+        .persistence = effects.persistence(),
+        .notifier = effects.notifier(),
+    });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("breaker", "inspect"), testBinding(), redaction);
+    try std.testing.expectEqual(@as(u64, 42), try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    tasks.terminal = .{ .outcome = .failed, .cause = .environment_unavailable };
+    try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
+    try std.testing.expectEqual(OccurrenceTaskOutcome.failed, testing.item(&runtime, id).?.last_occurrence.?.task_outcome.?);
+    try expectProjectedTaskCause(&runtime, &tasks, "environment_unavailable");
+    // The Task's first Run no longer ended the way the occurrence recorded.
+    tasks.terminal = .{ .outcome = .completed };
+    try expectProjectedTaskCause(&runtime, &tasks, null);
+    // The Task is gone.
+    tasks.terminal = .{ .outcome = .failed, .cause = .environment_unavailable };
+    tasks.unavailable_task_id = 42;
+    try expectProjectedTaskCause(&runtime, &tasks, null);
 }
 
 test "permission-required scheduled occurrence stops without waiting for UI" {

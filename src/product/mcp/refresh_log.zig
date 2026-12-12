@@ -145,6 +145,7 @@ pub fn report(self: *Observations, sink: ?log.Sink, now_ms: ?u64, state: *const 
             .by_catalog_blocked = c.starts.get(.catalog_blocked),
             .by_apply = c.starts.get(.after_apply),
             .by_retry = c.starts.get(.retry),
+            .by_connection_lost = c.starts.get(.connection_lost),
             .coalesced = c.coalesced,
             .deferred = c.deferred,
             .succeeded = c.succeeded,

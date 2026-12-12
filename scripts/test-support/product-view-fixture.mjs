@@ -1,7 +1,7 @@
 // Synthetic aggregate builders for domain/interaction tests. Production only
 // accepts the scoped wire; these builders are never imported by the Renderer.
 import { readFileSync } from "node:fs";
-import { runInputDisplay } from "../../frontend/src/workbench/run-input.ts";
+import { runInputDisplay } from "../../frontend/src/app-state/run-input.ts";
 import { wireRunWithToolSummary } from "./run-tools-fixture.mjs";
 // Mirrors Product's manifest excerpt for synthetic Runs: the readable input,
 // whitespace folded, cut to 180 UTF-8 bytes on a code point boundary, and
@@ -76,6 +76,7 @@ export function taskSummary(task) {
   const { archiveBlocker, deleteBlocker } = taskActionBlockers(task);
   summary.archiveBlocker = archiveBlocker;
   summary.deleteBlocker = deleteBlocker;
+  summary.pinned = task.pinned === true;
   summary.historyReadOnly =
     task.continuationUnavailableReason === "history_read_only";
   summary.activeCompactPhase =
@@ -181,7 +182,10 @@ export function productViewFixture(
           excerpt: run.excerpt ?? runExcerpt(run.input),
         })),
         task: {
-          ...selected,
+          // A pin is a Task index fact; the page does not publish it.
+          ...Object.fromEntries(
+            Object.entries(selected).filter(([key]) => key !== "pinned"),
+          ),
           compactBlocker: deriveTaskActions
             ? taskActionBlockers(selected).compactBlocker
             : selected.compactBlocker,

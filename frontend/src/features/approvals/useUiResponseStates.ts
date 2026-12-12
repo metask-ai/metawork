@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 
-import type { WorkbenchSnapshot } from "../../bridge/contracts.ts";
+import type { AppSnapshot } from "../../bridge/contracts.ts";
 import {
   acceptUiResponse,
   beginUiResponse,
@@ -18,7 +18,7 @@ export function useUiResponseStates() {
     initialUiResponseStates,
   );
   const lockedRequests = useRef(new Map<string, UiRequestIdentity>());
-  const latestSnapshot = useRef<WorkbenchSnapshot | null>(null);
+  const latestSnapshot = useRef<AppSnapshot | null>(null);
 
   const begin = useCallback((identity: UiRequestIdentity) => {
     const key = uiRequestKey(identity);
@@ -42,7 +42,7 @@ export function useUiResponseStates() {
     setStates((current) => failUiResponse(current, identity));
   }, []);
 
-  const observeSnapshot = useCallback((snapshot: WorkbenchSnapshot) => {
+  const observeSnapshot = useCallback((snapshot: AppSnapshot) => {
     latestSnapshot.current = snapshot;
     for (const [key, identity] of lockedRequests.current) {
       if (snapshotHasUiRequest(snapshot, identity)) continue;

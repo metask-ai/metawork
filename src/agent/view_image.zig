@@ -118,6 +118,7 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
         .max_output_tokens = 8192,
         .disable_reasoning = input.can_disable_reasoning,
         .connect_timeout_ms = 10_000,
+        .idle_timeout_ms = 30 * std.time.ms_per_min,
     }, cancellation)) {
         .failure => |failure| return .{ .completion_failed = failure },
         .result => |r| r,

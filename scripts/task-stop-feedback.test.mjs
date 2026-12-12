@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { TaskStopFeedbackController } from "../frontend/src/app/task-stop-feedback.ts";
-import { PendingScopes } from "../frontend/src/workbench/pendingScopes.ts";
+import { PendingScopes } from "../frontend/src/app-state/pendingScopes.ts";
 
 const run = (id, phase = "running", submissionId) => ({
   id,

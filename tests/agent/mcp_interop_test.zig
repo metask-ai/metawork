@@ -136,8 +136,30 @@ const HttpFixture = struct {
             "--empty-catalog-file",
             empty_catalog_file,
         };
+        return spawn(&arguments);
+    }
+
+    /// The first `tools/call` arrives whole, then its connection drops
+    /// before any response byte; every later request is answered normally.
+    fn startDroppingFirstToolCall(protocol_version: []const u8, framing: []const u8, trace_path: []const u8) !HttpFixture {
+        return spawn(&.{
+            options.node_path,
+            options.fixture_path,
+            "--transport",
+            "http",
+            "--protocol",
+            protocol_version,
+            "--framing",
+            framing,
+            "--trace",
+            trace_path,
+            "--drop-first-tool-call",
+        });
+    }
+
+    fn spawn(arguments: []const []const u8) !HttpFixture {
         var child = try std.process.spawn(std.testing.io, .{
-            .argv = &arguments,
+            .argv = arguments,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -325,23 +347,23 @@ fn managementConfiguration(
     };
 }
 
-fn installExecution(workbench_value: *product_control.Runtime) !void {
-    try product_control.TestSupport.configureMetaskSource(workbench_value, 1);
+fn installExecution(control_value: *product_control.Runtime) !void {
+    try product_control.TestSupport.configureMetaskSource(control_value, 1);
 }
 
-fn shutdownProduct(workbench_value: *product_control.Runtime, runtime: *agent.Runtime) void {
-    workbench_value.shutdownExecutor();
+fn shutdownProduct(control_value: *product_control.Runtime, runtime: *agent.Runtime) void {
+    control_value.shutdownExecutor();
     runtime.shutdown() catch unreachable;
-    workbench_value.syncLifecycle();
-    workbench_value.deinit();
+    control_value.syncLifecycle();
+    control_value.deinit();
     runtime.deinit();
 }
 
-fn waitForMcpSnapshot(workbench_value: *product_control.Runtime, expected: []const u8) !void {
+fn waitForMcpSnapshot(control_value: *product_control.Runtime, expected: []const u8) !void {
     var storage: [512 * 1024]u8 = undefined;
     for (0..400) |_| {
-        try workbench_value.drainAgentEvents();
-        const snapshot = try workbench_value.writeAggregateFixture(&storage);
+        try control_value.drainAgentEvents();
+        const snapshot = try control_value.writeAggregateFixture(&storage);
         if (std.mem.indexOf(u8, snapshot, expected) != null) return;
         std.Io.Timeout.sleep(.{ .duration = .{
             .raw = std.Io.Duration.fromMilliseconds(5),
@@ -790,6 +812,684 @@ test "canonical MCP catalog expansion does not expand the original Session" {
 // this is not proof of pinned source isolation. Keep issue #29 open.
 test "canonical MCP same binding source replacement requires a new Session grant" {
     try expectRepeatedMcpPermission("2026-07-28", .source_replaced);
+}
+
+// An idle Session takes a complete replacement selection for its next Run.
+// These cases characterize what the locked Core does with it.
+const MembershipCase = struct {
+    runtime: *agent.Runtime,
+    session: *agent.Session,
+    tmp: *std.testing.TmpDir,
+    last_run: u64 = 0,
+    names: [3][96]u8 = undefined,
+    name_lengths: [3]usize = .{ 0, 0, 0 },
+
+    const Tool = enum { echo, new_echo, second_echo };
+
+    fn describe(runtime: *agent.Runtime, raw: *wire.SessionHandle) !sdk.ParsedSessionDescription {
+        var encoded = std.mem.zeroes(wire.OwnedBytesV1);
+        defer runtime.api.bufferRelease()(&encoded);
+        try std.testing.expectEqual(sdk.Status.ok, try sdk.Status.fromCode(runtime.api.sessionControl().describe()(raw, &encoded, null)));
+        return sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }));
+    }
+
+    /// The Session's MCP tools, remembering each model-facing name so that a
+    /// later Run can call a tool that is no longer offered.
+    fn tools(self: *@This(), raw: *wire.SessionHandle) !usize {
+        var description = try describe(self.runtime, raw);
+        defer description.deinit();
+        for (description.value.mcp.tools) |tool| {
+            const which: Tool = if (std.mem.eql(u8, tool.namespace, "second"))
+                .second_echo
+            else if (std.mem.eql(u8, tool.canonical_name, "new_echo"))
+                .new_echo
+            else
+                .echo;
+            if (tool.model_name.len > 96) return error.TestUnexpectedResult;
+            @memcpy(self.names[@intFromEnum(which)][0..tool.model_name.len], tool.model_name);
+            self.name_lengths[@intFromEnum(which)] = tool.model_name.len;
+        }
+        return description.value.mcp.tools.len;
+    }
+
+    fn run(self: *@This(), session: *agent.Session, tool: ?Tool, choice: agent.PermissionChoice) !usize {
+        var storage: [160]u8 = undefined;
+        const text = if (tool) |value|
+            try std.fmt.bufPrint(&storage, "MEMBERSHIP:call:{s}", .{self.names[@intFromEnum(value)][0..self.name_lengths[@intFromEnum(value)]]})
+        else
+            "MEMBERSHIP:text";
+        const run_id = try session.prepareRun(.{ .text = text });
+        self.last_run = run_id;
+        const result = try runWithPermission(self.runtime, session, run_id, choice);
+        var terminal = result.terminal;
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+        try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+        return result.answers;
+    }
+
+    fn calls(self: *@This(), trace: []const u8) !usize {
+        const bytes = try self.tmp.dir.readFileAlloc(std.testing.io, trace, std.testing.allocator, .limited(4 * 1024 * 1024));
+        defer std.testing.allocator.free(bytes);
+        return std.mem.count(u8, bytes, "\"method\":\"tools/call\"");
+    }
+
+    fn preparation(first: []const u8, second: ?[]const u8) !mcp_configuration.Preparation {
+        const second_json = if (second) |endpoint| try std.fmt.allocPrint(std.testing.allocator, ",{{\"id\":\"second-http\",\"namespace\":\"second\",\"display_name\":\"Second HTTP\",\"enabled\":true,\"negotiation\":\"modern_only\",\"timeout_ms\":2000,\"transport\":{{\"kind\":\"streamable_http\",\"url\":\"{s}\",\"headers\":[]}},\"auth\":{{\"kind\":\"none\",\"oauth\":null}},\"connection_approval\":{{\"fingerprint\":\"fixture\"}},\"tools\":[\"echo\"]}}", .{endpoint}) else try std.testing.allocator.dupe(u8, "");
+        defer std.testing.allocator.free(second_json);
+        const registry_json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"schema_version\":{d},\"generation\":1,\"oauth_operation\":null,\"servers\":[{{\"id\":\"deterministic-http\",\"namespace\":\"fixture\",\"display_name\":\"Deterministic HTTP\",\"enabled\":true,\"negotiation\":\"modern_only\",\"timeout_ms\":2000,\"transport\":{{\"kind\":\"streamable_http\",\"url\":\"{s}\",\"headers\":[]}},\"auth\":{{\"kind\":\"none\",\"oauth\":null}},\"connection_approval\":{{\"fingerprint\":\"fixture\"}},\"tools\":[\"echo\",\"new_echo\"]}}{s}]}}",
+            .{ mcp_configuration.schema_version, first, second_json },
+        );
+        defer std.testing.allocator.free(registry_json);
+        const parsed = try std.json.parseFromSlice(mcp_configuration.RegistryWire, std.testing.allocator, registry_json, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        const states = try std.testing.allocator.alloc(mcp_configuration.ServerPreparationState, if (second == null) 1 else 2);
+        @memset(states, .eligible);
+        return .{ .allocator = std.testing.allocator, .state = .available, .registry = parsed, .server_states = states };
+    }
+
+    fn exportCheckpoint(self: *@This(), bytes: *RestoreBytes, session_id: *[]u8, generation: *u64) !void {
+        var exported = try self.session.exportCheckpoint(membership_limits, .{ .context = bytes, .write_fn = RestoreBytes.write }, self.last_run, 0, "membership-model");
+        defer exported.deinit();
+        const checkpoint = switch (exported) {
+            .success => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        session_id.* = try std.testing.allocator.dupe(u8, checkpoint.description.session_id);
+        generation.* = checkpoint.checkpoint.generation;
+    }
+};
+
+const membership_limits: agent.CheckpointLimits = .{
+    .hard_bytes = 4 * 1024 * 1024,
+    .max_section_bytes = 4 * 1024 * 1024,
+    .max_string_bytes = 256 * 1024,
+    .max_messages = 512,
+    .max_blocks_per_message = 128,
+    .chunk_bytes = 4096,
+};
+
+test "a retired MCP connection is reported once and the next Run after a refresh reconnects" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/broken.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.spawn(&.{
+        options.node_path, options.fixture_path, "--transport",         "http",
+        "--protocol",      "2026-07-28",         "--framing",           "json",
+        "--trace",         trace_path,           "--broken-tool-calls", "1",
+    });
+    defer fixture.deinit();
+
+    const Wake = struct {
+        count: usize = 0,
+        fn notify(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+        }
+    };
+    var wake: Wake = .{};
+    var preparation = try MembershipCase.preparation(fixture.endpoint, null);
+    defer preparation.deinit();
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
+        .http_engine = &http_engine,
+        .connection_notifier = .{ .context = &wake, .notify_fn = Wake.notify },
+    });
+    defer build.deinit();
+    const slot = build.connections.?.slots[0];
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&build.input.?));
+    var activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "membership-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    _ = try case.tools(session.raw.?);
+    // Handshake and catalog traffic never reported a loss.
+    try std.testing.expectEqual(@as(usize, 0), wake.count);
+    try std.testing.expectEqual(@as(?mcp_platform.ConnectionObservation, null), slot.take());
+
+    // The broken response makes the connector answer FATAL: AgentCore retires
+    // the client and the Host hears of it once, for this server.
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+    const lost = slot.take() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("deterministic-http", lost.server_id);
+    try std.testing.expectEqualSlices(u8, &mcp_configuration.runtimeDescriptorFingerprint(preparation.registry.?.value.servers[0]), &lost.source);
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("broken.jsonl"));
+
+    // Until a refresh, the next Run cannot reach the server, and its failures
+    // never reach the connector to report again.
+    _ = try case.run(session, .echo, .allow_session);
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("broken.jsonl"));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+    try std.testing.expectEqual(@as(?mcp_platform.ConnectionObservation, null), slot.take());
+
+    // A refresh opens a replacement. The same Session's next Run reaches the
+    // server with its earlier grant and no Selection replacement: the tools a
+    // new Task receives are unchanged.
+    var refreshed = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer refreshed.deinit();
+    try std.testing.expectEqual(activation.selectedTools().len, refreshed.selectedTools().len);
+    for (activation.selectedTools(), refreshed.selectedTools()) |before, after| {
+        try std.testing.expectEqualStrings(before.server_id, after.server_id);
+        try std.testing.expectEqualStrings(before.name, after.name);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 2), try case.calls("broken.jsonl"));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+}
+
+test "a connection retired after the Host released its observation still reports to a live one" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/broken.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.spawn(&.{
+        options.node_path, options.fixture_path, "--transport",         "http",
+        "--protocol",      "2026-07-28",         "--framing",           "json",
+        "--trace",         trace_path,           "--broken-tool-calls", "1",
+    });
+    defer fixture.deinit();
+
+    const Wake = struct {
+        count: usize = 0,
+        fn notify(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+        }
+    };
+    var wake: Wake = .{};
+    var preparation = try MembershipCase.preparation(fixture.endpoint, null);
+    defer preparation.deinit();
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
+        .http_engine = &http_engine,
+        .connection_notifier = .{ .context = &wake, .notify_fn = Wake.notify },
+    });
+    defer build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&build.input.?));
+    // Core holds the member. The Host lets its observation go, as an apply
+    // that replaces the member while a Run keeps it does, or an apply that
+    // ends unknown, or a Host stopping before the Agent.
+    const slot = build.connections.?.slots[0];
+    build.connections.?.deinit();
+    build.connections = null;
+    // Only the transport's own reference is left. Without it the slot is
+    // already freed here, and this reads its released count.
+    try std.testing.expectEqual(@as(usize, 1), slot.refs.load(.acquire));
+    var activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "membership-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    _ = try case.tools(session.raw.?);
+    // The FATAL exchange reports to the slot the transport still holds. Had
+    // the Host's release freed it, the report would write freed memory and
+    // call a freed notifier; the testing allocator then sees the slot freed
+    // exactly once, with the transport.
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("broken.jsonl"));
+    try std.testing.expectEqual(@as(usize, 1), wake.count);
+}
+
+test "canonical MCP replacement of an idle Session's selection reaches its next Run" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const first_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/first.jsonl", .{root});
+    defer std.testing.allocator.free(first_trace);
+    const second_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/second.jsonl", .{root});
+    defer std.testing.allocator.free(second_trace);
+    const gate = try std.fmt.allocPrint(std.testing.allocator, "{s}/catalog", .{root});
+    defer std.testing.allocator.free(gate);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.release", .data = "release" });
+    var first = try HttpFixture.startWithGate("2026-07-28", "json", first_trace, 60_000, "text", gate);
+    defer first.deinit();
+    var second = try HttpFixture.start("2026-07-28", "json", second_trace);
+    defer second.deinit();
+
+    var preparation = try MembershipCase.preparation(first.endpoint, null);
+    defer preparation.deinit();
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&build.input.?));
+    var activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const echo_only = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer echo_only.deinit();
+    const open: agent.SessionOpenOptions = .{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = first.provider_endpoint, .model = "membership-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = echo_only,
+    };
+    const session = try runtime.createSession(open);
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    try std.testing.expectEqual(@as(usize, 1), try case.tools(session.raw.?));
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    var before_bytes = RestoreBytes{};
+    defer before_bytes.bytes.deinit(std.testing.allocator);
+    var before_id: []u8 = &.{};
+    defer std.testing.allocator.free(before_id);
+    var before_generation: u64 = 0;
+    const before_run = case.last_run;
+    try case.exportCheckpoint(&before_bytes, &before_id, &before_generation);
+
+    // A selection from before a refresh is refused and changes nothing.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.extra", .data = "extra" });
+    const expanded = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    activation.deinit();
+    activation = expanded;
+    try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(echo_only));
+    try std.testing.expectEqual(@as(usize, 1), try case.tools(session.raw.?));
+
+    // Adding a tool: the next Run is offered it and calls it; the grant on
+    // the tool that stayed is kept.
+    const with_new = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer with_new.deinit();
+    try session.updateMcpSelection(with_new);
+    try std.testing.expectEqual(@as(usize, 2), try case.tools(session.raw.?));
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .new_echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 4), try case.calls("first.jsonl"));
+    var after_bytes = RestoreBytes{};
+    defer after_bytes.bytes.deinit(std.testing.allocator);
+    var after_id: []u8 = &.{};
+    defer std.testing.allocator.free(after_id);
+    var after_generation: u64 = 0;
+    const after_run = case.last_run;
+    try case.exportCheckpoint(&after_bytes, &after_id, &after_generation);
+
+    // Adding a server works the same way.
+    var two_servers = try MembershipCase.preparation(first.endpoint, second.endpoint);
+    defer two_servers.deinit();
+    var two_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &two_servers, .{ .http_engine = &http_engine });
+    defer two_build.deinit();
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&two_build.input.?));
+    const with_second = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    activation.deinit();
+    activation = with_second;
+    const all = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer all.deinit();
+    try session.updateMcpSelection(all);
+    try std.testing.expectEqual(@as(usize, 3), try case.tools(session.raw.?));
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .second_echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("second.jsonl"));
+
+    // Removing the tool that holds a session grant: a later call by its old
+    // name is a recoverable unknown tool, never a server call, and Runs
+    // over that history still end normally.
+    const without_echo = try runtime.createMcpAdmissionSelection(activation, &.{
+        .{ .id = "deterministic-http", .tools = &.{"new_echo"} },
+        .{ .id = "second-http", .tools = &.{"echo"} },
+    }) orelse return error.TestUnexpectedResult;
+    defer without_echo.deinit();
+    try session.updateMcpSelection(without_echo);
+    try std.testing.expectEqual(@as(usize, 2), try case.tools(session.raw.?));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, null, .allow_once));
+    try std.testing.expectEqual(@as(usize, 4), try case.calls("first.jsonl"));
+    {
+        const bytes = try tmp.dir.readFileAlloc(std.testing.io, "first.jsonl", std.testing.allocator, .limited(4 * 1024 * 1024));
+        defer std.testing.allocator.free(bytes);
+        // The provider saw the call's result come back as an error.
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "\"isError\":true") != null);
+    }
+
+    // Adding it back asks again: the removal dropped its session grant.
+    try session.updateMcpSelection(all);
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    // Removing a whole server stops its calls the same way.
+    const without_second = try runtime.createMcpAdmissionSelection(activation, &.{
+        .{ .id = "deterministic-http", .tools = &.{ "echo", "new_echo" } },
+        .{ .id = "second-http", .tools = &.{} },
+    }) orelse return error.TestUnexpectedResult;
+    defer without_second.deinit();
+    try session.updateMcpSelection(without_second);
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .second_echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("second.jsonl"));
+
+    // Refusals keep the selection and its grants: a refresh in flight, a
+    // selection the refresh made stale, and a Core rejection of a selector
+    // set that is only partly valid.
+    tmp.dir.deleteFile(std.testing.io, "catalog.release") catch {};
+    tmp.dir.deleteFile(std.testing.io, "catalog.waiting") catch {};
+    const Refresh = struct {
+        runtime: *agent.Runtime,
+        outcome: ?agent.McpActivationOutcome = null,
+        fn go(self: *@This()) void {
+            self.outcome = self.runtime.activateMcp() catch null;
+        }
+    };
+    var refresh: Refresh = .{ .runtime = runtime };
+    const refresh_thread = try std.Thread.spawn(.{}, Refresh.go, .{&refresh});
+    for (0..5000) |_| {
+        _ = tmp.dir.statFile(std.testing.io, "catalog.waiting", .{}) catch {
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            continue;
+        };
+        break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectError(error.McpRefreshInProgress, session.updateMcpSelection(all));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.release", .data = "release" });
+    refresh_thread.join();
+    switch (refresh.outcome orelse return error.TestUnexpectedResult) {
+        .activated => |value| {
+            activation.deinit();
+            activation = value;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(all));
+    {
+        var description = try MembershipCase.describe(runtime, session.raw.?);
+        defer description.deinit();
+        var binding: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&binding, description.value.mcp.tools[0].server_binding_identity);
+        var selectors: [2]wire.McpSelectorV1 = @splat(std.mem.zeroes(wire.McpSelectorV1));
+        for (&selectors) |*selector| {
+            selector.struct_size = @sizeOf(wire.McpSelectorV1);
+            selector.server_binding_identity = binding;
+        }
+        selectors[0].tool_name = sdk.bytesView(description.value.mcp.tools[0].canonical_name);
+        selectors[1].tool_name = sdk.bytesView("missing_tool");
+        var raw_selection = std.mem.zeroes(wire.McpSelectionV1);
+        raw_selection.struct_size = @sizeOf(wire.McpSelectionV1);
+        raw_selection.selectors = @ptrCast(&selectors);
+        raw_selection.selector_count = selectors.len;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer runtime.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(sdk.Status.invalid_mcp_selection, try sdk.Status.fromCode(runtime.api.mcp().updateSelection()(session.raw.?, &raw_selection, &diagnostic)));
+    }
+    try std.testing.expectEqual(@as(usize, 2), try case.tools(session.raw.?));
+    try std.testing.expectEqual(agent.SessionState.idle, session.snapshot().state);
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+
+    // A restore yields the checkpoint's selection intersected with the one
+    // passed in, never more; a replacement after restore widens it.
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+    const current = try runtime.createMcpAdmissionSelection(activation, &.{
+        .{ .id = "deterministic-http", .tools = &.{ "echo", "new_echo" } },
+        .{ .id = "second-http", .tools = &.{"echo"} },
+    }) orelse return error.TestUnexpectedResult;
+    defer current.deinit();
+    const Restore = struct { bytes: *RestoreBytes, id: []const u8, generation: u64, last_run: u64, expected: usize };
+    for ([_]Restore{
+        .{ .bytes = &after_bytes, .id = after_id, .generation = after_generation, .last_run = after_run, .expected = 2 },
+        .{ .bytes = &before_bytes, .id = before_id, .generation = before_generation, .last_run = before_run, .expected = 1 },
+    }) |restore| {
+        restore.bytes.offset = 0;
+        var restore_open = open;
+        restore_open.mcp_selection = current;
+        restore_open.operation_id_floor = .{ .last_run_id = case.last_run };
+        const restored = try runtime.restoreSessionRoute(.{
+            .session = restore_open,
+            .checkpoint_limits = membership_limits,
+            .source = .{ .context = restore.bytes, .read_fn = RestoreBytes.read },
+            .expectation = .{ .logical_session_id = restore.id, .checkpoint_generation = restore.generation, .last_run_id = restore.last_run, .last_compact_id = 0, .model = "membership-model" },
+        });
+        try std.testing.expectEqual(restore.expected, try case.tools(restored.session.raw.?));
+        try restored.session.updateMcpSelection(current);
+        try std.testing.expectEqual(@as(usize, 3), try case.tools(restored.session.raw.?));
+        try restored.session.close(.session_close);
+        try runtime.releaseClosedSession(restored.session);
+    }
+}
+
+const MembershipRequest = struct { offered: []const []const u8 };
+
+/// The provider request of the latest membership Run: the MCP tools it was
+/// offered.
+fn lastMembershipRequest(dir: std.Io.Dir, trace: []const u8) !std.json.Parsed(MembershipRequest) {
+    const bytes = try dir.readFileAlloc(std.testing.io, trace, std.testing.allocator, .limited(4 * 1024 * 1024));
+    defer std.testing.allocator.free(bytes);
+    var last: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| if (std.mem.indexOf(u8, line, "\"direction\":\"membership-request\"") != null) {
+        last = line;
+    };
+    return std.json.parseFromSlice(MembershipRequest, std.testing.allocator, last orelse return error.TestUnexpectedResult, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+}
+
+fn offeredIncludes(offered: []const []const u8, name: []const u8) bool {
+    for (offered) |value| if (std.mem.eql(u8, value, name)) return true;
+    return false;
+}
+
+// Product keeps an idle Task's selection while a member it holds cannot be
+// reached, and only replaces it when the user changes membership. This pins
+// what that rule stands on in the locked Core: a selection kept unchanged
+// across an outage keeps its grants, and Core refuses any selector it cannot
+// resolve, so a replacement during the outage cannot keep them.
+test "canonical MCP keeps a Session's grants on a server a refresh cannot reach while its selection stays" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const first_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/first.jsonl", .{root});
+    defer std.testing.allocator.free(first_trace);
+    const second_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/second.jsonl", .{root});
+    defer std.testing.allocator.free(second_trace);
+    const gate = try std.fmt.allocPrint(std.testing.allocator, "{s}/catalog", .{root});
+    defer std.testing.allocator.free(gate);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.release", .data = "release" });
+    var first = try HttpFixture.startWithGate("2026-07-28", "json", first_trace, 60_000, "text", gate);
+    defer first.deinit();
+    var second = try HttpFixture.start("2026-07-28", "json", second_trace);
+    defer second.deinit();
+
+    var preparation = try MembershipCase.preparation(first.endpoint, second.endpoint);
+    defer preparation.deinit();
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&build.input.?));
+    var activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const both = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer both.deinit();
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = first.provider_endpoint, .model = "membership-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = both,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    try std.testing.expectEqual(@as(usize, 2), try case.tools(session.raw.?));
+    // Session grants on both servers.
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .second_echo, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("first.jsonl"));
+    var bindings: [2][32]u8 = undefined;
+    {
+        var description = try MembershipCase.describe(runtime, session.raw.?);
+        defer description.deinit();
+        for (description.value.mcp.tools) |tool|
+            _ = try std.fmt.hexToBytes(&bindings[@intFromBool(std.mem.eql(u8, tool.namespace, "second"))], tool.server_binding_identity);
+    }
+    const echo_name = case.names[@intFromEnum(MembershipCase.Tool.echo)][0..case.name_lengths[@intFromEnum(MembershipCase.Tool.echo)]];
+    const second_name = case.names[@intFromEnum(MembershipCase.Tool.second_echo)][0..case.name_lengths[@intFromEnum(MembershipCase.Tool.second_echo)]];
+
+    // The first server fails the next refresh: the published catalog has
+    // only the second, and that is all a new Session would receive.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.fail", .data = "fail" });
+    const outage = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    activation.deinit();
+    activation = outage;
+    try std.testing.expectEqual(@as(usize, 1), activation.selectedTools().len);
+    try std.testing.expectEqualStrings("second-http", activation.selectedTools()[0].server_id);
+
+    // The Session's selection is left as it was: Core still holds both
+    // tools and invalidates no binding.
+    const Expect = struct {
+        fn heldWhole(rt: *agent.Runtime, raw: *wire.SessionHandle) !void {
+            var description = try MembershipCase.describe(rt, raw);
+            defer description.deinit();
+            try std.testing.expectEqual(@as(usize, 2), description.value.mcp.tools.len);
+            try std.testing.expectEqualStrings("complete", @tagName(description.value.restore.health));
+            try std.testing.expectEqual(@as(u32, 0), description.value.restore.invalidated_mcp_bindings);
+        }
+    };
+    try Expect.heldWhole(runtime, session.raw.?);
+    // Each Run leaves the absent tool out. A call by its old name is a
+    // recoverable unknown tool: no server call and nothing asked. The grant
+    // on the other server holds.
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    {
+        var request = try lastMembershipRequest(tmp.dir, "first.jsonl");
+        defer request.deinit();
+        try std.testing.expect(!offeredIncludes(request.value.offered, echo_name));
+        try std.testing.expect(offeredIncludes(request.value.offered, second_name));
+    }
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("first.jsonl"));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .second_echo, .allow_once));
+    try Expect.heldWhole(runtime, session.raw.?);
+
+    // Core resolves every selector against the catalog it has now: one
+    // naming the absent server refuses the whole update, and the Session
+    // keeps what it holds.
+    {
+        var selectors: [2]wire.McpSelectorV1 = @splat(std.mem.zeroes(wire.McpSelectorV1));
+        for (&selectors, bindings) |*selector, binding| {
+            selector.struct_size = @sizeOf(wire.McpSelectorV1);
+            selector.server_binding_identity = binding;
+            selector.tool_name = sdk.bytesView("echo");
+        }
+        var raw_selection = std.mem.zeroes(wire.McpSelectionV1);
+        raw_selection.struct_size = @sizeOf(wire.McpSelectionV1);
+        raw_selection.selectors = @ptrCast(&selectors);
+        raw_selection.selector_count = selectors.len;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer runtime.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(sdk.Status.invalid_mcp_selection, try sdk.Status.fromCode(runtime.api.mcp().updateSelection()(session.raw.?, &raw_selection, &diagnostic)));
+    }
+    try Expect.heldWhole(runtime, session.raw.?);
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .second_echo, .allow_once));
+
+    // The server is back. With no update, the next Run reaches it on the
+    // grant it had.
+    try tmp.dir.deleteFile(std.testing.io, "catalog.fail");
+    const recovered = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    activation.deinit();
+    activation = recovered;
+    try std.testing.expectEqual(@as(usize, 2), activation.selectedTools().len);
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 2), try case.calls("first.jsonl"));
+    try Expect.heldWhole(runtime, session.raw.?);
 }
 
 // Dependency qualification intentionally calls the official SDK directly:
@@ -1518,9 +2218,6 @@ fn expectHostMcpCreateAndRestore(runtime: *agent.Runtime, options_value: agent.S
     });
     try std.testing.expectEqual(agent.CheckpointRestoreHealth.complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, 0), restored.report.invalidated_mcp_bindings);
-    var inputs = try restored.session.captureRestoreInputs();
-    defer inputs.deinit() catch unreachable;
-    try std.testing.expect(inputs.mcp != null);
     try restored.session.close(.session_close);
     try runtime.releaseClosedSession(restored.session);
 }
@@ -1637,18 +2334,22 @@ test "canonical MCP ABI accepts original selectors during refresh and after publ
 }
 
 test "real Product MCP allow once asks again across checkpoints and approval modes" {
-    try expectProductMcpPermission(false, false);
+    try expectProductMcpPermission(false, false, false);
+}
+
+test "real Product revoking and allowing a tool reaches an open Task at its next Run" {
+    try expectProductMcpPermission(false, false, true);
 }
 
 test "real Product refresh progresses while the only Run worker waits for permission and its queue is full" {
-    try expectProductMcpPermission(true, false);
+    try expectProductMcpPermission(true, false, false);
 }
 
 test "real Product shutdown joins an in-flight MCP refresh while a Run waits for permission" {
-    try expectProductMcpPermission(true, true);
+    try expectProductMcpPermission(true, true, false);
 }
 
-fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool) !void {
+fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, live_membership: bool) !void {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -1728,7 +2429,39 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool) !
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
     const catalog = try waitTaskSwitchCatalog(&control, workspace, 1);
     const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = if (refresh_pressure) .manual else .auto_review });
-    try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.ready_with_selection, try control.taskMcpAuthority(task_id));
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
+    if (live_membership) {
+        const Admission = struct {
+            fn waitFor(control_runtime: *product_control.Runtime, tools: usize) !void {
+                for (0..5000) |_| {
+                    try control_runtime.drainAgentEvents();
+                    control_runtime.syncLifecycle();
+                    const admission = control_runtime.mcp.?.selectionForNewTask();
+                    const count = if (admission.selection) |selection| selection.selectedTools().len else 0;
+                    if (admission.available and count == tools) return;
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                }
+                return error.TestUnexpectedResult;
+            }
+        };
+        try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the selected echo tool." }, .allow_once));
+        // Revoking the tool reaches this open Task at its next Run: the
+        // provider is not offered it and Core never calls the server.
+        try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .tools = &.{} }));
+        try Admission.waitFor(&control, 0);
+        try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the revoked echo tool." }, .allow_once));
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_without_selection), try control.taskMcpAuthority(task_id));
+        // Allowing it again reaches the same Task at its next Run, which
+        // asks for approval as any new grant does.
+        try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .tools = &.{"echo"} }));
+        try Admission.waitFor(&control, 1);
+        try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the restored echo tool." }, .allow_once));
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
+        const trace = try tmp.dir.readFileAlloc(std.testing.io, "product-repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+        return;
+    }
     if (refresh_pressure) {
         const run_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Call the selected echo tool." });
         defer control.cancel(task_id, run_id) catch {};
@@ -1833,6 +2566,341 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool) !
     const trace = try tmp.dir.readFileAlloc(std.testing.io, "product-repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+}
+
+/// Counts the MCP selection replacements Product asks of every Session it
+/// opens or restores through the wrapped Runtime port.
+const SelectionUpdates = struct {
+    var count: usize = 0;
+    var runtime_inner: *const agent.RuntimePort.VTable = undefined;
+    var session_inner: ?*const agent.SessionPort.VTable = null;
+    var runtime_vtable: agent.RuntimePort.VTable = undefined;
+    var session_vtable: agent.SessionPort.VTable = undefined;
+
+    fn Fn(comptime Table: type, comptime field: []const u8) std.builtin.Type.Fn {
+        return @typeInfo(@typeInfo(@FieldType(Table, field)).pointer.child).@"fn";
+    }
+    fn Param(comptime Table: type, comptime field: []const u8) type {
+        return Fn(Table, field).params[1].type.?;
+    }
+    fn Return(comptime Table: type, comptime field: []const u8) type {
+        return Fn(Table, field).return_type.?;
+    }
+
+    fn port(inner: agent.RuntimePort) agent.RuntimePort {
+        count = 0;
+        session_inner = null;
+        runtime_inner = inner.vtable;
+        runtime_vtable = inner.vtable.*;
+        runtime_vtable.create_session_route = create;
+        runtime_vtable.restore_session_route = restore;
+        return .{ .context = inner.context, .vtable = &runtime_vtable };
+    }
+
+    fn wrap(session: agent.SessionPort) agent.SessionPort {
+        if (session_inner == null) {
+            session_inner = session.vtable;
+            session_vtable = session.vtable.*;
+            session_vtable.update_mcp_selection = update;
+        }
+        std.debug.assert(session_inner.? == session.vtable);
+        return .{ .context = session.context, .vtable = &session_vtable };
+    }
+
+    fn create(context: ?*anyopaque, open: Param(agent.RuntimePort.VTable, "create_session_route")) Return(agent.RuntimePort.VTable, "create_session_route") {
+        var route = try runtime_inner.create_session_route(context, open);
+        route.session = wrap(route.session);
+        return route;
+    }
+
+    fn restore(context: ?*anyopaque, request: Param(agent.RuntimePort.VTable, "restore_session_route")) Return(agent.RuntimePort.VTable, "restore_session_route") {
+        var route = try runtime_inner.restore_session_route(context, request);
+        route.session = wrap(route.session);
+        return route;
+    }
+
+    fn update(context: ?*anyopaque, selection: Param(agent.SessionPort.VTable, "update_mcp_selection")) Return(agent.SessionPort.VTable, "update_mcp_selection") {
+        count += 1;
+        return session_inner.?.update_mcp_selection(context, selection);
+    }
+};
+
+const McpOutageChange = enum { none, tool_added, member_disabled };
+
+test "real Product keeps an open Task's grants on a member whose server cannot be reached and asks nothing once it is back" {
+    try expectProductMcpOutage(.none);
+}
+
+test "real Product gives an open Task a tool the user adds while another member is unreachable" {
+    try expectProductMcpOutage(.tool_added);
+}
+
+test "real Product removes a member the user disables while its server is unreachable" {
+    try expectProductMcpOutage(.member_disabled);
+}
+
+/// An open Task holds `fixture/echo` on server A and `second/echo` on
+/// server B, both with session grants, when A stops answering its catalog.
+fn expectProductMcpOutage(change: McpOutageChange) !void {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, ".agents/skills/fixture");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".agents/skills/fixture/SKILL.md",
+        .data = "---\nname: fixture\ndescription: MCP outage fixture\n---\nNo additional actions.\n",
+    });
+    const workspace_root = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(workspace_root);
+    const a_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/a.jsonl", .{home});
+    defer std.testing.allocator.free(a_trace);
+    const b_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/b.jsonl", .{home});
+    defer std.testing.allocator.free(b_trace);
+    const a_gate = try std.fmt.allocPrint(std.testing.allocator, "{s}/a", .{home});
+    defer std.testing.allocator.free(a_gate);
+    const b_gate = try std.fmt.allocPrint(std.testing.allocator, "{s}/b", .{home});
+    defer std.testing.allocator.free(b_gate);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.release", .data = "release" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.release", .data = "release" });
+    // B also offers `new_echo`, which the user has not checked yet.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.extra", .data = "extra" });
+    var a = try HttpFixture.startWithGate("2026-07-28", "json", a_trace, 60_000, "text", a_gate);
+    defer a.deinit();
+    var b = try HttpFixture.startWithGate("2026-07-28", "json", b_trace, 60_000, "text", b_gate);
+    defer b.deinit();
+
+    var preparation = try MembershipCase.preparation(a.endpoint, b.endpoint);
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    for (preparation.registry.?.value.servers) |*server| {
+        server.tools = &.{"echo"};
+        const fingerprint = mcp_configuration.connectionFingerprint(server.*);
+        server.connection_approval = .{ .fingerprint = try preparation.registry.?.arena.allocator().dupe(u8, &fingerprint) };
+    }
+    var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &preparation)).?;
+    var manifest_owned = true;
+    defer if (manifest_owned) runtime_manifest.deinit();
+    const registry_storage = try std.testing.allocator.alloc(u8, mcp_configuration.max_store_bytes);
+    defer std.testing.allocator.free(registry_storage);
+    var durable_registry: DurableRegistry = .{ .storage = registry_storage };
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    var runtime_owned = true;
+    defer if (runtime_owned) {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    };
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&runtime_build.input.?));
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    var activation_owned = true;
+    defer if (activation_owned) activation.deinit();
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history = try product_task.history.FileStore.init(std.testing.io, home);
+    defer history.deinit();
+    var typed_history: TaskSwitchHistory = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement.deinit();
+    var vault = TaskSwitchVault{};
+    defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, SelectionUpdates.port(runtime.runtimePort()), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
+        .directories = .{ .canonical_user_home = home },
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .skill_enablement = .{ .file_store = &enablement },
+        .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
+    });
+    preparation_owned = false;
+    manifest_owned = false;
+    activation_owned = false;
+    runtime_owned = false;
+    defer shutdownProduct(&control, runtime);
+    try control.startCustomProviders(home, vault.port());
+    defer control.stopCustomProviders();
+    const provider = try configureTaskSwitchProvider(&control, a.provider_endpoint, "membership-model", .anthropic_messages);
+    const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
+    const catalog = try waitTaskSwitchCatalog(&control, workspace, 1);
+    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = .manual });
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
+
+    const Outage = struct {
+        control: *product_control.Runtime,
+        task_id: u64,
+        dir: std.Io.Dir,
+        names: [2][96]u8 = undefined,
+        lengths: [2]usize = .{ 0, 0 },
+
+        const Member = enum { a, b };
+
+        fn name(self: *const @This(), member: Member) []const u8 {
+            return self.names[@intFromEnum(member)][0..self.lengths[@intFromEnum(member)]];
+        }
+
+        /// A Run whose model calls `member`'s echo by its model-facing name,
+        /// or calls nothing; returns how many approvals it asked for.
+        fn run(self: *@This(), member: ?Member, choice: product_task.PermissionChoice) !usize {
+            var storage: [160]u8 = undefined;
+            const text = if (member) |value| try std.fmt.bufPrint(&storage, "MEMBERSHIP:call:{s}", .{self.name(value)}) else "MEMBERSHIP:text";
+            return executeTaskSwitchRun(self.control, self.task_id, .{ .text = text }, choice);
+        }
+
+        /// Learns the model-facing names from what the latest Run offered.
+        fn learn(self: *@This()) !void {
+            var request = try lastMembershipRequest(self.dir, "a.jsonl");
+            defer request.deinit();
+            try std.testing.expectEqual(@as(usize, 2), request.value.offered.len);
+            for (request.value.offered) |tool| {
+                const member: Member = if (std.mem.indexOf(u8, tool, "second") != null) .b else .a;
+                @memcpy(self.names[@intFromEnum(member)][0..tool.len], tool);
+                self.lengths[@intFromEnum(member)] = tool.len;
+            }
+            try std.testing.expect(self.lengths[0] != 0 and self.lengths[1] != 0);
+        }
+
+        fn offered(self: *@This(), member: Member) !bool {
+            var request = try lastMembershipRequest(self.dir, "a.jsonl");
+            defer request.deinit();
+            return offeredIncludes(request.value.offered, self.name(member));
+        }
+
+        fn serverCalls(self: *@This(), trace: []const u8) !usize {
+            const bytes = try self.dir.readFileAlloc(std.testing.io, trace, std.testing.allocator, .limited(4 * 1024 * 1024));
+            defer std.testing.allocator.free(bytes);
+            return std.mem.count(u8, bytes, "\"method\":\"tools/call\"");
+        }
+
+        /// Waits out any refresh until a Task created now would receive
+        /// `tools` tools, or none at all while admission is unavailable.
+        fn admission(self: *@This(), tools: ?usize) !void {
+            for (0..5000) |_| {
+                try self.control.drainAgentEvents();
+                self.control.syncLifecycle();
+                if (!self.control.mcp.?.hasRefreshJob()) {
+                    const current = self.control.mcp.?.selectionForNewTask();
+                    const count = if (current.selection) |selection| selection.selectedTools().len else 0;
+                    if (tools) |expected| {
+                        if (current.available and count == expected) return;
+                    } else if (!current.available) return;
+                }
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn refresh(self: *@This(), tools: ?usize) !void {
+            try self.control.refreshMcpCatalog();
+            try self.admission(tools);
+        }
+    };
+    var outage: Outage = .{ .control = &control, .task_id = task_id, .dir = tmp.dir };
+    try std.testing.expectEqual(@as(usize, 0), try outage.run(null, .allow_once));
+    try outage.learn();
+    // Session grants on both members.
+    try std.testing.expectEqual(@as(usize, 1), try outage.run(.a, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), try outage.run(.b, .allow_session));
+    try std.testing.expectEqual(@as(usize, 1), try outage.serverCalls("a.jsonl"));
+    try std.testing.expectEqual(@as(usize, 0), SelectionUpdates.count);
+
+    // A stops answering its catalog, and the refresh that finds it so
+    // publishes a catalog without it: a Task created now gets only B.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.fail", .data = "fail" });
+    switch (change) {
+        .none => {
+            // AgentCore judged A's connection dead. The reconnection refresh
+            // that follows still cannot reach it.
+            const desired = mcp_types.testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0];
+            try std.testing.expectEqualStrings("deterministic-http", desired.id);
+            try std.testing.expect(try control.observeMcpConnectionLoss(desired.id, mcp_configuration.runtimeDescriptorFingerprint(desired)));
+            try outage.admission(1);
+            try std.testing.expectEqual(@as(u8, 1), mcp_types.testing.state(&control.mcp.?).connection_losses.items[0].attempts);
+        },
+        .tool_added, .member_disabled => try outage.refresh(1),
+    }
+
+    switch (change) {
+        .none => {
+            // The Task's membership is unchanged, so its next Run replaces
+            // nothing. AgentCore leaves A's tool out: calling it by its old
+            // name reaches no server and asks nothing. B's grant holds.
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.a, .allow_once));
+            try std.testing.expect(!try outage.offered(.a));
+            try std.testing.expect(try outage.offered(.b));
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.b, .allow_once));
+            try std.testing.expectEqual(@as(usize, 1), try outage.serverCalls("a.jsonl"));
+            try std.testing.expectEqual(@as(usize, 0), SelectionUpdates.count);
+
+            // B stops answering too: no MCP admission at all. Still nothing
+            // is replaced.
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.fail", .data = "fail" });
+            try outage.refresh(null);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(null, .allow_once));
+            try std.testing.expect(!try outage.offered(.a));
+            try std.testing.expect(!try outage.offered(.b));
+            try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try control.taskMcpAuthority(task_id));
+            try std.testing.expectEqual(@as(usize, 0), SelectionUpdates.count);
+
+            // Both are back. The next Run reaches A on the grant it had.
+            try tmp.dir.deleteFile(std.testing.io, "a.fail");
+            try tmp.dir.deleteFile(std.testing.io, "b.fail");
+            try outage.refresh(2);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.a, .allow_once));
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.b, .allow_once));
+            try std.testing.expectEqual(@as(usize, 2), try outage.serverCalls("a.jsonl"));
+            try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
+            try std.testing.expectEqual(@as(usize, 0), SelectionUpdates.count);
+        },
+        .tool_added => {
+            // The user checks B's `new_echo`. The Task takes it at its next
+            // Run, which lets A go: AgentCore cannot hold a selector it
+            // cannot resolve.
+            try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "second-http", .tools = &.{ "echo", "new_echo" } }));
+            try outage.admission(2);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.b, .allow_once));
+            try std.testing.expectEqual(@as(usize, 1), SelectionUpdates.count);
+            {
+                var request = try lastMembershipRequest(tmp.dir, "a.jsonl");
+                defer request.deinit();
+                try std.testing.expectEqual(@as(usize, 2), request.value.offered.len);
+                try std.testing.expect(!offeredIncludes(request.value.offered, outage.name(.a)));
+            }
+            // A is back and rejoins at the next Run. The Task's grant names
+            // the same tool and server binding, so it asks nothing; B's grant
+            // survived both replacements too.
+            try tmp.dir.deleteFile(std.testing.io, "a.fail");
+            try outage.refresh(3);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.a, .allow_once));
+            try std.testing.expectEqual(@as(usize, 2), SelectionUpdates.count);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.b, .allow_once));
+            try std.testing.expectEqual(@as(usize, 2), try outage.serverCalls("a.jsonl"));
+            try std.testing.expectEqual(@as(usize, 2), SelectionUpdates.count);
+        },
+        .member_disabled => {
+            // The user disables A while it is unreachable. The Task's next
+            // Run removes it before it starts.
+            try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .enabled = false }));
+            try outage.admission(1);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.b, .allow_once));
+            try std.testing.expectEqual(@as(usize, 1), SelectionUpdates.count);
+            try std.testing.expect(!try outage.offered(.a));
+            // A's server is back, but it stays out: nothing else changed.
+            try tmp.dir.deleteFile(std.testing.io, "a.fail");
+            try outage.refresh(1);
+            try std.testing.expectEqual(@as(usize, 0), try outage.run(.a, .allow_once));
+            try std.testing.expect(!try outage.offered(.a));
+            try std.testing.expectEqual(@as(usize, 1), try outage.serverCalls("a.jsonl"));
+            try std.testing.expectEqual(@as(usize, 1), SelectionUpdates.count);
+        },
+    }
 }
 
 const McpRepeatTiming = enum { valid, expired, refreshed, refreshed_allow, refreshed_deny, schema_changed, expanded, source_replaced };
@@ -2081,7 +3149,14 @@ fn expectProductIncrementalConvergence(bad_first: bool) !void {
     defer shutdownProduct(&control, runtime);
     for (0..2) |index| {
         const bad = (index == 0) == bad_first;
-        try std.testing.expectEqual(.saved, (try control.createMcpHttpServer(index, .{ .display_name = if (bad) "Bad" else "Healthy", .url = if (bad) bad_endpoint else fixture.endpoint, .timeout_ms = 200, .negotiation = "modern_only" })).outcome);
+        // Only the rejected candidate's timeout is short, so its stopped
+        // endpoint is given up on quickly. The healthy member is added as a
+        // user adds one: a slow answer from its fixture must not reject it.
+        const created = if (bad)
+            try control.createMcpHttpServer(index, .{ .display_name = "Bad", .url = bad_endpoint, .timeout_ms = 200, .negotiation = "modern_only" })
+        else
+            try control.createMcpHttpServer(index, .{ .display_name = "Healthy", .url = fixture.endpoint, .negotiation = "modern_only" });
+        try std.testing.expectEqual(.saved, created.outcome);
     }
     var desired = try mcp_configuration.decode(a, durable.storage[0..durable.len], product_mcp_limits);
     defer desired.deinit();
@@ -2579,44 +3654,25 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     preparation_owned = false;
     defer control.deinit();
     const product_mcp = &control.mcp.?;
-    var prepared_authority = try product_mcp.restoreAuthority(saved.mcp.?);
+    // A restore passes what a Task created now would receive, whatever the
+    // original Session held; Core keeps its intersection with the checkpoint.
+    var prepared_authority = try product_mcp.recoveryAuthority();
     defer prepared_authority.deinit();
     const prepared = prepared_authority.selection.?;
     try std.testing.expectEqual(@as(usize, 1), prepared.selectedTools().len);
     try std.testing.expectEqualStrings("echo", prepared.selectedTools()[0].name);
-    // A current catalog can keep advertising the same schema while Product
-    // has withdrawn its connection grant. It must not restore old authority.
+    // Product's current grants decide it: a revoked tool is not restored
+    // although the catalog keeps advertising the same schema.
     const current_state = mcp_types.testing.state(product_mcp);
     const server = &current_state.preparation.registry.?.value.servers[0];
-    {
-        const approval = server.connection_approval;
-        server.connection_approval = null;
-        defer server.connection_approval = approval;
-        var withdrawn = try product_mcp.restoreAuthority(saved.mcp.?);
-        defer withdrawn.deinit();
-        try std.testing.expectEqual(@as(usize, 0), withdrawn.selection.?.selectedTools().len);
-    }
     var revoked_authority = revoked: {
         const tools = server.tools;
         server.tools = &.{};
         defer server.tools = tools;
-        break :revoked try product_mcp.restoreAuthority(saved.mcp.?);
+        break :revoked try product_mcp.recoveryAuthority();
     };
     defer revoked_authority.deinit();
-    try std.testing.expectEqual(@as(usize, 0), revoked_authority.selection.?.selectedTools().len);
-    // A blocked refresh cannot turn a Task that originally had no MCP into
-    // an MCP consumer, or make it depend on unrelated global readiness.
-    {
-        current_state.refresh_pending = .user;
-        defer current_state.refresh_pending = null;
-        var while_refreshing = try product_mcp.restoreAuthority(saved.mcp.?);
-        defer while_refreshing.deinit();
-        try std.testing.expect(while_refreshing.selection != null);
-        try std.testing.expectEqual(@as(usize, 1), while_refreshing.selection.?.selectedTools().len);
-        var absent = try product_mcp.restoreAuthority(null);
-        defer absent.deinit();
-        try std.testing.expect(absent.selection == null);
-    }
+    if (revoked_authority.selection) |revoked| try std.testing.expectEqual(@as(usize, 0), revoked.selectedTools().len);
     var restore_options = open_options;
     restore_options.mcp_selection = prepared;
     restore_options.permission_mode = saved.permission_mode;
@@ -2736,6 +3792,375 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
         try std.testing.expectEqual(pings, std.mem.count(u8, trace, "\"direction\":\"pong\""));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "\"direction\":\"error\""));
     }
+}
+
+// #466: a reused connection lost one tool response, the HTTP connector
+// retired itself, and every later call in the Run failed without being sent.
+test "canonical AgentCore calls an HTTP MCP tool again after a lost response in the same Run" {
+    try expectToolCallAfterLostResponse("2026-07-28", "json");
+    // Classic keeps its session: the second call must carry the same one.
+    try expectToolCallAfterLostResponse("2025-11-25", "ping");
+}
+
+fn expectToolCallAfterLostResponse(version: []const u8, framing: []const u8) !void {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var trace_storage: [std.fs.max_path_bytes]u8 = undefined;
+    const trace_path = try std.fmt.bufPrint(&trace_storage, "{s}/lost-response-trace.jsonl", .{root_storage[0..root_len]});
+    var fixture = try HttpFixture.startDroppingFirstToolCall(version, framing, trace_path);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixture(fixture.endpoint, version);
+    defer preparation.deinit();
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1, .mcp_input = &runtime_build.input.? });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    try std.testing.expectEqual(agent.McpActivationState.ready, activation.state());
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const workspace_root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(workspace_root);
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{
+                .provider_id = "fixture-provider",
+                .protocol = .anthropic_messages,
+                .base_url = fixture.provider_endpoint,
+                .model = "claude-sonnet-4-20250514",
+            },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .default,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = workspace_root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    });
+    var session_open = true;
+    defer if (session_open) {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    };
+    const run_id = try session.prepareRun(.{ .text = "Call the selected echo tool." });
+    const outcome = try runWithPermission(runtime, session, run_id, .allow_session);
+    var terminal = outcome.terminal;
+    defer terminal.deinit();
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "lost-response-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    if (terminal.failure != null or terminal.stop_reason != .end_turn)
+        std.debug.print("{s} {s} run status={any} stop={any} diagnostic={s}\nMCP trace:\n{s}\n", .{ version, framing, terminal.abi_status, terminal.stop_reason, terminal.diagnostic(), trace });
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+    try std.testing.expectEqual(@as(?agent.Status, .ok), terminal.abi_status);
+    try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), terminal.stop_reason);
+    // The server received both calls: the first lost its response, the second
+    // went out on the same client and its result reached the model.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"direction\":\"dropped\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"direction\":\"failed-tool-result\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"direction\":\"retried-tool-result\""));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "\"direction\":\"error\""));
+    // The real endpoint reports a read failure as a network failure. AgentCore
+    // gives it to the model as such and keeps the client for the next call.
+    const failed_start = std.mem.indexOf(u8, trace, "\"direction\":\"failed-tool-result\"").?;
+    const failed_end = std.mem.indexOfScalarPos(u8, trace, failed_start, '\n') orelse trace.len;
+    const failed = trace[failed_start..failed_end];
+    if (std.mem.indexOf(u8, failed, "network_error") == null) std.debug.print("{s} {s} failed tool result: {s}\n", .{ version, framing, failed });
+    try std.testing.expect(std.mem.indexOf(u8, failed, "network_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "instance_unavailable") == null);
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+    session_open = false;
+}
+
+/// AgentCore's extended observations a Session opens and never queues.
+const extended_event_prefixes = [_][]const u8{
+    "{\"stream_begin\"",       "{\"set_current_tool\"",    "{\"clear_current_tool\"",
+    "{\"ui_request_pending\"", "{\"ui_request_resolved\"", "{\"policy_decision\"",
+    "{\"context_projection\"", "{\"config_changed\"",      "{\"session_lifecycle\"",
+    "{\"agent_lifecycle\"",    "{\"tasks_changed\"",       "{\"environment_fault\"",
+};
+
+const ScriptedRun = struct {
+    session: *agent.Session,
+    run_id: u64,
+    generation: std.atomic.Value(u64) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?agent.TerminalResult = null,
+    failure: ?anyerror = null,
+
+    fn execute(self: *@This()) void {
+        defer self.done.store(true, .release);
+        var run = self.session.beginRun(self.run_id) catch |err| {
+            self.failure = err;
+            return;
+        };
+        self.generation.store(run.generation, .release);
+        self.result = run.execute();
+        run.deinit();
+    }
+};
+
+const ScriptedOutcome = struct {
+    terminal: agent.TerminalResult,
+    answers: usize,
+    /// Whether a mode change made while the first permission prompt waited
+    /// was accepted; null when none was made.
+    switched: ?bool = null,
+};
+
+/// Runs `text`, answering every permission prompt with `choice`. With
+/// `switch_to`, it first changes the Run's permission mode while the first
+/// prompt waits, the path a live approval-mode change takes. Every queued
+/// event is checked: no extended observation may reach the event pump.
+fn runScripted(
+    runtime: *agent.Runtime,
+    session: *agent.Session,
+    text: []const u8,
+    choice: agent.PermissionChoice,
+    switch_to: ?agent.PermissionMode,
+) !ScriptedOutcome {
+    const run_id = try session.prepareRun(.{ .text = text });
+    var work = ScriptedRun{ .session = session, .run_id = run_id };
+    const thread = std.Thread.spawn(.{}, ScriptedRun.execute, .{&work}) catch |err| {
+        try session.cancelPreparedRun(run_id);
+        return err;
+    };
+    var joined = false;
+    defer if (!joined) {
+        _ = session.requestTermination(run_id, .{ .interrupted = .user_cancel }) catch {};
+        thread.join();
+        if (work.result) |*result| result.deinit();
+    };
+    var previous_request: ?u64 = null;
+    var outcome: ScriptedOutcome = .{ .terminal = undefined, .answers = 0 };
+    var leaked: ?[]const u8 = null;
+    for (0..10_000) |_| {
+        while (runtime.takeEvent()) |value| {
+            var event = value;
+            defer event.deinit();
+            for (extended_event_prefixes) |prefix|
+                if (std.mem.startsWith(u8, event.json, prefix)) {
+                    leaked = prefix;
+                };
+        }
+        if (work.done.load(.acquire)) break;
+        if (session.pendingUiRequest()) |request| if (previous_request == null or previous_request.? != request) {
+            if (switch_to) |target| if (outcome.switched == null) {
+                outcome.switched = switch (session.updateRunPermissionMode(run_id, work.generation.load(.acquire), target)) {
+                    .accepted => true,
+                    else => false,
+                };
+            };
+            try session.respondPermission(run_id, request, choice);
+            previous_request = request;
+            outcome.answers += 1;
+        };
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    if (!work.done.load(.acquire)) return error.TestUnexpectedResult;
+    thread.join();
+    joined = true;
+    if (work.failure) |err| return err;
+    outcome.terminal = work.result.?;
+    if (leaked) |prefix| {
+        std.debug.print("extended observation reached the event pump: {s}\n", .{prefix});
+        outcome.terminal.deinit();
+        return error.TestUnexpectedResult;
+    }
+    return outcome;
+}
+
+fn expectCompletedRun(outcome: *ScriptedOutcome) !void {
+    defer outcome.terminal.deinit();
+    if (outcome.terminal.failure != null or outcome.terminal.stop_reason != .end_turn)
+        std.debug.print("status={any} stop={any} signal={any} diagnostic={s}\n", .{ outcome.terminal.abi_status, outcome.terminal.stop_reason, outcome.terminal.termination_signal, outcome.terminal.diagnostic() });
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), outcome.terminal.failure);
+    try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), outcome.terminal.stop_reason);
+    try std.testing.expectEqual(@as(?agent.EnvironmentFault, null), outcome.terminal.environment_fault);
+}
+
+test "AgentCore extended observations keep idle, live and restored mode changes usable" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/trace.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.start("2026-07-28", "json", trace_path);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixture(fixture.endpoint, "2026-07-28");
+    defer preparation.deinit();
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .mcp_input = &runtime_build.input.? });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    const options_value: agent.SessionOpenOptions = .{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "scripted-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+        .mcp_selection = selection,
+    };
+    const session = try runtime.createSession(options_value);
+    var session_open = true;
+    defer if (session_open) {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    };
+    var encoded = std.mem.zeroes(wire.OwnedBytesV1);
+    _ = runtime.api.sessionControl().describe()(session.raw.?, &encoded, null);
+    var description = try sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }));
+    const echo = try std.fmt.allocPrint(std.testing.allocator, "SCRIPT:call:1:{s}", .{description.value.mcp.tools[0].model_name});
+    defer std.testing.allocator.free(echo);
+    description.deinit();
+    runtime.api.bufferRelease()(&encoded);
+
+    // An idle mode change: AgentCore reports it with no Run.
+    try std.testing.expect((try session.updatePermissionMode(.accept_edits, .full_access)).changed);
+    try std.testing.expect((try session.updatePermissionMode(.full_access, .accept_edits)).changed);
+    var after_idle = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_idle);
+
+    // A live mode change while the Run waits on its permission prompt.
+    var live = try runScripted(runtime, session, echo, .allow_once, .default);
+    try std.testing.expectEqual(@as(?bool, true), live.switched);
+    try std.testing.expectEqual(@as(usize, 1), live.answers);
+    try expectCompletedRun(&live);
+    try std.testing.expect((try session.updatePermissionMode(.default, .accept_edits)).changed);
+    var after_live = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_live);
+
+    // The same from a Session restored out of a checkpoint.
+    const limits: agent.CheckpointLimits = .{
+        .hard_bytes = 1024 * 1024,
+        .max_section_bytes = 1024 * 1024,
+        .max_string_bytes = 64 * 1024,
+        .max_messages = 128,
+        .max_blocks_per_message = 128,
+        .chunk_bytes = 4096,
+    };
+    var bytes = RestoreBytes{};
+    defer bytes.bytes.deinit(std.testing.allocator);
+    var exported = try session.exportCheckpoint(limits, .{ .context = &bytes, .write_fn = RestoreBytes.write }, 3, 0, "scripted-model");
+    defer exported.deinit();
+    const checkpoint = switch (exported) {
+        .success => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+    session_open = false;
+    var restore_options = options_value;
+    restore_options.operation_id_floor = .{ .last_run_id = 3 };
+    const restored = try runtime.restoreSessionRoute(.{
+        .session = restore_options,
+        .checkpoint_limits = limits,
+        .source = .{ .context = &bytes, .read_fn = RestoreBytes.read },
+        .expectation = .{
+            .logical_session_id = checkpoint.description.session_id,
+            .checkpoint_generation = checkpoint.checkpoint.generation,
+            .last_run_id = 3,
+            .last_compact_id = 0,
+            .model = "scripted-model",
+        },
+    });
+    defer {
+        restored.session.close(.session_close) catch {};
+        runtime.releaseClosedSession(restored.session) catch {};
+    }
+    try std.testing.expect((try restored.session.updatePermissionMode(.accept_edits, .full_access)).changed);
+    var after_restore = try runScripted(runtime, restored.session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after_restore);
+    var restored_live = try runScripted(runtime, restored.session, echo, .allow_once, null);
+    try expectCompletedRun(&restored_live);
+}
+
+test "AgentCore environment-fault breaker reaches the terminal result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/trace.jsonl", .{root});
+    defer std.testing.allocator.free(trace_path);
+    var fixture = try HttpFixture.start("2026-07-28", "json", trace_path);
+    defer fixture.deinit();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace = try std.fmt.allocPrint(std.testing.allocator, "{s}/workspace", .{root});
+    defer std.testing.allocator.free(workspace);
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try runtime.createSession(.{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{
+            .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = fixture.provider_endpoint, .model = "scripted-model" },
+            .credential = "fixture-credential",
+        },
+        .permission_mode = .full_access,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = workspace, .trust = .explicitly_trusted },
+        .mcp_selection = null,
+    });
+    defer {
+        session.close(.session_close) catch {};
+        runtime.releaseClosedSession(session) catch {};
+    }
+    var healthy = try runScripted(runtime, session, "SCRIPT:bash:1", .allow_once, null);
+    try expectCompletedRun(&healthy);
+
+    try tmp.dir.deleteTree(std.testing.io, "workspace");
+    var broken = try runScripted(runtime, session, "SCRIPT:bash:6", .allow_once, null);
+    defer broken.terminal.deinit();
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), broken.terminal.failure);
+    try std.testing.expectEqual(@as(?agent.StopReason, .tool_loop), broken.terminal.stop_reason);
+    const fault = broken.terminal.environment_fault orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Bash", fault.toolName());
+    try std.testing.expectEqualStrings("working_dir_unavailable", fault.codeName());
+    try std.testing.expectEqual(@as(u32, 3), fault.count);
+    try std.testing.expectEqual(@as(u32, 3), fault.limit);
+    try std.testing.expect(fault.tripped());
+    // The breaker ends the Run; the Session takes the next one.
+    var after = try runScripted(runtime, session, "SCRIPT:text:0", .allow_once, null);
+    try expectCompletedRun(&after);
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    // Three Bash calls, then the breaker: no request after the third result.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"command\":\"bash:6\""));
 }
 
 test "MCP Selection made before catalog expiry can still open a Session" {
@@ -2872,16 +4297,16 @@ test "real Product HTTP429 refresh retries are bounded and explicit refresh resu
     try expectMcpProductAdmissionCase("2026-07-28", .streamable_http, .rate_limit);
 }
 
-test "real Product retains disabled members for Task restore and removes the last reference" {
+test "real Product keeps a disabled member only for a Run in progress" {
     try expectMcpProductAdmissionCase("2026-07-28", .streamable_http, .retain_disabled);
 }
 
-test "real Product retains deleted members for Task restore without reviving revoked grants" {
+test "real Product removes a deleted member that no Run in progress holds" {
     try expectMcpProductAdmissionCase("2026-07-28", .streamable_http, .retain_deleted);
     try expectMcpProductAdmissionCase("2026-07-28", .streamable_http, .revoked_then_deleted);
 }
 
-test "real Product editing a disabled referenced member keeps the applied version" {
+test "real Product removes an edited disabled member that no Run in progress holds" {
     try expectMcpProductAdmissionCase("2026-07-28", .streamable_http, .disabled_edit);
 }
 
@@ -2912,11 +4337,11 @@ test "a saved whitespace-only static header reaches tools/call as a present empt
     try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .legacy_empty_header);
 }
 
-fn verifyProtectedHttpDraft(workbench: *product_control.Runtime, registry: *DurableRegistry, endpoint: []const u8, header: mcp_configuration.HttpDraftHeader) !mcp_configuration.CreateResult {
+fn verifyProtectedHttpDraft(control: *product_control.Runtime, registry: *DurableRegistry, endpoint: []const u8, header: mcp_configuration.HttpDraftHeader) !mcp_configuration.CreateResult {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
-    var draft = try workbench.prepareMcpHttpDraftCreate(0, "Deterministic HTTP", endpoint, &.{header});
+    var draft = try control.prepareMcpHttpDraftCreate(0, "Deterministic HTTP", endpoint, &.{header});
     defer draft.deinit();
     if (draft != .prepared) return error.TestUnexpectedResult;
     var candidate = (try draft.prepared.httpDraftPreparation(product_mcp_limits)) orelse return error.TestUnexpectedResult;
@@ -2936,7 +4361,7 @@ fn verifyProtectedHttpDraft(workbench: *product_control.Runtime, registry: *Dura
     try std.testing.expectEqual(agent.McpActivationState.ready, activation.state());
     try std.testing.expectEqual(@as(usize, 0), registry.len);
     try std.testing.expectEqual(@as(usize, 0), registry.credential_len);
-    const port = workbench.mcpManagementPort();
+    const port = control.mcpManagementPort();
     const result = try port.commit_http_draft_fn(port.context, 0, &draft);
     try std.testing.expectEqualStrings(header.value, registry.credential[0..registry.credential_len]);
     try std.testing.expect(std.mem.indexOf(u8, registry.storage[0..registry.len], header.value) == null);
@@ -2999,7 +4424,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     )).?;
     var initial_manifest_owned = true;
     errdefer if (initial_manifest_owned) initial_manifest.deinit();
-    var initial_workbench = try product_control.Runtime.init(
+    var initial_control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         initial_runtime.runtimePort(),
@@ -3018,7 +4443,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     initial_manifest_owned = false;
     var initial_product_live = true;
     defer if (initial_product_live) shutdownProduct(
-        &initial_workbench,
+        &initial_control,
         initial_runtime,
     );
     const draft_header: mcp_configuration.HttpDraftHeader = if (auth == .legacy_empty_header)
@@ -3027,7 +4452,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         .{ .name = "Authorization", .value = "Bearer mcp-static-fixture-secret" };
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        if (transport == .stdio) (try initial_workbench.createMcpStdioServer(0, .{
+        if (transport == .stdio) (try initial_control.createMcpStdioServer(0, .{
             .display_name = "Deterministic STDIO",
             .negotiation = "automatic",
             .timeout_ms = 2000,
@@ -3035,7 +4460,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             .arguments = if (static_auth) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env" } else &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--ttl-ms", "2000" },
             .auth_mode = if (static_auth) .static else .none,
             .environment_names = if (static_auth) &.{"MCP_FIXTURE_TOKEN"} else &.{},
-        })).outcome else if (static_auth) (try verifyProtectedHttpDraft(&initial_workbench, &durable_registry, fixture.endpoint, draft_header)).outcome else (try initial_workbench.createMcpHttpServer(0, .{
+        })).outcome else if (static_auth) (try verifyProtectedHttpDraft(&initial_control, &durable_registry, fixture.endpoint, draft_header)).outcome else (try initial_control.createMcpHttpServer(0, .{
             .display_name = "Deterministic HTTP",
             .negotiation = if (std.mem.eql(u8, protocol_version, "2026-07-28")) "modern_only" else "automatic",
             .timeout_ms = 2000,
@@ -3053,16 +4478,16 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     if (static_auth and transport == .stdio) {
         var secret_buffer: [128]u8 = undefined;
         const secret = try std.fmt.bufPrint(&secret_buffer, "mcp-static-fixture-secret", .{});
-        try std.testing.expectEqual(.saved, try initial_workbench.captureMcpStaticSecret(1, .{ .server_id = server_id, .slot_name = "MCP_FIXTURE_TOKEN", .secret = secret }));
+        try std.testing.expectEqual(.saved, try initial_control.captureMcpStaticSecret(1, .{ .server_id = server_id, .slot_name = "MCP_FIXTURE_TOKEN", .secret = secret }));
         for (secret) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
         try std.testing.expect(std.mem.indexOf(u8, durable_registry.storage[0..durable_registry.len], "mcp-static-fixture-secret") == null);
     }
 
     try std.testing.expectEqual(
         mcp_configuration.RuntimeAlignment.restart_required,
-        initial_workbench.inspectMcpDesiredConfiguration().?.runtime_alignment,
+        initial_control.inspectMcpDesiredConfiguration().?.runtime_alignment,
     );
-    shutdownProduct(&initial_workbench, initial_runtime);
+    shutdownProduct(&initial_control, initial_runtime);
     initial_product_live = false;
 
     if (auth == .legacy_empty_header) {
@@ -3126,7 +4551,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     errdefer if (restarted_activation_owned) restarted_activation.deinit();
     try std.testing.expectEqual(agent.McpActivationState.ready, restarted_activation.state());
     var refresh_timer: McpRefreshTimerProbe = .{};
-    var restarted_workbench = try product_control.Runtime.init(
+    var restarted_control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         restarted_runtime.runtimePort(),
@@ -3151,21 +4576,21 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     restarted_manifest_owned = false;
     var restarted_product_live = true;
     defer if (restarted_product_live) shutdownProduct(
-        &restarted_workbench,
+        &restarted_control,
         restarted_runtime,
     );
-    if (!static_auth) try installExecution(&restarted_workbench);
+    if (!static_auth) try installExecution(&restarted_control);
     try std.testing.expect(refresh_timer.armed_at_ms != null);
     try std.testing.expect(refresh_timer.arm_count > 0);
     try std.testing.expectEqual(
         mcp_configuration.ManagementOutcome.saved,
-        try restarted_workbench.setMcpAllowedTools(if (static_auth and transport == .stdio) 2 else 1, .{
+        try restarted_control.setMcpAllowedTools(if (static_auth and transport == .stdio) 2 else 1, .{
             .server_id = server_id,
             .tools = &.{"echo"},
         }),
     );
     try waitForMcpSnapshot(
-        &restarted_workbench,
+        &restarted_control,
         "\"desiredAllowed\":true,\"availableToNewTasks\":true",
     );
     const workspace_root = try std.Io.Dir.cwd().realPathFileAlloc(
@@ -3174,34 +4599,34 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         std.testing.allocator,
     );
     defer std.testing.allocator.free(workspace_root);
-    const workspace_id = try restarted_workbench.openWorkspace(.{
+    const workspace_id = try restarted_control.openWorkspace(.{
         .workspace_root = workspace_root,
         .trust = .explicitly_trusted,
     });
-    const workspace_epoch = try restarted_workbench.workspaceEpoch(workspace_id);
+    const workspace_epoch = try restarted_control.workspaceEpoch(workspace_id);
     var vault: TaskSwitchVault = .{};
     defer for (&vault.keys) |*key| std.crypto.secureZero(u8, key);
-    defer if (static_auth) restarted_workbench.stopCustomProviders();
+    defer if (static_auth) restarted_control.stopCustomProviders();
     const model_selection = if (static_auth) model: {
-        try restarted_workbench.startCustomProviders(root_storage[0..root_len], vault.port());
-        break :model try configureTaskSwitchProvider(&restarted_workbench, fixture.provider_endpoint, "source-model", .anthropic_messages);
-    } else try product_control.TestSupport.fixtureModelSelection(&restarted_workbench);
-    const fresh_task_id = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, model_selection, null, null, .{ .interactive = if (static_auth) .manual else null });
+        try restarted_control.startCustomProviders(root_storage[0..root_len], vault.port());
+        break :model try configureTaskSwitchProvider(&restarted_control, fixture.provider_endpoint, "source-model", .anthropic_messages);
+    } else try product_control.TestSupport.fixtureModelSelection(&restarted_control);
+    const fresh_task_id = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, model_selection, null, null, .{ .interactive = if (static_auth) .manual else null });
     try std.testing.expectEqual(
-        product_control.TaskMcpAuthorityAtCreation.ready_with_selection,
-        try restarted_workbench.taskMcpAuthority(fresh_task_id),
+        @as(?product_control.TaskMcpAuthority, .ready_with_selection),
+        try restarted_control.taskMcpAuthority(fresh_task_id),
     );
     if (static_auth) {
-        const run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_workbench, fresh_task_id, .{ .text = "Call the selected echo tool." });
-        const task = restarted_workbench.testTask(fresh_task_id).?;
+        const run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_control, fresh_task_id, .{ .text = "Call the selected echo tool." });
+        const task = restarted_control.testTask(fresh_task_id).?;
         var previous: ?u64 = null;
         for (0..10000) |_| {
-            try restarted_workbench.drainAgentEvents();
-            restarted_workbench.syncLifecycle();
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
             var access = try task.runtime.acquireAccess();
             defer access.deinit();
             if (access.pendingUiObservation()) |request| if (previous == null or previous.? != request.request_id) {
-                try restarted_workbench.respondUi(fresh_task_id, run_id, request.request_id, .{ .permission = .allow_once });
+                try restarted_control.respondUi(fresh_task_id, run_id, request.request_id, .{ .permission = .allow_once });
                 previous = request.request_id;
             };
             if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
@@ -3220,117 +4645,44 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         return;
     }
     if (transport == .stdio and std.mem.eql(u8, protocol_version, "2026-07-28")) {
-        const server = mcp_types.testing.state(&restarted_workbench.mcp.?).management.?.desiredRegistry().?.servers[0];
+        const server = mcp_types.testing.state(&restarted_control.mcp.?).management.?.desiredRegistry().?.servers[0];
         var observation: mcp_configuration.ProcessObservation = .{ .server_id = server_id, .source = mcp_configuration.runtimeDescriptorFingerprint(server), .attempt = 1, .fact = .pending };
-        try std.testing.expect(try restarted_workbench.mcp.?.observeProcess(observation));
+        try std.testing.expect(try restarted_control.mcp.?.observeProcess(observation));
         observation.fact = .spawned;
-        try std.testing.expect(try restarted_workbench.mcp.?.observeProcess(observation));
+        try std.testing.expect(try restarted_control.mcp.?.observeProcess(observation));
         var output: [512 * 1024]u8 = undefined;
-        const ready = try restarted_workbench.writeAggregateFixture(&output);
+        const ready = try restarted_control.writeAggregateFixture(&output);
         try std.testing.expect(std.mem.indexOf(u8, ready, "\"runtimeStatus\":\"ready\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, ready, "did not complete the MCP handshake") == null);
     }
     if (race == .retain_disabled or race == .retain_deleted or race == .revoked_then_deleted or race == .disabled_edit) {
-        const mcp = &restarted_workbench.mcp.?;
-        const task = restarted_workbench.testTask(fresh_task_id).?;
-        var access = try task.runtime.acquireAccess();
-        var original = access.captureRestoreInputs() catch |err| {
-            access.deinit();
-            return err;
-        };
-        access.deinit();
-        defer original.release() catch unreachable;
-        try std.testing.expectEqual(@as(u32, 1), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
+        const mcp = &restarted_control.mcp.?;
+        // An idle Task keeps no member: its next Run replaces its selection
+        // before any tool can be called.
+        try std.testing.expectEqual(@as(u32, 0), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
         if (race == .retain_disabled) {
-            var extra_tasks: [2]u64 = undefined;
-            for (&extra_tasks) |*extra| extra.* = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
-            try std.testing.expectEqual(@as(u32, 3), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
-            try std.testing.expectError(error.SessionCapacity, restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null }));
-            try std.testing.expectEqual(@as(u32, 3), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
-            for (extra_tasks) |extra| {
-                try restarted_workbench.deleteTask(extra);
-                for (0..2000) |_| {
-                    try restarted_workbench.drainAgentEvents();
-                    restarted_workbench.syncLifecycle();
-                    if (restarted_workbench.testTask(extra) == null) break;
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-                } else return error.TestUnexpectedResult;
-            }
+            // A Run in progress keeps the members its Session holds, and the
+            // lifecycle sync after it ends lets them go.
+            mcp.markTaskRunStarting(fresh_task_id);
             try std.testing.expectEqual(@as(u32, 1), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
+            restarted_control.syncLifecycle();
+            try std.testing.expectEqual(@as(u32, 0), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
         }
         if (race == .revoked_then_deleted)
-            try std.testing.expectEqual(.saved, try restarted_workbench.setMcpAllowedTools(2, .{ .server_id = server_id, .tools = &.{} }));
-        var generation = restarted_workbench.inspectMcpDesiredConfiguration().?.desired_generation.?;
+            try std.testing.expectEqual(.saved, try restarted_control.setMcpAllowedTools(2, .{ .server_id = server_id, .tools = &.{} }));
+        var generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
         if (race == .retain_deleted or race == .revoked_then_deleted) {
-            try std.testing.expectEqual(.saved, try restarted_workbench.removeMcpServer(generation, server_id));
+            try std.testing.expectEqual(.saved, try restarted_control.removeMcpServer(generation, server_id));
         } else {
-            try std.testing.expectEqual(.saved, try restarted_workbench.setMcpServerEnabled(generation, .{ .server_id = server_id, .enabled = false }));
+            try std.testing.expectEqual(.saved, try restarted_control.setMcpServerEnabled(generation, .{ .server_id = server_id, .enabled = false }));
         }
-        generation = restarted_workbench.inspectMcpDesiredConfiguration().?.desired_generation.?;
+        generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
         if (race == .disabled_edit) {
-            try std.testing.expectEqual(.saved, try restarted_workbench.updateMcpHttpConnection(generation, .{ .server_id = server_id, .display_name = "Edited disabled", .negotiation = "modern_only", .timeout_ms = 2_000, .url = "https://disabled.example.test/mcp", .auth_mode = .none }));
+            try std.testing.expectEqual(.saved, try restarted_control.updateMcpHttpConnection(generation, .{ .server_id = server_id, .display_name = "Edited disabled", .negotiation = "modern_only", .timeout_ms = 2_000, .url = "https://disabled.example.test/mcp", .auth_mode = .none }));
             generation += 1;
         }
-        try std.testing.expectEqual(mcp_configuration.RuntimeAlignment.current, restarted_workbench.inspectMcpDesiredConfiguration().?.runtime_alignment);
-        try std.testing.expect((try restarted_workbench.prepareMcpConfigurationStep(generation, .automatic)) == null);
-        {
-            var output: [128 * 1024]u8 = undefined;
-            const snapshot = try restarted_workbench.writeAggregateFixture(&output);
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
-            defer parsed.deinit();
-            const projected = parsed.value.object.get("mcp").?.object;
-            try std.testing.expectEqual(@as(i64, 1), projected.get("retainedMemberCount").?.integer);
-            const rows = projected.get("servers").?.array.items;
-            if (race == .retain_deleted or race == .revoked_then_deleted) {
-                try std.testing.expectEqual(@as(usize, 0), rows.len);
-            } else {
-                try std.testing.expectEqual(@as(usize, 1), rows.len);
-                try std.testing.expectEqual(@as(i64, 1), rows[0].object.get("taskReferenceCount").?.integer);
-                try std.testing.expectEqualStrings("current", rows[0].object.get("applyStatus").?.string);
-                try std.testing.expectEqualStrings("disabled", rows[0].object.get("runtimeStatus").?.string);
-            }
-        }
-        // Retained membership must still produce a fresh, complete catalog
-        // after Desired removal/edit; its tools remain excluded from new Tasks.
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "publication.release", .data = "release" });
-        const previous_generation = mcp.state.activation.?.catalogGeneration();
-        refresh_timer.now_ms = @max(refresh_timer.now_ms, mcp.state.refresh_not_before_ms orelse refresh_timer.now_ms);
-        restarted_workbench.refreshMcpCatalog() catch |err| switch (err) {
-            error.CatalogLoading => try std.testing.expect(mcp.hasRefreshJob() or mcp.state.refresh_pending != null),
-            else => return err,
-        };
-        if (mcp.state.refresh_pending != null and !mcp.hasRefreshJob()) restarted_workbench.onMcpRefreshTimer();
-        for (0..2000) |_| {
-            try restarted_workbench.drainAgentEvents();
-            restarted_workbench.syncLifecycle();
-            if (!mcp.hasRefreshJob() and mcp.state.refresh_pending == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.TestUnexpectedResult;
-        try std.testing.expect(mcp.state.activation != null);
-        try std.testing.expect(mcp.state.activation.?.catalogGeneration() != previous_generation);
-        const admission = mcp.selectionForNewTask();
-        try std.testing.expect(admission.available);
-        try std.testing.expect(admission.selection == null or admission.selection.?.selectedTools().len == 0);
-        var restored = try mcp.restoreAuthorityForTask(fresh_task_id, original.mcp);
-        defer restored.deinit();
-        try std.testing.expectEqual(@as(usize, if (race == .revoked_then_deleted) 0 else 1), restored.selection.?.selectedTools().len);
-        if (race != .revoked_then_deleted) {
-            var probe: RawMcpAdmissionProbe = .{ .api = restarted_runtime.api, .runtime = restarted_runtime.runtime.?, .workspace = workspace_root, .endpoint = fixture.provider_endpoint, .selector = std.mem.zeroes(wire.McpSelectorV1), .execute_tool = true, .execute_restored_tool = true };
-            defer probe.bytes.bytes.deinit(std.testing.allocator);
-            probe.selector.struct_size = @sizeOf(wire.McpSelectorV1);
-            probe.selector.server_binding_identity = agent.mcpBindingIdentity(server_id);
-            probe.selector.tool_name = sdk.bytesView("echo");
-            try probe.check(true);
-        }
-        try restarted_workbench.deleteTask(fresh_task_id);
-        for (0..2000) |_| {
-            try restarted_workbench.drainAgentEvents();
-            restarted_workbench.syncLifecycle();
-            if (restarted_workbench.testTask(fresh_task_id) == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u32, 0), mcp.state.management.?.runtime_manifest.?.entries[0].task_references);
-        var removal = (try restarted_workbench.prepareMcpConfigurationStep(generation, .automatic)).?;
+        // Nothing holds the member, so convergence removes it.
+        var removal = (try restarted_control.prepareMcpConfigurationStep(generation, .automatic)) orelse return error.TestUnexpectedResult;
         var removal_owned = true;
         defer if (removal_owned) removal.deinit();
         try std.testing.expectEqual(.remove, removal.target.kind);
@@ -3341,17 +4693,20 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         var removed_manifest_owned = true;
         defer if (removed_manifest_owned) removed_manifest.deinit();
         try std.testing.expect(try restarted_runtime.activateMcp() == .empty);
-        try std.testing.expect(restarted_workbench.completeMcpConfigurationApply(generation, &removal.preparation, &removed_manifest, null, null, false));
+        try std.testing.expect(restarted_control.completeMcpConfigurationApply(generation, &removal.preparation, &removed_manifest, null, null, false));
         removal_owned = false;
         removed_manifest_owned = false;
         try std.testing.expectEqual(@as(usize, 0), restarted_runtime.mcp_servers.expectedServers().len);
-        try std.testing.expectError(error.RecoveryUnavailable, mcp.restoreAuthorityForTask(fresh_task_id, original.mcp));
-        try std.testing.expect((try mcp.restoreAuthorityForTask(fresh_task_id, null)).selection == null);
+        // The Task's next Run takes what a Task created now would: no tool.
+        try restarted_control.testPrepareTaskMcp(fresh_task_id);
+        try std.testing.expect((try restarted_control.taskMcpAuthority(fresh_task_id)).? != .ready_with_selection);
+        for (mcp.state.task_references.items) |reference| try std.testing.expect(reference.task_id != fresh_task_id);
         return;
     }
     if (race == .unrelated_expiry or race == .selected_expiry) {
         // Keep both metadata sources healthy. Only A's shorter observation
-        // expires in Product's clock; A is retained for the original Task.
+        // expires in Product's clock; A is retained for the original Task's
+        // Run in progress.
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "publication.release", .data = "release" });
         // The workspace is the repository; fixture files belong in tmp.
         const fixture_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -3363,15 +4718,18 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "healthy-b.release", .data = "release" });
         var healthy_b = try HttpFixture.startWithGate("2026-07-28", "json", b_trace, 5_000, "text", b_gate);
         defer healthy_b.deinit();
-        try std.testing.expectEqual(.saved, (try restarted_workbench.createMcpHttpServer(2, .{ .display_name = "Healthy B", .url = healthy_b.endpoint, .negotiation = "modern_only" })).outcome);
+        try std.testing.expectEqual(.saved, (try restarted_control.createMcpHttpServer(2, .{ .display_name = "Healthy B", .url = healthy_b.endpoint, .negotiation = "modern_only" })).outcome);
         var current = try mcp_configuration.decode(std.testing.allocator, durable_registry.storage[0..durable_registry.len], product_mcp_limits);
         defer current.deinit();
         const b_id = current.value.servers[1].id;
-        try std.testing.expectEqual(.saved, try restarted_workbench.setMcpAllowedTools(3, .{ .server_id = b_id, .tools = &.{"echo"} }));
-        if (race == .unrelated_expiry)
-            try std.testing.expectEqual(.saved, try restarted_workbench.setMcpServerEnabled(4, .{ .server_id = server_id, .enabled = false }));
-        const generation = restarted_workbench.inspectMcpDesiredConfiguration().?.desired_generation.?;
-        var step = (try restarted_workbench.prepareMcpConfigurationStep(generation, .automatic)).?;
+        try std.testing.expectEqual(.saved, try restarted_control.setMcpAllowedTools(3, .{ .server_id = b_id, .tools = &.{"echo"} }));
+        if (race == .unrelated_expiry) {
+            // Only a Run in progress keeps a disabled member loaded.
+            restarted_control.mcp.?.markTaskRunStarting(fresh_task_id);
+            try std.testing.expectEqual(.saved, try restarted_control.setMcpServerEnabled(4, .{ .server_id = server_id, .enabled = false }));
+        }
+        const generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
+        var step = (try restarted_control.prepareMcpConfigurationStep(generation, .automatic)).?;
         var step_owned = true;
         defer if (step_owned) step.deinit();
         var candidate = try mcp_configuration.prepare(std.testing.allocator, durable_registry.storage[0..durable_registry.len], true, false, .{}, product_mcp_limits);
@@ -3399,10 +4757,10 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         var applied = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &step.preparation)).?;
         var applied_owned = true;
         defer if (applied_owned) applied.deinit();
-        try std.testing.expect(restarted_workbench.completeMcpConfigurationApply(generation, &step.preparation, &applied, activated, selected, false));
+        try std.testing.expect(restarted_control.completeMcpConfigurationApply(generation, &step.preparation, &applied, activated, selected, false));
         step_owned = false;
         applied_owned = false;
-        const mcp = &restarted_workbench.mcp.?;
+        const mcp = &restarted_control.mcp.?;
         if (race == .selected_expiry) try std.testing.expectEqual(@as(usize, 2), mcp.selectionForNewTask().selection.?.selectedTools().len);
         refresh_timer.now_ms += 2_500;
         try std.testing.expect(mcp.state.refresh_deadline_ms.? <= refresh_timer.now_ms);
@@ -3412,13 +4770,13 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         try std.testing.expect(admission.available);
         try std.testing.expectEqual(@as(usize, 1), admission.selection.?.selectedTools().len);
         try std.testing.expectEqualStrings(b_id, admission.selection.?.selectedTools()[0].server_id);
-        const next_task = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
-        try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.ready_with_selection, try restarted_workbench.taskMcpAuthority(next_task));
+        const next_task = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try restarted_control.taskMcpAuthority(next_task));
         for (mcp.state.task_references.items) |reference| if (reference.task_id == next_task) {
             try std.testing.expectEqual(@as(usize, 1), reference.tools.len);
             try std.testing.expectEqualStrings(b_id, reference.tools[0].server_id);
         };
-        shutdownProduct(&restarted_workbench, restarted_runtime);
+        shutdownProduct(&restarted_control, restarted_runtime);
         restarted_product_live = false;
         return;
     }
@@ -3426,11 +4784,11 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "publication.rate_limit", .data = "429" });
         for (0..5) |attempt| {
             refresh_timer.now_ms = refresh_timer.armed_at_ms.?;
-            restarted_workbench.onMcpRefreshTimer();
+            restarted_control.onMcpRefreshTimer();
             for (0..2000) |_| {
-                try restarted_workbench.drainAgentEvents();
-                restarted_workbench.syncLifecycle();
-                if (!restarted_workbench.mcp.?.hasRefreshJob() and mcp_types.testing.state(&restarted_workbench.mcp.?).refresh_failures == attempt + 1) break;
+                try restarted_control.drainAgentEvents();
+                restarted_control.syncLifecycle();
+                if (!restarted_control.mcp.?.hasRefreshJob() and mcp_types.testing.state(&restarted_control.mcp.?).refresh_failures == attempt + 1) break;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             } else return error.TestUnexpectedResult;
             if (attempt < 4) {
@@ -3438,38 +4796,38 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
                 try std.testing.expectEqual(refresh_timer.now_ms + delay, refresh_timer.armed_at_ms.?);
             }
         }
-        const state = mcp_types.testing.state(&restarted_workbench.mcp.?);
+        const state = mcp_types.testing.state(&restarted_control.mcp.?);
         try std.testing.expect(state.refresh_paused);
-        try std.testing.expect(!restarted_workbench.mcp.?.authorityStable());
+        try std.testing.expect(!restarted_control.mcp.?.authorityStable());
         const rejected = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(rejected);
         try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, rejected, "\"direction\":\"rate_limited\""));
         const lists_before = std.mem.count(u8, rejected, "\"method\":\"tools/list\"");
         refresh_timer.now_ms += 60_000;
         for (0..10) |_| {
-            restarted_workbench.onMcpRefreshTimer();
-            _ = restarted_workbench.mcp.?.selectionForNewTask();
+            restarted_control.onMcpRefreshTimer();
+            _ = restarted_control.mcp.?.selectionForNewTask();
         }
-        const unavailable_task = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
-        try std.testing.expectEqual(.unavailable, try restarted_workbench.taskMcpAuthority(unavailable_task));
+        const unavailable_task = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(unavailable_task));
         try std.testing.expect(state.refresh_paused);
-        try std.testing.expect(!restarted_workbench.mcp.?.hasRefreshJob());
+        try std.testing.expect(!restarted_control.mcp.?.hasRefreshJob());
         const paused = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(paused);
         try std.testing.expectEqual(lists_before, std.mem.count(u8, paused, "\"method\":\"tools/list\""));
         try tmp.dir.deleteFile(std.testing.io, "publication.rate_limit");
-        try restarted_workbench.refreshMcpCatalog();
+        try restarted_control.refreshMcpCatalog();
         for (0..2000) |_| {
-            try restarted_workbench.drainAgentEvents();
-            restarted_workbench.syncLifecycle();
-            if (!restarted_workbench.mcp.?.hasRefreshJob() and restarted_workbench.mcp.?.authorityStable()) break;
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
+            if (!restarted_control.mcp.?.hasRefreshJob() and restarted_control.mcp.?.authorityStable()) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         } else return error.TestUnexpectedResult;
         try std.testing.expect(!state.refresh_paused);
         try std.testing.expectEqual(@as(u8, 0), state.refresh_failures);
-        try std.testing.expectEqual(.unavailable, try restarted_workbench.taskMcpAuthority(unavailable_task));
-        const recovered_task = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
-        try std.testing.expectEqual(.ready_with_selection, try restarted_workbench.taskMcpAuthority(recovered_task));
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(unavailable_task));
+        const recovered_task = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try restarted_control.taskMcpAuthority(recovered_task));
         return;
     }
     if (race == .proactive) {
@@ -3477,7 +4835,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         tmp.dir.deleteFile(std.testing.io, "publication.waiting") catch {};
         defer tmp.dir.writeFile(std.testing.io, .{ .sub_path = "publication.release", .data = "release" }) catch {};
         refresh_timer.now_ms = refresh_timer.armed_at_ms.?;
-        restarted_workbench.onMcpRefreshTimer();
+        restarted_control.onMcpRefreshTimer();
         for (0..1000) |_| {
             _ = tmp.dir.statFile(std.testing.io, "publication.waiting", .{}) catch {
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -3485,23 +4843,23 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             };
             break;
         } else return error.TestUnexpectedResult;
-        try std.testing.expect(restarted_workbench.mcp.?.authorityStable());
-        const during = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
-        try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.ready_with_selection, try restarted_workbench.taskMcpAuthority(during));
+        try std.testing.expect(restarted_control.mcp.?.authorityStable());
+        const during = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try restarted_control.taskMcpAuthority(during));
         var output: [512 * 1024]u8 = undefined;
-        const snapshot = try restarted_workbench.writeAggregateFixture(&output);
+        const snapshot = try restarted_control.writeAggregateFixture(&output);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"operation\":\"refreshing\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"newTaskAccess\":\"available\"") != null);
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "publication.release", .data = "release" });
         for (0..1000) |_| {
-            const job = mcp_types.testing.refreshJob(&restarted_workbench.mcp.?) orelse return error.TestUnexpectedResult;
+            const job = mcp_types.testing.refreshJob(&restarted_control.mcp.?) orelse return error.TestUnexpectedResult;
             if (job.state.load(.acquire) == .completed) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         } else return error.TestUnexpectedResult;
         const before_delivery = refresh_timer.now_ms;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake);
         refresh_timer.now_ms += 50;
-        restarted_workbench.syncLifecycle();
+        restarted_control.syncLifecycle();
         try std.testing.expect(refresh_timer.armed_at_ms.? <= before_delivery + 1_500);
         return;
     }
@@ -3527,16 +4885,16 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
                 newer.deinit();
             }
         }
-        const task_id = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
+        const task_id = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
         try std.testing.expectEqual(fresh_task_id + 1, task_id);
-        try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.unavailable, try restarted_workbench.taskMcpAuthority(task_id));
-        try std.testing.expect(restarted_workbench.mcp.?.hasRefreshJob() or mcp_types.testing.state(&restarted_workbench.mcp.?).refresh_pending != null);
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(task_id));
+        try std.testing.expect(restarted_control.mcp.?.hasRefreshJob() or mcp_types.testing.state(&restarted_control.mcp.?).refresh_pending != null);
         // A failed candidate must leave the third and last Session slot free.
-        const third = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
+        const third = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
         try std.testing.expectEqual(task_id + 1, third);
-        try std.testing.expectEqual(product_control.TaskMcpAuthorityAtCreation.unavailable, try restarted_workbench.taskMcpAuthority(task_id));
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(task_id));
         var output: [512 * 1024]u8 = undefined;
-        const snapshot = try restarted_workbench.writeAggregateFixture(&output);
+        const snapshot = try restarted_control.writeAggregateFixture(&output);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(@as(usize, 3), parsed.value.object.get("tasks").?.array.items.len);
@@ -3560,7 +4918,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     } }, std.testing.io) catch return error.TestUnexpectedResult;
     refresh_timer.now_ms += 2_500;
     if (transport == .stdio) {
-        const mcp = &restarted_workbench.mcp.?;
+        const mcp = &restarted_control.mcp.?;
         const state = mcp_types.testing.state(mcp);
         const server = state.management.?.desiredRegistry().?.servers[0];
         for ([_]mcp_configuration.ProcessFact{ .spawned, .stdio_closed }) |fact| {
@@ -3568,7 +4926,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             for ([_]bool{ false, true }) |paused| {
                 state.refresh_paused = paused;
                 var output: [512 * 1024]u8 = undefined;
-                const expired = try restarted_workbench.writeAggregateFixture(&output);
+                const expired = try restarted_control.writeAggregateFixture(&output);
                 const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, expired, .{});
                 defer decoded.deinit();
                 const projected = decoded.value.object.get("mcp").?.object.get("servers").?.array.items[0].object;
@@ -3578,33 +4936,33 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         }
         state.refresh_paused = false;
     }
-    const task_id = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
+    const task_id = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
     try std.testing.expectEqual(
-        product_control.TaskMcpAuthorityAtCreation.unavailable,
-        try restarted_workbench.taskMcpAuthority(task_id),
+        @as(?product_control.TaskMcpAuthority, .unavailable),
+        try restarted_control.taskMcpAuthority(task_id),
     );
     try waitForMcpSnapshot(
-        &restarted_workbench,
+        &restarted_control,
         "\"mcp\":{\"availability\":\"ready\",\"managementHealth\":\"ready\",\"operation\":\"idle\"",
     );
     try std.testing.expectEqual(
-        product_control.TaskMcpAuthorityAtCreation.unavailable,
-        try restarted_workbench.taskMcpAuthority(task_id),
+        @as(?product_control.TaskMcpAuthority, .unavailable),
+        try restarted_control.taskMcpAuthority(task_id),
     );
     try std.testing.expect(refresh_timer.arm_count > 0);
     var snapshot_storage: [512 * 1024]u8 = undefined;
-    const snapshot = try restarted_workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try restarted_control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
         "\"newTaskAccess\":\"available\"",
     ) != null);
-    const refreshed_task_id = try restarted_workbench.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_workbench), null, null, .{ .interactive = null });
+    const refreshed_task_id = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
     try std.testing.expectEqual(
-        product_control.TaskMcpAuthorityAtCreation.ready_with_selection,
-        try restarted_workbench.taskMcpAuthority(refreshed_task_id),
+        @as(?product_control.TaskMcpAuthority, .ready_with_selection),
+        try restarted_control.taskMcpAuthority(refreshed_task_id),
     );
-    shutdownProduct(&restarted_workbench, restarted_runtime);
+    shutdownProduct(&restarted_control, restarted_runtime);
     restarted_product_live = false;
 }
 
@@ -3761,7 +5119,7 @@ const TaskSwitchVault = struct {
 };
 
 fn configureTaskSwitchProvider(control: *product_control.Runtime, endpoint: []const u8, name: []const u8, protocol: models_contract.Protocol) !product_control.NewTaskModelSelectionInput {
-    const model = if (std.mem.eql(u8, name, "install-model")) "install-model" else if (std.mem.eql(u8, name, "source-model")) "gpt-4o" else "gpt-4o-mini";
+    const model = if (std.mem.eql(u8, name, "install-model") or std.mem.eql(u8, name, "membership-model")) name else if (std.mem.eql(u8, name, "source-model")) "gpt-4o" else "gpt-4o-mini";
     const root = endpoint[0 .. endpoint.len - "/v1/messages".len];
     const address = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ root, switch (protocol) {
         .anthropic_messages => "/v1/messages",
@@ -3823,14 +5181,13 @@ fn executeTaskSwitchRun(control: *product_control.Runtime, task_id: u64, input: 
     for (0..10000) |_| {
         try control.drainAgentEvents();
         control.syncLifecycle();
-        if (task.runtime.hasAttachedSession()) {
-            var access = try task.runtime.acquireAccess();
-            defer access.deinit();
-            if (access.pendingUiObservation()) |request| if (previous == null or previous.? != request.request_id) {
-                try control.respondUi(task_id, run_id, request.request_id, .{ .permission = choice });
-                previous = request.request_id;
-                answers += 1;
-            };
+        // The user answers only what Product shows: a request Product adopted
+        // and did not settle itself from the Task's grants.
+        const request_id = task.runtime.pending_ui_request_id;
+        if (request_id != 0 and (previous == null or previous.? != request_id)) {
+            try control.respondUi(task_id, run_id, request_id, .{ .permission = choice });
+            previous = request_id;
+            answers += 1;
         }
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
             const run = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
@@ -3864,7 +5221,7 @@ test "real Core Product rebind from Gemini retains Skill MCP permissions and con
     for (task_switch_protocols) |target| try expectProductTaskSwitch(.gemini_native, target, .narrow, .manual);
 }
 
-test "real Core Product rejects a different MCP origin before closing the original Session" {
+test "real Core Product switches a Task's model after its MCP source changes" {
     try expectProductTaskSwitch(.anthropic_messages, .openai_responses, .replace_connection, .manual);
 }
 
@@ -4075,7 +5432,13 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer restored_inputs.release() catch unreachable;
     try std.testing.expectError(error.SkillUnavailable, control.runTask(task_id, .{ .skill = .{ .skill_id = blocked.skill_id, .catalog_revision = restored_catalog.revision, .selection_revision = restored_catalog.selection_revision.?, .argument_values = &.{} } }));
     try std.testing.expectEqual(if (manual) agent.PermissionMode.accept_edits else agent.PermissionMode.full_access, restored_inputs.permission_mode);
-    if (manual) try std.testing.expect(task.runtime.last_restore_report.?.restored_permission_rules >= 2);
+    // The remembered answers are the Task's grants, not Core Session rules:
+    // Core restores none, and both grants (the allow and the denial) survive
+    // the rebind, which is why neither request above asked again.
+    if (manual) {
+        try std.testing.expectEqual(@as(u32, 0), task.runtime.last_restore_report.?.restored_permission_rules);
+        try std.testing.expectEqual(@as(usize, 2), task.durable.permission_grants.items.items.len);
+    }
     try std.testing.expectEqual(agent.ShellPolicy.unrestricted, restored_inputs.shell_policy);
     try std.testing.expectEqual(agent.PermissionInteraction.interactive, restored_inputs.permission_interaction);
     const restored_borrow = restored_inputs.agent.borrowSkillRestoreInputs(restored_inputs.skill.?) orelse
@@ -4086,11 +5449,11 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
         if (std.mem.eql(u8, id, retained.skill_id)) break true;
     } else false);
     for (ids) |id| try std.testing.expect(!std.mem.eql(u8, id, blocked.skill_id));
-    var mcp_authority = try control.mcp.?.restoreAuthority(restored_inputs.mcp);
+    // A restore passes what a Task created now would receive.
+    var mcp_authority = try control.mcp.?.recoveryAuthority();
     defer mcp_authority.deinit();
     try std.testing.expectEqual(@as(usize, 1), mcp_authority.selection.?.selectedTools().len);
     if (authority_case == .replace_connection) {
-        const route = task.runtime.attached().?.binding.routeId();
         const epoch = task.durable.binding_epoch;
         access.deinit();
         access_owned = false;
@@ -4103,21 +5466,22 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
             .auth_mode = .none,
         }));
         try waitForMcpSnapshot(&control, "\"operation\":\"idle\",\"configurationApply\":\"idle\"");
-        // This one-slot Runtime still owns the live Task. Observe the MCP
-        // owner directly so a capacity rejection cannot masquerade as origin
-        // validation after the management transaction has settled.
-        try std.testing.expect(!control.mcp.?.newTaskAuthorityReady());
-        if (control.mcp.?.restoreAuthority(restored_inputs.mcp)) |value| {
-            var unexpected = value;
-            unexpected.deinit();
-            return error.TestUnexpectedResult;
-        } else |err| try std.testing.expectEqual(error.RecoveryUnavailable, err);
+        // A changed source no longer refuses the switch. The restore passes
+        // what a Task created now would receive, or nothing while the new
+        // source is not admitted; the next Run's admission takes the rest.
         _ = try control.selectTaskModel(task_id, .{ .expected_selection_revision = task.durable.model_intent.?.revision, .target = initial.target, .expected_source_generation = initial.expected_source_generation, .expected_catalog_generation = initial.expected_catalog_generation });
-        try std.testing.expectError(error.RecoveryUnavailable, control.restoreTaskConversation(task_id, epoch));
-        try std.testing.expect(task.runtime.restore_job == null);
+        _ = try control.restoreTaskConversation(task_id, epoch);
+        for (0..5000) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.runtime.restore_job == null and !task.runtime.worker_leases.hasLive()) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        if (task.runtime.last_restore_failure) |failure| std.debug.print("source-changed Product rebind failed: {s}\n", .{@tagName(failure)});
+        try std.testing.expect(task.runtime.last_restore_failure == null);
         try std.testing.expect(task.runtime.hasAttachedSession());
-        try std.testing.expectEqual(route, task.runtime.attached().?.binding.routeId());
-        try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+        try std.testing.expect(task.durable.binding_epoch != epoch);
+        try std.testing.expectEqualStrings("gpt-4o", task.durable.execution_model);
         return;
     }
     // Revoke current Product authority through the public mutation paths.
@@ -4310,6 +5674,8 @@ test "real Coordinator settles eligibility loss and edit without self waking" {
     try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(1, .{ .server_id = id, .tools = &.{"echo"} }));
     const mcp = &control.mcp.?;
     try mcp.retainTaskReference(900, mcp.selectionForNewTask().selection);
+    // Only a Task with a Run in progress keeps a member that loses eligibility.
+    mcp.markTaskRunStarting(900);
     try std.testing.expectEqual(@as(u32, 1), state.management.?.runtime_manifest.?.entries[0].task_references);
     try std.testing.expectEqual(.saved, try control.updateMcpHttpConnection(2, .{ .server_id = id, .display_name = "Edited", .url = replacement.endpoint, .timeout_ms = 2000, .negotiation = "modern_only", .auth_mode = .none }));
     try settleCoordinator(&coordinator);
@@ -4764,7 +6130,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
         } else return error.CatalogDidNotComplete;
     };
     const source_task = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), install_model, initial_catalog.revision, initial_catalog.selection_revision, .{ .interactive = .full_access });
-    try std.testing.expectEqual(.ready_without_selection, try control.taskMcpAuthority(source_task));
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_without_selection), try control.taskMcpAuthority(source_task));
     _ = try executeTaskSwitchRun(&control, source_task, .{ .text = request_text }, .allow_once);
     var authorizations: mcp_platform.HttpAuthorizations = .{ .allocator = a };
     defer authorizations.deinit();
@@ -4840,10 +6206,14 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     // The full endpoint is stored as a sensitive address, so its path key stays
     // out of the public registry just like a planned credential.
     try std.testing.expect(std.mem.indexOf(u8, durable.storage[0..durable.len], plain_http_path_key) == null);
-    try std.testing.expectEqual(.ready_without_selection, try control.taskMcpAuthority(source_task));
+    // The installing Task's current Session is untouched; its next Run takes
+    // the installed tools, like a Task created now.
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_without_selection), try control.taskMcpAuthority(source_task));
+    try control.testPrepareTaskMcp(source_task);
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(source_task));
     const call_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "call-model", .anthropic_messages);
     const next_task = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), call_model, null, null, .{ .interactive = .manual });
-    try std.testing.expectEqual(.ready_with_selection, try control.taskMcpAuthority(next_task));
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(next_task));
     _ = try executeTaskSwitchRun(&control, next_task, .{ .text = "Call the selected echo tool." }, .allow_once);
     if (mode == .catalog_refresh) {
         if (host.takeWake()) _ = coordinator.drain();

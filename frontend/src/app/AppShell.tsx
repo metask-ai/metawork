@@ -30,7 +30,7 @@ const defaultLeftWidth = minimumLeftWidth;
 const maximumLeftWidth = 480;
 const leftWidthStep = 16;
 const primaryNavigationWidth = 64;
-const desktopWorkbenchWidth = 820;
+const desktopAppWidth = 820;
 const rightSharePreference = "metawork.panel.task.share";
 const defaultRightShare = 1 / 3;
 const defaultRightOverlayWidth = 400;
@@ -47,7 +47,7 @@ function normalizeRightShare(value: number) {
     : defaultRightShare;
 }
 
-export function resolveWorkbenchColumns({
+export function resolveAppColumns({
   containerWidth,
   leftOpen,
   leftWidth,
@@ -66,7 +66,7 @@ export function resolveWorkbenchColumns({
     Number.isFinite(containerWidth) && containerWidth > 0
       ? Math.floor(containerWidth)
       : 0;
-  const desktop = resolvedContainerWidth >= desktopWorkbenchWidth;
+  const desktop = resolvedContainerWidth >= desktopAppWidth;
   const dockedNavigationWidth = desktop ? navigationWidth : 0;
   const leftMaximum = clampLeftWidth(
     resolvedContainerWidth - dockedNavigationWidth - minimumTaskStageWidth,
@@ -135,7 +135,7 @@ export function isTaskStageExposed({
 }) {
   return (
     !overlayOpen &&
-    !(leftOpen && viewportWidth < desktopWorkbenchWidth) &&
+    !(leftOpen && viewportWidth < desktopAppWidth) &&
     !(rightPanelOpen && !rightPanelDocked)
   );
 }
@@ -165,8 +165,7 @@ function preferredPanelOpen(key: string) {
 function initialLeftPanel() {
   if (typeof window === "undefined") return true;
   return (
-    window.innerWidth >= desktopWorkbenchWidth &&
-    preferredPanelOpen(leftPreference)
+    window.innerWidth >= desktopAppWidth && preferredPanelOpen(leftPreference)
   );
 }
 
@@ -234,26 +233,26 @@ export function AppShell({
   const [rightShare, setRightShare] = useState(initialRightShare);
   const [resizingLeft, setResizingLeft] = useState(false);
   const [resizingRight, setResizingRight] = useState(false);
-  const [workbenchWidth, setWorkbenchWidth] = useState(() =>
+  const [appWidth, setAppWidth] = useState(() =>
     typeof window === "undefined" ? 1440 : window.innerWidth,
   );
-  const workbenchElement = useRef<HTMLElement>(null);
+  const appElement = useRef<HTMLElement>(null);
   const sidebarToggle = useRef<HTMLButtonElement>(null);
-  const wideWorkbench = workbenchWidth >= desktopWorkbenchWidth;
+  const wideApp = appWidth >= desktopAppWidth;
   const leftAvailable = left !== null;
   const leftToggleAvailable =
-    leftAvailable || (!wideWorkbench && navigation !== undefined);
+    leftAvailable || (!wideApp && navigation !== undefined);
   const sidebarToggleAvailable = leftAvailable || navigation !== undefined;
   const navigationVisible = navigation !== undefined;
   const showingConversations = leftPanelKind === "conversations";
   const effectiveLeftOpen =
     leftToggleAvailable &&
-    (wideWorkbench && showingConversations ? conversationListOpen : leftOpen);
-  const drawerOpen = !wideWorkbench && effectiveLeftOpen;
+    (wideApp && showingConversations ? conversationListOpen : leftOpen);
+  const drawerOpen = !wideApp && effectiveLeftOpen;
   const sidebarVisible =
-    drawerOpen || (wideWorkbench && (effectiveLeftOpen || navigationVisible));
+    drawerOpen || (wideApp && (effectiveLeftOpen || navigationVisible));
   const sidebarToggleLabel = t(
-    !wideWorkbench
+    !wideApp
       ? "app.toggle_navigation"
       : showingConversations
         ? "inbox.toggle_conversations"
@@ -292,8 +291,8 @@ export function AppShell({
     y: number;
     hadSelection: boolean;
   } | null>(null);
-  const columns = resolveWorkbenchColumns({
-    containerWidth: workbenchWidth,
+  const columns = resolveAppColumns({
+    containerWidth: appWidth,
     leftOpen: effectiveLeftOpen,
     leftWidth,
     navigationWidth,
@@ -302,8 +301,8 @@ export function AppShell({
   });
   const rightPanelPlacement = effectiveRightPanelOpen
     ? columns
-    : resolveWorkbenchColumns({
-        containerWidth: workbenchWidth,
+    : resolveAppColumns({
+        containerWidth: appWidth,
         leftOpen: effectiveLeftOpen,
         leftWidth,
         navigationWidth,
@@ -312,7 +311,7 @@ export function AppShell({
       });
   const rightPanelDocked = rightPanelPlacement.docked;
   const taskStageExposed = isTaskStageExposed({
-    viewportWidth: workbenchWidth,
+    viewportWidth: appWidth,
     leftOpen: effectiveLeftOpen,
     rightPanelOpen: effectiveRightPanelOpen,
     rightPanelDocked,
@@ -347,9 +346,7 @@ export function AppShell({
   }, [onTaskStageExposureChange, taskStageExposed]);
 
   useEffect(() => {
-    const narrow = window.matchMedia(
-      `(max-width: ${desktopWorkbenchWidth - 1}px)`,
-    );
+    const narrow = window.matchMedia(`(max-width: ${desktopAppWidth - 1}px)`);
     const closeForViewport = () => {
       if (narrow.matches && hasViewport()) setLeftOpen(false);
     };
@@ -360,7 +357,7 @@ export function AppShell({
   }, []);
 
   useLayoutEffect(() => {
-    const element = workbenchElement.current;
+    const element = appElement.current;
     if (!element) return;
     const measure = (observedWidth?: number) => {
       if (!hasViewport()) return;
@@ -369,9 +366,7 @@ export function AppShell({
           ? observedWidth
           : element.getBoundingClientRect().width;
       const nextWidth = measuredWidth > 0 ? measuredWidth : window.innerWidth;
-      setWorkbenchWidth((current) =>
-        current === nextWidth ? current : nextWidth,
-      );
+      setAppWidth((current) => (current === nextWidth ? current : nextWidth));
     };
     const observer =
       typeof ResizeObserver === "undefined"
@@ -393,17 +388,17 @@ export function AppShell({
   }, []);
 
   useEffect(() => {
-    if (effectiveRightPanelOpen && !wideWorkbench) setLeftOpen(false);
-  }, [effectiveRightPanelOpen, wideWorkbench]);
+    if (effectiveRightPanelOpen && !wideApp) setLeftOpen(false);
+  }, [effectiveRightPanelOpen, wideApp]);
 
   // Narrow layouts collapse the sidebar without rewriting the saved choice, so
   // regaining the desktop width restores that choice.
-  const wasWideWorkbench = useRef(wideWorkbench);
+  const wasWideApp = useRef(wideApp);
   useEffect(() => {
-    const widened = wideWorkbench && !wasWideWorkbench.current;
-    wasWideWorkbench.current = wideWorkbench;
+    const widened = wideApp && !wasWideApp.current;
+    wasWideApp.current = wideApp;
     if (widened) setLeftOpen(preferredPanelOpen(leftPreference));
-  }, [wideWorkbench]);
+  }, [wideApp]);
 
   useEffect(() => {
     if (!resizingRight || (effectiveRightPanelOpen && rightPanelDocked)) return;
@@ -418,13 +413,12 @@ export function AppShell({
 
   function toggleLeft() {
     if (!leftToggleAvailable) return;
-    if (wideWorkbench && showingConversations) {
+    if (wideApp && showingConversations) {
       setConversationListOpen((open) => !open);
       return;
     }
     const next = !leftOpen;
-    if (wideWorkbench)
-      writeLocalPreference(leftPreference, next ? "open" : "closed");
+    if (wideApp) writeLocalPreference(leftPreference, next ? "open" : "closed");
     else if (next && effectiveRightPanelOpen) onDismissRightPanel(false);
     setLeftOpen(next);
   }
@@ -453,7 +447,7 @@ export function AppShell({
 
   return (
     <main
-      ref={workbenchElement}
+      ref={appElement}
       className="app-window"
       data-left-open={effectiveLeftOpen}
       data-right-panel-open={effectiveRightPanelOpen}
@@ -465,7 +459,7 @@ export function AppShell({
           "--left-column-width": `${Math.min(leftWidth, columns.leftMaximum)}px`,
           "--left-column": `${columns.dockedLeftWidth}px`,
           "--primary-navigation-width": `${navigationWidth}px`,
-          "--docked-navigation-width": `${wideWorkbench ? navigationWidth : 0}px`,
+          "--docked-navigation-width": `${wideApp ? navigationWidth : 0}px`,
           "--right-panel-width": `${rightPanelPlacement.rightWidth}px`,
         } as CSSProperties
       }
@@ -534,12 +528,12 @@ export function AppShell({
         onDismissRightPanel();
       }}
     >
-      <WindowTitlebar ref={bindWindowTitlebar} className="workbench-commandbar">
+      <WindowTitlebar ref={bindWindowTitlebar} className="app-commandbar">
         <div
           className="commandbar-leading-actions"
           data-native-window-drag-exclude=""
         >
-          {navigation && <BrandLogo label={t("app.name")} markOnly />}
+          {navigation && <BrandLogo label={t("app.name")} horizontal />}
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
@@ -551,7 +545,7 @@ export function AppShell({
                 disabled={!leftToggleAvailable}
                 aria-controls={
                   leftToggleAvailable
-                    ? wideWorkbench && leftAvailable
+                    ? wideApp && leftAvailable
                       ? "workspace-task-list"
                       : "workspace-sidebar"
                     : undefined
@@ -726,7 +720,7 @@ export function AppShell({
             )}
           </aside>
         )}
-        {effectiveLeftOpen && wideWorkbench && (
+        {effectiveLeftOpen && wideApp && (
           <ResizableSeparator
             className="workspace-resize-handle"
             label={t("app.resize_sidebar")}

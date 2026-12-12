@@ -78,7 +78,7 @@ pub const final_reply_order: i64 = 2150;
 
 const progress_text =
     \\# Keeping the user informed
-    \\- Before your first tool call, say in one sentence how you will approach the task: what you will do first and the rough steps after it. This is not the preamble the brevity rules ask you to skip, and it is not a restatement of the user's request.
+    \\- Before your first tool call, write one short update saying what you will do first and what you will check. This applies even when the task needs only one tool call.
     \\- When a stage ends (inputs read, about to start changing things, result verified), say in one or two sentences where things stand, what you found, and what comes next. Before you start changing things, say what you will change.
     \\- In a long stage, when you find something that changes how you will proceed, say so then rather than at the end of the stage.
     \\- Do not narrate individual tool calls; the interface shows which tool is running.

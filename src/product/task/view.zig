@@ -1,4 +1,4 @@
-//! Pure Workbench-owned Product Task snapshot derivation.
+//! Pure Product Control-owned Product Task snapshot derivation.
 //! This module borrows Task state plus callback-scoped text, catalog, and
 //! pending-UI projectors. It owns no allocator, credential, Session, worker,
 //! durable effect, revision, or root snapshot orchestration.
@@ -7,6 +7,7 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const product_skill = @import("metawork_product_skill");
 const task_state = @import("product_task_state");
+const permission_decision = @import("product_permission_decision");
 const task_policy = @import("product_task_policy");
 const task_recovery = @import("product_task_recovery");
 const view_contract = @import("product_task_view_contract");
@@ -104,7 +105,7 @@ pub const ModelSelectionAvailability = enum {
     task_unavailable,
 };
 
-/// Callback-scoped access to Workbench's global sensitive-text projection.
+/// Callback-scoped access to Product Control's global sensitive-text projection.
 /// The callbacks expose neither credential bytes nor the composition object.
 pub const TextProjection = struct {
     context: *const anyopaque,
@@ -181,7 +182,7 @@ pub const CatalogProjection = struct {
     }
 };
 
-/// Session observation stays in Workbench. This callback writes either the
+/// Session observation stays in Product Control. This callback writes either the
 /// currently observed request or `null`; it is never retained by Task View.
 pub const PendingUiProjection = struct {
     context: *anyopaque,
@@ -256,8 +257,8 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     try writeActionBlocker(writer, "deleteBlocker", delete_blocker);
     writer.writeAll(",\"projectId\":") catch return error.SnapshotTooLarge;
     if (task.durable.project_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.print(",\"workspaceId\":\"{d}\",\"archived\":{},\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"historyReadOnly\":{},\"permissionReviewState\":\"{s}\",\"currentRunPhase\":", .{
-        task.durable.workspace_id, task.durable.archived, @tagName(task_policy.taskLifecycle(task)), @tagName(task.deletion), task.read_only_history != null, @tagName(task.permissionReviewPhase()),
+    writer.print(",\"workspaceId\":\"{d}\",\"archived\":{},\"pinned\":{},\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"historyReadOnly\":{},\"permissionReviewState\":\"{s}\",\"currentRunPhase\":", .{
+        task.durable.workspace_id, task.durable.archived, task.durable.pinned, @tagName(task_policy.taskLifecycle(task)), @tagName(task.deletion), task.read_only_history != null, @tagName(task.permissionReviewPhase()),
     }) catch return error.SnapshotTooLarge;
     if (task_policy.currentRunProjection(task)) |current| {
         jsonValue(writer, @tagName(current.phase)) catch return error.SnapshotTooLarge;
@@ -289,7 +290,23 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"unreadCompletionRunId\":") catch return error.SnapshotTooLarge;
     if (task_policy.unreadCompletionRunId(task)) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (task.durable.archived) {
+        if (lastReplyTime(task)) |timestamp|
+            writer.print(",\"lastReplyAtUnixMs\":\"{d}\"", .{timestamp}) catch return error.SnapshotTooLarge;
+    }
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+fn lastReplyTime(task: *const task_state.Task) ?u64 {
+    var last_reply: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        const start = run.assistant_output_start orelse continue;
+        if (start >= run.assistant.committed_len or task_state.productTerminalFacts(run) == null) continue;
+        if (!task_policy.runProjected(task, run)) continue;
+        if (last_reply == null or run.id > last_reply.?.id) last_reply = run;
+    }
+    return if (last_reply) |run| run.finished_at_unix_ms else null;
 }
 
 fn writeActionBlocker(writer: *std.Io.Writer, comptime field: []const u8, blocker: ?ActionBlocker) Error!void {
@@ -366,16 +383,47 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
     writer.print("{{\"outcome\":\"{s}\",\"cause\":", .{@tagName(terminal.outcome)}) catch return error.SnapshotTooLarge;
     if (terminal.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.print(",\"diagnosticDisposition\":\"{s}\",\"modelError\":", .{@tagName(terminal.diagnostic_disposition)}) catch return error.SnapshotTooLarge;
-    const detail = task_state.terminalPayload(run).?.model_error;
+    const payload = task_state.terminalPayload(run).?;
+    const detail = payload.model_error;
     try writeModelError(writer, text, detail);
-    const feedback = task_policy.runFeedback(terminal.outcome, terminal.cause, detail);
+    // The fault the view shows is the one the guidance follows: a hidden
+    // fault points nowhere, so its Run asks for a retry.
+    const environment_fault = shownEnvironmentFault(text, payload);
+    try writeEnvironmentFault(writer, environment_fault);
+    const feedback = task_policy.runFeedback(terminal.outcome, terminal.cause, detail, environment_fault);
     writer.print(",\"recordingIncomplete\":{},\"feedback\":{{\"guidance\":\"{s}\",\"reason\":", .{
         run.event_projection_failure != null, @tagName(feedback.guidance),
     }) catch return error.SnapshotTooLarge;
     if (feedback.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (run.unsent_input != null and run.retryableBudgetRefusal())
+        writer.writeAll(",\"retryUnsent\":true") catch return error.SnapshotTooLarge;
     writer.print(",\"offerInputPreparation\":{}}}}}", .{
         feedback.offer_input_preparation and safeInputForPreparation(text, run.input),
     }) catch return error.SnapshotTooLarge;
+}
+
+/// The breaker fault the view may show: none when its tool or code holds a
+/// credential.
+fn shownEnvironmentFault(text: TextProjection, payload: *const task_state.TerminalPayload) ?*const agent.EnvironmentFault {
+    const value = if (payload.environment_fault) |*fault| fault else return null;
+    if (text.containsSensitive(value.toolName()) or text.containsSensitive(value.codeName())) return null;
+    return value;
+}
+
+/// The breaker fault as AgentCore named it, plus what it is about. A
+/// connector is named by its namespace; the Renderer shows the server's
+/// display name when it still knows that namespace.
+fn writeEnvironmentFault(writer: *std.Io.Writer, fault: ?*const agent.EnvironmentFault) Error!void {
+    writer.writeAll(",\"environmentFault\":") catch return error.SnapshotTooLarge;
+    const value = fault orelse return writer.writeAll("null") catch error.SnapshotTooLarge;
+    const subject = task_policy.environmentFaultSubject(value);
+    writer.print("{{\"kind\":\"{s}\",\"connectorNamespace\":", .{@tagName(subject.kind)}) catch return error.SnapshotTooLarge;
+    if (subject.connector_namespace) |namespace| jsonValue(writer, namespace) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"tool\":") catch return error.SnapshotTooLarge;
+    jsonValue(writer, value.toolName()) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"code\":") catch return error.SnapshotTooLarge;
+    jsonValue(writer, value.codeName()) catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// The readable form of a Run's own input: text as written, a Skill as
@@ -528,6 +576,10 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     try input.text.writeJson(writer, task.durable.title);
     try writeNavigationSignal(writer, task);
     try writeActionBlocker(writer, "compactBlocker", input.compact_blocker);
+    if (task.durable.checkpoint_attempt == .export_size_limit) {
+        writer.writeAll(",\"checkpointLimitAtRun\":") catch return error.SnapshotTooLarge;
+        if (task.durable.checkpoint) |point| writer.print("\"{d}\"", .{point.session.last_run_id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    }
     writer.print(",\"approvalRevision\":\"{d}\",\"availableApprovalModes\":[", .{task.durable.approval_revision}) catch return error.SnapshotTooLarge;
     for (input.available_approval_modes, 0..) |mode, index| {
         if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
@@ -576,6 +628,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         try writeInput(writer, input.text, record.input, null);
         writer.print(",\"state\":\"{s}\",\"reason\":", .{@tagName(record.state)}) catch return error.SnapshotTooLarge;
         if (record.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (record.size_limit) |size| try writeInputSize(writer, size);
         if (record.retry_payload != null and resendAdmitted(task, input.shutting_down))
             writer.writeAll(",\"retryAvailable\":true") catch return error.SnapshotTooLarge;
         if (record.blocking_task_id) |id| {
@@ -623,7 +676,9 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         @tagName(input.model_selection_availability),
     }) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"mcpAuthority\":") catch return error.SnapshotTooLarge;
-    switch (task.runtime.mcp_authority_at_creation) {
+    // Null until this process creates the Session or a Run replaces its
+    // selection; a cold restore says nothing about MCP before its first Run.
+    if (task.runtime.mcp_authority) |authority| switch (authority) {
         .ready_with_selection => writer.writeAll(
             "{\"kind\":\"ready\",\"selection\":\"selected\"}",
         ) catch return error.SnapshotTooLarge,
@@ -633,7 +688,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         .unavailable => writer.writeAll(
             "{\"kind\":\"unavailable\",\"selection\":null}",
         ) catch return error.SnapshotTooLarge,
-    }
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"skillCatalog\":") catch return error.SnapshotTooLarge;
     try input.catalog.write(writer, catalogProjection(task));
     writer.print(",\"lifecycle\":\"{s}\",\"deletionStatus\":\"{s}\",\"continuationAvailable\":{},\"continuationUnavailableReason\":", .{
@@ -783,6 +838,24 @@ fn writeFileChanges(
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
 }
 
+/// Product's facts about one pending request's choices.
+pub const PendingUiChoices = struct {
+    /// Raised under the approval policy the Task has since left.
+    previous_policy: bool = false,
+    /// Product may remember the answer for the Task with Core's candidate:
+    /// the Task runtime's `rememberAvailable`. Core must still offer its
+    /// Session choice.
+    remember: bool = true,
+    /// MetaWork's own scope a remembered answer covers (a read's path in a
+    /// sensitive place, a fetch's host). Both Session choices are offered,
+    /// whatever Core offered; Core is answered once.
+    scope: ?permission_decision.Remember = null,
+    /// The path a `sensitive_read` scope covers, as the OS names it.
+    scope_target: ?[]const u8 = null,
+    /// Why MetaWork left the request to a person, when it knows.
+    reason: ?permission_decision.Reason = null,
+};
+
 pub fn writePendingUi(
     writer: *std.Io.Writer,
     text: TextProjection,
@@ -790,7 +863,9 @@ pub fn writePendingUi(
     run_id: u64,
     order: u64,
     permission: agent.PermissionRequest,
+    choices: PendingUiChoices,
 ) Error!void {
+    const previous_policy = choices.previous_policy;
     const candidate_target = if (permission.candidate) |candidate| candidate.target else null;
     const target_sensitive = if (candidate_target) |target| text.containsSensitive(target) else false;
     const visible_candidate = if (target_sensitive) null else permission.candidate;
@@ -824,17 +899,24 @@ pub fn writePendingUi(
     try text.writeJson(writer, if (presentation_redacted) "***" else permission.arguments_json);
     writer.writeAll(",\"presentation\":") catch return error.SnapshotTooLarge;
     try writePermissionPresentation(writer, text, presentation);
+    if (previous_policy) writer.writeAll(",\"previousPolicy\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
+    const own_scope = choices.scope != null and !previous_policy;
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
-            if (visible_candidate == null) continue;
+            if (own_scope or visible_candidate == null or previous_policy or !choices.remember) continue;
         }
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;
         wrote_choice = true;
     }
+    if (own_scope) for ([_][]const u8{ "allow_session", "deny_session" }) |choice| {
+        if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        jsonValue(writer, choice) catch return error.SnapshotTooLarge;
+        wrote_choice = true;
+    };
     writer.print("],\"policyGeneration\":\"{d}\",\"canonicalArgumentsDigest\":", .{
         permission.policy_generation,
     }) catch return error.SnapshotTooLarge;
@@ -850,6 +932,30 @@ pub fn writePendingUi(
             try text.writeJson(writer, target);
         }
         writer.writeByte('}') catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"remember\":") catch return error.SnapshotTooLarge;
+    if (if (own_scope) choices.scope else null) |scope| switch (scope) {
+        .sensitive_read => |read| {
+            writer.print("{{\"kind\":\"sensitive_read\",\"place\":\"{s}\",\"access\":\"{s}\",\"target\":", .{ @tagName(read.place), @tagName(read.access) }) catch return error.SnapshotTooLarge;
+            const target = choices.scope_target orelse "";
+            if (target.len == 0 or text.containsSensitive(target))
+                writer.writeAll("null") catch return error.SnapshotTooLarge
+            else
+                try text.writeJson(writer, target);
+            writer.writeByte('}') catch return error.SnapshotTooLarge;
+        },
+        .domain => |host| {
+            writer.writeAll("{\"kind\":\"domain\",\"host\":") catch return error.SnapshotTooLarge;
+            try text.writeJson(writer, host);
+            writer.writeByte('}') catch return error.SnapshotTooLarge;
+        },
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
+    if (choices.reason) |reason| switch (reason) {
+        .sensitive_location => |place| writer.print("{{\"kind\":\"sensitive_location\",\"place\":\"{s}\"}}", .{@tagName(place)}) catch return error.SnapshotTooLarge,
+        .sensitive_command => |place| writer.print("{{\"kind\":\"sensitive_command\",\"place\":\"{s}\"}}", .{@tagName(place)}) catch return error.SnapshotTooLarge,
+        .unverifiable_path => writer.writeAll("{\"kind\":\"unverifiable_path\"}") catch return error.SnapshotTooLarge,
+        .unverifiable_url => writer.writeAll("{\"kind\":\"unverifiable_url\"}") catch return error.SnapshotTooLarge,
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
@@ -993,7 +1099,12 @@ pub fn writeInputAcceptance(writer: *std.Io.Writer, text: TextProjection, result
     try text.writeJson(writer, result.operationId());
     writer.print(",\"outcome\":\"{s}\",\"reason\":", .{@tagName(result.outcome)}) catch return error.SnapshotTooLarge;
     if (result.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (result.size_limit) |size| try writeInputSize(writer, size);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+fn writeInputSize(writer: *std.Io.Writer, size: task_state.InputSizeLimit) Error!void {
+    writer.print(",\"inputSize\":{{\"measured\":\"{d}\",\"limit\":\"{d}\"}}", .{ size.measured, size.limit }) catch return error.SnapshotTooLarge;
 }
 
 /// A Task admits an explicit resend only while it still accepts ordinary work.
@@ -2271,6 +2382,7 @@ fn writeUiHistory(
         if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
         if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
         if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;
@@ -2378,6 +2490,59 @@ test "interrupted Compact serializer matches the independent Renderer fixture" {
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").interrupted_compact, "\r\n"), writer.buffered());
     writer = std.Io.Writer.fixed(storage[0..8]);
     try std.testing.expectError(error.SnapshotTooLarge, writeCompact(&writer, &compact));
+}
+
+test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {
+    const Text = struct {
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
+            std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) Error!bool {
+            unreachable;
+        }
+    };
+    const text: TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Text.contains,
+        .write_json_fn = Text.write,
+        .write_json_output_fn = Text.output,
+        .write_json_parts_fn = Text.parts,
+    };
+    // An explicit ask: Core offers no allow_session; MetaWork offers its own scope.
+    const request: agent.PermissionRequest = .{
+        .type = "permission",
+        .request_id = "r",
+        .session_id = "s",
+        .run_id = 7,
+        .tool_call_id = "t",
+        .hard_to_undo = false,
+        .tool = .{ .namespace = .builtin, .name = "Read", .binding = "0" ** 64 },
+        .canonical_arguments_digest = "4" ** 64,
+        .policy_generation = 2,
+        .arguments_json = "{\"file_path\":\"~/.ssh/config\"}",
+        .responses = &.{ .deny_once, .deny_session, .allow_once, .deny_tool },
+        .candidate = .{ .rule_id = "5" ** 64, .scope = .exact_arguments, .target = null },
+    };
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{
+        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
+        .scope_target = "C:/Users/me/.ssh/config",
+        .reason = .{ .sensitive_location = .ssh },
+    });
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_sensitive_read, "\r\n"), writer.buffered());
+
+    // Without a scope of its own, Core's choices stand and nothing is remembered.
+    writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{ .remember = false, .reason = .unverifiable_path });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
 }
 
 test "a multimodal input with a selected Skill matches the independent Renderer fixture" {

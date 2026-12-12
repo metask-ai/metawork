@@ -7,7 +7,7 @@ pub const Backend = struct {
     http: *http.Engine,
 
     pub fn transport(self: *Backend) agent.CompletionTransport {
-        return .{ .context = self, .perform_fn = perform, .signal_cancellation_fn = signalCancellation };
+        return .{ .context = self, .perform_fn = perform };
     }
 
     pub fn createCompletion(context: ?*anyopaque, allocator: std.mem.Allocator, binding: agent.ModelBinding) anyerror!*agent.Completion {
@@ -17,23 +17,21 @@ pub const Backend = struct {
 
     fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, response_buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *Backend = @ptrCast(@alignCast(context.?));
-        if (request.connect_timeout_ms == 0) return error.InvalidHttp;
+        if (request.evidence) |evidence| evidence.* = .{ .send = .not_sent };
+        if (request.connect_timeout_ms == 0 or request.idle_timeout_ms == 0) return error.InvalidHttp;
         const result = self.http.run(.{
             .consumer = .completion,
             .isolation = .of(.completion_source, request.source),
-            // Consumers bound the whole request by cancellation.
-            .budget = .{ .connect = .fromMilliseconds(request.connect_timeout_ms) },
-            .cancellation = .atomic(&cancellation.state),
+            // Each owner supplies the longest silent network wait its operation allows.
+            .budget = .{ .progress = .{ .connect = .fromMilliseconds(request.connect_timeout_ms), .idle = .fromMilliseconds(request.idle_timeout_ms) } },
+            .cancellation = .event(&cancellation.event),
         }, fetch, .{ request, response_buffer });
+        if (request.evidence) |evidence| evidence.* = .{ .send = result.send, .diagnostic = result.diagnostic };
+        const writing = if (result.diagnostic) |fact| fact.phase == .send else false;
         return switch (result.outcome) {
-            .completed => |response| response catch |err| mapError(err),
-            .failed => |err| mapError(err),
+            .completed => |response| response catch |err| mapError(err, writing),
+            .failed => |err| mapError(err, writing),
         };
-    }
-
-    fn signalCancellation(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
-        const self: *Backend = @ptrCast(@alignCast(context.?));
-        self.http.io.futexWake(u32, &cancellation.state.raw, std.math.maxInt(u32));
     }
 
     fn fetch(operation: *http.Operation, input: agent.CompletionHttpRequest, output: []u8) http.Error!agent.CompletionTransportResponse {
@@ -55,7 +53,11 @@ pub const Backend = struct {
             if (status == 200) {
                 if (response.head.content_encoding != .identity) return operation.fail(error.InvalidResponse);
                 var transfer_buffer: [1024]u8 = undefined;
-                stream.receive_fn(stream.context, response.head.content_type, response.head.content_length, response.reader(&transfer_buffer));
+                var body: http.Body = undefined;
+                try response.openBody(&body, &transfer_buffer);
+                defer body.deinit();
+                stream.receive_fn(stream.context, response.head.content_type, response.head.content_length, &body.reader);
+                if (body.failure) |err| return err;
             }
             return .{ .status = status, .body = &.{} };
         }
@@ -63,7 +65,7 @@ pub const Backend = struct {
     }
 };
 
-fn mapError(err: http.Error) agent.CompletionTransportError {
+fn mapError(err: http.Error, writing: bool) agent.CompletionTransportError {
     return switch (err) {
         error.Cancelled => error.Cancelled,
         error.DnsFailed => error.DnsFailed,
@@ -75,7 +77,7 @@ fn mapError(err: http.Error) agent.CompletionTransportError {
         error.ResponseTooLarge => error.ResponseTooLarge,
         error.ResourceLimit => error.ResourceLimit,
         error.OutOfMemory => error.OutOfMemory,
-        error.DeadlineExceeded => error.Unexpected,
+        error.DeadlineExceeded => if (writing) error.WriteFailed else error.ReadFailed,
     };
 }
 
@@ -86,24 +88,27 @@ test "Completion HTTP adapter public surface is analyzed" {
 
 test "Completion HTTP registration failure settles an already started request" {
     const Dns = struct {
+        var started = std.atomic.Value(bool).init(false);
         fn lookup(_: ?*anyopaque, _: std.Io.net.HostName, resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult), _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
-            defer resolved.close(std.testing.io);
-            try std.Io.sleep(std.testing.io, .fromSeconds(60), .awake);
+            started.store(true, .release);
+            resolved.close(std.Io.Threaded.global_single_threaded.io());
             return error.UnknownHostName;
         }
     };
     for (0..2) |capacity| {
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(capacity) });
         defer threaded.deinit();
-        var vtable = threaded.io().vtable.*;
-        vtable.netLookup = Dns.lookup;
+        const vtable = threaded.io().vtable.*;
+
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, .{ .userdata = threaded.io().userdata, .vtable = &vtable });
+        engine.lookup = Dns.lookup;
         defer engine.deinit();
         var backend: Backend = .{ .http = &engine };
         var cancellation = agent.CompletionCancellation.init(backend.transport());
         var buffer: [32]u8 = undefined;
-        try std.testing.expectError(error.ResourceLimit, backend.transport().perform(.{ .url = "https://completion.invalid/messages", .headers = &.{}, .body = "fixture", .connect_timeout_ms = 5_000, .source = "fixture-source" }, &cancellation, &buffer));
+        try std.testing.expectError(error.ResourceLimit, backend.transport().perform(.{ .url = "https://completion.invalid/messages", .headers = &.{}, .body = "fixture", .connect_timeout_ms = 5_000, .idle_timeout_ms = 5_000, .source = "fixture-source" }, &cancellation, &buffer));
+        try std.testing.expect(!Dns.started.load(.acquire));
     }
 }
 
@@ -146,11 +151,66 @@ test "Completion lost response is a read failure after one POST" {
     defer std.testing.allocator.free(url);
     var cancellation = agent.CompletionCancellation.init(backend.transport());
     var output: [8]u8 = undefined;
-    const result = backend.transport().perform(.{ .url = url, .headers = &.{}, .body = "{}", .connect_timeout_ms = 5_000, .source = "fixture-source" }, &cancellation, &output);
+    const result = backend.transport().perform(.{ .url = url, .headers = &.{}, .body = "{}", .connect_timeout_ms = 5_000, .idle_timeout_ms = 5_000, .source = "fixture-source" }, &cancellation, &output);
     thread.join();
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expect(server.received);
     try std.testing.expectError(error.ReadFailed, result);
+}
+
+test "Completion borrowed GET preserves framing errors after the receiver returns" {
+    const Fixture = struct {
+        fn serve(listener: *std.Io.net.Server, head: []const u8, data: []const u8) !void {
+            const io = std.testing.io;
+            var stream = try listener.accept(io);
+            defer stream.close(io);
+            var reads: [1024]u8 = undefined;
+            var writes: [256]u8 = undefined;
+            var reader = stream.reader(io, &reads);
+            var writer = stream.writer(io, &writes);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            _ = try server.receiveHead();
+            try writer.interface.print("HTTP/1.1 200 OK\r\n{s}\r\n\r\n{s}", .{ head, data });
+            try writer.interface.flush();
+        }
+        fn receive(raw: *anyopaque, _: ?[]const u8, _: ?u64, reader: *std.Io.Reader) void {
+            const received: *usize = @ptrCast(@alignCast(raw));
+            received.* = reader.discardRemaining() catch return;
+        }
+    };
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var adapter: Backend = .{ .http = &engine };
+    const transport = adapter.transport();
+    var cancellation = agent.CompletionCancellation.init(transport);
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(std.testing.io, .{});
+    defer listener.deinit(std.testing.io);
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    for ([_]struct { head: []const u8, data: []const u8, failure: ?agent.CompletionTransportError }{
+        .{ .head = "Connection: close", .data = "abc", .failure = null },
+        .{ .head = "Content-Length: 4", .data = "abc", .failure = error.ReadFailed },
+        .{ .head = "Transfer-Encoding: chunked", .data = "3\r\nabc\r\n", .failure = error.ReadFailed },
+        .{ .head = "Transfer-Encoding: chunked", .data = "3\r\nabcXX", .failure = error.InvalidHttp },
+    }) |case| {
+        var peer = try std.testing.io.concurrent(Fixture.serve, .{ &listener, case.head, case.data });
+        defer _ = peer.cancel(std.testing.io) catch {};
+        var received: usize = 0;
+        const result = transport.performWithEvidence(.{ .url = url, .method = .get, .headers = &.{}, .body = "", .source = "fixture", .connect_timeout_ms = 5000, .idle_timeout_ms = 5000, .stream = .{ .context = &received, .receive_fn = Fixture.receive } }, &cancellation, &.{});
+        try peer.await(std.testing.io);
+        try std.testing.expectEqual(.may_have_been_sent, result.evidence.send);
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, result.outcome);
+            try std.testing.expectEqual(.body, result.evidence.diagnostic.?.phase);
+            try std.testing.expectEqual(0, received);
+        } else {
+            try std.testing.expectEqual(200, (try result.outcome).status);
+            try std.testing.expect(result.evidence.diagnostic == null);
+            try std.testing.expectEqual(3, received);
+        }
+    }
 }
 
 test "Completion blocked streamed GET neither blocks another request nor outlives cancel" {
@@ -211,7 +271,7 @@ test "Completion blocked streamed GET neither blocks another request nor outlive
     var held_output: [8]u8 = undefined;
     var held = try std.testing.io.concurrent(Backend.perform, .{
         @as(?*anyopaque, &backend),
-        @as(agent.CompletionHttpRequest, .{ .method = .get, .url = url, .headers = &.{}, .body = "", .stream = .{ .context = &stream, .receive_fn = Stream.receive }, .connect_timeout_ms = 5_000, .source = "fixture-source" }),
+        @as(agent.CompletionHttpRequest, .{ .method = .get, .url = url, .headers = &.{}, .body = "", .stream = .{ .context = &stream, .receive_fn = Stream.receive }, .connect_timeout_ms = 5_000, .idle_timeout_ms = 5_000, .source = "fixture-source" }),
         &cancellation,
         &held_output,
     });
@@ -222,7 +282,7 @@ test "Completion blocked streamed GET neither blocks another request nor outlive
     stream.entered.waitUncancelable(std.testing.io);
     var other_cancellation = agent.CompletionCancellation.init(backend.transport());
     var output: [8]u8 = undefined;
-    const other = try backend.transport().perform(.{ .method = .get, .url = url, .headers = &.{}, .body = "", .connect_timeout_ms = 5_000, .source = "fixture-source" }, &other_cancellation, &output);
+    const other = try backend.transport().perform(.{ .method = .get, .url = url, .headers = &.{}, .body = "", .connect_timeout_ms = 5_000, .idle_timeout_ms = 5_000, .source = "fixture-source" }, &other_cancellation, &output);
     try std.testing.expectEqualStrings("{}", other.body);
     try std.testing.expect(!stream.returned.load(.acquire));
     cancellation.request();

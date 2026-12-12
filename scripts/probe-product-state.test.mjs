@@ -9,7 +9,7 @@ import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -68,7 +68,7 @@ function host(state, { toolPageSize = 64, toolRevision = () => "1" } = {}) {
             after.length > tools.length ? tools.at(-1).order : null,
         };
       }
-      if (command === "metawork.workbench.snapshot") {
+      if (command === "metawork.app.snapshot") {
         const { known, ...scope } = payload;
         assert.equal(known.securityEpoch, "0");
         assert.equal(
@@ -83,7 +83,7 @@ function host(state, { toolPageSize = 64, toolRevision = () => "1" } = {}) {
           chunkBytes: 256,
         };
       }
-      assert.equal(command, "metawork.workbench.snapshot.chunk");
+      assert.equal(command, "metawork.app.snapshot.chunk");
       const offset = Number(payload.offset),
         data = encoded.subarray(offset, offset + 256);
       return {
@@ -274,7 +274,7 @@ test("Run observations retain the Task view revision when later scopes advance",
   const result = await readProbeProductState(
     async (command, payload) => {
       if (
-        command === "metawork.workbench.snapshot" &&
+        command === "metawork.app.snapshot" &&
         payload.management === "skills"
       ) {
         state.revision = String(BigInt(originalRevision) + 1n);

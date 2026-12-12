@@ -62,6 +62,20 @@ pub const ExchangeOutcome = union(enum) {
     failure: Failure,
 };
 
+/// Told when Adapter answers AgentCore `MCP_EXCHANGE_FATAL` on an `actual`
+/// connection: AgentCore then retires that client for good, and only a later
+/// catalog refresh opens a replacement. At most once per connection, from the
+/// exchange's own thread, before AgentCore closes the connection. It must not
+/// block or call back into the transport.
+pub const ConnectionLost = struct {
+    context: *anyopaque,
+    notify_fn: *const fn (*anyopaque) void,
+
+    pub fn notify(self: ConnectionLost) void {
+        self.notify_fn(self.context);
+    }
+};
+
 /// The concrete stdio and HTTP implementations satisfy this capability. The
 /// context and every returned connection remain valid until their matching
 /// close callback. Request bytes and Cancellation are callback-scoped borrows
@@ -94,6 +108,8 @@ pub const Transport = struct {
         Cancellation,
     ) ?Failure,
     close_fn: *const fn (*anyopaque) void,
+    /// Set by whoever must learn that AgentCore retired a connection.
+    connection_lost: ?ConnectionLost = null,
 };
 
 /// Linear owner for one concrete transport context. The transport callbacks
@@ -241,7 +257,21 @@ pub const Adapter = struct {
     const Connection = struct {
         adapter: *Adapter,
         backend: *anyopaque,
+        purpose: Purpose,
+        lost: std.atomic.Value(bool) = .init(false),
     };
+
+    /// AgentCore retires a client on the first FATAL exchange, so the loss
+    /// of an actual connection is reported exactly then. A disposable probe
+    /// connection was never going to serve a Run.
+    fn exchangeResult(self: *Adapter, connection: *Connection, code: u32) u32 {
+        if (code == wire.MCP_EXCHANGE_FATAL and connection.purpose == .actual and
+            !connection.lost.swap(true, .acq_rel))
+        {
+            if (self.transport.connection_lost) |lost| lost.notify();
+        }
+        return code;
+    }
 
     fn open(
         context: ?*anyopaque,
@@ -284,7 +314,7 @@ pub const Adapter = struct {
                     self.transport.close_fn(backend);
                     break :result wire.MCP_OPEN_FATAL;
                 }
-                connection.* = .{ .adapter = self, .backend = backend };
+                connection.* = .{ .adapter = self, .backend = backend, .purpose = purpose };
                 output.* = connection;
                 break :result wire.MCP_OPEN_OK;
             },
@@ -307,8 +337,19 @@ pub const Adapter = struct {
         const connection: *Connection = @ptrCast(@alignCast(
             connection_context orelse return wire.MCP_EXCHANGE_FATAL,
         ));
-        if (connection.adapter != self or timeout_ms == 0)
-            return wire.MCP_EXCHANGE_FATAL;
+        if (connection.adapter != self) return wire.MCP_EXCHANGE_FATAL;
+        return self.exchangeResult(connection, self.requestOn(connection, request_json, timeout_ms, raw_cancellation, output));
+    }
+
+    fn requestOn(
+        self: *Adapter,
+        connection: *Connection,
+        request_json: wire.BytesViewV1,
+        timeout_ms: u32,
+        raw_cancellation: ?*const wire.McpCancellationV1,
+        output: *wire.McpResponseV1,
+    ) u32 {
+        if (timeout_ms == 0) return wire.MCP_EXCHANGE_FATAL;
         const encoded = borrowedBytes(request_json) orelse
             return wire.MCP_EXCHANGE_FATAL;
         if (self.containsSecret(encoded)) return wire.MCP_EXCHANGE_FATAL;
@@ -356,8 +397,20 @@ pub const Adapter = struct {
         const connection: *Connection = @ptrCast(@alignCast(
             connection_context orelse return wire.MCP_EXCHANGE_FATAL,
         ));
+        if (connection.adapter != self) return wire.MCP_EXCHANGE_FATAL;
+        return self.exchangeResult(connection, self.requestToolStreamOn(connection, request_json, timeout_ms, raw_cancellation, response_sink));
+    }
+
+    fn requestToolStreamOn(
+        self: *Adapter,
+        connection: *Connection,
+        request_json: wire.BytesViewV1,
+        timeout_ms: u32,
+        raw_cancellation: ?*const wire.McpCancellationV1,
+        response_sink: ?*const wire.HostResultSinkV1,
+    ) u32 {
         const sink = response_sink orelse return wire.MCP_EXCHANGE_FATAL;
-        if (connection.adapter != self or timeout_ms == 0 or
+        if (timeout_ms == 0 or
             sink.struct_size != @sizeOf(wire.HostResultSinkV1) or
             sink.reserved0 != 0 or sink.write == null or sink.max_bytes == 0 or
             !allZero(&sink.reserved))
@@ -998,4 +1051,99 @@ test "cancelled request never reaches the backend" {
     try std.testing.expectEqual(@as(usize, 0), fake.requests);
     descriptor.close.?(descriptor.ctx, connection);
     try adapter.deinit();
+}
+
+const LossCounter = struct {
+    count: usize = 0,
+
+    fn notify(context: *anyopaque) void {
+        const self: *LossCounter = @ptrCast(@alignCast(context));
+        self.count += 1;
+    }
+};
+
+fn toolStream(descriptor: wire.McpConnectorV1, connection: *anyopaque, sink: *const wire.HostResultSinkV1) u32 {
+    const request_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}";
+    return descriptor.request_tool_stream.?(descriptor.ctx, connection, .{ .ptr = request_json.ptr, .len = request_json.len }, 1000, null, sink);
+}
+
+fn controlRequest(descriptor: wire.McpConnectorV1, connection: *anyopaque) u32 {
+    const request_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    var response = emptyMcpResponse();
+    const code = descriptor.request.?(descriptor.ctx, connection, .{ .ptr = request_json.ptr, .len = request_json.len }, 1000, null, &response);
+    if (code == wire.MCP_EXCHANGE_RESPONSE) descriptor.release_response.?(descriptor.ctx, connection, &response.body);
+    return code;
+}
+
+test "a FATAL exchange on an actual connection reports the connection lost exactly once" {
+    const Case = struct {
+        fake: FakeTransport,
+        tool: bool,
+        sink_bytes: usize = 256,
+    };
+    for ([_]Case{
+        // The transport's own verdict.
+        .{ .fake = .{ .request_failure = .fatal }, .tool = false },
+        .{ .fake = .{ .request_failure = .fatal }, .tool = true },
+        // Adapter conversions the transport never sees: an empty 2xx tool
+        // body, a body over the sink, an empty control response.
+        .{ .fake = .{ .response = "", .http_status = 200 }, .tool = true },
+        .{ .fake = .{}, .tool = true, .sink_bytes = 4 },
+        .{ .fake = .{ .response = "" }, .tool = false },
+    }) |case| {
+        var fake = case.fake;
+        var lost = LossCounter{};
+        var transport = fake.capability();
+        transport.connection_lost = .{ .context = &lost, .notify_fn = LossCounter.notify };
+        var adapter = try Adapter.init(std.testing.allocator, .{ .transport = transport });
+        defer adapter.deinit() catch unreachable;
+        const descriptor = adapter.descriptor();
+        const connection = try openTestConnection(descriptor);
+        defer descriptor.close.?(descriptor.ctx, connection);
+        var captured = FakeResultSink{};
+        const sink = wire.HostResultSinkV1{
+            .struct_size = @sizeOf(wire.HostResultSinkV1),
+            .reserved0 = 0,
+            .ctx = &captured,
+            .write = FakeResultSink.write,
+            .max_bytes = case.sink_bytes,
+            .reserved = [_]u64{0} ** 3,
+        };
+        for (0..2) |_| {
+            const code = if (case.tool) toolStream(descriptor, connection, &sink) else controlRequest(descriptor, connection);
+            try std.testing.expectEqual(wire.MCP_EXCHANGE_FATAL, code);
+        }
+        try std.testing.expectEqual(@as(usize, 1), lost.count);
+    }
+}
+
+test "non-fatal exchanges and probe connections never report a lost connection" {
+    var fake = FakeTransport{};
+    var lost = LossCounter{};
+    var transport = fake.capability();
+    transport.connection_lost = .{ .context = &lost, .notify_fn = LossCounter.notify };
+    var adapter = try Adapter.init(std.testing.allocator, .{ .transport = transport });
+    defer adapter.deinit() catch unreachable;
+    const descriptor = adapter.descriptor();
+
+    const connection = try openTestConnection(descriptor);
+    try std.testing.expectEqual(wire.MCP_EXCHANGE_RESPONSE, controlRequest(descriptor, connection));
+    for ([_]Failure{ .timeout, .network, .auth, .server, .child_exit, .cancelled, .indeterminate }) |failure| {
+        fake.request_failure = failure;
+        try std.testing.expect(controlRequest(descriptor, connection) != wire.MCP_EXCHANGE_FATAL);
+    }
+    // A failed notification is not a retirement: AgentCore swallows the
+    // cancellation notice it sends.
+    fake.request_failure = null;
+    fake.notify_failure = .fatal;
+    const note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}";
+    try std.testing.expectEqual(wire.MCP_NOTIFY_FAILED, descriptor.notify.?(descriptor.ctx, connection, .{ .ptr = note.ptr, .len = note.len }, 1000, null));
+    descriptor.close.?(descriptor.ctx, connection);
+
+    var probe: ?*anyopaque = null;
+    try std.testing.expectEqual(wire.MCP_OPEN_OK, descriptor.open.?(descriptor.ctx, wire.MCP_CONNECTION_DISPOSABLE_PROBE, wire.MCP_ERA_2026_07_28, 1000, &probe));
+    fake.request_failure = .fatal;
+    try std.testing.expectEqual(wire.MCP_EXCHANGE_FATAL, controlRequest(descriptor, probe.?));
+    descriptor.close.?(descriptor.ctx, probe.?);
+    try std.testing.expectEqual(@as(usize, 0), lost.count);
 }

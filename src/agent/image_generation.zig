@@ -1,6 +1,6 @@
 //! Bounded Images Generation codec and injected effects. No service discovery.
 const std = @import("std");
-const image_container = @import("image_container");
+const image_metadata = @import("metawork_image_metadata");
 const http = @import("agent_http_transport");
 
 pub const max_active_calls = 4;
@@ -44,6 +44,7 @@ pub const Failure = enum {
     invalid_arguments,
     capacity,
     cancelled,
+    not_sent,
     outcome_unknown,
     provider_rejected,
     invalid_response,
@@ -308,15 +309,17 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         allocator.free(buffer);
     }
     if (call.cancellation.isRequested()) return .{ .failed = .cancelled };
-    call.sent = true;
-    const response = network.perform(.{
+    const result = network.performWithEvidence(.{
         .url = binding.endpoint,
         .headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = bearer, .sensitive = true } },
         .body = request,
         // DNS, TCP and TLS share at most 15 s of the call budget.
         .connect_timeout_ms = @min(limits.timeout_ms, 15_000),
+        .idle_timeout_ms = limits.timeout_ms,
         .source = binding.source,
-    }, &call.cancellation, buffer) catch return .{ .failed = .outcome_unknown };
+    }, &call.cancellation, buffer);
+    call.sent = result.evidence.send == .may_have_been_sent;
+    const response = result.outcome catch |err| return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
     if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };
     if (response.status < 200 or response.status >= 300) return .{ .failed = .provider_rejected };
     const decoded = decode(allocator, response.body, limits) catch |err| return .{ .failed = if (call.cancellation.isRequested()) .outcome_unknown else switch (err) {
@@ -361,13 +364,13 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8, limits: Limits) !D
 }
 
 pub fn validateImage(bytes: []const u8) !Format {
-    const info = image_container.inspect(bytes) catch |err| return switch (err) {
+    const info = image_metadata.read(bytes) catch |err| return switch (err) {
         error.UnsupportedFormat => error.UnsupportedOutput,
         error.InvalidImage => error.InvalidResponse,
     };
     // Generated provider output keeps its existing strict envelope and limits.
     if (info.animated and info.format == .webp) return error.UnsupportedOutput;
-    if (info.container_end != bytes.len or info.pixels() > 16_000_000) return error.InvalidResponse;
+    if (info.encoded_len != bytes.len or info.size.pixels() > 16_000_000) return error.InvalidResponse;
     return switch (info.format) {
         .png => .png,
         .jpeg => .jpeg,
@@ -647,9 +650,9 @@ test "image formats preserve encoded bytes without trusting provider MIME" {
         try std.testing.expectEqual(entry[0], try validateImage(entry[1]));
         const with_tail = try std.mem.concat(allocator, u8, &.{ entry[1], "appended-file-data" });
         defer allocator.free(with_tail);
-        const facts = try image_container.inspect(with_tail);
-        try std.testing.expectEqual(entry[1].len, facts.container_end);
-        try std.testing.expectEqual(@as(usize, 18), facts.trailingBytes(with_tail.len));
+        const facts = try image_metadata.read(with_tail);
+        try std.testing.expectEqual(entry[1].len, facts.encoded_len);
+        try std.testing.expectEqual(@as(usize, 18), with_tail.len - facts.encoded_len);
         // Preview can admit this complete container, but generated output keeps
         // the existing exact-envelope policy.
         try std.testing.expectError(error.InvalidResponse, validateImage(with_tail));
@@ -689,8 +692,8 @@ test "PNG animation is a fact without changing generated PNG acceptance" {
     std.mem.writeInt(u32, apng[45..49], 0, .big);
     std.mem.writeInt(u32, apng[49..53], std.hash.Crc32.hash(apng[37..49]), .big);
     @memcpy(apng[53..], png[33..]);
-    try std.testing.expect((try image_container.inspect(&apng)).animated);
+    try std.testing.expect((try image_metadata.read(&apng)).animated);
     try std.testing.expectEqual(Format.png, try validateImage(&apng));
     apng[41] ^= 1;
-    try std.testing.expectError(error.InvalidImage, image_container.inspect(&apng));
+    try std.testing.expectError(error.InvalidImage, image_metadata.read(&apng));
 }

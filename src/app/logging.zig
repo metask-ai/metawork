@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("metawork_log_contract");
 const Engine = @import("metawork_log_engine").Engine;
-const identity = @import("metawork_product_identity");
+const identity = @import("metawork_app_identity");
 const core = @import("agentcore_identity");
 
 // Process lifetime, including a writer still in a kernel call at shutdown.
@@ -171,8 +171,10 @@ pub fn finish(reason: anytype, until: std.Io.Clock.Timestamp) void {
     close(until);
 }
 
-pub fn flush(until: std.Io.Clock.Timestamp) void {
-    if (installed.load(.acquire)) engine.flush(until);
+/// Whether everything recorded before the call is on disk; false when the
+/// deadline came first, null when this process keeps no log.
+pub fn flush(until: std.Io.Clock.Timestamp) ?bool {
+    return if (installed.load(.acquire)) engine.flush(until) else null;
 }
 
 pub fn close(until: std.Io.Clock.Timestamp) void {

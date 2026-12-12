@@ -9,13 +9,10 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
   customModelsUnavailableNotice,
   modelSetupNotice,
-} from "../frontend/src/workbench/model-setup.ts";
+} from "../frontend/src/app-state/model-setup.ts";
 
 const fixture = JSON.parse(
-  readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
-    "utf8",
-  ),
+  readFileSync("frontend/src/bridge/__fixtures__/app-snapshot.fixture", "utf8"),
 );
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -86,7 +83,20 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
+// The settings the Host keeps; the Renderer stores none of them.
+let hostSettings;
+let settingsUpdates;
+let settingsAccepted;
+
 test.beforeEach(() => {
+  hostSettings = {
+    displayLanguage: null,
+    automaticErrorReports: true,
+    modelSetupIntroduced: false,
+    available: true,
+  };
+  settingsUpdates = [];
+  settingsAccepted = true;
   window.localStorage.clear();
   window.sessionStorage.clear();
 });
@@ -194,7 +204,32 @@ async function renderApp(
     input: 0,
     select: 0,
   };
+  // The Host keeps drafts across remounts, as Product Control does on disk.
+  const drafts = new Map();
+  const draftKey = (slot) =>
+    `${slot.kind}:${slot.taskId ?? slot.project ?? slot.operationId}`;
   for (const [name, fn] of Object.entries({
+    describeDrafts: async () => ({
+      available: true,
+      store: "c".repeat(32),
+      tasks: [...drafts.keys()]
+        .filter((key) => key.startsWith("task:"))
+        .map((key) => key.slice(5)),
+      projects: [...drafts.keys()]
+        .filter((key) => key.startsWith("new:"))
+        .map((key) => key.slice(4)),
+      handoffs: [],
+    }),
+    readDraft: async (slot) =>
+      drafts.has(draftKey(slot))
+        ? { state: "ready", value: structuredClone(drafts.get(draftKey(slot))) }
+        : { state: "missing", value: null },
+    writeDraft: async (slot, value) => {
+      if (value === null) drafts.delete(draftKey(slot));
+      else drafts.set(draftKey(slot), structuredClone(value));
+      return value === null ? "removed" : "saved";
+    },
+    importLegacyDrafts: async () => new Map(),
     available: () => true,
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
@@ -202,7 +237,7 @@ async function renderApp(
       notification = consume;
       return () => {};
     },
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       revision = callback;
       return () => {};
     },
@@ -210,6 +245,16 @@ async function renderApp(
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
+    describeSettings: async () => ({ ...hostSettings }),
+    updateSettings: async (change) => {
+      settingsUpdates.push(change);
+      if (settingsAccepted) Object.assign(hostSettings, change);
+      return { accepted: settingsAccepted, settings: { ...hostSettings } };
+    },
+    importLegacySettings: async () => ({
+      accepted: true,
+      settings: { ...hostSettings },
+    }),
     beginLogin: async () => {
       calls.login++;
       snapshot.account.state = "authorizing";
@@ -259,7 +304,7 @@ async function renderApp(
   await waitFor(() =>
     assert.ok(
       document.querySelector(".composer-model-notice") ||
-        window.localStorage.getItem("metawork.model-setup-handled"),
+        hostSettings.modelSetupIntroduced,
     ),
   );
   return {
@@ -547,6 +592,7 @@ test("first-use setup is dismissible, repeatable manually and remembered across 
     ),
   );
   assert.equal(textarea.value, "Keep this task draft");
+  assert.equal(hostSettings.modelSetupIntroduced, true);
   app.view.unmount();
   app.mount();
   await waitFor(() =>
@@ -834,7 +880,8 @@ test("an existing Task stays selected when model authorization becomes unavailab
   assert.equal(app.calls.create, 0);
 });
 
-test("optional preference storage failure still suppresses repeat setup in this session", async (ctx) => {
+test("a setting the Host cannot record still suppresses repeat setup in this session", async (ctx) => {
+  settingsAccepted = false;
   ctx.mock.method(window.Storage.prototype, "getItem", () => {
     throw new Error("Storage unavailable");
   });
@@ -849,6 +896,8 @@ test("optional preference storage failure still suppresses repeat setup in this 
     }),
   );
   await waitFor(() => assert.ok(!screen.queryByRole("dialog")));
+  assert.deepEqual(settingsUpdates, [{ modelSetupIntroduced: true }]);
+  assert.equal(hostSettings.modelSetupIntroduced, false);
   await app.publish();
   assert.ok(!screen.queryByRole("dialog"));
   assert.ok(screen.getByRole("button", { name: "Get started" }));
@@ -870,7 +919,7 @@ test("Chinese setup and the persistent hint remain actionable", async (ctx) => {
 });
 
 test("a retained Metask choice can reopen alternative setup without changing its source", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = signedOut();
   state.models.defaultSelection = structuredClone(
     fixture.models.defaultSelection,
@@ -937,7 +986,7 @@ test("a saved service with no tested model goes directly to Models", () => {
 });
 
 test("an unconfirmed login offers one retry that waits out the attempt underway", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = signedOut();
   Object.assign(state.account, {
     state: "checking",
@@ -1021,7 +1070,7 @@ test("schedule persistence recovery opens its existing page without starting mod
 });
 
 test("an accepted model reset remains accepted when its own refresh advances security", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = customModels();
   state.models.persistenceHealth = "recovery_required";
   let calls = 0;

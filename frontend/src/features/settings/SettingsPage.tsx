@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AccountView,
   ModelsView,
-  WorkbenchSnapshot,
+  AppSnapshot,
 } from "../../bridge/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
+import { Switch } from "../../components/ui/switch.tsx";
 import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
 import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
@@ -18,7 +20,7 @@ import { useI18n, type Locale, type MessageId } from "../../i18n/context.ts";
 import {
   accountIdentityLabel,
   accountUnconfirmed,
-} from "../../workbench/account-identity.ts";
+} from "../../app-state/account-identity.ts";
 import {
   AccountRecharge,
   AccountUsageSummary,
@@ -28,7 +30,7 @@ import {
   CustomModelsSettings,
   type CustomModelActions,
 } from "./CustomModelsSettings.tsx";
-import { supportsCustomProviders } from "../../workbench/model-setup.ts";
+import { supportsCustomProviders } from "../../app-state/model-setup.ts";
 import {
   GlobalInstructionsSettings,
   type GlobalInstructionsActions,
@@ -50,6 +52,7 @@ export function SettingsPage({
   globalInstructions,
   aboutContent,
   componentsContent,
+  automaticErrorReports,
   account,
   metaskStopTargets,
   accountFeedback,
@@ -85,13 +88,17 @@ export function SettingsPage({
   globalInstructions?: GlobalInstructionsActions;
   aboutContent: ReactNode;
   componentsContent?: ReactNode;
+  automaticErrorReports?: {
+    enabled: boolean;
+    set: (enabled: boolean) => void;
+  };
   account: AccountView;
   metaskStopTargets: number;
   accountFeedback?: ReactNode;
   accountDiagnostics?: ReactNode;
   models: ModelsView;
   modelContext: string;
-  automaticWorkspaceRoot: WorkbenchSnapshot["automaticWorkspaceRoot"];
+  automaticWorkspaceRoot: AppSnapshot["automaticWorkspaceRoot"];
   customProviderCapabilities: {
     management: boolean;
     secretCapture: boolean;
@@ -197,9 +204,7 @@ export function SettingsPage({
     return () => window.cancelAnimationFrame(frame);
   }, [activeSection, focusTarget]);
   useEffect(() => {
-    if (activeSection === "archived" && content.current)
-      content.current.scrollTop = archiveManagement?.scrollTop ?? 0;
-    else content.current?.scrollTo?.({ top: 0, behavior: "auto" });
+    content.current?.scrollTo?.({ top: 0, behavior: "auto" });
   }, [activeSection]);
   useEffect(() => {
     if (
@@ -401,14 +406,7 @@ export function SettingsPage({
           </a>
         </nav>
 
-        <div
-          ref={content}
-          className="settings-content"
-          onScroll={(event) => {
-            if (activeSection === "archived")
-              archiveManagement?.onScroll?.(event.currentTarget.scrollTop);
-          }}
-        >
+        <div ref={content} className="settings-content">
           <h1
             id="settings-page-title"
             ref={title}
@@ -559,6 +557,68 @@ export function SettingsPage({
                   </div>
                 </div>
               </div>
+              {automaticErrorReports && (
+                <section
+                  className="settings-group"
+                  aria-labelledby="settings-privacy-diagnostics-title"
+                >
+                  <h3
+                    className="settings-group-label"
+                    id="settings-privacy-diagnostics-title"
+                  >
+                    {t("settings.privacy_diagnostics")}
+                  </h3>
+                  <div className="settings-preference-list">
+                    <div className="settings-row">
+                      <div className="min-w-0">
+                        <span
+                          className="settings-row-label"
+                          id="automatic-error-reports"
+                        >
+                          {t("report.automatic_errors")}
+                        </span>
+                        <p id="automatic-error-reports-summary">
+                          {t("report.automatic_errors_summary")}
+                        </p>
+                        <DiagnosticDisclosure
+                          label={t("report.automatic_errors_details")}
+                        >
+                          <ul className="mt-1 max-w-[540px] list-disc space-y-1 ps-4 leading-normal">
+                            <li>
+                              <strong className="font-medium">
+                                {t("report.automatic_errors_model")}
+                              </strong>{" "}
+                              {t("report.automatic_errors_model_fields")}
+                            </li>
+                            <li>
+                              <strong className="font-medium">
+                                {t("report.automatic_errors_exit")}
+                              </strong>{" "}
+                              {t("report.automatic_errors_exit_fields")}
+                            </li>
+                            <li>
+                              <strong className="font-medium">
+                                {t("report.automatic_errors_shared")}
+                              </strong>{" "}
+                              {t("report.automatic_errors_shared_fields")}
+                            </li>
+                          </ul>
+                          <p>{t("report.automatic_errors_excluded")}</p>
+                        </DiagnosticDisclosure>
+                      </div>
+                      <Switch.Root
+                        className="mt-0.5 h-4 w-7 shrink-0 self-start data-checked:bg-(--metask-state-complete)"
+                        aria-labelledby="automatic-error-reports"
+                        aria-describedby="automatic-error-reports-summary"
+                        checked={automaticErrorReports.enabled}
+                        onCheckedChange={automaticErrorReports.set}
+                      >
+                        <Switch.Thumb className="size-3 data-checked:translate-x-3" />
+                      </Switch.Root>
+                    </div>
+                  </div>
+                </section>
+              )}
             </section>
           )}
 

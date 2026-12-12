@@ -5,7 +5,7 @@ const native = @import("native_sdk");
 const runner = @import("runner");
 const account = @import("metawork_account");
 const agent = @import("metawork_agent");
-const identity = @import("metawork_product_identity");
+const identity = @import("metawork_app_identity");
 const catalog_api = @import("product_models_metask");
 const models_contract = @import("metawork_product_models_contract");
 const protocol_adapter = @import("product_agent_protocol_adapter");
@@ -177,7 +177,7 @@ const Host = struct {
         try trace.init(self.init.io);
         defer trace.deinit();
         var engine: @import("metawork_http_transport").Engine = undefined;
-        engine.init(self.init.gpa, trace.io());
+        trace.initEngine(&engine, self.init.gpa);
         defer engine.deinit();
         var backend = CompletionHttp{ .http = &engine };
         const protocol = protocol_adapter.toAgent(input.target.protocol);

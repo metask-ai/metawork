@@ -28,6 +28,20 @@ const closeSession = fixture.closeSession;
 const takeTestTerminal = fixture.takeTestTerminal;
 const shutdownTestComposition = fixture.shutdownTestComposition;
 
+test "Runtime passes the absolute state directory to AgentCore create" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    fake_core.expected_state_dir = path;
+    defer fake_core.expected_state_dir = null;
+    try std.testing.expectError(error.InvalidLimits, createTestRuntime(.{ .max_sessions = 1, .state_dir = "relative" }));
+    const runtime = try createTestRuntime(.{ .max_sessions = 1, .state_dir = path });
+    defer runtime.deinit();
+    try runtime.shutdown();
+}
+
 test "canonical Core accepts Agent abort from its starting callback" {
     const Consumer = struct {
         runtime: *lifecycle.Runtime = undefined,
@@ -147,6 +161,51 @@ test "Agent checks only the promised terminal and fatal return invariants" {
         try std.testing.expect(terminal.coreWasInvoked());
         try std.testing.expectEqual(if (valid) @as(?lifecycle.TerminalFailure, null) else .dependency_contract, terminal.failure);
         try std.testing.expectEqual(if (valid) lifecycle.SessionDisposition.reusable else .poisoned, terminal.session_disposition_at_completion);
+        try session.close(.session_close);
+    }
+}
+
+test "an environment fault without a tool or a code is ignored and the Session stays usable" {
+    const Case = struct { event: []const u8, kept: bool };
+    for ([_]Case{
+        .{ .event = "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"spawn_failed\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}", .kept = true },
+        .{ .event = "{\"environment_fault\":{\"tool\":\"\",\"code\":\"spawn_failed\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}", .kept = false },
+        .{ .event = "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"\",\"detail\":\"gone\",\"count\":3,\"limit\":3}}", .kept = false },
+    }) |case| {
+        fake_core.reset();
+        fake_core.setNextPlan(.tool_loop);
+        fake_core.tool_loop_fault = case.event;
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        const id = try session.prepareRun(.{ .text = "environment breaker" });
+        var run = try session.beginRun(id);
+        var terminal = run.execute();
+        run.deinit();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, null), terminal.failure);
+        try std.testing.expectEqual(@as(?lifecycle.StopReason, .tool_loop), terminal.stop_reason);
+        try std.testing.expectEqual(lifecycle.SessionDisposition.reusable, terminal.session_disposition_at_completion);
+        if (case.kept) {
+            const fault = terminal.environment_fault orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("Bash", fault.toolName());
+            try std.testing.expectEqualStrings("spawn_failed", fault.codeName());
+            try std.testing.expect(fault.tripped());
+        } else try std.testing.expectEqual(@as(?lifecycle.EnvironmentFault, null), terminal.environment_fault);
+
+        // The Session takes the next Run.
+        fake_core.setSessionPlan(.immediate);
+        const next_id = try session.prepareRun(.{ .text = "after the breaker" });
+        var next = try session.beginRun(next_id);
+        var next_terminal = next.execute();
+        next.deinit();
+        defer next_terminal.deinit();
+        try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, null), next_terminal.failure);
+        try std.testing.expectEqual(@as(?lifecycle.StopReason, .end_turn), next_terminal.stop_reason);
+        try std.testing.expectEqual(@as(?lifecycle.EnvironmentFault, null), next_terminal.environment_fault);
         try session.close(.session_close);
     }
 }
@@ -1998,13 +2057,7 @@ test "MCP catalog refresh binds explicit Session selection and idle replacement"
         },
         .mcp_selection = selection,
     });
-    var saved = try session.captureRestoreInputs();
-    defer saved.deinit() catch unreachable;
-    try std.testing.expect(saved.mcp != null);
     try session.updateMcpSelection(null);
-    var empty = try session.captureRestoreInputs();
-    defer empty.deinit() catch unreachable;
-    try std.testing.expect(empty.mcp == null);
     fake_core.lock();
     const updates_after_clear = fake_core.mcp_updates;
     const selectors_after_clear = fake_core.last_mcp_update_selector_count;
@@ -2018,9 +2071,6 @@ test "MCP catalog refresh binds explicit Session selection and idle replacement"
         session.updateMcpSelection(null),
     );
     try session.cancelPreparedRun(queued_run);
-    var retained = try session.captureRestoreInputs();
-    try std.testing.expect(retained.mcp != null);
-    try retained.deinit();
     fake_core.lock();
     const refreshes = fake_core.mcp_refreshes;
     const descriptions = fake_core.mcp_descriptions;
@@ -2058,9 +2108,6 @@ test "MCP selection mutation preserves reusable and poison status contracts" {
     });
     fake_core.forceNextMcpUpdateStatus(wire.STATUS_BUSY);
     try std.testing.expectError(error.SessionNotIdle, session.updateMcpSelection(null));
-    var after_busy = try session.captureRestoreInputs();
-    try std.testing.expect(after_busy.mcp != null);
-    try after_busy.deinit();
     try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
     fake_core.forceNextMcpUpdateStatus(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED);
     try std.testing.expectError(
@@ -2069,9 +2116,10 @@ test "MCP selection mutation preserves reusable and poison status contracts" {
     );
     try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
     try session.updateMcpSelection(null);
-    var empty = try session.captureRestoreInputs();
-    defer empty.deinit() catch unreachable;
-    try std.testing.expect(empty.mcp == null);
+    fake_core.lock();
+    const cleared_selectors = fake_core.last_mcp_update_selector_count;
+    fake_core.unlock();
+    try std.testing.expectEqual(@as(?u64, 0), cleared_selectors);
     fake_core.forceNextMcpUpdateStatus(wire.STATUS_STALE_CATALOG);
     try std.testing.expectError(
         error.McpSelectionUpdateFailed,

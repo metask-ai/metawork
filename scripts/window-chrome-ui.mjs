@@ -112,7 +112,7 @@ export async function probeWindowChromeUi({
   }
   try {
     await until(
-      "document.querySelector('.workbench-commandbar') && document.documentElement.dataset.metaworkWindowChrome === 'ready'",
+      "document.querySelector('.app-commandbar') && document.documentElement.dataset.metaworkWindowChrome === 'ready'",
     );
     const missingExclusions = await webview.evaluate(
       `Array.from(document.querySelectorAll('header[data-native-window-drag] :is(button,input,select,textarea,label,details,summary,a,[contenteditable]:not([contenteditable="false"]),[tabindex],[inert],[role="button"],[role="link"],[role="textbox"])')).filter(e => !e.closest('[data-native-window-drag-exclude]')).map(e => e.outerHTML)`,
@@ -222,7 +222,7 @@ export async function probeWindowChromeUi({
       await until("innerWidth < 950");
       if (hasTask) {
         await businessClick(
-          "workbench-select-task",
+          "app-select-task",
           ".task-list-item",
           "document.querySelector('.task-list-item[aria-current=page]')",
         );
@@ -230,12 +230,12 @@ export async function probeWindowChromeUi({
       const free = await webview.evaluate(`(() => {
         for (let x=160;x<600;x+=10) {
           const e = document.elementFromPoint(x,20);
-          if(e?.closest('.workbench-commandbar') && !e.closest('button,input,[tabindex],[data-native-window-drag-exclude]')) return {x,y:20};
+          if(e?.closest('.app-commandbar') && !e.closest('button,input,[tabindex],[data-native-window-drag-exclude]')) return {x,y:20};
         }
         throw new Error('No real noninteractive titlebar point');
       })()`);
       await check(
-        "workbench-title-drag",
+        "app-title-drag",
         () =>
           runProbe("input-case", [
             "-InputCase",
@@ -254,45 +254,45 @@ export async function probeWindowChromeUi({
         `document.querySelector('${panel}').getAttribute('aria-expanded')`,
       );
       await businessClick(
-        "workbench-task-panel-action",
+        "app-task-panel-action",
         panel,
         `document.querySelector('${panel}').getAttribute('aria-expanded') !== ${JSON.stringify(expanded)}`,
       );
       await businessClick(
-        "workbench-task-panel-restore",
+        "app-task-panel-restore",
         panel,
         `document.querySelector('${panel}').getAttribute('aria-expanded') === ${JSON.stringify(expanded)}`,
       );
       await businessClick(
-        "workbench-account-menu",
+        "app-account-menu",
         ".account-identity-trigger",
         "document.querySelector('.account-identity-trigger').getAttribute('aria-expanded') === 'true'",
       );
       await businessClick(
-        "workbench-settings-open",
+        "app-settings-open",
         '.account-menu [role="menuitem"]:has(.lucide-settings)',
         "Boolean(document.querySelector('.settings-page'))",
       );
       await check(
-        "workbench-settings-inert-titlebar",
+        "app-settings-inert-titlebar",
         () => click(".commandbar-leading-actions"),
         [],
         (record) => assert.deepEqual(record.after.rect, record.before.rect),
       );
       await businessClick(
-        "workbench-settings-close",
+        "app-settings-close",
         ".settings-back",
         "!document.querySelector('.settings-page')",
       );
       await runProbe("control-layout", ["-ProbeWidth", "600"]);
       evidence.narrowWidth = await webview.evaluate("innerWidth");
       await businessClick(
-        "workbench-narrow-panel-action",
+        "app-narrow-panel-action",
         panel,
         `document.querySelector('${panel}').getAttribute('aria-expanded') !== ${JSON.stringify(expanded)}`,
       );
       await businessClick(
-        "workbench-narrow-panel-restore",
+        "app-narrow-panel-restore",
         panel,
         `document.querySelector('${panel}').getAttribute('aria-expanded') === ${JSON.stringify(expanded)}`,
       );
@@ -320,7 +320,7 @@ export async function probeWindowChromeUi({
     evidence.surface =
       await webview.evaluate(`({titlebar:document.querySelector('header').className,
       width:innerWidth,height:innerHeight,devicePixelRatio,language:document.documentElement.lang,
-      surface:'workbench',hasTask:${hasTask}})`);
+      surface:'app',hasTask:${hasTask}})`);
     evidence.passed = true;
   } catch (error) {
     evidence.passed = false;
@@ -335,7 +335,7 @@ export async function probeWindowChromeUi({
           conversation
             ? "window-chrome-conversation.json"
             : hasTask
-              ? "window-chrome-workbench.json"
+              ? "window-chrome-app.json"
               : "window-chrome-ui.json",
         ),
         JSON.stringify(evidence, null, 2),
@@ -345,6 +345,6 @@ export async function probeWindowChromeUi({
     webview.close();
   }
   process.stdout.write(
-    `Mounted ${conversation ? "Conversation copy/paste/selection/edit" : hasTask ? "Task Workbench/settings/narrow-window" : "Empty Workbench/settings/narrow-window"} input passed.\n`,
+    `Mounted ${conversation ? "Conversation copy/paste/selection/edit" : hasTask ? "Task App/settings/narrow-window" : "Empty App/settings/narrow-window"} input passed.\n`,
   );
 }

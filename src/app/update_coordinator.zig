@@ -378,7 +378,7 @@ pub const Coordinator = struct {
         if (self.download) |job| {
             // A new document cannot coalesce onto a revoked old document's
             // job, even while that job is finishing its cancellation drain.
-            if (job.cancellation.state.load(.acquire) != 0) return .unavailable;
+            if (job.cancellation.state.isSet()) return .unavailable;
             return if (std.mem.eql(u8, expected_version, job.work.download.version.text.slice())) .accepted else .rejected;
         }
         const input = self.management.begin_download_fn(self.management.context, expected_version) orelse return .rejected;
@@ -617,7 +617,7 @@ pub const Coordinator = struct {
         };
         if (self.download) |job| if (job.finished.load(.acquire)) {
             job.join();
-            if (job.cancellation.state.load(.acquire) == 0) self.recordDownload(job.head_result, job.status, job.cancellation.http_request, switch (job.head_result) {
+            if (!job.cancellation.state.isSet()) self.recordDownload(job.head_result, job.status, job.cancellation.http_request, switch (job.head_result) {
                 .accessible => null,
                 .unsupported, .invalid_link => .external_service,
                 .network, .timeout => job.failureOrigin(.environment),
@@ -632,7 +632,7 @@ pub const Coordinator = struct {
         if (self.install) |job| if (job.finished.load(.acquire)) {
             job.join();
             if (job.work == .install) {
-                const result: update.InstallResult = if (job.cancellation.state.load(.acquire) == 0) job.install_result else .cancelled;
+                const result: update.InstallResult = if (!job.cancellation.state.isSet()) job.install_result else .cancelled;
                 self.management.complete_install_fn(self.management.context, job.work.install.id, result);
                 self.recordPreparation(job.work.install.version, result, job.status, switch (result) {
                     .ready, .cancelled => null,
@@ -711,7 +711,9 @@ const TestHost = struct {
     installer_body: []const u8 = "installer",
     launched: usize = 0,
     launch_fails: bool = false,
-    last_launch: [512]u8 = undefined,
+    /// Below a test's temporary directory, so as long as the checkout path
+    /// makes it.
+    last_launch: [std.Io.Dir.max_path_bytes]u8 = undefined,
     last_launch_len: usize = 0,
 
     fn init() !TestHost {
@@ -776,7 +778,7 @@ const TestHost = struct {
         const self = owner(context);
         _ = self.requests.fetchAdd(1, .release);
         if (self.block_install) {
-            while (cancellation.state.load(.acquire) == 0) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
+            while (!cancellation.state.isSet()) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
         }
         sink.writeAll(self.installer_body) catch return error.InvalidResponse;
@@ -819,7 +821,7 @@ const TestHost = struct {
         _ = self.requests.fetchAdd(1, .release);
         diagnostic.* = self.diagnostic;
         if ((request == .manifest and self.block_check) or (request == .download and self.block_download)) {
-            while (cancellation.state.load(.acquire) == 0) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
+            while (!cancellation.state.isSet()) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
         }
         if (request == .download) return .{ .status = self.head_status };

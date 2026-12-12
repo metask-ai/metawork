@@ -56,7 +56,7 @@ flowchart TB
 3. Product 包含 Account 与 Product Control 两个 named owner，不代表统一 module；Product Control 直接消费 Agent 公共执行能力；
 4. Agent 是独立于 Product 的 MetaWork-owned 执行边界，也是 AgentCore SDK/ABI 的唯一正式消费者；
 5. Native SDK compatibility 是 Application-owned 的受限消费路径，不是新的顶层 owner、平台层或 SDK 替代品；
-6. Foundation 是 MetaWork 的基础服务层，成员的判定标准是能原样搬到另一个应用。架构上它与 Application、Product、Agent、Renderer 平级，指职责和所有权：Foundation 自己决定服务的接口和实现，Application 只负责组合；依赖上它在最底层，只依赖 std、其他 Foundation 成员和基础服务所需的第三方库，不依赖任何业务 owner。有状态服务由 Application 创建唯一实例、管理生命周期并注入使用方。成员分为合同与引擎：合同是不持有状态或句柄、不建立连接、不发起外部 effect 的类型与纯函数，包括结果事实与协议编解码，可被任何 owner 精确导入；引擎只由 Application 组合。endpoint、client 身份、响应解释与错误映射等业务政策留在调用方 owner。成员逐个按准入收取，不因目录位置取得身份。
+6. Foundation 是 MetaWork 的基础服务层，成员的判定标准是能原样搬到另一个应用。架构上它与 Application、Product、Agent、Renderer 平级，指职责和所有权：Foundation 自己决定服务的接口和实现，Application 只负责组合；依赖上它在最底层，只依赖 std、其他 Foundation 成员、基础服务所需的第三方库和逐文件登记的操作系统接口，不依赖任何业务 owner；操作系统接口只用于补 std 缺少的能力，只出现在引擎成员中。有状态服务由 Application 创建唯一实例、管理生命周期并注入使用方。成员分为合同与引擎：合同是不持有状态或句柄、不建立连接、不发起外部 effect 的类型与纯函数，包括结果事实与协议编解码，可被任何 owner 精确导入；引擎只由 Application 组合。endpoint、client 身份、响应解释与错误映射等业务政策留在调用方 owner。成员逐个按准入收取，不因目录位置取得身份。
 
 文档中的 Application 对应代码中的组合类型 `App`；“Product”只指产品逻辑边界；“Agent”只指 MetaWork 对 AgentCore 的产品化集成边界；“Host”在 wire 或依赖合同中泛指 Renderer 之外的可信侧，不能据此建立新的 owner。
 
@@ -133,7 +133,7 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒与�
 
 主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费，不属于 compatibility capability。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。Native 就绪前的单实例启动请求仅在调用方期限内保留，由主线程绑定回调时消费。就绪后由主线程执行窗口激活或提交切换提示，再回复监听线程；唤醒失败或请求过期时终止当次转交。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
-Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 和派生缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素一律已按原件的 Exif 方向转正：macOS 的系统解码自行转正，Windows 由 Application 按 `attachment_image_orientation.windows` 补齐。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 可以在本节定义的正常路径或已登记 compatibility 边界内使用。Compatibility 的治理单位是 capability seam，而不是文件或目录；每项 seam 必须：
 
@@ -162,6 +162,7 @@ Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥
 | `office_resource_publish.macos` | 二级       | Application 在自有 Office 资源目录内，通过 `renameatx_np(RENAME_EXCL)` 排他发布本次 stage；仅接受受限兄弟目录名                                      | SDK 提供同卷、排他且原子的目录发布原语并通过竞争与占位对象保留验收                                                                             |
 | `mcp_process.windows`           | 二级       | Application 为 MCP 创建不继承的 kill-on-close Job，将 std.process 挂起创建的 child 纳管后恢复执行；不创建第二套 spawn 或管道实现，不接收任意进程目标 | canonical SDK 提供等价进程树归属、执行前纳管及关闭能力并通过平台验收                                                                           |
 | `mcp_quarantine.macos`          | 二级       | Application 为 Product MCP 的 typed 隔离请求提供同卷、原子且拒绝覆盖目标的文件与目录移动；只借用 MCP FileStore 的目录 handle | canonical SDK 提供等价的 Host 文件能力并通过隔离恢复、竞争与占位对象保留验收 |
+| `attachment_image_orientation.windows` | 一级 | Application 在 Native loop thread 调用公开 `PlatformServices.decodeImage` 后，按原件 Exif 方向用 Foundation image 族的纯函数把附件与 ViewImage 的解码像素转正，再交给 Product；转正用的临时像素清零后释放，读不出方向时保持解码结果 | SDK 在 Windows 上按 Exif 方向输出解码像素、与 macOS 一致，并通过 Windows 验收 |
 
 `office_resource_publish.macos` 补 canonical Native SDK 当前未公开的排他目录发布能力，只由 Application 的 Office 资源 owner 同步调用。调用者拥有父目录 handle、stage 与最终资源核验；seam 不保存 handle、启动线程或创建生命周期状态，返回时没有在途调用，shutdown 无额外工作。目标存在须返回冲突，调用者重新打开并完整核验真实赢家；其他错误沿既有非致命来源失败撤销 Office 来源，不改用普通 rename、硬链接或复制。公开 OS symbol 只允许 `renameatx_np`，不扩展到私有运行时、用户文档或 Product 文件发布。验证覆盖重复发布、空目录/文件/链接占位保留与并发唯一赢家；SDK 等价能力可用并验收后原位替换并删除 seam、allowlist 和专用测试。
 
@@ -177,7 +178,7 @@ Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥
 - Windows 只允许 current-user DACL Named Pipe，并以 pipe server PID observation 和 scoped `AllowSetForegroundWindow` 完成同用户 activation；
 - macOS 只允许 Darwin per-user temporary directory 下的 `0600` Unix Domain Socket，并用 `getpeereid` 校验同 UID，禁止退回共享 `/tmp`；
 - Application 拥有有界的 v2 请求和回执。请求携带命名空间、数据根摘要、产品版本、构建提交、构建类型、可执行路径、交互性、期限及 argv/cwd。同构建在主线程激活窗口。不同构建仅在交互启动且目标为安装版时允许询问切换。SDK 接收主窗口提示后即可回复，用户选择由主实例处理。同版本号的不同提交分别标识。平台传输每次连接只交换一个请求和回执。Application 负责协议语义、主线程唤醒和 Native SDK Runtime 调用。
-- 保留 v1 帧头及 revision 位置。旧主实例的 v1 incompatible 回执只证明协议代际。新主实例向旧客户端发送其可读的 incompatible 回执；
+- 保留 v1 帧头及 revision 位置。旧主实例的 v1 incompatible 回执只证明协议代际。新主实例向旧客户端发送其可读的 incompatible 回执，删除条件见[过渡兼容](transition-compatibility.md#单实例旧协议对端)；
 - 竞争 lease 和连接共享单调时钟期限。仅在端点未就绪或主实例明确处于 stopping 时重新竞争。已连接后的传输失败或超时终止该次请求。listener 将决定交给主线程，超期的未消费请求撤销；关闭时先唤醒等待者，再 join listener；
 - 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 SDK 卸载项 InstallLocation 内的 `app\bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
 - 确认后先启动带 `--after-exit <pid>` 的指定目标，再请求正常退出。Windows 直接启动程序，macOS 以精确 bundle 路径向 Launch Services 请求新进程。目标有界等待原进程退出，核对本次退出已提交，再竞争同一 lease。原进程拒绝退出时撤销本次切换并保留转交服务。
@@ -212,9 +213,11 @@ MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application
 
 长时间运行的读取（例如读到底的同步、事件流）走单独的常驻通道：它有自己的容量上限（目前为 2，收件箱的同步读取与事件流各一条），不占普通容量，普通请求占满时也照样能接纳，反过来也一样。常驻读取没有整次调用的 deadline：调用方给出连接预算，并用自己的空闲看门狗经取消来约束它；正文可以边到边交给调用方的 sink，sink 拒收时以 `ResponseTooLarge` 结束，拒收原因由调用方自己保留。continuation 不能同时是常驻读取。读完的连接照常回池；没读完就结束的，连接不回池。
 
-每个调用方显式给出整次调用的 deadline，或在由自身取消约束整次调用时给出 DNS、TCP 与 TLS 的连接预算。多地址连接最多两路并行，后一地址至少在前一次尝试开始 250 ms 后才启动；只有其后仍有地址的尝试才按剩余预算分摊设上限（不少于 2 秒），最后或唯一地址使用全部剩余预算。未尝试的地址不构成失败；对外报告的失败按 TLS、连接、DNS 的顺序取最具体者，诊断只记录各类尝试的计数。
+每个响应头块（含终止空行）上限为 64 KiB。这个上限允许较大的合法响应头，同时将 Zig 0.16 每条 TCP 或 TLS 连接新增的读缓冲限制在 56 KiB。HEAD、204、304 在头部结束时即可复用连接。整块、推送与同步借用读取共用一个正文读取器，按 Content-Length、最后一个 chunk 及 trailers 或连接正常关闭确认结束。解压后的 EOF 也要核实外层分帧。提前停止消费的调用立即释放并关闭连接。连接重置、正文提前关闭归为读取失败，分帧语法错误归为无效响应。[RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
-发送许可、选中的终态和资源静止是独立事实。取消先取得发送门闩时不得发出 HTTP；发送许可放行后保守报告可能发送。返回前必须 join 全部 I/O 与同步借用回调，不能把 deadline 当作资源释放的墙钟保证；完整响应已经被选中时，清理期间的取消不覆盖该结果，领域对结果的接纳仍由原合同决定。所有调用方停止后才销毁共享执行层。
+每个调用方显式提供整次期限、分阶段预算，或建连与网络静默预算。只给建连预算时必须同时提供取消能力。预算、连接空闲时间和寿命按含睡眠的单调时钟计算，恢复调度后最多一秒复查到期。网络静默只计等待 socket 字节的时间，业务处理和落盘时间仍受取消及可选的整次期限约束。重试从 DNS 起也有有限的建连窗口。多地址连接最多两路并行，后一地址至少在前一次尝试开始 250 ms 后才启动；只有其后仍有地址的尝试才按剩余预算分摊设上限（不少于 2 秒），最后或唯一地址使用全部剩余预算。未尝试的地址不构成失败；对外报告的失败按 TLS、连接、DNS 的顺序取最具体者，TCP 成功后进入握手的尝试若在预算耗尽时仍未完成，诊断为 `tls / tls_failed`。
+
+发送许可、选中的终态和资源静止是独立事实。取消先取得发送门闩时不得发出 HTTP；发送许可放行后保守报告可能发送。返回前必须 join 所有能发送请求、访问调用方数据的 I/O 与同步借用回调。仅系统 DNS 查询可在最后一个订阅离开后继续运行，查询自持资源，直到解析结束才归还名额。同名在途查询允许重新订阅。普通、常驻及 continuation 的解析容量分别受限，解析容量用尽以环境 DNS 故障返回。完整响应已经被选中时，清理期间的取消不覆盖该结果，领域对结果的接纳仍由原合同决定。所有调用方停止后才销毁共享执行层。
 
 连接只在同一 origin、TLS 配置与业务 owner 声明的隔离身份内复用，且仅复用未超过空闲与存活期限的连接：空闲上限取 30 秒与服务端 Keep-Alive timeout 减 1 秒中的较小者，提示不足 2 秒时不保留连接；存活上限 300 秒。隔离身份由 owner 提供（Metask 为账号 principal，身份建立前共用一个未认证身份；Feedback 带登录凭据时沿用该账号 principal，未登录时不需要；MCP 为服务 id；Completion 为执行来源；Update 不需要），不随 token、路径、查询、headers 或正文变化，执行层只保留其摘要。身份失效时由 owner 请求 retire：Account 清除凭据、MCP 服务的 transport owner 释放时，关闭该身份的空闲连接，正在使用的连接在请求结束时关闭。失活连接在发送前丢弃。复用连接上的失败只在两种情况下换新连接重试一次：本请求一个字节都未写出且方法不是 POST，或请求可重放（默认仅 GET 与 HEAD）且未收到任何响应字节。POST 与新建连接上的失败从不重试，重试也不改变保守的发送事实。每个 origin 保留的空闲连接数有上限，空闲槽不足时淘汰最久未用者。请求控制与 headers 每次重新建立，保留系统 CA 校验和显式直连策略，不隐式读取代理环境配置；新建 TLS 连接以当前时间校验证书，新建 TLS 连接时若距上次扫描已满一个连接存活期则重扫系统根证书，重扫失败时沿用上一份，没有可用根证书时 TLS 失败。可控 HTTP 分配在释放时清零；连接放回池前清零其明文与 socket 读写缓冲中的上一请求头与响应内容。这不构成所有在用 TLS/系统内存副本已清零的承诺。诊断仅记录请求编号、消费者、阶段、typed 原因、耗时、复用、重试和发送事实，以及连接尝试的计数，不记录 URL、地址、headers、正文或凭据。执行层另按消费者累计请求、复用、新建连接、判活结果、复用失败、重试、过期与淘汰次数，以及建连与首包耗时的分桶计数，有请求活动时每小时按消费者将本周期增量写入[运行日志](logging.md)，退出时补报。隔离身份退役关闭的连接数单独汇总。`Engine.stats()` 返回自初始化以来的累计值。这些统计同样不含 URL、host、地址、headers、正文、凭据或隔离身份。
 
@@ -264,12 +267,52 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
 - production protocol、endpoint、model 与 credential authority 只能来自 Product Models、Account/MCP 等对应合同；Custom Provider 表单只负责创建或替换 Models-owned source，不能把 API Key、arbitrary URL 或临时字段直接注入 Run；
 - Host 在形成 projection 前执行 schema-aware filtering、credential redaction、UTF-8 与容量验证；Renderer 不是 secret 过滤边界；
 - permission 是 Product/Agent 协作的安全事实，不是 Renderer preference 或平行 AgentCore protocol。持久规则必须绑定 stable Workspace、tool/version、operation、canonical resource constraint 与 rule schema；相关 authority 变化时 fail closed；
+- AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
+  1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
+  2. 记住的拒绝；
+  3. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice），所有模式下都适用：
+     - 目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；
+     - 目标在敏感位置里，或 Grep、Glob 的搜索根包含敏感位置：本 Task 为这个路径、这种访问方式记住过的就放行，否则交给人，不送审核；
+     - 其余直接放行，不写审计记录。这与 AgentCore 原本对读取的处理一致；
+  4. WebFetch：
+     - 完全访问模式下放行，不写记录；
+     - 主机解析不了，即 MetaWork 和 curl 可能读成不同主机的 URL，交给人，不提供「记住」；
+     - 主机是用户在本 Task 消息里写过的，或是本 Task 记住的，就放行，并写审计记录；
+     - 其余交给审核或卡片，卡片可以按主机记住，范围是本 Task；
+  5. 完全访问模式下，还会回调的只有两类：AgentCore 自身安全上限（Bash/Monitor 提到凭据库），以及命令里写到敏感位置的 Bash。两者在请求里分不出来，都留给人决定；
+  6. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
+  7. 记住的允许；
+  8. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
+  请求接住时 Task 若还不能送审核，之后才切到自动审批，送审核前会用同一个判断函数重新判一次：不能送审核的直接交给人；重新判断出错也交给人。
+  授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
+- 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，按交互性二选一：
+  - **交互式 Session**：对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
+  - **无人值守的 Session**：碰到任何询问就会结束这次运行，所以不下发路由规则，ViewImage、ReadOffice 保持 allow。定时任务因此没有敏感读取和主机的判断，要等无人值守改为由 Product 代答以后再补。
+  - Core 规则的顺序是 deny → ask → allow；数据目录的 deny 只针对 Write/Edit，和这些 ask 规则不重叠。
+- 读取和抓取的目标由 Agent 在执行进程里确定，作为请求事实随待答请求交给 Product（`src/agent/session/permission_facts.zig`），Product 只做比较，不做 I/O。
+  - **路径**：先照 AgentCore 自己的规则处理——去掉首尾空白，`~` 和 `~/` 展开为 home，相对路径拼到工作区，按字面折叠 `.` 和 `..`；再由 OS 解析出最终路径。Windows 上用 `GetFinalPathNameByHandleW`，只取属性权限，大小写、8.3 短名、junction、符号链接、结尾的点或空格、`::$DATA` 都会还原；不存在的路径取最近一个存在的祖先，接上其余部分。macOS 上用 `realpath`。硬链接认不出来。
+  - **主机**：严格按 curl 的读法解析。带用户信息、反斜杠、百分号转义、空白的 URL，以及十进制整数、十六进制、八进制、缩写这类非标准写法的数字 IP，都没有主机；主机名转小写，去掉结尾的点。非 ASCII 主机在 Windows 上用 `IdnToAscii` 转换，与 curl 的 WinIDN 一致；其他平台上没有主机。超出转换缓冲区的主机也没有主机，不截断。
+  - **重定向**：AgentCore 的 WebFetch 自行跟随重定向，不再询问，结果里也只有请求时的地址。所以允许一个主机，也就允许了它跳转去的地方。
+- 敏感位置表由 Product 拥有（`src/product/permission/sensitive.zig`）。
+  - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里的状态目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
+  - 本 Task 自己的附件目录 `<attachments>/<task id>` 和内置 Office Skill 按设计可读。
+  - 同一张表生成 Bash 字面词。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。
+- MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
+  - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；
+  - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
+  AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法没有第二道复核。Bash 和其他工具也不在这条限制之内；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 
 ## 7. Release 与合同 identity
 
 MetaWork 桌面产品、根 npm workspace、Renderer workspace 与 Zig package 随同一仓库原子发布并共用 release version。`app.zon` 是产品 version、identity 与 Bundle ID 的机器真源；其他 manifest 只做必须精确一致的消费镜像，派生 lock 只保存工具生成结果。
+
+构建期的 artifact identity（构建种类、产品 version、构建提交、runner id、数据目录名与凭据服务名）由 Application 的 `src/app/identity.zig` 从 `app.zon` 和构建选项投影，只有 Application 导入。
+
+它用一张表给出每种构建的全部值，只写出正式版的两个值：Bundle ID `com.metask.metawork` 和数据目录名 `MetaWork`。开发构建的 id 是正式版加 `.dev`，自动化是开发加 `.automation`；数据目录名是 `MetaWork Dev`、`MetaWork Automation`；凭据服务名由各自的 id 加 `.account`、`.mcp` 得出，Models 的服务名在正式版是 `.models`，开发与自动化沿用 `.account.custom-providers`。开发与自动化的值不在代码里拼写，architecture guard 拒绝在测试以外写出它们。macOS 正式版的数据根比目录名再深一层，是 `Application Support/MetaWork/Data`，与 Office 依赖并列；Windows 的数据根由 SDK 解析为 `%LOCALAPPDATA%\MetaWork\Data`。
+
+`app.zon` 的 id 是安装器的 `app_id`、应用 bundle 的 `CFBundleIdentifier` 与签名所用的身份，切换到正式版身份之前它是开发 id。安装版（`-Ddistribution`）运行时的 runner id 必须等于 `app.zon` 的 id，否则不能编译，`zig build test-identity` 验证这条拒绝；所以切换之前 `-Dartifact=release` 可以编译和测试，但不能打包。切换只改 `app.zon`：Windows 开发构建的数据目录随之改为 `MetaWork Dev`，在此之前它与正式版共用 `MetaWork`，因为切换前的安装包本身就是开发构建。Product 需要的值由 Application 在组合时注入，例如 Product Control 的产品 version 经 `Configuration.product_version` 传入；凭据服务名留在 Application 的平台绑定里。architecture guard 拒绝 Product 模块导入该模块。
 
 macOS 和 Windows 分发层只拥有各自 artifact staging、签名、安装、公证和卸载职责，不成为 Application Runtime 或 Product owner，也不重写 Native SDK 生成的 runtime artifact。跨平台交付见[发布流程](release.md)，平台产物的接受条件见[macOS 分发](macos-distribution.md)和[Windows 分发](windows-distribution.md)。
 

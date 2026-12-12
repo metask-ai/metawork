@@ -218,12 +218,20 @@ pub const Access = struct {
         return self.get().setModel(model);
     }
 
+    pub fn setReasoningEffort(self: *Access, effort: ?agent.ReasoningEffort) !void {
+        return self.get().setReasoningEffort(effort);
+    }
+
     pub fn clearSkillPolicy(self: *Access) !void {
         return self.get().clearSkillPolicy();
     }
 
     pub fn skillPolicyMatches(self: *Access, lease: *agent.CatalogLease, policy: agent.SkillPolicyInput) bool {
         return self.get().skillPolicyMatches(lease, policy);
+    }
+
+    pub fn updateMcpSelection(self: *Access, selection: ?*const agent.McpSelection) !void {
+        return self.get().updateMcpSelection(selection);
     }
 
     pub fn captureRestoreInputs(self: *Access) !agent.SessionRestoreInputs {

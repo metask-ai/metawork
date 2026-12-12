@@ -38,3 +38,36 @@ export function readNativePackageManifest(repositoryRoot) {
     metadata: parseNativePackageMetadata(manifest),
   });
 }
+
+/**
+ * The release identity from src/app/identity.zig, and the development
+ * identity derived from it. Local development signs as the development
+ * identity, whatever app.zon names.
+ */
+export function parseIdentityTable(source) {
+  const releaseBundleId = source.match(
+    /^pub const release_bundle_id = "([^"]+)";$/mu,
+  )?.[1];
+  if (
+    !releaseBundleId ||
+    !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u.test(releaseBundleId) ||
+    !/^pub const development_bundle_id = release_bundle_id \+\+ "\.dev";$/mu.test(
+      source,
+    )
+  ) {
+    throw new Error("src/app/identity.zig has an invalid identity table");
+  }
+  return Object.freeze({
+    releaseBundleId,
+    developmentBundleId: `${releaseBundleId}.dev`,
+  });
+}
+
+export function readIdentityTable(repositoryRoot) {
+  return parseIdentityTable(
+    readFileSync(
+      path.join(repositoryRoot, "src", "app", "identity.zig"),
+      "utf8",
+    ),
+  );
+}

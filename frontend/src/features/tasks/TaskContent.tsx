@@ -21,9 +21,9 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { runFileReferenceLinks } from "../../workbench/run-file-references.ts";
-import { runMessage } from "../../workbench/run-input.ts";
-import { resolveWorkspaceFileLink } from "../../workbench/workspace-file-links.ts";
+import { runFileReferenceLinks } from "../../app-state/run-file-references.ts";
+import { runMessage } from "../../app-state/run-input.ts";
+import { resolveWorkspaceFileLink } from "../../app-state/workspace-file-links.ts";
 import {
   Fragment,
   memo,
@@ -53,6 +53,7 @@ import type {
   MessageIdentity,
   PendingUi,
   RunInputView,
+  RunEnvironmentFault,
   RunManifest,
   RunOutcome,
   RunView,
@@ -95,7 +96,6 @@ import { formatRunTimestamp } from "./run-presentation.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
-  latestCopyableResponseId,
   responseCopyEligible,
   runInputCopyAction,
 } from "./response-copy.ts";
@@ -260,10 +260,44 @@ function terminalMessage(
       return "run.terminal.partial_failed";
   }
 }
-function terminalNoticeLabel(run: RunView, t: I18nValue["t"]): string {
+/** The connector a Run's environment fault names: its display name when the
+ * Connectors page still knows its namespace, else the namespace itself. */
+function faultConnectorName(
+  fault: RunEnvironmentFault,
+  connectorName: ((namespace: string) => string | null) | undefined,
+): string {
+  const namespace = fault.connectorNamespace ?? fault.tool;
+  return connectorName?.(namespace) ?? namespace;
+}
+function environmentFaultLabel(
+  fault: RunEnvironmentFault,
+  t: I18nValue["t"],
+  connectorName: ((namespace: string) => string | null) | undefined,
+): string {
+  switch (fault.kind) {
+    case "connector":
+      return t("run.environment_fault.connector", {
+        name: faultConnectorName(fault, connectorName),
+      });
+    case "working_directory":
+      return t("run.environment_fault.working_directory");
+    case "command_start":
+      return t("run.environment_fault.command_start");
+    case "other":
+      return t("run.environment_fault.other", {
+        tool: fault.tool,
+        code: fault.code,
+      });
+  }
+}
+function terminalNoticeLabel(
+  run: RunView,
+  t: I18nValue["t"],
+  connectorName?: (namespace: string) => string | null,
+): string {
   const terminal = run.terminal;
   if (!terminal) return "";
-  const { modelError, feedback } = terminal;
+  const { modelError, feedback, environmentFault } = terminal;
   const reason =
     terminal.cause === "provider_failure"
       ? t(
@@ -273,9 +307,11 @@ function terminalNoticeLabel(run: RunView, t: I18nValue["t"]): string {
               ? `run.model_error.category.${modelError.category}`
               : "run.provider_failure.title",
         )
-      : terminal.cause
-        ? t(`cause.${terminal.cause}`)
-        : null;
+      : terminal.cause === "environment_unavailable" && environmentFault
+        ? environmentFaultLabel(environmentFault, t, connectorName)
+        : terminal.cause
+          ? t(`cause.${terminal.cause}`)
+          : null;
   const outcomeLabel = reason
     ? run.output.responseKind === "partial"
       ? t("run.terminal.partial_reason", { reason })
@@ -543,6 +579,8 @@ type TaskContentProps = {
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
   webLink: MarkdownWebLink;
+  onCompact?: () => void;
+  onInspectDraft?: () => void;
   onPrepareRetry: (input: RunInputView, taskId: string, runId: string) => void;
   onRetryInput?: (taskId: string, operationId: string) => void;
   onDiscardInputRetry?: (taskId: string, operationId: string) => void;
@@ -557,6 +595,10 @@ type TaskContentProps = {
     text: string,
   ) => Promise<boolean>;
   onOpenSettings?: (target: "account" | "models") => void;
+  /** Opens the Connectors page, for a Run a connector fault ended. */
+  onOpenConnectors?: () => void;
+  /** The display name of the connector with this MCP namespace, if known. */
+  connectorName?: (namespace: string) => string | null;
   /** Current Account recharge eligibility; never inherited from Run history. */
   recharge?: { available: boolean; busy: boolean; onOpen: () => void };
   loadFilePreview?: FilePreviewLoader;
@@ -622,11 +664,15 @@ export function TaskContent({
   outputsEnabled,
   onShowOutputs: onShowOutputsProp,
   webLink,
+  onCompact,
+  onInspectDraft,
   onPrepareRetry: onPrepareRetryProp,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
   onEditInput: onEditInputProp,
   onOpenSettings: onOpenSettingsProp,
+  onOpenConnectors: onOpenConnectorsProp,
+  connectorName: connectorNameProp,
   recharge,
   onPreviewFile: onPreviewFileProp,
   loadRunTools,
@@ -653,6 +699,8 @@ export function TaskContent({
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
+  const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
+  const connectorName = useEventCallback(connectorNameProp);
   const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
@@ -660,7 +708,8 @@ export function TaskContent({
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
   const report = useEventCallback(
     onReport && task
-      ? (request: FeedbackRequest) => onReport({ ...request, task })
+      ? (request: FeedbackRequest) =>
+          onReport({ ...request, sessions: [task.id], taskId: task.id })
       : undefined,
   );
   const onRecharge = useEventCallback(recharge?.onOpen);
@@ -741,7 +790,15 @@ export function TaskContent({
       </Fragment>
     ) : null;
   }
-  const latestCopyableId = latestCopyableResponseId(task?.runs ?? []);
+  const latestRunInfoId = task?.runs
+    .filter(
+      (run) =>
+        run.terminal &&
+        (run.execution.model ||
+          responseCopyEligible(run) ||
+          formatRunTimestamp(locale, run.finishedAtUnixMs, nowUnixMs)),
+    )
+    .at(-1)?.id;
   const latestInputId =
     task?.runs
       .filter(
@@ -879,6 +936,37 @@ export function TaskContent({
                   })}
                 </p>
               )}
+              {record.inputSize && (
+                <p className="projection-note">
+                  {t("input.size_limit", record.inputSize)}
+                </p>
+              )}
+              {record.state === "failed" &&
+                record.reason === "checkpoint_budget_required" &&
+                task?.compactBlocker === null &&
+                onCompact && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={!synchronized || responseDisabled}
+                    onClick={onCompact}
+                  >
+                    {t("run.compact_conversation")}
+                  </Button>
+                )}
+              {record.state === "failed" &&
+                record.reason === "combined_input_too_large" &&
+                onInspectDraft && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={onInspectDraft}
+                  >
+                    {t("run.review_draft")}
+                  </Button>
+                )}
               {taskId &&
                 record.retryAvailable &&
                 onRetryInput &&
@@ -940,6 +1028,10 @@ export function TaskContent({
       t,
       taskId,
       taskTitle,
+      task?.compactBlocker,
+      onCompact,
+      onInspectDraft,
+      responseDisabled,
       retryDisabled,
       synchronized,
       onRetryInput,
@@ -1356,7 +1448,7 @@ export function TaskContent({
               taskId={task.id}
               plan={runPlan}
               isCurrent={isCurrent}
-              latestCopyable={run.id === latestCopyableId}
+              latestRunInfo={run.id === latestRunInfoId}
               latestInput={run.id === latestInputId}
               pendingUi={
                 isCurrent &&
@@ -1393,10 +1485,13 @@ export function TaskContent({
               workspaceIdentity={workspaceIdentity}
               workspaceRoot={workspaceRoot}
               onPreviewWorkspaceFile={onPreviewWorkspaceFile}
+              onCompact={task.compactBlocker === null ? onCompact : undefined}
               onPrepareRetry={onPrepareRetry}
               onRetryInput={onRetryInput}
               onDiscardInputRetry={onDiscardInputRetry}
               onOpenSettings={onOpenSettings}
+              onOpenConnectors={onOpenConnectors}
+              connectorName={connectorName}
               onPreviewFile={onPreviewFile}
               onReviewFileChanges={onReviewFileChanges}
               loadFilePreview={loadFilePreview}
@@ -1426,6 +1521,13 @@ export function TaskContent({
             <p>{t("task.created_empty_body")}</p>
           </div>
         )}
+      {task?.checkpointLimitAtRun !== undefined && (
+        <p role="status" className="projection-note">
+          {task.checkpointLimitAtRun === null
+            ? t("run.save_limit_no_point")
+            : t("run.save_limit", { run: task.checkpointLimitAtRun })}
+        </p>
+      )}
       {plan?.after.map(renderOutside)}
       {!task &&
         localSubmissions?.map((entry) => (
@@ -1450,10 +1552,13 @@ type RunExchangeProps = Pick<
   | "workspaceIdentity"
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
+  | "onCompact"
   | "onPrepareRetry"
   | "onRetryInput"
   | "onDiscardInputRetry"
   | "onOpenSettings"
+  | "onOpenConnectors"
+  | "connectorName"
   | "onPreviewFile"
   | "onReviewFileChanges"
   | "loadFilePreview"
@@ -1468,7 +1573,7 @@ type RunExchangeProps = Pick<
   outputsCount: number;
   plan: RunReadingPlan;
   isCurrent: boolean;
-  latestCopyable: boolean;
+  latestRunInfo: boolean;
   latestInput: boolean;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
@@ -1500,10 +1605,13 @@ const RunExchange = memo(function RunExchange({
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
+  onCompact,
   onPrepareRetry,
   onRetryInput,
   onDiscardInputRetry,
   onOpenSettings,
+  onOpenConnectors,
+  connectorName,
   onPreviewFile,
   onReviewFileChanges,
   loadFilePreview,
@@ -1514,7 +1622,7 @@ const RunExchange = memo(function RunExchange({
   taskId,
   plan,
   isCurrent,
-  latestCopyable,
+  latestRunInfo,
   latestInput,
   pendingUi,
   reviewingPermission,
@@ -1543,6 +1651,8 @@ const RunExchange = memo(function RunExchange({
     wasActive.current = terminal === null;
   }, [terminal]);
   const guidance = terminal?.feedback.guidance;
+  const compact = isCurrent && guidance === "compact_conversation" && onCompact;
+  const unsent = terminal?.feedback.retryUnsent && run.submission;
   const rechargeAction =
     guidance === "recharge" && rechargeAvailable && onRecharge;
   const settingsTarget =
@@ -1552,9 +1662,12 @@ const RunExchange = memo(function RunExchange({
       : guidance === "model_settings"
         ? "models"
         : null;
+  const connectorAction =
+    guidance === "review_connector" && onOpenConnectors !== undefined;
   const primarySettingsAction =
     Boolean(rechargeAction) ||
-    (settingsTarget !== null && onOpenSettings !== undefined);
+    (settingsTarget !== null && onOpenSettings !== undefined) ||
+    connectorAction;
   const canPrepareInput =
     isCurrent &&
     synchronized &&
@@ -1568,15 +1681,23 @@ const RunExchange = memo(function RunExchange({
     guidance !== "account_settings" &&
     guidance !== "model_settings" &&
     guidance !== "recharge"
-      ? t(`run.guidance.${guidance}`)
+      ? guidance === "review_connector" && terminal?.environmentFault
+        ? t("run.guidance.review_connector", {
+            name: faultConnectorName(terminal.environmentFault, connectorName),
+          })
+        : t(`run.guidance.${guidance}`)
       : undefined;
-  const summary = terminalNoticeLabel(run, t);
+  const summary = terminalNoticeLabel(run, t, connectorName);
   const responseCopyable = responseCopyEligible(run);
   const finishedTime = formatRunTimestamp(
     locale,
     run.finishedAtUnixMs,
     nowUnixMs,
   );
+  const finishedElapsed =
+    run.terminal && run.elapsedMs != null
+      ? formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)
+      : null;
   const videoPreviewLoader =
     synchronized && !responseDisabled ? loadFilePreview : undefined;
   const responseIndex = responseCopyable
@@ -1593,31 +1714,29 @@ const RunExchange = memo(function RunExchange({
     fileChangesEnabled && hasVisibleFileChanges(run.fileChanges)
       ? run.fileChanges.changes
       : null;
-  const changeFoldId =
-    readingFlow.find((entry) => entry.kind === "fold")?.identity ??
-    `run-changes:${run.id}`;
-  const hasChangeFold = readingFlow.some(
-    (entry) => entry.identity === changeFoldId,
-  );
+  const processFold = readingFlow.find((entry) => entry.kind === "fold");
+  const changeFoldId = processFold?.identity ?? `run-changes:${run.id}`;
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
       changes={visibleChanges}
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
-  let responseInfoAt = readingFlow[responseIndex]?.identity;
+  function isVisibleDelivery(entry: RunReadingEntry | ProcessFold) {
+    return (
+      entry.kind === "image" ||
+      (entry.kind === "files" && outputsEnabled && entry.outputs.length > 0) ||
+      (entry.kind === "video" && Boolean(videoPreviewLoader))
+    );
+  }
+  let responseInfoAt: string | undefined = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
-      if (
-        entry.kind === "image" ||
-        (entry.kind === "files" &&
-          outputsEnabled &&
-          entry.outputs.length > 0) ||
-        (entry.kind === "video" && videoPreviewLoader)
-      )
-        responseInfoAt = entry.identity;
+      if (isVisibleDelivery(entry)) responseInfoAt = entry.identity;
       else if (entry.kind !== "video" && entry.kind !== "files") break;
     }
+  } else if (!presentation.showTerminalNotice) {
+    responseInfoAt = readingFlow.filter(isVisibleDelivery).at(-1)?.identity;
   }
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
@@ -1641,17 +1760,20 @@ const RunExchange = memo(function RunExchange({
         <Icon name="chevron-right" />
       </button>
     );
-  const responseFooter = (
-    <>
+  const responseFooter = run.terminal &&
+    (responseCopyable || finishedTime || run.execution.model) && (
       <MessageInfoBar
         role="assistant"
         time={finishedTime}
         model={run.execution.model}
-        latest={latestCopyable}
-        onCopy={() => copyResponseMarkdown(run.output.response)}
+        latest={latestRunInfo}
+        onCopy={
+          responseCopyable
+            ? () => copyResponseMarkdown(run.output.response)
+            : undefined
+        }
       />
-    </>
-  );
+    );
   const runLinks = runFileReferenceLinks(run);
   const referenceLink = (reference: FileReferenceView): ReplyReference => ({
     label: t("file_preview.open", { path: reference.displayPath }),
@@ -1719,7 +1841,19 @@ const RunExchange = memo(function RunExchange({
   for (const segment of run.process.segments) {
     if (segment.running) runningTool = segment.running;
   }
-  const stopped = !presentation.active && run.phase !== "completed";
+  const completed = run.phase === "completed";
+  const terminalHeading = !presentation.active && (
+    <span className="run-terminal-heading">
+      {t(`task.phase.${run.phase}` as MessageId)}
+      {finishedElapsed !== null && (
+        <>
+          {" "}
+          <span aria-hidden="true">· </span>
+          {finishedElapsed}
+        </>
+      )}
+    </span>
+  );
   const supplement = (
     <>
       {renderRunSupplement?.({
@@ -1749,8 +1883,37 @@ const RunExchange = memo(function RunExchange({
             detail={guidanceText}
             announce={announceTerminal}
             action={
-              primarySettingsAction || canPrepareInput ? (
+              primarySettingsAction || canPrepareInput || compact || unsent ? (
                 <div className="run-terminal-actions">
+                  {compact && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      disabled={responseDisabled || !synchronized}
+                      onClick={compact}
+                    >
+                      {t("run.compact_conversation")}
+                    </button>
+                  )}
+                  {unsent && onRetryInput && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      disabled={retryDisabled || !synchronized}
+                      onClick={() => onRetryInput(taskId, unsent.operationId)}
+                    >
+                      {t("input.retry_original")}
+                    </button>
+                  )}
+                  {unsent && onDiscardInputRetry && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      disabled={retryDisabled || !synchronized}
+                      onClick={() =>
+                        onDiscardInputRetry(taskId, unsent.operationId)
+                      }
+                    >
+                      {t("input.discard_retry")}
+                    </button>
+                  )}
                   {rechargeAction ? (
                     <button
                       className="ai-activity-retry ai-activity-external focus-ring"
@@ -1763,6 +1926,15 @@ const RunExchange = memo(function RunExchange({
                     >
                       <Icon name="external-link" />
                       {t("settings.account_recharge")}
+                    </button>
+                  ) : connectorAction ? (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      data-primary="true"
+                      disabled={responseDisabled || !synchronized}
+                      onClick={onOpenConnectors}
+                    >
+                      {t("inbox.open_connectors")}
                     </button>
                   ) : settingsTarget && onOpenSettings ? (
                     <button
@@ -1777,7 +1949,7 @@ const RunExchange = memo(function RunExchange({
                           : "run.model_error.open_models",
                       )}
                     </button>
-                  ) : (
+                  ) : canPrepareInput ? (
                     <button
                       className="ai-activity-retry focus-ring"
                       data-primary={guidance === "prepare_retry"}
@@ -1794,7 +1966,7 @@ const RunExchange = memo(function RunExchange({
                           : "run.prepare_retry",
                       )}
                     </button>
-                  )}
+                  ) : null}
                 </div>
               ) : undefined
             }
@@ -1812,6 +1984,7 @@ const RunExchange = memo(function RunExchange({
           }
         />
       </div>
+      {!responseInfoAt && responseFooter}
       {run.conversationCoverage === "excluded" && (
         <p
           className="projection-notice run-conversation-coverage-notice"
@@ -1844,17 +2017,10 @@ const RunExchange = memo(function RunExchange({
             onClick={() => toggle(entry.identity, !open)}
           >
             <Icon name="chevron" />
-            <strong>
-              {t(
-                run.phase === "completed"
-                  ? "process.complete"
-                  : "file_changes.title",
-              )}
-            </strong>
-            {run.phase === "completed" && run.elapsedMs != null && (
-              <small>
-                {formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
-              </small>
+            {completed ? (
+              terminalHeading
+            ) : (
+              <strong>{t("file_changes.title")}</strong>
             )}
           </button>
           {open && (
@@ -2104,24 +2270,18 @@ const RunExchange = memo(function RunExchange({
               synchronized={synchronized}
             />
           )}
-        {stopped && (
-          <div className="run-terminal-heading">
-            {t(`task.phase.${run.phase}` as MessageId)}
-            {run.elapsedMs != null &&
-              " · " +
-                formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)}
-          </div>
-        )}
+        {!completed && terminalHeading}
         {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
-            {visibleChanges &&
-              !hasChangeFold &&
+            {!processFold &&
               entry.identity === detailsBefore &&
-              renderEntry({
-                kind: "fold",
-                identity: changeFoldId,
-                entries: [],
-              })}
+              (visibleChanges
+                ? renderEntry({
+                    kind: "fold",
+                    identity: changeFoldId,
+                    entries: [],
+                  })
+                : completed && terminalHeading)}
             {renderEntry(entry)}
           </Fragment>
         ))}

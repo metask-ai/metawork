@@ -29,6 +29,10 @@ pub fn isBuiltin(purpose: QueryPurpose, skill: catalog.SkillProjection) bool {
         std.mem.eql(u8, skill.source_instance_id, sources.builtin_source_instance_id);
 }
 
+pub fn canUninstallPersonalContribution(skill: catalog.SkillProjection) bool {
+    return origin(.management, skill) != null and management.validTargetEntry(skill.invocation_name);
+}
+
 fn sourceOrigin(purpose: QueryPurpose, id: []const u8, scope: agent.CatalogSourceScope) ?Origin {
     for ([_]ManagedSource{ .user_default, .workspace_default }) |known| {
         if (!std.mem.eql(u8, id, known.id())) continue;

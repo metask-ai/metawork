@@ -7,7 +7,6 @@ import type {
   SkillEnablementResult,
   SkillImportPreview,
   SkillImportTarget,
-  SkillReadScope,
   SkillSourceDiscovery,
   SkillImportEffect,
   SkillMutationReason,
@@ -27,7 +26,11 @@ import { useI18n } from "../../i18n/context.ts";
 
 type Asset = SkillManagementView["assets"][number];
 type ImportKind = "package" | "directory";
+export type SkillUseResult =
+  "opened" | "skill_unavailable" | "draft_too_large" | "connection_unavailable";
 type PreparedImport = Extract<SkillImportPreview, { status: "prepared" }>;
+type UninstallTarget =
+  { installId: string } | { skillId: string; expectedCatalogRevision: string };
 
 function ImportChoices({ onChoose }: { onChoose: (kind: ImportKind) => void }) {
   const { t } = useI18n();
@@ -109,7 +112,10 @@ function skillAttention(asset: Asset) {
 
 function skillBody(definition: string, title: string) {
   const leadingBlankLines = /^(?:[ \t]*\r?\n)+/;
-  const body = definition.replace(leadingBlankLines, "");
+  const body = definition
+    .replace(leadingBlankLines, "")
+    .replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "")
+    .replace(leadingBlankLines, "");
   const heading = /^#[ \t]+([^\r\n]+)(?:\r?\n|$)/.exec(body);
   return heading &&
     heading[1].trim().toLowerCase() === title.trim().toLowerCase()
@@ -193,9 +199,6 @@ function SkillRow({
             <strong title={asset.displayName || asset.invocationName}>
               {asset.displayName || asset.invocationName}
             </strong>
-            {asset.sourceKind === "builtin" && (
-              <span className="skill-row-builtin">{t("skills.builtin")}</span>
-            )}
           </span>
           <span
             className="skill-row-description"
@@ -242,9 +245,7 @@ export function SkillsPage({
   management,
   pluginNavigation,
   catalog,
-  scope,
-  scopeLabel,
-  scopeSelector,
+  readFailure,
   sourceDiscovery,
   query,
   refreshRequest,
@@ -260,13 +261,12 @@ export function SkillsPage({
   onRetry,
   onExport,
   onDetail,
+  onUseSkill,
 }: {
   management: SkillManagementView;
   pluginNavigation?: ReactNode;
   catalog: SkillCatalogView;
-  scope: SkillReadScope;
-  scopeLabel: string;
-  scopeSelector: ReactNode;
+  readFailure?: ReactNode;
   sourceDiscovery: SkillSourceDiscovery;
   query: string;
   refreshRequest: { busy: boolean; error: string | null };
@@ -275,7 +275,7 @@ export function SkillsPage({
   onRefresh: () => void;
   onSetEnabled: (
     skillPolicyKey: string,
-    state: "enabled" | "disabled" | "inherit",
+    state: "enabled" | "disabled",
     expectedCatalogRevision: string,
     expectedSelectionRevision: string,
   ) => Promise<SkillEnablementResult>;
@@ -297,10 +297,11 @@ export function SkillsPage({
     revision: string,
     confirmation: SkillImportEffect,
   ) => Promise<SkillMutationResult>;
-  onUninstall: (installId: string) => Promise<SkillMutationResult>;
+  onUninstall: (target: UninstallTarget) => Promise<SkillMutationResult>;
   onRetry: (installId: string) => Promise<SkillMutationResult>;
   onExport: (installId: string) => Promise<SkillExportResult>;
   onDetail: (installId: string) => Promise<SkillDetailResult>;
+  onUseSkill: (asset: Asset) => SkillUseResult;
 }) {
   const { t } = useI18n();
   const title = useRef<HTMLHeadingElement>(null);
@@ -320,7 +321,8 @@ export function SkillsPage({
   const discardRef = useRef(onDiscardImport);
   discardRef.current = onDiscardImport;
   const [busy, setBusy] = useState(false);
-  const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] =
+    useState<UninstallTarget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [enablementBusy, setEnablementBusy] = useState(false);
@@ -329,10 +331,19 @@ export function SkillsPage({
     name: string;
   } | null>(null);
 
-  const scopeAssets = management.assets;
+  const [source, setSource] = useState<"system" | "personal">("personal");
+  const assets = management.assets;
+  const sourceAssets = useMemo(
+    () =>
+      assets.filter((asset) => {
+        const system = asset.sourceKind === "builtin";
+        return source === "system" ? system : !system;
+      }),
+    [assets, source],
+  );
   const visibleAssets = useMemo(
-    () => filterSkills(scopeAssets, query),
-    [scopeAssets, query],
+    () => filterSkills(sourceAssets, query),
+    [sourceAssets, query],
   );
   const attention = visibleAssets.filter(
     (asset) =>
@@ -342,6 +353,16 @@ export function SkillsPage({
   const regular = visibleAssets.filter((asset) => !attention.includes(asset));
   const dialogOpen = selected !== null || importOpen;
   const selectedAttention = selected && skillAttention(selected);
+  const uninstallTarget: UninstallTarget | null = selected?.canUninstall
+    ? selected.installId
+      ? { installId: selected.installId }
+      : selected.skillId && catalog.revision
+        ? {
+            skillId: selected.skillId,
+            expectedCatalogRevision: catalog.revision,
+          }
+        : null
+    : null;
   const detailEnablementFailed =
     selected && enablementFailure?.identity === skillRowIdentity(selected);
   const enablementError =
@@ -349,22 +370,20 @@ export function SkillsPage({
     t("skills.error.enablement", { skill: enablementFailure.name });
   const shadowsBuiltin =
     preview?.effect === "create" &&
-    scopeAssets.some(
+    assets.some(
       (asset) =>
         asset.sourceKind === "builtin" &&
         asset.invocationName === preview.invocationName,
     );
   const showDetailMenu =
-    selected?.installId && (selected.canExport || selected.canReimport);
-  const showDetailActions =
     selected &&
     (selected.canSetEnabled ||
-      (selected.installId && (selected.canRetry || selected.canUninstall)));
+      (selected.installId && (selected.canExport || selected.canReimport)));
   const refreshing = refreshRequest.busy || catalog.availability === "loading";
 
   async function setEnablementState(
     asset: Asset,
-    state: "enabled" | "disabled" | "inherit",
+    state: "enabled" | "disabled",
   ) {
     if (
       enablementBusy ||
@@ -403,7 +422,7 @@ export function SkillsPage({
     discardPreview();
     setImportOpen(false);
     setBusy(false);
-    setConfirmUninstall(false);
+    setConfirmUninstall(null);
   }, [disabled]);
   useEffect(
     () => () => {
@@ -420,14 +439,14 @@ export function SkillsPage({
   useEffect(() => {
     if (!selected) return;
     const selectedIdentity = skillRowIdentity(selected);
-    const current = scopeAssets.find(
+    const current = assets.find(
       (asset) => skillRowIdentity(asset) === selectedIdentity,
     );
     if (current) setSelected(current);
     else closeDialog();
-    // closeDialog deliberately follows the committed scope inventory.
+    // closeDialog deliberately follows the committed inventory.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeAssets]);
+  }, [assets]);
 
   function rememberTrigger(trigger?: HTMLElement) {
     dialogTrigger.current =
@@ -456,7 +475,7 @@ export function SkillsPage({
     setBusy(false);
     setReimportTarget(null);
 
-    setConfirmUninstall(false);
+    setConfirmUninstall(null);
     setNotice(null);
     setError(null);
   }
@@ -484,7 +503,7 @@ export function SkillsPage({
     const audience = ++importAudience.current;
     const intent: SkillImportTarget = target?.installId
       ? { kind: "reimport", installId: target.installId }
-      : scope;
+      : { kind: "personal" };
     setSelected(null);
     setImportOpen(false);
     setReimportTarget(target ?? null);
@@ -507,12 +526,7 @@ export function SkillsPage({
         setError(importError(chosen.reason));
         return;
       }
-      if (
-        chosen.scope.kind !== scope.kind ||
-        (scope.kind === "project" &&
-          (scope.workspaceId !== chosen.scope.workspaceId ||
-            scope.workspaceEpoch !== chosen.scope.workspaceEpoch))
-      ) {
+      if (chosen.scope.kind !== "personal") {
         void onDiscardImport(
           chosen.previewId,
           chosen.preparationRevision,
@@ -556,6 +570,7 @@ export function SkillsPage({
       // Committed work continues in Host; closing never cancels a transaction.
       previewRef.current = null;
       setPreview(null);
+      setSource("personal");
       closeDialog();
     } catch {
       if (audience === importAudience.current) {
@@ -657,10 +672,7 @@ export function SkillsPage({
     operation &&
     operation.phase !== "prepared" &&
     operation.phase !== "cancelled" &&
-    operation.scope.kind === scope.kind &&
-    (scope.kind === "personal" ||
-      (operation.scope.workspaceId === scope.workspaceId &&
-        operation.scope.workspaceEpoch === scope.workspaceEpoch))
+    operation.scope.kind === "personal"
       ? operation
       : null;
 
@@ -668,7 +680,7 @@ export function SkillsPage({
     (check) => check.state === "error",
   )?.reason;
   const unavailable = management.availability !== "ready";
-  const empty = scopeAssets.length === 0;
+  const empty = sourceAssets.length === 0;
   const noResults = !empty && visibleAssets.length === 0;
   const refreshLabel = t(refreshing ? "skills.refreshing" : "skills.refresh");
 
@@ -682,11 +694,9 @@ export function SkillsPage({
         <header className="skills-header">
           <div>
             <h1 id="skills-title" ref={title} tabIndex={-1}>
-              {t(pluginNavigation ? "plugins.title" : "skills.title")}
+              {t("skills.title")}
             </h1>
-            <p>
-              {t(pluginNavigation ? "plugins.subtitle" : "skills.subtitle")}
-            </p>
+            <p>{t("skills.subtitle")}</p>
           </div>
           <div className="skill-header-actions">
             {!unavailable && (
@@ -721,8 +731,27 @@ export function SkillsPage({
             />
           </div>
         </header>
-        {pluginNavigation}
-        {scopeSelector}
+        {readFailure}
+        <div className="skills-navigation-row">
+          {pluginNavigation}
+          <div
+            className="skill-source-filters"
+            role="group"
+            aria-label={t("skills.source_filter")}
+          >
+            {(["system", "personal"] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                className="focus-ring"
+                aria-pressed={source === value}
+                onClick={() => setSource(value)}
+              >
+                {t(`skills.source.${value}`)}
+              </button>
+            ))}
+          </div>
+        </div>
 
         {visibleOperation && (
           <p className="skill-dialog-notice" role="status">
@@ -808,16 +837,20 @@ export function SkillsPage({
             </span>
             <h2>
               {t(
-                catalog.issues.length
-                  ? "skills.no_available_title"
-                  : "skills.empty_title",
+                source === "system"
+                  ? "skills.system_empty_title"
+                  : catalog.issues.length
+                    ? "skills.no_available_title"
+                    : "skills.empty_title",
               )}
             </h2>
             <p>
               {t(
-                catalog.issues.length
-                  ? "skills.catalog_issues_help"
-                  : "skills.empty_body",
+                source === "system"
+                  ? "skills.system_empty_body"
+                  : catalog.issues.length
+                    ? "skills.catalog_issues_help"
+                    : "skills.empty_body",
               )}
             </p>
             <ImportMenu
@@ -852,6 +885,7 @@ export function SkillsPage({
           <Dialog.Backdrop />
           <Dialog.Popup
             ref={dialog}
+            data-skill-detail={!importOpen || undefined}
             className="skill-dialog w-[min(640px,calc(100vw-32px))] gap-0 overflow-hidden p-0"
             initialFocus={dialogHeading}
             finalFocus={() =>
@@ -884,6 +918,28 @@ export function SkillsPage({
                     <Menu.Portal>
                       <Menu.Positioner align="end">
                         <Menu.Popup>
+                          {selected.canSetEnabled && (
+                            <Menu.Item
+                              disabled={
+                                busy ||
+                                disabled ||
+                                enablementBusy ||
+                                !catalog.revision
+                              }
+                              onClick={() =>
+                                void setEnablementState(
+                                  selected,
+                                  selected.enabled ? "disabled" : "enabled",
+                                )
+                              }
+                            >
+                              {t(
+                                selected.enabled
+                                  ? "skills.enablement.disable"
+                                  : "skills.enablement.enable",
+                              )}
+                            </Menu.Item>
+                          )}
                           {selected.canExport && (
                             <Menu.Item onClick={() => void runExport()}>
                               <Icon name="download" />
@@ -973,7 +1029,7 @@ export function SkillsPage({
                       </div>
                       <div className="skill-dialog-notice" role="status">
                         <strong>{t(`skills.effect.${preview.effect}`)}</strong>
-                        <p>{scopeLabel}</p>
+                        <p>{t("skills.import_target.personal")}</p>
                         <p>
                           {t(`skills.effect_body.${preview.effect}`, {
                             skill: preview.invocationName,
@@ -999,9 +1055,14 @@ export function SkillsPage({
               ) : selected ? (
                 <>
                   {selected.description && (
-                    <Dialog.Description className="skill-detail-description">
-                      {selected.description}
-                    </Dialog.Description>
+                    <div className="skill-detail-summary">
+                      <span className="skill-row-icon" aria-hidden="true">
+                        <Icon name="skill-file" />
+                      </span>
+                      <Dialog.Description className="skill-detail-description">
+                        {selected.description}
+                      </Dialog.Description>
+                    </div>
                   )}
                   {selected.enabled === false && (
                     <p className="skill-detail-status">
@@ -1039,7 +1100,7 @@ export function SkillsPage({
                 )}
               </div>
             )}
-            {(importOpen || showDetailActions) && (
+            {(importOpen || selected) && (
               <footer data-detail={!importOpen || undefined}>
                 {importOpen ? (
                   <>
@@ -1080,49 +1141,37 @@ export function SkillsPage({
                   </>
                 ) : selected ? (
                   <>
-                    {selected.canSetEnabled && (
+                    {uninstallTarget && (
                       <Button
-                        variant="secondary"
+                        ref={uninstallTrigger}
+                        variant="ghost"
+                        className="skill-detail-uninstall"
                         size="sm"
-                        disabled={
-                          busy ||
-                          disabled ||
-                          enablementBusy ||
-                          !catalog.revision
-                        }
-                        onClick={() =>
-                          void setEnablementState(
-                            selected,
-                            selected.enabled ? "disabled" : "enabled",
-                          )
-                        }
+                        disabled={busy || disabled}
+                        onClick={() => setConfirmUninstall(uninstallTarget)}
                       >
-                        {t(
-                          selected.enabled
-                            ? "skills.enablement.disable"
-                            : "skills.enablement.enable",
-                        )}
+                        {t("skills.uninstall")}
                       </Button>
                     )}
-                    {scope.kind === "project" &&
-                      selected.canSetEnabled &&
-                      selected.enablementState !== "inherit" && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={
-                            busy ||
-                            disabled ||
-                            enablementBusy ||
-                            !catalog.revision
-                          }
-                          onClick={() =>
-                            void setEnablementState(selected, "inherit")
-                          }
-                        >
-                          {t("skills.enablement.inherit")}
-                        </Button>
-                      )}
+                    {(selected.managementState === "ready" ||
+                      selected.managementState === "externally_managed") && (
+                      <span className="skill-detail-installed">
+                        <Icon name="check" />
+                        {t("skills.installed")}
+                      </span>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busy || disabled || !selected.enabled}
+                      onClick={() => {
+                        const result = onUseSkill(selected);
+                        if (result === "opened") closeDialog();
+                        else setError(t(`skills.use_failed.${result}`));
+                      }}
+                    >
+                      {t("skills.use_in_chat")}
+                    </Button>
                     {selected.installId && selected.canRetry && (
                       <Button
                         variant="secondary"
@@ -1135,32 +1184,23 @@ export function SkillsPage({
                         <Icon name="refresh" /> {t("skills.retry")}
                       </Button>
                     )}
-                    <span />
-                    {selected.installId && selected.canUninstall && (
-                      <Button
-                        ref={uninstallTrigger}
-                        variant="danger"
-                        size="sm"
-                        disabled={busy || disabled}
-                        onClick={() => setConfirmUninstall(true)}
-                      >
-                        <Icon name="trash" /> {t("skills.uninstall")}
-                      </Button>
-                    )}
                   </>
                 ) : null}
               </footer>
             )}
           </Dialog.Popup>
         </Dialog.Portal>
-        {selected?.installId && selected.canUninstall && !disabled && (
+        {selected && uninstallTarget && !disabled && (
           <AlertDialog.Root
-            open={confirmUninstall}
-            onOpenChange={setConfirmUninstall}
+            open={confirmUninstall !== null}
+            onOpenChange={(open) => {
+              if (!open) setConfirmUninstall(null);
+            }}
           >
             <AlertDialog.Portal>
               <AlertDialog.Backdrop />
               <AlertDialog.Popup
+                className="skill-uninstall-confirmation"
                 initialFocus={cancelUninstall}
                 finalFocus={uninstallTrigger}
               >
@@ -1177,7 +1217,7 @@ export function SkillsPage({
                     ref={cancelUninstall}
                     variant="secondary"
                     size="sm"
-                    onClick={() => setConfirmUninstall(false)}
+                    onClick={() => setConfirmUninstall(null)}
                   >
                     {t("common.cancel")}
                   </Button>
@@ -1185,9 +1225,10 @@ export function SkillsPage({
                     variant="danger"
                     size="sm"
                     onClick={() => {
-                      setConfirmUninstall(false);
+                      if (!confirmUninstall) return;
+                      setConfirmUninstall(null);
                       void runMutation(
-                        () => onUninstall(selected.installId!),
+                        () => onUninstall(confirmUninstall),
                         true,
                       );
                     }}

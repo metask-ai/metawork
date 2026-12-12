@@ -54,6 +54,8 @@ function startHttp() {
   let selectedMcpToolName;
   let unavailableCallId;
   let reducedMcpAuthority = false;
+  let droppedToolCall = false;
+  let brokenToolCallsSent = 0;
   const server = createServer((request, response) => {
     const chunks = [];
     let bytes = 0;
@@ -211,6 +213,11 @@ function startHttp() {
         }
         if (request.url === "/v1/messages") {
           const payload = JSON.parse(body);
+          if (options.dropFirstToolCall) {
+            respondAfterLostToolResponse(payload, response, providerCalls);
+            providerCalls += 1;
+            return;
+          }
           if (payload.model === "install-model") {
             const last = payload.messages.at(-1);
             const completed = last?.content?.some(
@@ -230,6 +237,143 @@ function startHttp() {
                     JSON.parse(
                       readFileSync(options.installRequestFile, "utf8"),
                     ),
+                  ),
+            );
+            return;
+          }
+          // Scripted Runs: the latest user text says SCRIPT:<verb>:<count>[:<tool>].
+          // `bash` calls Bash and `call` calls the named tool, once per
+          // request, until the Run has made <count> calls; then it answers
+          // with text. Each request records the latest tool result it saw.
+          if (payload.model === "scripted-model") {
+            const messages = payload.messages ?? [];
+            let commandIndex = -1;
+            let command = null;
+            for (let index = messages.length - 1; index >= 0; index -= 1) {
+              const parts = Array.isArray(messages[index].content)
+                ? messages[index].content
+                : [
+                    {
+                      type: "text",
+                      text: String(messages[index].content ?? ""),
+                    },
+                  ];
+              const found = /SCRIPT:(\S+)/.exec(
+                parts
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text ?? "")
+                  .join("\n"),
+              );
+              if (messages[index].role === "user" && found) {
+                commandIndex = index;
+                command = found[1];
+                break;
+              }
+            }
+            let calls = 0;
+            let latest = null;
+            for (const message of messages.slice(commandIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                if (part.type === "tool_result")
+                  latest = {
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  };
+              }
+            const [verb, count, ...tool] = (command ?? "").split(":");
+            trace({
+              transport: "provider",
+              direction: "scripted-request",
+              command,
+              calls,
+              latest,
+            });
+            providerCalls += 1;
+            response.writeHead(200, {
+              "content-type": "text/event-stream",
+              "cache-control": "no-cache",
+              connection: "close",
+            });
+            response.end(
+              command && calls < Number(count ?? "0")
+                ? providerToolSse(
+                    `scripted-message-${providerCalls}`,
+                    `scripted-call-${providerCalls}`,
+                    verb === "bash" ? "Bash" : tool.join(":"),
+                    verb === "bash"
+                      ? { command: "echo scripted", description: "scripted" }
+                      : { text: "scripted" },
+                  )
+                : providerTextSse(
+                    `scripted-message-${providerCalls}`,
+                    "scripted-done",
+                  ),
+            );
+            return;
+          }
+          // Selection replacement cases name the exact model-facing tool to
+          // call, which may no longer be offered, and record what was.
+          if (payload.model === "membership-model") {
+            const offered = (payload.tools ?? [])
+              .map((tool) => tool.name)
+              .filter((name) => name.startsWith("mcp__"));
+            const history = [];
+            for (const message of payload.messages ?? [])
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : [])
+                if (part.type === "tool_use") history.push({ use: part.name });
+                else if (part.type === "tool_result")
+                  history.push({
+                    result: part.tool_use_id,
+                    isError: part.is_error === true,
+                  });
+            const last = payload.messages.at(-1);
+            const parts = Array.isArray(last?.content) ? last.content : [];
+            const continuation = parts.some(
+              (part) => part.type === "tool_result",
+            );
+            const command =
+              /MEMBERSHIP:(\S+)/.exec(
+                parts
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text ?? "")
+                  .join("\n"),
+              )?.[1] ?? null;
+            trace({
+              transport: "provider",
+              direction: "membership-request",
+              offered,
+              history,
+              continuation,
+            });
+            const callName =
+              !continuation && command?.startsWith("call:")
+                ? command.slice("call:".length)
+                : null;
+            providerCalls += 1;
+            response.writeHead(200, {
+              "content-type": "text/event-stream",
+              "cache-control": "no-cache",
+              connection: "close",
+            });
+            response.end(
+              callName
+                ? providerToolSse(
+                    `membership-message-${providerCalls}`,
+                    `membership-call-${providerCalls}`,
+                    callName,
+                    { text: "membership-from-agentcore" },
+                  )
+                : providerTextSse(
+                    `membership-message-${providerCalls}`,
+                    "membership-done",
                   ),
             );
             return;
@@ -460,6 +604,37 @@ function startHttp() {
           protocolHeader,
           message,
         });
+        // The request arrived whole; the connection then drops before any
+        // response byte, so the client cannot tell whether the call ran.
+        if (
+          options.dropFirstToolCall &&
+          message.method === "tools/call" &&
+          !droppedToolCall
+        ) {
+          droppedToolCall = true;
+          trace({ transport: "http", direction: "dropped", id: message.id });
+          request.socket.destroy();
+          return;
+        }
+        // The first --broken-tool-calls tools/call requests get a 2xx
+        // JSON-RPC response for another id: the protocol is broken, so the
+        // connector reports the exchange FATAL and AgentCore retires it.
+        if (
+          message.method === "tools/call" &&
+          brokenToolCallsSent < options.brokenToolCalls
+        ) {
+          brokenToolCallsSent += 1;
+          trace({ transport: "http", direction: "broken", id: message.id });
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: `other-${message.id}`,
+              result: { content: [], isError: false },
+            }),
+          );
+          return;
+        }
         const pending = pendingPings.get(message.id);
         if (options.framing === "ping" && pending) {
           if (
@@ -568,6 +743,72 @@ function startHttp() {
       })}\n`,
     );
   });
+}
+
+// One Run: call the tool, see the call fail when its response was lost, call
+// it again on the same client, then finish once that result arrives.
+function respondAfterLostToolResponse(payload, response, call) {
+  trace({ transport: "provider", direction: "request", message: payload });
+  const mcpTools =
+    payload.tools?.filter((tool) => tool.name.startsWith("mcp__")) ?? [];
+  if (mcpTools.length !== 1)
+    throw new Error("provider received ambiguous MCP tool authority");
+  const results =
+    payload.messages
+      ?.flatMap((message) =>
+        Array.isArray(message.content) ? message.content : [],
+      )
+      .filter((content) => content.type === "tool_result") ?? [];
+  const latest = results.at(-1);
+  let providerBody;
+  if (call === 0) {
+    if (results.length !== 0) throw new Error("unexpected earlier tool result");
+    providerBody = providerToolSse(
+      "mcp-message-1",
+      "mcp-call-1",
+      mcpTools[0].name,
+      {
+        text: "echo-from-agentcore",
+      },
+    );
+  } else if (call === 1) {
+    if (results.length !== 1 || latest.is_error !== true)
+      throw new Error("the lost tool response did not fail the first call");
+    trace({ direction: "failed-tool-result", content: latest.content });
+    providerBody = providerToolSse(
+      "mcp-message-2",
+      "mcp-call-2",
+      mcpTools[0].name,
+      {
+        text: "echo-from-agentcore",
+      },
+    );
+  } else if (call === 2) {
+    const content =
+      typeof latest?.content === "string"
+        ? latest.content
+        : JSON.stringify(latest?.content ?? null);
+    trace({
+      direction: "retried-tool-result",
+      isError: latest?.is_error === true,
+      content,
+    });
+    if (
+      results.length !== 2 ||
+      latest.is_error === true ||
+      !content.includes("echo-from-agentcore")
+    )
+      throw new Error("the second call on the same client did not succeed");
+    providerBody = providerTextSse("mcp-message-3", "MCP execution complete");
+  } else {
+    throw new Error("unexpected provider call");
+  }
+  response.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+    connection: "close",
+  });
+  response.end(providerBody);
 }
 
 function providerToolSse(messageId, toolId, name, input) {
@@ -776,6 +1017,17 @@ async function handle(message, send) {
     case "tools/call": {
       if (options.protocolVersion === "2026-07-28")
         requireModernMetadata(message);
+      if (message.params?.name === "new_echo") {
+        respond(
+          send,
+          message.id,
+          result({
+            content: [{ type: "text", text: "new-echo-result" }],
+            isError: false,
+          }),
+        );
+        return;
+      }
       if (
         message.params?.name !== "echo" ||
         typeof message.params?.arguments?.text !== "string" ||
@@ -916,6 +1168,8 @@ function parseOptions(args) {
   let installRequestFile = null;
   let emptyCatalogFile = null;
   let requireEnv = false;
+  let dropFirstToolCall = false;
+  let brokenToolCalls = 0;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -948,6 +1202,12 @@ function parseOptions(args) {
       case "--require-env":
         requireEnv = true;
         break;
+      case "--drop-first-tool-call":
+        dropFirstToolCall = true;
+        break;
+      case "--broken-tool-calls":
+        brokenToolCalls = Number(args[(index += 1)] ?? "");
+        break;
       case "--expected-query":
         expectedQuery = args[++index] || null;
         break;
@@ -975,6 +1235,8 @@ function parseOptions(args) {
     !Number.isSafeInteger(delayMs) ||
     delayMs < 0 ||
     delayMs > 10_000 ||
+    !Number.isSafeInteger(brokenToolCalls) ||
+    brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
     ttlMs < 1 ||
     ttlMs > 60_000
@@ -996,5 +1258,7 @@ function parseOptions(args) {
     installRequestFile,
     emptyCatalogFile,
     requireEnv,
+    dropFirstToolCall,
+    brokenToolCalls,
   };
 }

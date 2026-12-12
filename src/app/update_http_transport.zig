@@ -7,11 +7,10 @@ pub const Cancellation = struct {
     /// Written by the worker and read after join.
     http_request: ?u64 = null,
     io: std.Io,
-    state: std.atomic.Value(u32) = .init(0),
+    state: std.Io.Event = .unset,
 
     pub fn cancel(self: *Cancellation) void {
-        self.state.store(1, .release);
-        self.io.futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        self.state.set(self.io);
     }
 };
 
@@ -36,7 +35,7 @@ pub const Adapter = struct {
 
     fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *Cancellation) Error!u16 {
         const self: *Adapter = @ptrCast(@alignCast(context));
-        if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (cancellation.state.isSet()) return error.Cancelled;
         if (self.download_consumer == .office_component) {
             const model = @import("metawork_product_office_component");
             const source = url.slice();
@@ -62,8 +61,8 @@ pub const Adapter = struct {
         const result = self.http.run(.{
             .consumer = self.download_consumer,
             .isolation = .public,
-            .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
-            .cancellation = .atomic(&cancellation.state),
+            .budget = .{ .progress = .{ .connect = .fromSeconds(15), .idle = .fromSeconds(60), .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) } },
+            .cancellation = .event(&cancellation.state),
         }, fetchInto, .{ url, sink, location });
         cancellation.http_request = result.http_request;
         return switch (result.outcome) {
@@ -92,7 +91,7 @@ pub const Adapter = struct {
 
     fn perform(context: *anyopaque, request: Request, output: []u8, cancellation: *Cancellation, diagnostic: *?update.CheckDiagnostic) Error!Response {
         const self: *Adapter = @ptrCast(@alignCast(context));
-        if (cancellation.state.load(.acquire) != 0) return error.Cancelled;
+        if (cancellation.state.isSet()) return error.Cancelled;
         const url = switch (request) {
             .manifest => update.manifest_url,
             .download => |*value| value.slice(),
@@ -107,7 +106,7 @@ pub const Adapter = struct {
             .consumer = .update,
             .isolation = .public,
             .budget = .{ .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) },
-            .cancellation = .atomic(&cancellation.state),
+            .cancellation = .event(&cancellation.state),
         }, fetch, .{ url, head, output });
         // Typed facts only. The engine reports no endpoint, address or header,
         // and Product chooses how much of this the user sees.
@@ -335,10 +334,6 @@ test "updates report where a real check stopped and why" {
     try std.testing.expectEqual(Cause.dns_failed, unresolved.?.cause);
 
     // A plain HTTP listener answering an HTTPS request fails the handshake.
-    // How finely std classifies a peer that drops a handshake is platform
-    // dependent, so this case fixes only the phase, which is the fact a real
-    // request has to carry. Each cause is pinned one by one by the engine's
-    // own injected tests instead.
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
     defer listener.deinit(std.testing.io);
@@ -360,8 +355,8 @@ test "updates report where a real check stopped and why" {
     defer std.testing.allocator.free(url);
     var handshake: ?update.CheckDiagnostic = null;
     try std.testing.expectError(error.Network, adapter.performAt(url, false, &buffer, &cancellation, .fromSeconds(5), &handshake));
-    try std.testing.expectEqual(Phase.connect, handshake.?.phase);
-    try std.testing.expect(handshake.?.cause == .tls_failed or handshake.?.cause == .connect_failed);
+    try std.testing.expectEqual(Phase.tls, handshake.?.phase);
+    try std.testing.expectEqual(Cause.tls_failed, handshake.?.cause);
 }
 
 test "updates HTTP streams an installer body and refuses an untrusted one" {

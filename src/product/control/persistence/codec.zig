@@ -43,6 +43,7 @@ fn primaryNames(comptime table: []const u8) []const []const u8 {
     if (std.mem.eql(u8, table, "workspaces") or std.mem.eql(u8, table, "tasks")) return &.{"id"};
     if (std.mem.eql(u8, table, "retained_records")) return &.{ "kind", "id", "occurrence" };
     if (std.mem.eql(u8, table, "task_ui_history")) return &.{ "task_id", "request_id" };
+    if (std.mem.eql(u8, table, "task_permission_grants")) return &.{ "task_id", "grant_id" };
     if (std.mem.eql(u8, table, "task_input_submissions")) return &.{ "task_id", "operation_id" };
     if (std.mem.eql(u8, table, "runs") or std.mem.eql(u8, table, "task_compacts")) return &.{ "task_id", "id" };
     if (std.mem.eql(u8, table, "run_thinking")) return &.{ "task_id", "run_id", "activity_order" };
@@ -473,6 +474,7 @@ fn build(allocator: std.mem.Allocator, state: wire.StateWire, preserved: wire.Pr
     for (state.tasks) |task| {
         for (task.compacts, 0..) |v, position| try batch.add("task_compacts", .{ .task_id = try batch.u(task.id), .id = try batch.u(v.id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.ui_history, 0..) |v, position| try batch.add("task_ui_history", .{ .task_id = try batch.u(task.id), .request_id = try batch.u(v.request_id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
+        for (task.permission_grants, 0..) |v, position| try batch.add("task_permission_grants", .{ .task_id = try batch.u(task.id), .grant_id = try batch.u(v.id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.input_submissions, 0..) |v, position| try batch.add("task_input_submissions", .{ .task_id = try batch.u(task.id), .operation_id = b(v.submission.operation_id), .ordinal = try ordinal(position), .payload = try batch.json(v) });
         for (task.runs) |run| for (run.additional_inputs) |v| try batch.add("run_additional_inputs", .{ .task_id = try batch.u(task.id), .run_id = try batch.u(run.id), .id = try batch.u(v.id), .payload = try batch.json(v) });
     }
@@ -553,7 +555,7 @@ pub fn loadPreserving(allocator: std.mem.Allocator, temporary: std.mem.Allocator
 fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database: sql.Database, limits: wire.Limits) !wire.StateWire {
     const roots = try query(allocator, database, "SELECT * FROM history_state", &.{});
     if (roots.values.items.len == 0) {
-        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
+        const existing = try query(allocator, database, "SELECT (SELECT COUNT(*) FROM workspaces)+(SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM run_tools)+(SELECT COUNT(*) FROM run_thinking)+(SELECT COUNT(*) FROM run_file_changes)+(SELECT COUNT(*) FROM task_compacts)+(SELECT COUNT(*) FROM task_ui_history)+(SELECT COUNT(*) FROM task_permission_grants)+(SELECT COUNT(*) FROM task_input_submissions)+(SELECT COUNT(*) FROM run_additional_inputs)+(SELECT COUNT(*) FROM retained_records) AS total", &.{});
         if (try existing.row(0).i("total") != 0) return error.MissingState;
         return error.EmptyHistory;
     }
@@ -579,6 +581,12 @@ fn loadRows(allocator: std.mem.Allocator, temporary: std.mem.Allocator, database
         for (task.ui_history, 0..) |*v, i| {
             v.* = try decisions.row(i).json(wire.UiRecordWire, "payload");
             if (v.request_id != try decisions.row(i).u("request_id")) return error.Invalid;
+        }
+        const grants = try ordered(allocator, temporary, database, "task_permission_grants", task_params);
+        task.permission_grants = try allocator.alloc(wire.PermissionGrantWire, grants.values.items.len);
+        for (task.permission_grants, 0..) |*v, i| {
+            v.* = try grants.row(i).json(wire.PermissionGrantWire, "payload");
+            if (v.id != try grants.row(i).u("grant_id")) return error.Invalid;
         }
         const submissions = try ordered(allocator, temporary, database, "task_input_submissions", task_params);
         task.input_submissions = try allocator.alloc(wire.InputSubmissionWire, submissions.values.items.len);
@@ -629,6 +637,7 @@ fn writeState(batch: *Batch, v: wire.StateWire) !void {
         .next_workspace_recent_order = try batch.u(v.next_workspace_recent_order),
         .next_task_id = try batch.u(v.next_task_id),
         .next_task_recent_order = try batch.u(v.next_task_recent_order),
+        .owned_task_floor = try batch.u(v.owned_task_floor),
         .failures_json = try batch.json(v.failures),
     });
 }
@@ -641,6 +650,7 @@ fn readState(row: Record) !wire.StateWire {
     v.next_workspace_recent_order = try row.u("next_workspace_recent_order");
     v.next_task_id = try row.u("next_task_id");
     v.next_task_recent_order = try row.u("next_task_recent_order");
+    v.owned_task_floor = try row.u("owned_task_floor");
     v.workspaces = &.{};
     v.tasks = &.{};
     v.failures = try row.json([]wire.TaskFailureWire, "failures_json");
@@ -656,6 +666,7 @@ fn writeWorkspace(batch: *Batch, v: wire.WorkspaceWire) !void {
         .display_name = b(v.display_name),
         .visible = boolean(v.visible),
         .project_entry = boolean(v.project_entry),
+        .project_pinned = boolean(v.project_pinned),
         .recent_order = try batch.u(v.recent_order),
     });
 }
@@ -669,6 +680,7 @@ fn readWorkspace(row: Record) !wire.WorkspaceWire {
     v.display_name = try row.b("display_name");
     v.visible = try row.boolean("visible");
     v.project_entry = try row.boolean("project_entry");
+    v.project_pinned = try row.boolean("project_pinned");
     v.recent_order = try row.u("recent_order");
     return v;
 }
@@ -690,10 +702,12 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .title = b(v.title),
         .title_redacted = boolean(v.title_redacted),
         .archived = boolean(v.archived),
+        .pinned = boolean(v.pinned),
         .permission_profile = t(v.permission_profile),
         .permission_interaction = t(v.permission_interaction),
         .permission_review_delegated = boolean(v.permission_review_delegated),
         .approval_revision = try batch.u(v.approval_revision),
+        .last_live_profile_run_id = try batch.u(v.lastLiveProfileRunId()),
         .binding_epoch = try batch.u(v.binding.epoch),
         .execution_generation = try batch.u(v.binding.execution_generation),
         .protocol = t(v.binding.protocol),
@@ -735,10 +749,12 @@ fn readTask(row: Record) !wire.TaskWire {
     v.title = try row.b("title");
     v.title_redacted = try row.boolean("title_redacted");
     v.archived = try row.boolean("archived");
+    v.pinned = try row.boolean("pinned");
     v.permission_profile = try row.t("permission_profile");
     v.permission_interaction = try row.t("permission_interaction");
     v.permission_review_delegated = try row.boolean("permission_review_delegated");
     v.approval_revision = try row.u("approval_revision");
+    v.last_live_profile_run_id = try row.u("last_live_profile_run_id");
     v.binding.epoch = try row.u("binding_epoch");
     v.binding.execution_generation = try row.u("execution_generation");
     v.binding.protocol = try row.t("protocol");
@@ -791,6 +807,7 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .diagnostic_truncated = boolean(v.diagnostic_truncated),
         .diagnostic_redacted = boolean(v.diagnostic_redacted),
         .model_error_json = try batch.ojson(v.model_error),
+        .environment_fault_json = try batch.ojson(v.environment_fault),
         .event_projection_failure = ot(v.event_projection_failure),
         .next_activity_order = try batch.u(v.next_activity_order),
         .input_tokens = try batch.u(v.usage.input_tokens),
@@ -831,6 +848,7 @@ fn readRun(row: Record) !wire.RunWire {
     v.diagnostic_truncated = try row.boolean("diagnostic_truncated");
     v.diagnostic_redacted = try row.boolean("diagnostic_redacted");
     v.model_error = try row.ojson(wire.ModelErrorWire, "model_error_json");
+    v.environment_fault = try row.ojson(wire.EnvironmentFaultWire, "environment_fault_json");
     v.event_projection_failure = try row.ot("event_projection_failure");
     v.next_activity_order = try row.u("next_activity_order");
     v.usage.input_tokens = try row.u("input_tokens");
@@ -951,13 +969,14 @@ fn readCheckpoint(row: Record) !?wire.CheckpointWire {
 }
 
 comptime {
-    if (std.meta.fields(wire.StateWire).len != 9) @compileError("Review every history SQL field mapping after StateWire changes");
+    if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
-    if (std.meta.fields(wire.WorkspaceWire).len != 8) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 30) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 33) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
-    // model_error is a nullable typed JSON value read and written with its Run.
-    if (std.meta.fields(wire.RunWire).len != 37) @compileError("Review every history SQL field mapping after RunWire changes");
+    // model_error and environment_fault are nullable typed JSON values read
+    // and written with their Run.
+    if (std.meta.fields(wire.RunWire).len != 38) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
     if (std.meta.fields(wire.ToolWire).len != 15) @compileError("Review every history SQL field mapping after ToolWire changes");
@@ -965,7 +984,9 @@ comptime {
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
     if (std.meta.fields(wire.CompactWire).len != 11) @compileError("Review every history SQL field mapping after CompactWire changes");
     // task_ui_history.payload stores the complete typed record, including review and output anchor.
-    if (std.meta.fields(wire.UiRecordWire).len != 15) @compileError("Review every history SQL field mapping after UiRecordWire changes");
+    if (std.meta.fields(wire.UiRecordWire).len != 18) @compileError("Review every history SQL field mapping after UiRecordWire changes");
+    // task_permission_grants.payload stores the complete typed grant record.
+    if (std.meta.fields(wire.PermissionGrantWire).len != 12) @compileError("Review history grant JSON mapping after PermissionGrantWire changes");
     if (std.meta.fields(wire.CheckpointWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointWire changes");
     if (std.meta.fields(wire.CheckpointBlobWire).len != 3) @compileError("Review history fixture coverage after CheckpointBlobWire changes");
     if (std.meta.fields(wire.CheckpointSessionWire).len != 4) @compileError("Review history fixture coverage after CheckpointSessionWire changes");

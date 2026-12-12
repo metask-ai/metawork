@@ -11,7 +11,7 @@ const models_contract = @import("metawork_product_models_contract");
 const models_ports = @import("product_models_ports");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const account_api = @import("metawork_account");
-const product_identity = @import("metawork_product_identity");
+const app_identity = @import("metawork_app_identity");
 const mcp_platform = @import("metawork_mcp_platform");
 const mcp_oauth = @import("metawork_mcp_oauth");
 const account_coordinator = @import("account_coordinator");
@@ -31,6 +31,7 @@ const mcp_bridge_adapter = @import("app/mcp_bridge_adapter.zig");
 const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
+const sensitive_places = @import("app/sensitive_places.zig");
 const office_skills = @import("app/office_skills.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
@@ -49,10 +50,25 @@ const process_spawn = @import("app_process_spawn");
 const product_update = @import("metawork_product_update");
 const update_coordinator = @import("app/update_coordinator.zig");
 pub const testInstallReceiptStartup = update_coordinator.testInstallReceiptStartup;
+
+/// Decodes through the attachment decode adapter on the calling thread with
+/// the given platform services, for test roots that link a platform decoder.
+pub fn testDecodeAttachmentImage(io: std.Io, services: native_sdk.platform.PlatformServices, bytes: []const u8, buffer: []u8, max_pixels: usize) !@import("metawork_image_pixels").Size {
+    var adapter = app_platform.Adapter.init(io, std.Thread.getCurrentId());
+    adapter.platform_services = services;
+    return attachment_images.decode(&adapter, bytes, buffer, max_pixels);
+}
 const update_http = @import("app/update_http_transport.zig");
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
+const app_settings = @import("app/settings.zig");
+const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
+const fs_clients = @import("app/fs_clients.zig");
+const drafts_coordinator = @import("app/drafts_coordinator.zig");
+const fs_contract = @import("metawork_fs_contract");
+const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
+const product_drafts = @import("metawork_product_drafts");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
@@ -105,8 +121,8 @@ fn finishRunBreadcrumb(_: ?*anyopaque, claim: u32, task_id: u64, run_id: u64) vo
 }
 
 const fault_identity: fault.Identity = .{
-    .version = product_identity.version,
-    .artifact_kind = switch (product_identity.artifact_kind) {
+    .version = app_identity.version,
+    .artifact_kind = switch (app_identity.artifact_kind) {
         .development => .development,
         .release => .release,
         .automation => .automation,
@@ -239,8 +255,20 @@ const App = struct {
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
+    /// The settings the user decides; null only before run() opens them.
+    settings: ?*app_settings.Store = null,
+    /// The fs port and data root the drafts store opens with once Product
+    /// Control has read the history; set by run().
+    drafts_files: ?fs_contract.Files = null,
+    drafts_data_root: ?[]const u8 = null,
+    drafts: ?drafts_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
+    /// Whether the previous launch ended in a recorded fault.
+    crash_fault: bool = false,
+    /// This launch's log directory and session, when it keeps logs.
+    log_launch: ?logging.Launch = null,
+    log_session_hex: [2 * @sizeOf(@import("metawork_log_contract").Session)]u8 = undefined,
     os_version: [96]u8 = undefined,
     history_restore_owner: ?*app_stores.Stores = null,
 
@@ -298,14 +326,14 @@ const App = struct {
         runtime.focusWindow(app_window.main_window_id) catch return .rejected;
         const zh = systemChinese();
         var buffer: [512]u8 = undefined;
-        const current = product_identity.commit;
-        const kind: []const u8 = switch (product_identity.build_kind) {
+        const current = app_identity.commit;
+        const kind: []const u8 = switch (app_identity.build_kind) {
             .development => if (zh) "开发版" else "development",
             .distribution => if (zh) "安装版" else "installed",
             .automation => if (zh) "自动化版" else "automation",
         };
         const sha = if (current.len == 0) "?" else current[0..@min(8, current.len)];
-        const args = .{ target.version(), target.commit[0..8], product_identity.version, kind, sha };
+        const args = .{ target.version(), target.commit[0..8], app_identity.version, kind, sha };
         const message = (if (zh) std.fmt.bufPrint(&buffer, "你刚打开的是安装版 {s} ({s})，当前运行的是 {s} {s} ({s})。要重启切换吗？", args) else std.fmt.bufPrint(&buffer, "You opened installed MetaWork {s} ({s}). MetaWork {s} {s} ({s}) is running. Restart to switch?", args)) catch return .rejected;
         self.switch_target = target;
         self.askSwitch(runtime, message, "switch", zh) catch {
@@ -395,7 +423,7 @@ const App = struct {
         try runtime.showWindow(app_window.main_window_id);
         try runtime.focusWindow(app_window.main_window_id);
         self.promptRecovery(runtime);
-        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(product_identity.version), .peer_commit = log.BuildCommit.init(product_identity.commit), .peer_build_type = product_identity.build_kind });
+        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(app_identity.version), .peer_commit = log.BuildCommit.init(app_identity.commit), .peer_build_type = app_identity.build_kind });
     }
 
     fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {
@@ -474,7 +502,7 @@ const App = struct {
                     mcp_management_host.confirmation_available,
             },
         };
-        if (product_identity.artifact_kind != .automation and self.installer_directory.len != 0) {
+        if (app_identity.artifact_kind != .automation and self.installer_directory.len != 0) {
             self.component_transport = .{ .http = self.completion_transport.http, .download_consumer = .office_component };
             self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, std.fs.path.dirname(self.installer_directory).?, @embedFile("office_input_lock"), self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
                 if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
@@ -615,8 +643,15 @@ const App = struct {
             .refresh_catalog_fn = refreshModelsCatalog,
             .reset_store_fn = resetModelsStore,
         });
+        self.dispatcher.?.setSettingsHost(.{
+            .context = self,
+            .describe_fn = describeSettings,
+            .update_fn = updateSettings,
+            .import_legacy_fn = importLegacySettings,
+        });
+        self.startDrafts(control_storage);
 
-        if (product_identity.artifact_kind != .automation) {
+        if (app_identity.artifact_kind != .automation) {
             const host = self.platform.dispatcherPlatform();
             self.update_transport = .{ .http = self.completion_transport.http };
             self.updates = .{
@@ -642,8 +677,8 @@ const App = struct {
                 .io = self.io,
                 .transport = self.feedback_transport.?.transport(),
                 .environment = .{
-                    .version = product_identity.version,
-                    .build = @tagName(product_identity.artifact_kind),
+                    .version = app_identity.version,
+                    .build = @tagName(app_identity.artifact_kind),
                     .os = @tagName(@import("builtin").os.tag),
                     .os_version = logging.osVersionText(&self.os_version) orelse "",
                     .arch = @tagName(@import("builtin").cpu.arch),
@@ -652,9 +687,20 @@ const App = struct {
                 },
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
+                .consent = .{ .context = self, .allowed_fn = automaticReportsAllowed },
             };
-            self.feedback.?.setCrash(self.crash_summary);
-            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .crash_fn = feedbackCrash });
+            if (self.log_launch) |launch| {
+                self.log_session_hex = std.fmt.bytesToHex(launch.session, .lower);
+                self.feedback.?.logs = .{
+                    .context = self,
+                    .directory = launch.directory,
+                    .session = &self.log_session_hex,
+                    .flush_fn = flushLogs,
+                };
+            }
+            self.feedback.?.automatic_reports = app_identity.build_kind == .distribution;
+            self.feedback.?.setCrash(self.crash_summary, self.crash_fault);
+            self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .describe_fn = describeFeedback });
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
             self.startInbox(control_storage, native_runtime.app_active);
@@ -662,9 +708,75 @@ const App = struct {
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
     }
 
+    /// Opens the drafts of the history Product Control read, before Bridge
+    /// ingress opens. Without a readable history the drafts stay
+    /// unavailable and the Renderer keeps them in memory only.
+    fn startDrafts(self: *App, control: *product_control.Runtime) void {
+        const files = self.drafts_files orelse return;
+        const data_root_path = self.drafts_data_root orelse return;
+        const host = self.platform.dispatcherPlatform();
+        self.drafts = .{
+            .allocator = std.heap.c_allocator,
+            .io = self.io,
+            .host = .{ .context = host.context, .wake_fn = host.wake_fn, .on_main_thread_fn = host.on_main_thread_fn },
+            .history = .{ .context = control, .identity_fn = draftsIdentity, .task_exists_fn = draftsTaskExists, .workspace_exists_fn = draftsWorkspaceExists },
+            .log_sink = self.control_configuration.log_sink,
+        };
+        const coordinator = &self.drafts.?;
+        const live = control.draftsLive(std.heap.c_allocator) catch null;
+        defer if (live) |value| value.deinit(std.heap.c_allocator);
+        const data_root = std.Io.Dir.openDirAbsolute(self.io, data_root_path, .{ .follow_symlinks = false }) catch |err| {
+            log.storageOpenFailed(self.control_configuration.log_sink, .drafts, err);
+            return;
+        };
+        defer data_root.close(self.io);
+        coordinator.start(files, data_root, if (live) |value| .{ .tasks = value.task_ids, .workspaces = value.workspace_ids } else null);
+        control.setDraftsPort(.{ .context = coordinator, .remove_task_fn = removeTaskDraft });
+        self.dispatcher.?.setDraftsHost(.{
+            .context = coordinator,
+            .describe_fn = describeDrafts,
+            .read_fn = readDraft,
+            .write_fn = writeDraft,
+            .import_legacy_fn = importLegacyDrafts,
+        });
+    }
+
+    fn draftsIdentity(context: *anyopaque) ?[32]u8 {
+        const control: *product_control.Runtime = @ptrCast(@alignCast(context));
+        return control.draftsHistoryIdentity();
+    }
+    fn draftsTaskExists(context: *anyopaque, task_id: u64) bool {
+        const control: *product_control.Runtime = @ptrCast(@alignCast(context));
+        return control.draftsTaskExists(task_id);
+    }
+    fn draftsWorkspaceExists(context: *anyopaque, workspace_id: u64) bool {
+        const control: *product_control.Runtime = @ptrCast(@alignCast(context));
+        return control.draftsWorkspaceExists(workspace_id);
+    }
+    fn removeTaskDraft(context: *anyopaque, task_id: u64) void {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        coordinator.removeTask(task_id);
+    }
+    fn describeDrafts(context: *anyopaque, output: []u8) anyerror![]const u8 {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.describe(output);
+    }
+    fn readDraft(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, slot: product_drafts.Slot) bool {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.read(responder, bridge_id, request_id, slot);
+    }
+    fn writeDraft(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, slot: product_drafts.Slot, value: ?product_drafts.Value) bool {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.write(responder, bridge_id, request_id, slot, value);
+    }
+    fn importLegacyDrafts(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, items: []const product_drafts.legacy_handoff_import.Item) bool {
+        const coordinator: *drafts_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return coordinator.importLegacy(responder, bridge_id, request_id, items);
+    }
+
     fn startUpdateChecks(coordinator: *update_coordinator.Coordinator) void {
-        coordinator.sdk_updates = product_identity.sdk_updates;
-        coordinator.start(product_identity.automatic_update_checks);
+        coordinator.sdk_updates = app_identity.sdk_updates;
+        coordinator.start(app_identity.automatic_update_checks);
     }
 
     fn startInbox(self: *App, control_storage: *product_control.Runtime, active: bool) void {
@@ -791,10 +903,64 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
     }
-    fn feedbackCrash(context: *anyopaque) ?usize {
+    fn automaticReportsAllowed(context: *const anyopaque) bool {
+        const self: *const App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        return store.automaticReportsAllowed();
+    }
+    fn describeSettings(context: *anyopaque) bridge_api.SettingsView {
         const self: *App = @ptrCast(@alignCast(context));
-        const coordinator = if (self.feedback) |*value| value else return null;
-        return if (coordinator.crashSummary()) |summary| summary.len else null;
+        const store = self.settings orelse return .{ .display_language = null, .automatic_error_reports = false, .model_setup_introduced = false, .available = false };
+        const view = store.view();
+        return .{
+            .display_language = if (view.display_language) |language| bridgeLanguage(language) else null,
+            .automatic_error_reports = view.automatic_error_reports,
+            .model_setup_introduced = view.model_setup_introduced,
+            .available = view.available,
+        };
+    }
+    fn updateSettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        var candidate = store.values;
+        if (change.display_language) |language| candidate.display_language = settingsLanguage(language);
+        if (change.automatic_error_reports) |value| candidate.automatic_error_reports = value;
+        if (change.model_setup_introduced) |value| candidate.model_setup_introduced = value;
+        store.commit(candidate) catch return false;
+        return true;
+    }
+    fn importLegacySettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        legacy_preferences_import.import(store, .{
+            .display_language = if (change.display_language) |language| settingsLanguage(language) else null,
+            .automatic_error_reports = change.automatic_error_reports,
+            .model_setup_introduced = change.model_setup_introduced,
+        }) catch return false;
+        return true;
+    }
+    const BridgeLanguage = @typeInfo(@FieldType(bridge_api.SettingsView, "display_language")).optional.child;
+    fn bridgeLanguage(language: app_settings.Language) BridgeLanguage {
+        return switch (language) {
+            inline else => |tag| @field(BridgeLanguage, @tagName(tag)),
+        };
+    }
+    fn settingsLanguage(language: BridgeLanguage) app_settings.Language {
+        return switch (language) {
+            inline else => |tag| @field(app_settings.Language, @tagName(tag)),
+        };
+    }
+    fn describeFeedback(context: *anyopaque) bridge_api.FeedbackDescription {
+        const self: *App = @ptrCast(@alignCast(context));
+        const coordinator = if (self.feedback) |*value| value else return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
+        const description = coordinator.describe();
+        return .{ .crash_bytes = description.crash_bytes, .detail_logs = description.detail_logs, .automatic_reports = description.automatic_reports };
+    }
+    /// This process writes out its log before a report packs it, until
+    /// `until`. A process that keeps no log has nothing to miss. A report's
+    /// worker thread.
+    fn flushLogs(_: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
+        return logging.flush(until) orelse true;
     }
     fn cancelUpdateDownload(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -820,7 +986,7 @@ const App = struct {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
             self.exit_logged = true;
             if (self.single_instance) |coordinator| fault.markShutdownComplete(coordinator.leaseFile());
-            logging.flush(self.log_deadline.?);
+            _ = logging.flush(self.log_deadline.?);
         }
         if (self.switch_quitting) if (self.single_instance) |coordinator| {
             app_single_instance.commitTicket(self.io, coordinator.lease.dir) catch |err| logging.warn(.@"app.instance_switch", .{ .decision = .failed, .@"error" = err, .origin = .environment });
@@ -839,6 +1005,10 @@ const App = struct {
         if (self.updates) |*coordinator| coordinator.shutdown();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
+        // Queued draft writes get a bounded wait; every request is answered
+        // before the Bridge proves quiescence.
+        if (self.control) |control| control.setDraftsPort(null);
+        if (self.drafts) |*coordinator| coordinator.shutdown(drafts_coordinator.shutdown_ms);
         if (self.single_instance) |coordinator| coordinator.stopIngress();
         if (self.dispatcher) |dispatcher| dispatcher.stopIngress();
         if (self.control) |control| {
@@ -868,7 +1038,10 @@ const App = struct {
             dispatcher.setUpdatesHost(null);
             dispatcher.setInboxHost(null);
             dispatcher.setFeedbackHost(null);
+            dispatcher.setDraftsHost(null);
         }
+        if (self.drafts) |*coordinator| coordinator.deinit();
+        self.drafts = null;
         if (self.feedback) |*coordinator| coordinator.shutdown();
         if (self.mcp_management) |*coordinator| coordinator.shutdown();
         if (self.mcp_oauth_refresh) |*coordinator| coordinator.shutdown();
@@ -1100,6 +1273,7 @@ const App = struct {
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
+                if (self.drafts) |*coordinator| coordinator.drain();
                 if (self.single_instance) |coordinator|
                     coordinator.queue.dispatch(self, handleInstanceRequest);
                 if (self.account_coordinator) |coordinator|
@@ -1273,16 +1447,30 @@ const App = struct {
     }
 };
 
+/// The words that make an interactive Session ask about a command that names
+/// a sensitive place on this platform (Product's table).
+fn sensitiveCommandWords() []const []const u8 {
+    const table = product_control.sensitive_places;
+    return switch (builtin.os.tag) {
+        .windows => table.commandWords(.windows),
+        .macos => table.commandWords(.macos),
+        else => &.{},
+    };
+}
+
 fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
-    mcp_input: ?*agent.McpRuntimeInput,
+    state_dir: []const u8,
+    protected_write_patterns: []const []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
-        .mcp_input = mcp_input,
+        .state_dir = state_dir,
+        .protected_write_patterns = protected_write_patterns,
+        .sensitive_command_words = sensitiveCommandWords(),
         .max_ui_request_bytes = pending_ui_json_capacity,
         .max_terminal_diagnostic_bytes = terminal_diagnostic_capacity,
         .event_ready_notifier = notifier,
@@ -1337,11 +1525,13 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     const Factory = struct {
         io: std.Io,
         floor: u64,
+        state_dir: []const u8,
+        protected_write_patterns: []const []const u8,
         runtime: ?*agent.Runtime = null,
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, null, self.floor) catch return null;
+            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.protected_write_patterns, self.floor) catch return null;
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1355,7 +1545,15 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     // The window passes its data root, which it alone resolved and holds the
     // instance lease for; this process keeps a record file of its own there,
     // so a fault here never overwrites the window's evidence.
-    const capturing = if (execution_host.dataRoot(init.minimal.args, init.gpa)) |data_root| installed: {
+    const data_root = execution_host.dataRoot(init.minimal.args, init.gpa) orelse
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const state: execution_host.CoreState = .{ .data_root = data_root };
+    const state_dir = state.directory(init.gpa) catch
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    // MetaWork's own data, closed to built-in Write and Edit in every mode.
+    const protected_write_patterns = app_paths.protectedWritePatterns(init.gpa, data_root) catch
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
             .data_root = data_root,
@@ -1365,10 +1563,12 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
             break :installed false;
         };
         break :installed true;
-    } else false;
+    };
     var factory: Factory = .{
         .io = init.io,
         .floor = floor,
+        .state_dir = state_dir,
+        .protected_write_patterns = protected_write_patterns,
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
@@ -1389,7 +1589,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
 /// record carries, for the same reason: the composition root owns them, and a
 /// peer that disagrees on any of them is not this build.
 const link_identity: agent_link.Identity = .{
-    .version = product_identity.version,
+    .version = app_identity.version,
     .core_manifest_sha256 = fault.digestFromHex(agent.core_manifest_sha256),
     .core_abi_revision = agent.core_abi_revision,
 };
@@ -1428,9 +1628,9 @@ fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const app_single_i
         .result = report.result,
         .stage = report.stage,
         .attempts = report.attempts,
-        .product_version = log.Version.init(product_identity.version),
-        .build_commit = log.BuildCommit.init(product_identity.commit),
-        .build_type = product_identity.build_kind,
+        .product_version = log.Version.init(app_identity.version),
+        .build_commit = log.BuildCommit.init(app_identity.commit),
+        .build_type = app_identity.build_kind,
         .peer_protocol = if (peer) |p| @as(?u16, p.revision) else null,
         .peer_reply = if (peer) |p| @as(?@TypeOf(p.status), p.status) else null,
         .peer_version = if (build) |b| log.Version.init(b.version) else null,
@@ -1479,7 +1679,7 @@ pub fn run(init: std.process.Init) !void {
         .notify_fn = app_platform.Adapter.notifyAgentEvents,
     });
     defer app.automation.deinit();
-    const archive_tool: ?product_control.AttachmentArchiveTool = if (product_identity.artifact_kind != .release) configured: {
+    const archive_tool: ?product_control.AttachmentArchiveTool = if (app_identity.artifact_kind != .release) configured: {
         const python = init.environ_map.get("METAWORK_LOCAL_ARCHIVE_PYTHON");
         const helper = init.environ_map.get("METAWORK_LOCAL_ARCHIVE_HELPER");
         if (python == null and helper == null) break :configured null;
@@ -1501,8 +1701,16 @@ pub fn run(init: std.process.Init) !void {
         app.automation.canonicalUserHome(),
     );
     defer paths_state.deinit();
+    // Reading these is a person's call; resolved once, for Product Control.
+    var sensitive_state = try sensitive_places.resolve(std.heap.c_allocator, .{
+        .home = paths_state.canonical_user_home,
+        .data = paths_state.dataDir(),
+        .roaming_app_data = init.environ_map.get("APPDATA"),
+        .local_app_data = init.environ_map.get("LOCALAPPDATA"),
+    });
+    defer sensitive_state.deinit(std.heap.c_allocator);
     app.account_path = paths_state.accountDir();
-    const interactive = product_identity.artifact_kind != .automation and
+    const interactive = app_identity.artifact_kind != .automation and
         !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
     app.interactive_launch = interactive;
     const switching = app_single_instance.awaitPrevious(init.io, init.gpa, init.minimal.args, paths_state.dataDir()) catch |err| {
@@ -1519,9 +1727,9 @@ pub fn run(init: std.process.Init) !void {
         std.heap.c_allocator,
         init.minimal.args,
         paths_state.dataDir(),
-        product_identity.runnerBundleId(),
+        app_identity.runnerBundleId(),
         interactive,
-        switching or (product_identity.artifact_kind == .development and
+        switching or (app_identity.artifact_kind == .development and
             std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1")),
         &launch_report,
     ) catch |err| {
@@ -1542,6 +1750,7 @@ pub fn run(init: std.process.Init) !void {
     }
 
     if (launch) |config| logging.install(.ui, config);
+    app.log_launch = launch;
     const quit_observer = logging.observeMenuQuit();
     defer logging.endMenuObservation(quit_observer);
     defer {
@@ -1581,13 +1790,14 @@ pub fn run(init: std.process.Init) !void {
     defer fault.clearInstanceMarker(single_instance_state.leaseFile());
     var summary_storage: [8 * 1024]u8 = undefined;
     app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
+    app.crash_fault = previous_run.faultOfLastExit() != null;
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
-        .spawn = .{ .self = .{ .data_root = paths_state.dataDir(), .parent_environment = init.environ_map } },
+        .spawn = .{ .self = .{ .data_root = paths_state.dataDir() } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
@@ -1617,10 +1827,28 @@ pub fn run(init: std.process.Init) !void {
     defer std.heap.c_allocator.free(frontend_asset_root);
     app.frontend_asset_root = frontend_asset_root;
 
+    // Application's one fs engine (docs/filesystem.md). Owners receive its
+    // Files port under their client number (src/app/fs_clients.zig).
+    var fs_engine_state: fs_engine.Engine = undefined;
+    fs_engine_state.init(init.io);
+    defer if (fs_engine_state.close(.fromNow(init.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) }))) fs_engine_state.deinit();
+
     var stores_state: app_stores.Stores = undefined;
     const log_sink = logging.sink();
     stores_state.init(init.io, std.heap.c_allocator, &paths_state, log_sink);
     defer stores_state.deinit();
+    const settings_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.settings));
+    var settings_state = if (std.Io.Dir.openDirAbsolute(init.io, paths_state.dataDir(), .{ .follow_symlinks = false })) |data_root| opened: {
+        defer data_root.close(init.io);
+        break :opened app_settings.Store.open(std.heap.c_allocator, init.io, settings_files, data_root, log_sink);
+    } else |err| unavailable: {
+        log.storageOpenFailed(log_sink, .settings, err);
+        break :unavailable app_settings.Store{ .allocator = std.heap.c_allocator, .io = init.io, .files = settings_files, .log_sink = log_sink };
+    };
+    defer settings_state.deinit();
+    app.settings = &settings_state;
+    app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
+    app.drafts_data_root = paths_state.dataDir();
     app.inbox_directory = paths_state.dataDir();
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
@@ -1636,6 +1864,7 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
+        .product_version = app_identity.version,
         .log_sink = log_sink,
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
@@ -1644,7 +1873,10 @@ pub fn run(init: std.process.Init) !void {
         },
         .directories = .{
             .canonical_user_home = paths_state.canonical_user_home,
+            .product_data_root = paths_state.dataDir(),
             .automatic_workspace_system_root = paths_state.automaticWorkspaceSystemRoot(),
+            .sensitive_places = sensitive_state.places,
+            .attachments_root = paths_state.attachmentsDir(),
             .automatic_workspace_configuration_store = if (stores_state.automatic_workspace_configuration) |*store|
                 store
             else
@@ -1813,12 +2045,12 @@ pub fn run(init: std.process.Init) !void {
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Read the previous install receipt under the primary lease before the
     // runner configures the SDK engine (which also consumes that receipt).
-    if (builtin.os.tag == .macos and product_identity.build_kind == .distribution) if (logging.sink()) |sink|
-        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(product_identity.bundle_id, product_identity.version), paths_state.dataDir(), product_identity.version, sink);
+    if (builtin.os.tag == .macos and app_identity.build_kind == .distribution) if (logging.sink()) |sink|
+        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(app_identity.bundle_id, app_identity.version), paths_state.dataDir(), app_identity.version, sink);
     try runner.runWithOptions(app.app(), .{
         .app_name = "MetaWork",
         .window_title = "MetaWork",
-        .bundle_id = product_identity.runnerBundleId(),
+        .bundle_id = app_identity.runnerBundleId(),
         .icon_path = app_window.resolveWindowIconPath(init.io, &icon_path_buffer),
         .bridge = app.bridge(mode),
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
@@ -2151,6 +2383,14 @@ pub fn testDistributionBrowserDownload() !void {
     try update_coordinator.testDistributionBrowserDownload(App.startUpdateChecks);
 }
 
+test "every Host store kept in the data directory is closed to built-in Write and Edit" {
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name }) |name| {
+        var found = false;
+        for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
+        try std.testing.expect(found);
+    }
+}
+
 test "MCP Application composition imports the startup owner" {
     std.testing.refAllDecls(App);
     comptime _ = run;
@@ -2160,6 +2400,10 @@ test "MCP Application composition imports the startup owner" {
 }
 
 test {
+    std.testing.refAllDecls(app_settings);
+    std.testing.refAllDecls(legacy_preferences_import);
+    std.testing.refAllDecls(fs_clients);
+    std.testing.refAllDecls(drafts_coordinator);
     std.testing.refAllDecls(office_skills);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
@@ -2245,6 +2489,7 @@ pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
 
 test {
     _ = app_stores;
+    _ = sensitive_places;
     _ = @import("app/history_store.zig");
     _ = @import("app/message_cache.zig");
 }
@@ -2633,7 +2878,7 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     }
     // The worker can already write every first occurrence while the Bridge
     // window is open. No timer or orderly shutdown has happened.
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     var early: [16 * 1024]u8 = undefined;
     const early_log = try tmp.dir.readFile(io, "ui.log", &early);
     try std.testing.expectEqual(20, std.mem.count(u8, early_log, "\"event\":\"renderer.error\""));
@@ -2643,7 +2888,7 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     dispatcher.stopIngress();
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--renderer");
 }
 
@@ -2761,6 +3006,8 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
         dispatcher.log_sink = records.sink();
         defer dispatcher.log_sink = logging.sink();
         var app: App = undefined;
+        // No settings store: any automatic report is refused.
+        app.settings = null;
         app.feedback = .{
             .allocator = std.testing.allocator,
             .io = io,
@@ -2769,8 +3016,9 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
             .credentials = null,
             .log_sink = records.sink(),
             .host = .{ .context = port.context, .wake_fn = port.wake_fn, .start_timer_fn = port.start_timer_fn, .cancel_timer_fn = port.cancel_timer_fn, .request_dialog_fn = port.request_dialog_fn, .cancel_dialog_fn = port.cancel_dialog_fn, .on_main_thread_fn = port.on_main_thread_fn },
+            .consent = .{ .context = &app, .allowed_fn = App.automaticReportsAllowed },
         };
-        dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .crash_fn = App.feedbackCrash });
+        dispatcher.setFeedbackHost(.{ .context = &app, .submit_fn = App.submitFeedback, .stage_fn = App.stageFeedback, .describe_fn = App.describeFeedback });
         defer dispatcher.setFeedbackHost(null);
         const prefix = "{\"generation\":\"2\",\"requestId\":\"1\",\"kind\":\"bug\",\"description\":\"x\",\"delivery\":\"";
         const key = "11111111-2222-4333-8444-555555555555";
@@ -2797,7 +3045,7 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     try Host.request(native, commands.disconnect, "{\"generation\":\"2\"}", "\"detached\":true");
     dispatcher.stopIngress();
     try Host.request(native, "metawork.scheduledTasks.runNow", "{}", "\"message\":\"BridgeStopping\"");
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--bridge");
 }
 
@@ -2997,7 +3245,7 @@ test "SDK consumption WebView recovery owns the interval, delayed prompt and use
     try std.testing.expectEqual(.user_quit, host.exit_reason);
     try std.testing.expectEqual(0, harness.null_platform.webview_reload_count);
 
-    logging.flush(logging.deadline(io, 2000));
+    _ = logging.flush(logging.deadline(io, 2000));
     const bytes = try tmp.dir.readFileAlloc(io, "ui.log", allocator, .limited(64 * 1024));
     defer allocator.free(bytes);
     try std.testing.expectEqual(6, std.mem.count(u8, bytes, "\"event\":\"app.webview_process_gone\""));

@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(io, bytes);
         } else if (std.mem.eql(u8, line, "diagnostics")) {
             const bytes = try std.json.Stringify.valueAlloc(init.gpa, .{
-                .appVersion = @import("metawork_product_identity").version,
+                .appVersion = @import("metawork_app_identity").version,
                 .inputDigest = coordinator.spec.sha256,
                 .mirror = meter.mirror.load(.monotonic),
                 .upstream = meter.upstream.load(.monotonic),

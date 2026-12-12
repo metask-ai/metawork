@@ -216,14 +216,14 @@ jobs:
             exit 0
           fi
           if [[ -n "$id" ]]; then
-            jq -n --arg name "MetaWork $TAG" \
+            jq -n --arg name "$TAG" \
               --rawfile body "$RUNNER_TEMP/release-notes.md" \
               '{name: $name, body: $body}' |
               gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" --input - >/dev/null
             printf 'Refreshed the existing draft for %s:\n%s\n' "$TAG" "$url"
           else
             url=$(gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --draft --verify-tag --title "MetaWork $TAG" \
+              --draft --verify-tag --title "$TAG" \
               --notes-file "$RUNNER_TEMP/release-notes.md")
             printf 'Created a draft for %s:\n%s\n' "$TAG" "$url"
           fi

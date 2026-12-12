@@ -12,6 +12,7 @@ const ports_module = @import("product_mcp_ports");
 const log = @import("metawork_log_contract");
 const RefreshLog = @import("refresh_log.zig");
 const RefreshCause = state_module.RefreshCause;
+const ConnectionLoss = state_module.ConnectionLoss;
 const refresh_job = @import("product_mcp_refresh_job");
 const view = @import("product_mcp_view");
 const installation = @import("installation.zig");
@@ -44,6 +45,7 @@ pub const McpAdmissionBlockReason = state_module.McpAdmissionBlockReason;
 pub const McpAdmissionReady = state_module.McpAdmissionReady;
 pub const McpAdmissionAuthority = state_module.McpAdmissionAuthority;
 pub const RecoveryMcpAuthority = state_module.RecoveryMcpAuthority;
+pub const emptyMembershipDigest = state_module.emptyMcpMembershipDigest;
 pub const McpOauthRefreshBinding = state_module.McpOauthRefreshBinding;
 pub const McpOauthRefreshBeginOutcome = state_module.McpOauthRefreshBeginOutcome;
 pub const McpOauthAuthorizationPlan = state_module.McpOauthAuthorizationPlan;
@@ -209,6 +211,7 @@ pub const Runtime = struct {
     fn installCommittedDesired(self: *Runtime, admission: McpAdmissionAuthority) void {
         self.observeOauthTime();
         policy.installCommittedDesiredState(&self.state, &self.state.management.?, admission);
+        self.pruneConnectionLosses();
         self.finishConvergence();
     }
 
@@ -316,29 +319,141 @@ pub const Runtime = struct {
         };
     }
 
-    /// Rebind the original Task's exact selectors under today's Product grants.
-    /// Null original authority stays null even while unrelated MCP state moves.
-    pub fn restoreAuthority(self: *Runtime, original: ?*const agent.McpRestoreSelection) Error!state_module.RecoveryMcpAuthority {
-        const saved = original orelse return .{ .selection = null, .catalog_generation = null };
-        var current = try self.recoveryAuthority();
-        defer current.deinit();
-        const activation = self.state.activation orelse return error.RecoveryUnavailable;
-        return .{
-            .selection = try self.ports.catalog.prepareRestoreSelection(saved, activation, if (current.selection) |selection| selection.selectedTools() else &.{}),
-            .catalog_generation = current.catalog_generation,
+    /// What a Task created now would receive, including none while MCP
+    /// admission is unavailable: what an existing Task's Session takes when
+    /// its next Run must replace the selection (see `taskPlan`). The
+    /// selection is borrowed from the published admission.
+    pub const TaskTarget = struct {
+        available: bool,
+        selection: ?*const agent.McpSelection,
+        digest: [32]u8,
+    };
+
+    /// A selection whose server the applied registry cannot name gives no
+    /// MCP tool, as an unavailable admission does; it never blocks a Task.
+    pub fn taskTarget(self: *Runtime) std.mem.Allocator.Error!TaskTarget {
+        const admission = self.selectionForNewTask();
+        const servers: []const configuration.ServerWire = if (self.state.preparation.registry) |registry| registry.value.servers else &.{};
+        const digest = state_module.mcpMembershipDigest(self.allocator, admission.selection, servers) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMcpSelection => return .{ .available = false, .selection = null, .digest = state_module.emptyMcpMembershipDigest() },
         };
+        return .{ .available = admission.available, .selection = admission.selection, .digest = digest };
     }
 
     pub fn retainTaskReference(self: *Runtime, task_id: u64, selection: ?*const agent.McpSelection) Error!void {
-        const selected = selection orelse return;
-        if (selected.selectedTools().len == 0) return;
         for (self.state.task_references.items) |reference| if (reference.task_id == task_id) return error.InvalidMcpSelection;
+        const reference = try self.prepareTaskReference(task_id, selection) orelse return;
+        self.state.task_references.appendAssumeCapacity(reference);
+        self.referencesChanged();
+    }
+
+    /// What a Task's next Run does with its Session's MCP selection.
+    pub const TaskPlan = struct {
+        /// The membership the Session should hold for the Run. When it
+        /// equals what the Session holds, the Run makes no call.
+        digest: [32]u8,
+        /// Whether replacing the selection with the target drops a tool the
+        /// user no longer configures as the Session took it, or, while the
+        /// registry cannot say what the user configures, any tool at all.
+        removes: bool,
+        /// Held tools the user still configures that the target lacks, as
+        /// their server cannot be reached, its catalog expired or its OAuth
+        /// grant is being renewed.
+        carried: usize,
+    };
+
+    /// The Task's Session follows what the user configures, not what can be
+    /// reached right now. A held tool the target lacks only because its
+    /// server is unavailable stays carried: the Session keeps its selection
+    /// and grants, and AgentCore leaves the tool out of each Run until the
+    /// server is back. So the selection is replaced only when the user
+    /// dropped something the Session holds or the target brings a tool the
+    /// Session lacks; a replacement then takes the target and lets the
+    /// carried tools go, since AgentCore refuses a selector it cannot
+    /// resolve. While the registry cannot say what the user configures,
+    /// nothing is carried and the Session takes the target, as a Task
+    /// created now would. A Task with no reference holds no MCP tool.
+    pub fn taskPlan(self: *const Runtime, task_id: u64, target: TaskTarget) std.mem.Allocator.Error!TaskPlan {
+        const held: []const state_module.McpTaskReference.Tool = for (self.state.task_references.items) |*reference| {
+            if (reference.task_id == task_id) break reference.tools;
+        } else &.{};
+        const applied: []const configuration.ServerWire = if (self.state.preparation.registry) |registry| registry.value.servers else &.{};
+        const selected: []const agent.McpActivationTool = if (target.selection) |value| value.selectedTools() else &.{};
+        const members = self.membershipRegistry();
+        const tools = try self.allocator.alloc(state_module.McpTaskReference.Tool, selected.len + held.len);
+        defer self.allocator.free(tools);
+        for (selected, tools[0..selected.len]) |tool, *entry| {
+            // `taskTarget` gives no selection whose server the applied
+            // registry cannot name.
+            const server = state_module.findMcpServer(applied, tool.server_id) orelse
+                return .{ .digest = target.digest, .removes = held.len != 0, .carried = 0 };
+            entry.* = .{ .server_id = tool.server_id, .name = tool.name, .fingerprint = configuration.runtimeDescriptorFingerprint(server) };
+        }
+        var count = selected.len;
+        var removes = false;
+        held: for (held) |tool| {
+            for (tools[0..selected.len]) |taken| {
+                if (!std.mem.eql(u8, taken.server_id, tool.server_id) or !std.mem.eql(u8, taken.name, tool.name)) continue;
+                // A new source version is a new member.
+                if (!std.mem.eql(u8, &taken.fingerprint, &tool.fingerprint)) removes = true;
+                continue :held;
+            }
+            if (members) |registry| if (state_module.mcpMembershipKeeps(registry.servers, tool)) {
+                tools[count] = tool;
+                count += 1;
+                continue :held;
+            };
+            removes = true;
+        }
+        const carried = count - selected.len;
+        if (carried == 0) return .{ .digest = target.digest, .removes = removes, .carried = 0 };
+        return .{ .digest = state_module.mcpMembershipDigestOf(tools[0..count]), .removes = removes, .carried = carried };
+    }
+
+    /// What the user configures, or null while the registry cannot say:
+    /// MCP startup has not committed, or the desired registry is unread or
+    /// its last write's outcome unknown. Without management the registry
+    /// the Runtime started with is all the user configured.
+    fn membershipRegistry(self: *const Runtime) ?configuration.RegistryWire {
+        if (!self.state.committed) return null;
+        if (self.state.management) |*management| {
+            if (management.inspect().health != .ready) return null;
+            return management.desiredRegistry();
+        }
+        return if (self.state.preparation.registry) |registry| registry.value else null;
+    }
+
+    /// Allocates everything `installTaskReference` needs, so that the
+    /// install after a successful Session replacement cannot fail.
+    pub fn prepareTaskReference(self: *Runtime, task_id: u64, selection: ?*const agent.McpSelection) Error!?state_module.McpTaskReference {
+        const selected = selection orelse return null;
+        if (selected.selectedTools().len == 0) return null;
         const registry = self.state.preparation.registry orelse return error.InvalidMcpSelection;
-        var reference = try state_module.McpTaskReference.init(self.allocator, task_id, selected, registry.value.servers);
-        errdefer reference.deinit();
-        if (self.state.management) |*management| if (management.desiredRegistry()) |desired| reference.reconcile(desired);
-        try self.state.task_references.append(self.allocator, reference);
-        self.updateMemberReferenceCounts();
+        try self.state.task_references.ensureUnusedCapacity(self.allocator, 1);
+        return state_module.McpTaskReference.init(self.allocator, task_id, selected, registry.value.servers) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMcpSelection => return error.InvalidMcpSelection,
+        };
+    }
+
+    /// Takes `prepared`, the Task's new Session membership, in place of the
+    /// previous one. A Run in progress keeps its claim.
+    pub fn installTaskReference(self: *Runtime, task_id: u64, prepared: ?state_module.McpTaskReference) void {
+        var in_flight = false;
+        for (self.state.task_references.items, 0..) |reference, index| {
+            if (reference.task_id != task_id) continue;
+            in_flight = reference.in_flight;
+            var removed = self.state.task_references.orderedRemove(index);
+            removed.deinit();
+            break;
+        }
+        if (prepared) |value| {
+            var reference = value;
+            reference.in_flight = in_flight;
+            self.state.task_references.appendAssumeCapacity(reference);
+        }
+        self.referencesChanged();
     }
 
     pub fn releaseTaskReference(self: *Runtime, task_id: u64) void {
@@ -346,16 +461,71 @@ pub const Runtime = struct {
             if (reference.task_id != task_id) continue;
             var removed = self.state.task_references.orderedRemove(index);
             removed.deinit();
-            self.updateMemberReferenceCounts();
-            self.markChanged();
-            if (!self.shutting_down) if (self.state.management) |*management| if (management.runtime_manifest) |*manifest| {
-                if (manifest.nextStep(management.desiredRegistry(), management.limits, &management.convergence) != null)
-                    _ = self.ports.notifier.notify();
-            };
+            self.referencesChanged();
             return;
         }
     }
 
+    /// Claims the Task's members for the Run about to start, before the
+    /// next lifecycle sync observes it.
+    pub fn markTaskRunStarting(self: *Runtime, task_id: u64) void {
+        for (self.state.task_references.items) |*reference| {
+            if (reference.task_id != task_id or reference.in_flight) continue;
+            self.claimTaskRun(reference);
+            self.referencesChanged();
+            return;
+        }
+    }
+
+    /// The Run starting holds what its Task's Session holds, except a member
+    /// the Session only carries and that cannot be loaded now: AgentCore
+    /// leaves its tools out of the Run, so holding it would only keep it
+    /// loaded for nothing. A member that stops being loadable once the Run
+    /// has started stays held until the Run ends.
+    fn claimTaskRun(self: *const Runtime, reference: *state_module.McpTaskReference) void {
+        reference.in_flight = true;
+        const management = if (self.state.management) |*value| value else null;
+        const members = if (management != null) self.membershipRegistry() else null;
+        for (reference.tools) |*tool| {
+            const registry = members orelse {
+                tool.unloadable_at_run_start = false;
+                continue;
+            };
+            tool.unloadable_at_run_start = state_module.mcpMembershipKeeps(registry.servers, tool.*) and
+                !configuration.runtimeLoadEligible(state_module.findMcpServer(registry.servers, tool.server_id).?, management.?.limits);
+        }
+    }
+
+    pub const TaskRunProbe = struct {
+        context: *const anyopaque,
+        running_fn: *const fn (*const anyopaque, u64) bool,
+    };
+
+    /// Aligns each reference with whether its Task has a Run in progress. A
+    /// member that only an ended Run kept is released by the next convergence.
+    pub fn syncTaskRuns(self: *Runtime, probe: TaskRunProbe) bool {
+        var changed = false;
+        for (self.state.task_references.items) |*reference| {
+            const running = probe.running_fn(probe.context, reference.task_id);
+            if (reference.in_flight == running) continue;
+            if (running) self.claimTaskRun(reference) else reference.in_flight = false;
+            changed = true;
+        }
+        if (changed) self.referencesChanged();
+        return changed;
+    }
+
+    fn referencesChanged(self: *Runtime) void {
+        self.updateMemberReferenceCounts();
+        self.markChanged();
+        if (!self.shutting_down) if (self.state.management) |*management| if (management.runtime_manifest) |*manifest| {
+            if (manifest.nextStep(management.desiredRegistry(), management.limits, &management.convergence) != null)
+                _ = self.ports.notifier.notify();
+        };
+    }
+
+    /// Only a Run in progress keeps a member the Desired registry no longer
+    /// admits. An eligible member is loaded whatever these counts say.
     fn updateMemberReferenceCounts(self: *Runtime) void {
         const management = if (self.state.management) |*value| value else return;
         const manifest = if (management.runtime_manifest) |*value| value else return;
@@ -363,7 +533,9 @@ pub const Runtime = struct {
             entry.task_references = 0;
             if (entry.state != .loaded) continue;
             for (self.state.task_references.items) |reference| {
+                if (!reference.in_flight) continue;
                 for (reference.tools) |tool| {
+                    if (tool.unloadable_at_run_start) continue;
                     if (std.mem.eql(u8, tool.server_id, entry.id)) {
                         entry.task_references += 1;
                         break;
@@ -371,44 +543,6 @@ pub const Runtime = struct {
                 }
             }
         }
-    }
-
-    /// Restore only this process-lifetime Task cap; unrelated Desired rows
-    /// cannot invalidate it and a deleted row cannot resurrect a revoked tool.
-    pub fn restoreAuthorityForTask(self: *Runtime, task_id: u64, original: ?*const agent.McpRestoreSelection) Error!state_module.RecoveryMcpAuthority {
-        const saved = original orelse return .{ .selection = null, .catalog_generation = null };
-        if (saved.isEmpty()) return .{ .selection = null, .catalog_generation = null };
-        if (self.shutting_down or self.state.runtime_uncertain or self.state.activation_failed or !self.state.committed) return error.RecoveryUnavailable;
-        const management = if (self.state.management) |*value| value else return error.RecoveryUnavailable;
-        if (management.inspect().health != .ready) return error.RecoveryUnavailable;
-        const desired = management.desiredRegistry() orelse return error.RecoveryUnavailable;
-        const activation = self.state.activation orelse return error.RecoveryUnavailable;
-        const reference = for (self.state.task_references.items) |*value| {
-            if (value.task_id == task_id) break value;
-        } else return error.RecoveryUnavailable;
-        var tools: std.ArrayList(agent.McpActivationTool) = .empty;
-        defer tools.deinit(self.allocator);
-        const age_ms = activation.catalogAgeMs() orelse return error.RecoveryUnavailable;
-        for (reference.tools) |tool| {
-            if (state_module.findMcpServer(desired.servers, tool.server_id)) |server| {
-                if (server.enabled and !std.mem.eql(u8, &tool.fingerprint, &configuration.runtimeDescriptorFingerprint(server))) return error.RecoveryUnavailable;
-            }
-            if (!tool.allowed) continue;
-            const binding = for (activation.serverHealth()) |health| {
-                if (std.mem.eql(u8, health.id, tool.server_id)) break health.binding_identity;
-            } else continue;
-            const fresh = for (activation.catalogServers()) |server| {
-                if (std.mem.eql(u8, &server.binding_identity, &binding)) break server.fresh and age_ms < server.ttl_remaining_ms;
-            } else false;
-            if (fresh) try tools.append(self.allocator, .{ .server_id = tool.server_id, .name = tool.name });
-        }
-        return .{
-            .selection = self.ports.catalog.prepareRestoreSelection(saved, activation, tools.items) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.RecoveryUnavailable,
-            },
-            .catalog_generation = activation.catalogGeneration(),
-        };
     }
 
     pub fn inspectDesiredConfiguration(
@@ -576,7 +710,225 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.state.refresh_failures = 0;
         self.state.refresh_paused = false;
-        return self.queueRefresh(.user, invalidate_admission, true);
+        // A user refresh starts automatic reconnection over.
+        for (self.state.connection_losses.items) |*loss| {
+            if (loss.exhausted) self.markChanged();
+            loss.attempts = 0;
+            loss.exhausted = false;
+            loss.next_attempt_ms = null;
+        }
+        const queued = try self.queueRefresh(.user, invalidate_admission, true);
+        _ = self.driveConnectionRecovery();
+        return queued;
+    }
+
+    /// AgentCore retired `server_id`'s connection: its tools fail until a
+    /// catalog refresh opens a replacement. The member must still be loaded
+    /// with the same source; anything else is a late report for a member the
+    /// Runtime no longer holds. Admission is left as it is: blocking it would
+    /// make each Task drop every MCP tool and its Session grants at its next
+    /// Run, and a Run already admitted keeps its environment anyway.
+    ///
+    /// Until a refresh proves the member reconnected, further reports belong
+    /// to the same loss and change nothing: a reconnection refresh whose own
+    /// handshake fails reports too, and must not start its count over.
+    pub fn observeConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
+        if (self.shutting_down) return false;
+        if (!self.connectionRecoverable(server_id, &source)) return false;
+        const reported_after = self.nextRefreshGeneration();
+        const losses = &self.state.connection_losses;
+        const existing = for (losses.items) |*loss| {
+            if (std.mem.eql(u8, loss.server_id, server_id)) break loss;
+        } else null;
+        if (existing) |loss| {
+            if (std.mem.eql(u8, &loss.source, &source)) return false;
+            // Another source of the same id is another member's loss.
+            loss.* = .{ .server_id = loss.server_id, .source = source, .reported_after = reported_after };
+        } else {
+            try losses.ensureUnusedCapacity(self.allocator, 1);
+            const owned = try self.allocator.dupe(u8, server_id);
+            losses.appendAssumeCapacity(.{ .server_id = owned, .source = source, .reported_after = reported_after });
+        }
+        if (self.ports.log_sink) |sink| sink.record(.warn, .@"mcp.connection_lost", .{
+            .mcp_server_id = log.OpaqueId.mcpServer(server_id),
+            .origin = log.Origin.external_service,
+        });
+        self.markChanged();
+        _ = self.driveConnectionRecovery();
+        return true;
+    }
+
+    /// Only a member the Runtime serves at `source`, and that the user has
+    /// enabled at that same source, has a connection to recover. A disabled
+    /// member kept for a Run in progress has none, and neither has one an
+    /// edit or a removal is about to take away.
+    fn connectionRecoverable(self: *const Runtime, server_id: []const u8, source: *const [32]u8) bool {
+        const management = if (self.state.management) |*value| value else return false;
+        const manifest = if (management.runtime_manifest) |*value| value else return false;
+        const loaded = for (manifest.entries) |entry| {
+            if (std.mem.eql(u8, entry.id, server_id))
+                break entry.state == .loaded and std.mem.eql(u8, &entry.state.loaded, source);
+        } else false;
+        if (!loaded) return false;
+        const desired = management.desiredRegistry() orelse return false;
+        const server = state_module.findMcpServer(desired.servers, server_id) orelse return false;
+        return server.enabled and std.mem.eql(u8, &configuration.runtimeDescriptorFingerprint(server), source);
+    }
+
+    /// The request generation the next refresh to open connections will
+    /// carry: a queued one that has not started yet, or the one after.
+    fn nextRefreshGeneration(self: *const Runtime) u64 {
+        if (self.refresh_job == null and self.state.refresh_pending != null)
+            return self.state.refresh_request_generation;
+        return self.state.refresh_request_generation +| 1;
+    }
+
+    /// The refresh running, or else the one queued to start.
+    fn comingRefreshGeneration(self: *const Runtime) ?u64 {
+        if (self.refresh_job) |job| return job.request_generation;
+        if (self.state.refresh_pending != null) return self.state.refresh_request_generation;
+        return null;
+    }
+
+    /// Gives each loss due for an attempt a refresh that opens its
+    /// connections after the loss: one already coming, or a new one. A
+    /// running refresh that started before the loss cannot stand in for an
+    /// attempt; its completion drives again. A paused catalog refreshes
+    /// nothing, so the losses wait and carry on once a refresh or an apply
+    /// lifts the pause. A loss keeps its due time until a refresh carries its
+    /// attempt, so when none can be queued the timer still comes back for
+    /// it. Returns whether a refresh was queued.
+    fn driveConnectionRecovery(self: *Runtime) bool {
+        if (self.shutting_down or self.state.connection_losses.items.len == 0) return false;
+        if (self.state.refresh_paused) return false;
+        const now_ms = self.ports.timer.now();
+        const coming = self.comingRefreshGeneration();
+        var needs_refresh = false;
+        for (self.state.connection_losses.items) |*loss| {
+            if (loss.exhausted) continue;
+            if (loss.recovery_generation) |generation| {
+                if (coming == generation) continue;
+                // Its refresh will not run: an apply or a pause dropped it,
+                // or shutdown cancelled it. That is no attempt.
+                loss.recovery_generation = null;
+            }
+            if (!attemptDue(loss, now_ms)) continue;
+            if (coming) |generation| if (generation >= loss.reported_after) {
+                beginAttempt(loss, generation);
+                continue;
+            };
+            needs_refresh = true;
+        }
+        if (!needs_refresh or self.refresh_job != null) return false;
+        // A refresh that fails to start may still be queued to start later.
+        _ = self.queueRefresh(.connection_lost, false, false) catch {};
+        const queued = self.comingRefreshGeneration() orelse {
+            self.holdConnectionRecovery(now_ms);
+            return false;
+        };
+        for (self.state.connection_losses.items) |*loss| {
+            if (loss.exhausted or loss.recovery_generation != null or !attemptDue(loss, now_ms)) continue;
+            if (queued >= loss.reported_after) beginAttempt(loss, queued);
+        }
+        return true;
+    }
+
+    fn attemptDue(loss: *const ConnectionLoss, now_ms: ?u64) bool {
+        const due = loss.next_attempt_ms orelse return true;
+        const now = now_ms orelse return false;
+        return now >= due;
+    }
+
+    /// `generation` carries the loss's next attempt; its end settles it.
+    fn beginAttempt(loss: *ConnectionLoss, generation: u64) void {
+        loss.recovery_generation = generation;
+        loss.next_attempt_ms = null;
+    }
+
+    /// No refresh could be queued for the attempts due now, so they keep
+    /// their due times and the timer comes back for them, no sooner than a
+    /// second from now: what kept the refresh out rarely clears at once.
+    fn holdConnectionRecovery(self: *Runtime, now_ms: ?u64) void {
+        if (now_ms) |now|
+            self.state.refresh_not_before_ms = @max(self.state.refresh_not_before_ms orelse 0, now +| 1_000);
+        self.rearmRefreshTimer();
+    }
+
+    /// Settles what a completed refresh shows. Any refresh that opened its
+    /// connections after a loss and finds the server ready ends the loss,
+    /// whatever started the refresh and whatever the loss was doing. Only
+    /// the end of the loss's own attempt without the server ready counts:
+    /// the next attempt waits, and after the last one automatic reconnection
+    /// stops. A refresh the catalog made for its own reasons costs nothing.
+    fn settleConnectionLosses(self: *Runtime, generation: u64, activation: ?*const agent.McpActivation) void {
+        const now_ms = self.ports.timer.now();
+        const losses = &self.state.connection_losses;
+        var index: usize = 0;
+        while (index < losses.items.len) {
+            const loss = &losses.items[index];
+            // Ready as the MCP page shows it: connected, with a fresh catalog.
+            const ready = generation >= loss.reported_after and
+                if (activation) |current| state_module.serverReady(current, loss.server_id) else false;
+            if (ready) {
+                if (self.ports.log_sink) |sink| sink.record(.info, .@"mcp.connection_restored", .{
+                    .mcp_server_id = log.OpaqueId.mcpServer(loss.server_id),
+                    .attempts = loss.attempts,
+                });
+                self.allocator.free(loss.server_id);
+                _ = losses.orderedRemove(index);
+                self.markChanged();
+                continue;
+            }
+            if (loss.recovery_generation == generation) {
+                loss.recovery_generation = null;
+                loss.attempts +|= 1;
+                if (loss.attempts >= ConnectionLoss.max_attempts or now_ms == null) {
+                    self.exhaustConnectionLoss(loss);
+                } else {
+                    loss.next_attempt_ms = now_ms.? +| ConnectionLoss.retry_delays_ms[loss.attempts - 1];
+                }
+            }
+            index += 1;
+        }
+    }
+
+    fn exhaustConnectionLoss(self: *Runtime, loss: *ConnectionLoss) void {
+        loss.exhausted = true;
+        loss.next_attempt_ms = null;
+        loss.recovery_generation = null;
+        if (self.ports.log_sink) |sink| sink.record(.warn, .@"mcp.connection_recovery_stopped", .{
+            .mcp_server_id = log.OpaqueId.mcpServer(loss.server_id),
+            .attempts = loss.attempts,
+        });
+        self.markChanged();
+    }
+
+    /// Drops the losses of members with no connection left to recover: no
+    /// longer held, held at another source, disabled, edited or removed.
+    fn pruneConnectionLosses(self: *Runtime) void {
+        const losses = &self.state.connection_losses;
+        var index: usize = 0;
+        while (index < losses.items.len) {
+            const loss = losses.items[index];
+            if (self.connectionRecoverable(loss.server_id, &loss.source)) {
+                index += 1;
+                continue;
+            }
+            self.allocator.free(loss.server_id);
+            _ = losses.orderedRemove(index);
+            self.markChanged();
+        }
+    }
+
+    fn nextConnectionRecoveryMs(self: *const Runtime) ?u64 {
+        if (self.state.refresh_paused) return null;
+        var earliest: ?u64 = null;
+        for (self.state.connection_losses.items) |loss| {
+            if (loss.exhausted) continue;
+            const due = loss.next_attempt_ms orelse continue;
+            earliest = @min(earliest orelse due, due);
+        }
+        return earliest;
     }
 
     fn queueRefresh(self: *Runtime, cause: RefreshCause, invalidate_admission: bool, visible: bool) Error!bool {
@@ -673,6 +1025,10 @@ pub const Runtime = struct {
             return true;
         }
         if (self.state.refresh_paused) return true;
+        if (self.driveConnectionRecovery()) {
+            self.rearmRefreshTimer();
+            return true;
+        }
         if (self.state.refresh_deadline_ms) |deadline| if (self.ports.timer.now()) |now_ms|
             if (now_ms < deadline) {
                 self.rearmRefreshTimer();
@@ -722,6 +1078,7 @@ pub const Runtime = struct {
         self.refresh_job = null;
         const still_current = !self.shutting_down and
             self.state.refresh_request_generation == job.request_generation;
+        const refreshed = job_state == .completed and job.outcome == .activated;
         switch (job_state) {
             .completed => switch (job.outcome) {
                 .activated => |activated| {
@@ -795,9 +1152,12 @@ pub const Runtime = struct {
             if (job_state == .completed) self.reportRefreshStats(false);
             if (self.ports.timer.now()) |now_ms|
                 self.state.refresh_not_before_ms = @max(self.state.refresh_not_before_ms orelse 0, now_ms +| 1_000);
+            if (job_state == .completed)
+                self.settleConnectionLosses(job.request_generation, if (refreshed) self.state.activation else null);
         }
         job.deinit();
         self.releaseBoundary();
+        _ = self.driveConnectionRecovery();
         return true;
     }
 
@@ -1019,6 +1379,7 @@ pub const Runtime = struct {
         self.state.preparation.deinit();
         self.state.preparation = preparation.take();
         management.installRuntimeManifest(manifest);
+        self.pruneConnectionLosses();
         self.updateMemberReferenceCounts();
         if (self.state.apply_target) |target| management.convergence.applied(target);
         self.state.apply_target = null;
@@ -1052,6 +1413,8 @@ pub const Runtime = struct {
             .origin = if (activation_failed) @as(?log.Origin, .unknown) else null,
         });
         self.releaseBoundary();
+        // An apply clears any queued refresh; a loss still waiting asks again.
+        _ = self.driveConnectionRecovery();
         return true;
     }
 
@@ -2589,6 +2952,9 @@ pub const Runtime = struct {
     fn pauseRefresh(self: *Runtime, reason: PauseReason, origin: log.Origin) void {
         if (self.state.refresh_paused) return;
         self.state.refresh_paused = true;
+        // Lost connections wait out the pause and show reconnection stopped;
+        // they carry on, with the attempts they had, once it lifts.
+        if (self.state.connection_losses.items.len != 0) self.markChanged();
         if (self.ports.log_sink) |sink| sink.record(.@"error", .@"mcp.refresh_paused", .{
             .reason = reason,
             .failures = self.state.refresh_failures,
@@ -2679,7 +3045,11 @@ pub const Runtime = struct {
                 self.armRefreshAt(expiry);
             return;
         }
-        var deadline_ms = self.state.refresh_deadline_ms orelse return;
+        const recovery_ms = self.nextConnectionRecoveryMs();
+        var deadline_ms = if (self.state.refresh_deadline_ms) |deadline|
+            @min(deadline, recovery_ms orelse deadline)
+        else
+            recovery_ms orelse return;
         if (self.state.refresh_not_before_ms) |floor| deadline_ms = @max(floor, deadline_ms);
         if (self.state.expiry_deadline_ms) |expiry| if (self.state.admissionFresh() and expiry > now_ms) {
             deadline_ms = @min(expiry, deadline_ms);
@@ -2788,10 +3158,6 @@ const TestHarness = struct {
         return null;
     }
 
-    fn prepareRestoreSelection(_: *anyopaque, _: *const agent.McpRestoreSelection, _: *const agent.McpActivation, _: []const agent.McpActivationTool) ports_module.CatalogError!*agent.McpSelection {
-        return error.InvalidMcpSelection;
-    }
-
     fn now(context: ?*anyopaque) ?u64 {
         const self: *TestHarness = @ptrCast(@alignCast(context.?));
         return self.now_ms;
@@ -2830,7 +3196,6 @@ const TestHarness = struct {
                 .context = self,
                 .activate_fn = activate,
                 .create_admission_selection_fn = createAdmissionSelection,
-                .prepare_restore_selection_fn = prepareRestoreSelection,
             },
             .timer = .{
                 .enabled = true,
@@ -2961,7 +3326,8 @@ fn testRetainOauthTaskReference(runtime: *Runtime) !void {
         const owned = arena.allocator();
         const tools = try owned.alloc(state_module.McpTaskReference.Tool, 1);
         tools[0] = .{ .server_id = try owned.dupe(u8, "oauth"), .name = try owned.dupe(u8, "echo"), .fingerprint = configuration.runtimeDescriptorFingerprint(runtime.state.management.?.desiredRegistry().?.servers[0]) };
-        break :reference .{ .arena = arena, .task_id = 7, .tools = tools };
+        // A Task with a Run in progress: only that keeps a disabled member.
+        break :reference .{ .arena = arena, .task_id = 7, .tools = tools, .in_flight = true };
     };
     runtime.state.task_references.appendAssumeCapacity(reference);
     runtime.updateMemberReferenceCounts();
@@ -3301,7 +3667,8 @@ test "disabled retained OAuth auth refusal is terminal and does not prevent fina
             const owned = arena.allocator();
             const tools = try owned.alloc(state_module.McpTaskReference.Tool, 1);
             tools[0] = .{ .server_id = try owned.dupe(u8, "oauth"), .name = try owned.dupe(u8, "echo"), .fingerprint = source };
-            break :reference .{ .arena = arena, .task_id = 7, .tools = tools };
+            // A Task with a Run in progress: only that keeps a disabled member.
+            break :reference .{ .arena = arena, .task_id = 7, .tools = tools, .in_flight = true };
         };
         runtime.state.task_references.appendAssumeCapacity(reference);
         runtime.updateMemberReferenceCounts();
@@ -3317,6 +3684,42 @@ test "disabled retained OAuth auth refusal is terminal and does not prevent fina
         defer removal.deinit();
         try std.testing.expectEqual(.remove, removal.target.kind);
     }
+}
+
+test "only a Task with a Run in progress keeps a disabled member and its OAuth renewal" {
+    var effects = OauthTestEffects{};
+    var harness = TestHarness{};
+    var runtime = try testGrantedOauthRuntime(&effects, &harness, true, 90_000);
+    defer runtime.deinit();
+    var step = (try runtime.prepareConfigurationStep(3, .automatic)).?;
+    defer step.deinit();
+    var manifest = (try configuration.RuntimeManifest.candidate(std.testing.allocator, &step.preparation)).?;
+    try std.testing.expect(runtime.completeConfigurationApply(3, &step.preparation, &manifest, null, null, false));
+    step.preparation = .{ .allocator = std.testing.allocator, .state = .empty };
+    try testRetainOauthTaskReference(&runtime);
+    try std.testing.expectEqual(.saved, try runtime.setServerEnabled(3, .{ .server_id = "oauth", .enabled = false }));
+    const server = runtime.state.management.?.desiredRegistry().?.servers[0];
+    try std.testing.expectEqual(@as(u32, 1), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    try std.testing.expect(policy.runtimeOauthRefreshEligible(&runtime.state, server));
+
+    const Probe = struct {
+        fn idle(_: *const anyopaque, _: u64) bool {
+            return false;
+        }
+    };
+    // The Run ended: the Task's next Run replaces its selection, so nothing
+    // holds the disabled member or renews its grant.
+    try std.testing.expect(runtime.syncTaskRuns(.{ .context = &harness, .running_fn = Probe.idle }));
+    try std.testing.expectEqual(@as(u32, 0), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    try std.testing.expect(!policy.runtimeOauthRefreshEligible(&runtime.state, server));
+    try std.testing.expect(!runtime.syncTaskRuns(.{ .context = &harness, .running_fn = Probe.idle }));
+    // A starting Run claims the member before any lifecycle sync sees it.
+    runtime.markTaskRunStarting(7);
+    try std.testing.expectEqual(@as(u32, 1), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    // A replacement with no MCP tool leaves the Task nothing to hold.
+    runtime.installTaskReference(7, null);
+    try std.testing.expectEqual(@as(u32, 0), runtime.state.management.?.runtime_manifest.?.entries[0].task_references);
+    try std.testing.expectEqual(@as(usize, 0), runtime.state.task_references.items.len);
 }
 
 test "expired nonrefreshable replacement fails with login available and preserves the loaded member" {
@@ -4659,4 +5062,680 @@ test "MCP process observations reject old attempts and changed sources" {
     observation.source = configuration.runtimeDescriptorFingerprint(server);
     try std.testing.expectEqual(.saved, try runtime.updateStdioConnection(2, .{ .server_id = &id, .display_name = "Local", .command = "other-node", .negotiation = "automatic", .timeout_ms = 30000, .auth_mode = .none }));
     try std.testing.expect(!try runtime.observeProcess(observation));
+}
+
+/// One approved, loaded member, as an apply leaves it, with no catalog yet.
+const ConnectionLossTest = struct {
+    harness: TestHarness = .{},
+    effects: OauthTestEffects = .{},
+    records: log.testing.Records = .{},
+    runtime: Runtime = undefined,
+    source: [32]u8 = undefined,
+
+    fn init(self: *ConnectionLossTest, transport: []const u8) !void {
+        const allocator = std.testing.allocator;
+        var wire: configuration.ServerWire = .{
+            .id = test_server_id,
+            .namespace = "fixture",
+            .display_name = "Fixture",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 1000,
+            .transport = if (std.mem.eql(u8, transport, "stdio"))
+                .{ .kind = "stdio", .command = "node" }
+            else
+                .{ .kind = "streamable_http", .url = "https://example.test/mcp" },
+            .auth = .{ .kind = "none", .oauth = null },
+            .connection_approval = null,
+            .tools = &.{},
+        };
+        const fingerprint = configuration.connectionFingerprint(wire);
+        wire.connection_approval = .{ .fingerprint = &fingerprint };
+        var servers = [_]configuration.ServerWire{wire};
+        const registry: configuration.RegistryWire = .{ .schema_version = configuration.schema_version, .generation = 1, .oauth_operation = null, .servers = &servers };
+        var bytes: [8192]u8 = undefined;
+        const encoded = try configuration.encode(&bytes, registry, test_limits);
+        var initial = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var empty = (try configuration.RuntimeManifest.candidate(allocator, &.{ .allocator = allocator, .state = .empty })).?;
+        var startup = (try Startup.prepare(allocator, .{
+            .preparation = &initial,
+            .management = .{
+                .persistence = .{ .context = &self.effects, .available = true, .commit_journal_fn = OauthTestEffects.journal, .commit_registry_fn = OauthTestEffects.registry, .clear_journal_fn = OauthTestEffects.clear },
+                .credentials = .{ .context = &self.effects, .available = true, .probe_fn = OauthTestEffects.probe, .create_fn = OauthTestEffects.create, .delete_fn = OauthTestEffects.delete },
+                .locator_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .identity_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .limits = test_limits,
+                .runtime_manifest = &empty,
+            },
+        })).?;
+        var ports = self.harness.ports();
+        ports.log_sink = self.records.sink();
+        self.runtime = startup.takeRuntime(ports);
+        errdefer self.runtime.deinit();
+        _ = self.runtime.syncInitialHealth();
+        var preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var installed = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+        try std.testing.expect(try self.runtime.beginConfigurationApply(1));
+        try std.testing.expect(self.runtime.completeConfigurationApply(1, &preparation, &installed, null, null, false));
+        self.source = configuration.runtimeDescriptorFingerprint(self.runtime.state.management.?.desiredRegistry().?.servers[0]);
+        self.records.count = 0;
+    }
+
+    fn deinit(self: *ConnectionLossTest) void {
+        self.runtime.deinit();
+    }
+
+    /// The first catalog after the apply, as the next due refresh gives it.
+    fn firstCatalog(self: *ConnectionLossTest) !void {
+        try std.testing.expect(try self.runtime.requestRefresh(false));
+        try self.refresh(.ready);
+        self.harness.now_ms += 10_000;
+        self.records.count = 0;
+    }
+
+    fn refresh(self: *ConnectionLossTest, state: agent.mcp.catalog.ActivationServerState) !void {
+        // A fresh hour-long catalog: no TTL refresh unless a test asks.
+        try self.refreshTtl(state, std.time.ms_per_hour);
+    }
+
+    fn refreshTtl(self: *ConnectionLossTest, state: agent.mcp.catalog.ActivationServerState, ttl_ms: u64) !void {
+        // Another healthy server keeps the refresh itself a success.
+        const health = [_]ActivationServer{ testHealth(test_server_id, state), testHealth("mcp-other", .ready) };
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(ttl_ms)};
+        try finishTestRefresh(&self.runtime, &self.harness, .{ .activated = try testActivation(&self.harness, &health, &catalog) });
+    }
+
+    /// The same configuration applied again, as any apply ends.
+    fn reapply(self: *ConnectionLossTest) !void {
+        const allocator = std.testing.allocator;
+        const registry = self.runtime.state.management.?.desiredRegistry().?;
+        var bytes: [8192]u8 = undefined;
+        const encoded = try configuration.encode(&bytes, registry, test_limits);
+        // The apply takes both.
+        var preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var installed = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+        try std.testing.expect(try self.runtime.beginConfigurationApply(registry.generation));
+        try std.testing.expect(self.runtime.completeConfigurationApply(registry.generation, &preparation, &installed, null, null, false));
+    }
+
+    fn loss(self: *ConnectionLossTest) *ConnectionLoss {
+        return &self.runtime.state.connection_losses.items[0];
+    }
+
+    fn parsedProjection(self: *ConnectionLossTest, bytes: []u8) !std.json.Parsed(std.json.Value) {
+        const written = try testMcpProjection(&self.runtime, bytes);
+        return std.json.parseFromSlice(std.json.Value, std.testing.allocator, written, .{});
+    }
+
+    fn expectStatus(self: *ConnectionLossTest, status: []const u8, recovery: ?[]const u8) !void {
+        var bytes: [16 * 1024]u8 = undefined;
+        var parsed = try self.parsedProjection(&bytes);
+        defer parsed.deinit();
+        const value = parsed.value.object.get("servers").?.array.items[0].object;
+        try std.testing.expectEqualStrings(status, value.get("runtimeStatus").?.string);
+        if (recovery) |phase|
+            try std.testing.expectEqualStrings(phase, value.get("connectionRecovery").?.string)
+        else
+            try std.testing.expect(value.get("connectionRecovery").? == .null);
+    }
+};
+
+test "a lost connection shows disconnected, keeps admission and reconnects through one refresh" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try t.expectStatus("ready", null);
+
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.expectStatus("disconnected", "reconnecting");
+    // Admission stays as it was: a blocked admission would strip every Task's
+    // MCP tools and Session grants at its next Run.
+    try std.testing.expect(t.runtime.state.admission == .ready);
+    try std.testing.expect(t.harness.queued != null);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    try t.expectStatus("ready", null);
+    try t.records.expect(0, .@"mcp.connection_lost", .warn, .{ .mcp_server_id = test_server_id, .origin = "external_service" });
+    try t.records.expect(t.records.count - 1, .@"mcp.connection_restored", .info, .{ .mcp_server_id = test_server_id, .attempts = 0 });
+}
+
+test "an unreachable server is retried with backoff, then reconnection stops until the user refreshes" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.refresh(.unavailable);
+    for (ConnectionLoss.retry_delays_ms, 1..) |delay, attempt| {
+        const loss = t.runtime.state.connection_losses.items[0];
+        try std.testing.expectEqual(@as(u8, @intCast(attempt)), loss.attempts);
+        try std.testing.expectEqual(t.harness.now_ms + delay, loss.next_attempt_ms.?);
+        // Nothing refreshes before the attempt is due.
+        try std.testing.expect(t.harness.queued == null);
+        const armed = t.harness.armed_deadline_ms orelse return error.TestUnexpectedResult;
+        try std.testing.expect(armed <= loss.next_attempt_ms.?);
+        t.harness.now_ms = loss.next_attempt_ms.?;
+        try std.testing.expect(t.runtime.onRefreshTimer());
+        try std.testing.expect(t.harness.queued != null);
+        try t.expectStatus("disconnected", "reconnecting");
+        try t.refresh(.unavailable);
+    }
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.expectStatus("disconnected", "stopped");
+    // Time passing starts no further attempt.
+    for (0..4) |_| {
+        t.harness.now_ms += 10 * std.time.ms_per_min;
+        _ = t.runtime.onRefreshTimer();
+        if (t.harness.queued != null) try t.refresh(.unavailable);
+    }
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expect(t.loss().exhausted);
+    try std.testing.expect(t.records.count >= 2);
+
+    // The user's refresh starts reconnection over and proves it.
+    t.harness.now_ms += 2_000;
+    try std.testing.expect(try t.runtime.requestRefresh(false));
+    try t.expectStatus("disconnected", "reconnecting");
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+}
+
+test "reconnection refreshes that each fail their handshake stop at the attempt limit" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    // A server that answers its handshake with something the connector cannot
+    // go on from, as an SSO page on a compatible-only endpoint does.
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    var refreshes: usize = 0;
+    while (!t.loss().exhausted) : (refreshes += 1) {
+        if (refreshes > ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        try std.testing.expect(t.harness.queued != null);
+        // The reconnection refresh's own handshake retires the new client and
+        // reports again; it belongs to the loss already counting.
+        try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        // Another healthy server keeps each refresh a success, so the catalog
+        // never pauses on its own.
+        try t.refresh(.unavailable);
+    }
+    try std.testing.expectEqual(@as(usize, ConnectionLoss.max_attempts), refreshes);
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expectEqual(@as(u8, 0), t.runtime.state.refresh_failures);
+    try t.expectStatus("disconnected", "stopped");
+    // Nothing reconnects by itself any more.
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+}
+
+test "any later refresh that finds the server ready ends an exhausted loss" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    var attempts: usize = 0;
+    while (!t.loss().exhausted) : (attempts += 1) {
+        if (attempts >= ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        try t.refresh(.unavailable);
+    }
+    try t.expectStatus("disconnected", "stopped");
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    // The server comes back, and the catalog's own refresh reaches it.
+    t.harness.now_ms = t.runtime.state.refresh_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.ttl_expired));
+    try std.testing.expectEqual(ConnectionLoss.max_attempts, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    try t.expectStatus("ready", null);
+}
+
+test "a refresh the catalog makes for itself costs a waiting loss nothing and can end it" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    // The attempt fails on a catalog whose TTL runs out before the next one.
+    try t.refreshTtl(.unavailable, 2_000);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    const due = t.loss().next_attempt_ms.?;
+    try std.testing.expect(t.runtime.state.refresh_deadline_ms.? < due);
+    t.harness.now_ms = t.runtime.state.refresh_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.ttl_expired));
+    // Still down: the catalog's refresh is no attempt.
+    try t.refreshTtl(.unavailable, 2_000);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try std.testing.expectEqual(due, t.loss().next_attempt_ms.?);
+    try t.expectStatus("disconnected", "reconnecting");
+    // Its next refresh, still before the attempt, finds the server back.
+    try std.testing.expect(t.runtime.state.refresh_deadline_ms.? < due);
+    t.harness.now_ms = t.runtime.state.refresh_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expectEqual(2, t.runtime.refresh_log.counts.starts.get(.ttl_expired));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.expectStatus("ready", null);
+}
+
+test "a loss waits out a paused catalog and reconnects once an apply lifts the pause" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    t.runtime.pauseRefresh(.consecutive_failures, .unknown);
+    try t.expectStatus("disconnected", "stopped");
+    // A paused catalog starts nothing, even once the attempt falls due.
+    t.harness.now_ms = t.loss().next_attempt_ms.? + 1;
+    _ = t.runtime.onRefreshTimer();
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    // An apply lifts the pause, and reconnection carries on with its count.
+    try t.reapply();
+    try std.testing.expect(!t.runtime.state.refresh_paused);
+    try std.testing.expect(t.harness.queued != null);
+    try std.testing.expectEqual(2, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try t.expectStatus("disconnected", "reconnecting");
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+}
+
+test "an attempt whose refresh cannot be queued keeps its due time and is tried again" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    const due = t.loss().next_attempt_ms.?;
+
+    // The attempt falls due while no refresh can be queued.
+    const preparation = t.runtime.state.preparation.state;
+    t.runtime.state.preparation.state = .{ .unavailable = .read_failed };
+    t.harness.now_ms = due;
+    _ = t.runtime.onRefreshTimer();
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    // The attempt is still owed: same count, same due time, and the timer
+    // comes back for it no sooner than the refresh floor.
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try std.testing.expectEqual(due, t.loss().next_attempt_ms.?);
+    try std.testing.expect(t.loss().recovery_generation == null);
+    try t.expectStatus("disconnected", "reconnecting");
+    const floor = t.runtime.state.refresh_not_before_ms.?;
+    try std.testing.expect(floor > t.harness.now_ms);
+    const armed = t.harness.armed_deadline_ms orelse return error.TestUnexpectedResult;
+    try std.testing.expect(armed >= floor);
+    // Still blocked when the timer comes back: still owed, never sooner.
+    t.harness.now_ms = armed;
+    _ = t.runtime.onRefreshTimer();
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try std.testing.expectEqual(due, t.loss().next_attempt_ms.?);
+    try std.testing.expect(t.harness.armed_deadline_ms.? > t.harness.now_ms);
+
+    // Once a refresh can be queued, the timer makes the attempt.
+    t.runtime.state.preparation.state = preparation;
+    t.harness.now_ms = t.harness.armed_deadline_ms.?;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expect(t.harness.queued != null);
+    try std.testing.expectEqual(2, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try std.testing.expect(t.loss().next_attempt_ms == null);
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 2), t.loss().attempts);
+    try std.testing.expectEqual(t.harness.now_ms + ConnectionLoss.retry_delays_ms[1], t.loss().next_attempt_ms.?);
+}
+
+test "a ready server whose catalog is already stale has not reconnected" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try t.firstCatalog();
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    // Connected, but with no fresh catalog its tools are not usable yet.
+    try t.refreshTtl(.ready, 0);
+    try std.testing.expectEqual(@as(usize, 1), t.runtime.state.connection_losses.items.len);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().attempts);
+    try t.expectStatus("disconnected", "reconnecting");
+}
+
+test "disabling, removing or editing a member ends its loss and its reconnection" {
+    const Change = enum { disable, remove, edit };
+    for ([_]Change{ .disable, .remove, .edit }) |change| {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer t.deinit();
+        try t.firstCatalog();
+        try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        try t.refresh(.unavailable);
+        const due = t.loss().next_attempt_ms.?;
+        const generation = t.runtime.state.management.?.desiredRegistry().?.generation;
+        try std.testing.expectEqual(configuration.ManagementOutcome.saved, switch (change) {
+            .disable => try t.runtime.setServerEnabled(generation, .{ .server_id = test_server_id, .enabled = false }),
+            .remove => try t.runtime.removeServer(generation, test_server_id),
+            .edit => try t.runtime.updateHttpConnection(generation, .{ .server_id = test_server_id, .display_name = "Fixture", .negotiation = "automatic", .timeout_ms = 2000, .url = "https://example.test/mcp", .auth_mode = .none }),
+        });
+        // The Runtime still serves the old member until an apply, perhaps for
+        // a Run in progress, but nothing is left to reconnect.
+        try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+        try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        t.harness.now_ms = due;
+        _ = t.runtime.onRefreshTimer();
+        try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    }
+}
+
+test "a loss during a running refresh waits for a refresh that started after it" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try std.testing.expect(try t.runtime.requestRefresh(false));
+    // The running refresh may have opened its connections before the loss.
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 1), t.runtime.state.connection_losses.items.len);
+    try std.testing.expectEqual(@as(u8, 0), t.runtime.state.connection_losses.items[0].attempts);
+    try std.testing.expect(t.runtime.state.refresh_pending == .connection_lost or t.harness.queued != null);
+    t.harness.now_ms = t.harness.armed_deadline_ms orelse t.harness.now_ms;
+    _ = t.runtime.onRefreshTimer();
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+}
+
+test "a loss names only the member the Runtime holds at that source" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer t.deinit();
+    try std.testing.expect(!try t.runtime.observeConnectionLoss("mcp-unknown", t.source));
+    var other: [32]u8 = t.source;
+    other[0] ^= 1;
+    try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, other));
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    t.runtime.beginShutdown();
+    try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
+}
+
+test "a STDIO crash shows the process cause on the lost connection and refreshes once" {
+    var t: ConnectionLossTest = .{};
+    try t.init("stdio");
+    defer t.deinit();
+    var observation: configuration.ProcessObservation = .{ .server_id = test_server_id, .source = t.source, .attempt = 1, .fact = .pending };
+    try std.testing.expect(try t.runtime.observeProcess(observation));
+    observation.fact = .spawned;
+    try std.testing.expect(try t.runtime.observeProcess(observation));
+    try t.firstCatalog();
+    try t.expectStatus("ready", null);
+
+    // The Application delivers the process fact first, then the loss the
+    // same crash caused. A process fact never refreshes by itself.
+    observation.fact = .stdio_closed;
+    try std.testing.expect(try t.runtime.observeProcess(observation));
+    try std.testing.expect(t.harness.queued == null);
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.expectStatus("disconnected", "reconnecting");
+    var bytes: [16 * 1024]u8 = undefined;
+    {
+        var parsed = try t.parsedProjection(&bytes);
+        defer parsed.deinit();
+        const diagnostic = parsed.value.object.get("servers").?.array.items[0].object.get("safeDiagnostic").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, diagnostic, "STDIO closed") != null);
+    }
+    // The replacement process starts and the refresh proves the connection.
+    observation.fact = .spawned;
+    try std.testing.expect(try t.runtime.observeProcess(observation));
+    try t.refresh(.ready);
+    try std.testing.expectEqual(1, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+    try t.expectStatus("ready", null);
+}
+
+/// A Task whose Session holds `alpha/echo` and `beta/echo`, against what a
+/// Task created now would receive. Both servers are applied; the user may
+/// change what the desired registry says afterwards.
+const TaskPlanTest = struct {
+    harness: TestHarness = .{},
+    effects: OauthTestEffects = .{},
+    runtime: Runtime = undefined,
+    held: [32]u8 = undefined,
+
+    const a_id = "mcp-0123456789abcdefabcd";
+    const b_id = "mcp-fedcba9876543210fedc";
+    const task_id: u64 = 7;
+    const a_echo: agent.McpActivationTool = .{ .server_id = a_id, .name = "echo" };
+    const b_echo: agent.McpActivationTool = .{ .server_id = b_id, .name = "echo" };
+    const b_more: agent.McpActivationTool = .{ .server_id = b_id, .name = "more" };
+
+    fn server(id: []const u8, namespace: []const u8, url: []const u8, tools: []const []const u8) configuration.ServerWire {
+        return .{
+            .id = id,
+            .namespace = namespace,
+            .display_name = namespace,
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 1000,
+            .transport = .{ .kind = "streamable_http", .url = url },
+            .auth = .{ .kind = "none", .oauth = null },
+            .connection_approval = null,
+            .tools = tools,
+        };
+    }
+
+    fn init(self: *TaskPlanTest) !void {
+        const allocator = std.testing.allocator;
+        var servers = [_]configuration.ServerWire{
+            server(a_id, "alpha", "https://alpha.example.test/mcp", &.{"echo"}),
+            server(b_id, "beta", "https://beta.example.test/mcp", &.{ "echo", "more" }),
+        };
+        const a_approval = configuration.connectionFingerprint(servers[0]);
+        const b_approval = configuration.connectionFingerprint(servers[1]);
+        servers[0].connection_approval = .{ .fingerprint = &a_approval };
+        servers[1].connection_approval = .{ .fingerprint = &b_approval };
+        const registry: configuration.RegistryWire = .{ .schema_version = configuration.schema_version, .generation = 1, .oauth_operation = null, .servers = &servers };
+        var bytes: [8192]u8 = undefined;
+        const encoded = try configuration.encode(&bytes, registry, test_limits);
+        var initial = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var empty = (try configuration.RuntimeManifest.candidate(allocator, &.{ .allocator = allocator, .state = .empty })).?;
+        var startup = (try Startup.prepare(allocator, .{
+            .preparation = &initial,
+            .management = .{
+                .persistence = .{ .context = &self.effects, .available = true, .commit_journal_fn = OauthTestEffects.journal, .commit_registry_fn = OauthTestEffects.registry, .clear_journal_fn = OauthTestEffects.clear },
+                .credentials = .{ .context = &self.effects, .available = true, .probe_fn = OauthTestEffects.probe, .create_fn = OauthTestEffects.create, .delete_fn = OauthTestEffects.delete },
+                .locator_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .identity_generator = .{ .context = &self.effects, .available = true, .fill_fn = OauthTestEffects.fill },
+                .limits = test_limits,
+                .runtime_manifest = &empty,
+            },
+        })).?;
+        self.runtime = startup.takeRuntime(self.harness.ports());
+        errdefer self.runtime.deinit();
+        _ = self.runtime.syncInitialHealth();
+        var preparation = try configuration.prepare(allocator, encoded, true, false, .{}, test_limits);
+        var installed = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+        try std.testing.expect(try self.runtime.beginConfigurationApply(1));
+        try std.testing.expect(self.runtime.completeConfigurationApply(1, &preparation, &installed, null, null, false));
+
+        const selection = try agent.mcp.catalog.selectionFromWire(allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &.{ a_echo, b_echo } });
+        defer selection.deinit();
+        self.held = try state_module.mcpMembershipDigest(allocator, selection, self.applied());
+        self.runtime.installTaskReference(task_id, try self.runtime.prepareTaskReference(task_id, selection));
+    }
+
+    fn deinit(self: *TaskPlanTest) void {
+        self.runtime.deinit();
+    }
+
+    fn applied(self: *TaskPlanTest) []const configuration.ServerWire {
+        return self.runtime.state.preparation.registry.?.value.servers;
+    }
+
+    fn generation(self: *TaskPlanTest) u64 {
+        return self.runtime.state.management.?.desiredRegistry().?.generation;
+    }
+
+    /// The plan when a Task created now would receive `tools`, or nothing
+    /// at all while MCP admission is unavailable.
+    fn plan(self: *TaskPlanTest, tools: ?[]const agent.McpActivationTool, digest: ?*[32]u8) !Runtime.TaskPlan {
+        const allocator = std.testing.allocator;
+        const selection = if (tools) |value| try agent.mcp.catalog.selectionFromWire(allocator, .{ .owner_id = 1, .generation = 2, .selectors = &.{}, .published_tools = value }) else null;
+        defer if (selection) |value| value.deinit();
+        const target_digest = try state_module.mcpMembershipDigest(allocator, selection, self.applied());
+        if (digest) |out| out.* = target_digest;
+        return self.runtime.taskPlan(task_id, .{ .available = tools != null, .selection = selection, .digest = target_digest });
+    }
+};
+
+test "a Task's Session keeps a member the user still configures while its server cannot be reached" {
+    // Reverting the fix (a Session that follows what a Task created now
+    // would receive) fails here: the first narrowed plan would move off the
+    // held digest and count the missing tool as removed.
+    var t: TaskPlanTest = .{};
+    try t.init();
+    defer t.deinit();
+
+    // Nothing changed: no replacement.
+    var plan = try t.plan(&.{ TaskPlanTest.a_echo, TaskPlanTest.b_echo }, null);
+    try std.testing.expectEqualSlices(u8, &t.held, &plan.digest);
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 0), plan.carried);
+
+    // A Task created now would lack alpha: its server failed a refresh, its
+    // catalog expired, or its OAuth grant is being renewed. The Session's
+    // membership is unchanged, so its next Run makes no call and AgentCore
+    // leaves alpha's tool out until the server is back.
+    plan = try t.plan(&.{TaskPlanTest.b_echo}, null);
+    try std.testing.expectEqualSlices(u8, &t.held, &plan.digest);
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 1), plan.carried);
+
+    // MCP admission is unavailable altogether: every held member stays.
+    plan = try t.plan(null, null);
+    try std.testing.expectEqualSlices(u8, &t.held, &plan.digest);
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 2), plan.carried);
+
+    // A tool joins while alpha is away. The Session takes the target at
+    // once, which lets alpha go for now; that is no removal, since AgentCore
+    // would leave its tool out anyway.
+    var target: [32]u8 = undefined;
+    plan = try t.plan(&.{ TaskPlanTest.b_echo, TaskPlanTest.b_more }, &target);
+    try std.testing.expect(!std.mem.eql(u8, &t.held, &plan.digest));
+    try std.testing.expect(!plan.removes);
+    try std.testing.expectEqual(@as(usize, 1), plan.carried);
+}
+
+test "a Task's Session drops a member the user removed while its server cannot be reached" {
+    // Reverting the fix keeps this passing: it pins that carrying never
+    // holds back what the user removed (#477).
+    const Change = enum { disable, uncheck, delete, edit };
+    for ([_]Change{ .disable, .uncheck, .delete, .edit }) |change| {
+        var t: TaskPlanTest = .{};
+        try t.init();
+        defer t.deinit();
+        const generation = t.generation();
+        try std.testing.expectEqual(configuration.ManagementOutcome.saved, switch (change) {
+            .disable => try t.runtime.setServerEnabled(generation, .{ .server_id = TaskPlanTest.a_id, .enabled = false }),
+            .uncheck => try t.runtime.setAllowedTools(generation, .{ .server_id = TaskPlanTest.a_id, .tools = &.{} }),
+            .delete => try t.runtime.removeServer(generation, TaskPlanTest.a_id),
+            .edit => try t.runtime.updateHttpConnection(generation, .{ .server_id = TaskPlanTest.a_id, .display_name = "alpha", .negotiation = "automatic", .timeout_ms = 1000, .url = "https://alpha.example.test/v2/mcp", .auth_mode = .none }),
+        });
+        // Whether or not alpha can be reached, the Session takes the target
+        // before the Run, and that removes something.
+        var target: [32]u8 = undefined;
+        const plan = try t.plan(&.{TaskPlanTest.b_echo}, &target);
+        try std.testing.expectEqualSlices(u8, &target, &plan.digest);
+        try std.testing.expect(plan.removes);
+        try std.testing.expectEqual(@as(usize, 0), plan.carried);
+    }
+}
+
+test "a Task's Session takes the target while the registry cannot say what the user configures" {
+    // Reverting the fix keeps this passing: an unknown registry outcome
+    // narrows as before.
+    var t: TaskPlanTest = .{};
+    try t.init();
+    defer t.deinit();
+    t.effects.registry_effect = .outcome_unknown;
+    _ = try t.runtime.setServerEnabled(t.generation(), .{ .server_id = TaskPlanTest.b_id, .enabled = false });
+    try std.testing.expect(t.runtime.state.management.?.inspect().health != .ready);
+    var target: [32]u8 = undefined;
+    const plan = try t.plan(&.{TaskPlanTest.b_echo}, &target);
+    try std.testing.expectEqualSlices(u8, &target, &plan.digest);
+    try std.testing.expect(plan.removes);
+    try std.testing.expectEqual(@as(usize, 0), plan.carried);
+}
+
+test "a Run keeps loaded only the members it could load when it started" {
+    // Reverting the fix (every member an in-flight reference holds counts)
+    // fails here: the second Run keeps the member it cannot load, and
+    // convergence never unloads it while the Task keeps running.
+    var effects = OauthTestEffects{};
+    var harness = TestHarness{};
+    var runtime = try testGrantedOauthRuntime(&effects, &harness, true, 90_000);
+    defer runtime.deinit();
+    var step = (try runtime.prepareConfigurationStep(3, .automatic)).?;
+    defer step.deinit();
+    var manifest = (try configuration.RuntimeManifest.candidate(std.testing.allocator, &step.preparation)).?;
+    try std.testing.expect(runtime.completeConfigurationApply(3, &step.preparation, &manifest, null, null, false));
+    step.preparation = .{ .allocator = std.testing.allocator, .state = .empty };
+    try std.testing.expectEqual(.saved, try runtime.setAllowedTools(3, .{ .server_id = "oauth", .tools = &.{"echo"} }));
+    const selection = try agent.mcp.catalog.selectionFromWire(std.testing.allocator, .{ .owner_id = 1, .generation = 1, .selectors = &.{}, .published_tools = &.{.{ .server_id = "oauth", .name = "echo" }} });
+    defer selection.deinit();
+    runtime.installTaskReference(7, try runtime.prepareTaskReference(7, selection));
+    const Expect = struct {
+        fn held(rt: *Runtime, count: u32) !void {
+            try std.testing.expectEqual(count, rt.state.management.?.runtime_manifest.?.entries[0].task_references);
+        }
+        fn generation(rt: *Runtime) u64 {
+            return rt.state.management.?.desiredRegistry().?.generation;
+        }
+        fn idle(_: *const anyopaque, _: u64) bool {
+            return false;
+        }
+    };
+    try Expect.held(&runtime, 0);
+
+    // A Run starts while the member can be loaded. The server then refuses
+    // its grant: the Run still holds the member until it ends.
+    runtime.markTaskRunStarting(7);
+    try Expect.held(&runtime, 1);
+    const source = configuration.runtimeDescriptorFingerprint(runtime.state.management.?.desiredRegistry().?.servers[0]);
+    try std.testing.expectEqual(.applied, try runtime.requireOauthReauthorization(.{ .server_id = "oauth", .source_fingerprint = source, .reason = .challenge, .consent_epoch = 1, .token_revision = 1, .challenge_scopes = &.{}, .challenge_scopes_complete = false }));
+    try std.testing.expectEqualStrings("reauth_required", runtime.state.management.?.desiredRegistry().?.servers[0].auth.oauth.?.status);
+    try Expect.held(&runtime, 1);
+    try std.testing.expect((try runtime.prepareConfigurationStep(Expect.generation(&runtime), .automatic)) == null);
+
+    // The Run ends. The Task's Session still carries the member, which the
+    // user still configures. The next Run starts while it cannot be loaded:
+    // AgentCore leaves its tool out of that Run, so it keeps nothing loaded
+    // and convergence removes the member.
+    try std.testing.expect(runtime.syncTaskRuns(.{ .context = &harness, .running_fn = Expect.idle }));
+    try Expect.held(&runtime, 0);
+    runtime.markTaskRunStarting(7);
+    try std.testing.expect(runtime.state.task_references.items[0].in_flight);
+    try Expect.held(&runtime, 0);
+    var removal = (try runtime.prepareConfigurationStep(Expect.generation(&runtime), .automatic)).?;
+    defer removal.deinit();
+    try std.testing.expectEqual(.remove, removal.target.kind);
 }

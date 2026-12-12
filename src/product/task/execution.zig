@@ -402,6 +402,7 @@ pub fn cancelRun(context: *anyopaque) void {
         false,
         true,
         null,
+        null,
         false,
     );
     publishAutomaticTitleFallback(run);
@@ -507,6 +508,7 @@ fn generateAutomaticTitle(job: *RunJob) void {
         .messages = &messages,
         .max_output_tokens = 4096,
         .connect_timeout_ms = automatic_title_connect_timeout_ms,
+        .idle_timeout_ms = automatic_title_timeout_ms,
     }, &request_cancellation);
     watchdog.finished.store(true, .release);
     watchdog_thread.join();
@@ -614,6 +616,7 @@ pub fn commitRunTerminal(
     source_diagnostic_truncated: bool,
     exclude_on_product_terminal: bool,
     model_error: ?state.RunModelError,
+    environment_fault: ?agent.EnvironmentFault,
     event_delivery_lost: bool,
 ) bool {
     std.debug.assert(state.isTerminalPhase(phase));
@@ -635,6 +638,7 @@ pub fn commitRunTerminal(
                 storage.source = run.model_error_source;
                 break :saved storage;
             } else null,
+            .environment_fault = if (cause == .environment_unavailable) environment_fault else null,
         };
         run.terminal_publication.store(.published, .release);
         return true;
@@ -647,11 +651,26 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
     if (!result.receipts.isEmpty() and state.terminalPayload(run) == null)
         run.execution.?.terminal_receipts = result.receipts;
     run.completed_input_counts = result.input_counts;
+    run.permission_verification = result.permission_verification;
     if (result.file_changes_lost and run.file_change_observation != null) {
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;
     }
     var decision = policy.classifyAgentTerminal(result);
+    if (decision.cause == .admission_budget_unknown) {
+        if (run.durable_budget) |budget| if (result.durable_budget) |observation| {
+            const reserve = budget.provider_result_cap_bytes + budget.audit_reserve_bytes + budget.terminal_reserve_bytes;
+            // Core controls how a Skill becomes durable input. Its wire
+            // identifiers alone cannot prove the size of the expansion.
+            const includes_skill = run.input == .skill or (run.input == .multimodal and run.input.multimodal.skill != null);
+            const minimum_input = if (includes_skill) 0 else run.host_input_bytes orelse 0;
+            if (observation.durable_usage_bytes +| minimum_input +| reserve > budget.hard_bytes)
+                decision.cause = .conversation_too_large;
+        };
+    }
+    run.observed_budget = result.durable_budget;
+    run.budget_status = result.abi_status;
+    run.budget_stop = result.stop_reason;
     decision.cause = policy.productCancelCause(run, decision.cause);
     var safe_diagnostic: [1024]u8 = undefined;
     var diagnostic = result.diagnostic();
@@ -694,6 +713,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         truncated,
         false,
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
+        result.environment_fault,
         result.event_delivery_lost,
     );
 }
@@ -710,6 +730,7 @@ fn commitBeginFailure(projector: TextProjector, run: *state.RunRecord, failure: 
         "",
         false,
         true,
+        null,
         null,
         false,
     );

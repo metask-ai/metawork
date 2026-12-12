@@ -8,6 +8,8 @@ const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const surface = contract.surface;
+const session_permission_facts = surface.permission_facts;
+pub const permission_facts = session_permission_facts;
 const wire = sdk.types;
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -17,6 +19,7 @@ const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const session_control = contract.control;
 const session_model_error = contract.model_error;
+const session_environment_fault = contract.environment_fault;
 const core_identity = @import("agentcore_identity");
 const session_wire = contract.wire;
 const capabilities = contract.capabilities;
@@ -46,6 +49,7 @@ pub const RewindOutcome = surface.RewindOutcome;
 pub const InstructionDocument = surface.InstructionDocument;
 pub const Instructions = surface.Instructions;
 pub const InstructionsApplied = surface.InstructionsApplied;
+pub const ReasoningEffort = surface.ReasoningEffort;
 pub const max_instruction_text_bytes = surface.max_instruction_text_bytes;
 pub const max_instruction_path_bytes = surface.max_instruction_path_bytes;
 pub const PermissionInteraction = surface.PermissionInteraction;
@@ -147,7 +151,6 @@ pub const McpCatalogServer = mcp_catalog.Server;
 pub const McpCatalogTool = mcp_catalog.Tool;
 pub const McpCatalogIssue = mcp_catalog.Issue;
 pub const McpSelection = mcp_catalog.Selection;
-pub const McpRestoreSelection = mcp_catalog.RestoreSelection;
 pub const McpSelector = mcp_catalog.Selector;
 pub const McpServerAllowlist = mcp_catalog.ServerAllowlist;
 pub const McpActivation = mcp_catalog.Activation;
@@ -175,6 +178,7 @@ pub const TerminalReceipts = session_control.TerminalReceipts;
 pub const tool_route_digest_bytes = session_control.tool_route_digest_bytes;
 pub const toolRouteDigest = session_control.toolRouteDigest;
 pub const ModelError = session_control.ModelError;
+pub const EnvironmentFault = session_control.EnvironmentFault;
 pub const CallbackRejection = session_control.CallbackRejection;
 pub const CoreEventKind = session_control.CoreEventKind;
 pub const core_manifest_sha256 = core_identity.manifest_sha256;
@@ -456,14 +460,12 @@ const SkillRestoreStorage = struct {
 
 pub const SessionRestoreInputs = struct {
     skill: ?*SkillRestoreInputs,
-    mcp: ?*McpRestoreSelection,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
     permission_interaction: PermissionInteraction,
 
     pub fn deinit(self: *SessionRestoreInputs) Error!void {
         defer self.* = undefined;
-        if (self.mcp) |selection| selection.deinit();
         if (self.skill) |inputs| try inputs.deinit();
     }
 };
@@ -476,6 +478,20 @@ pub const SessionRestoreRoute = struct {
 
 const default_event_limits: event_pump.Limits = .{ .session_slots = 1 };
 pub const Limits = struct {
+    /// Absolute AgentCore state root, borrowed during Runtime creation.
+    state_dir: ?[]const u8 = null,
+    /// Absolute path patterns no built-in Write or Edit may target, in
+    /// AgentCore's path syntax after its filesystem-root anchor: `*` within
+    /// one segment, `**` across segments. Every Session this Runtime opens
+    /// carries them as deny rules, in every permission mode. Borrowed during
+    /// Runtime creation.
+    protected_write_patterns: []const []const u8 = &.{},
+    /// Words that name a sensitive location in a command's text. An
+    /// interactive Session asks for every Bash command containing one, so
+    /// MetaWork decides it; the match is literal (case and spelling as
+    /// written), so it routes commands and is not a boundary. Borrowed during
+    /// Runtime creation.
+    sensitive_command_words: []const []const u8 = &.{},
     log_sink: ?@import("metawork_log_contract").Sink = null,
     max_sessions: usize,
     /// Consumed exactly once during successful Agent Runtime construction.
@@ -576,6 +592,8 @@ pub const Session = struct {
     input_calls_in_progress: usize = 0,
     input_ready: bool = false,
     input_window_started: bool = false,
+    live_permission_target: ?PermissionMode = null,
+    permission_update_in_progress: bool = false,
     submitted_inputs: session_control.SubmittedInputs = .{},
     input_counts: ?InputCounts = null,
     run_done: bool = true,
@@ -584,6 +602,7 @@ pub const Session = struct {
     terminal_diagnostic_len: usize = 0,
     terminal_diagnostic_truncated: bool = false,
     model_error: ?ModelError = null,
+    environment_fault: ?session_control.EnvironmentFault = null,
     output_segment: ?struct { index: u32, turn: u32, group: u32, bytes: u64 = 0 } = null,
     last_output_index: ?u32 = null,
     terminal_phase: ?RunStatePhase = null,
@@ -605,7 +624,6 @@ pub const Session = struct {
     shell_policy: ShellPolicy = .disabled,
     permission_stop_requested: bool = false,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
-    mcp_restore_selection: ?*McpRestoreSelection = null,
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
     active_refs: usize = 0,
@@ -617,6 +635,9 @@ pub const Session = struct {
     ui_input_adopted_count: u32 = 0,
     ui_answered: bool = false,
     ui_request_json: ?[]u8 = null,
+    /// What the Agent established about the waiting request's target.
+    ui_request_facts: surface.PermissionFacts = .{},
+    ui_raised_boot_ms: u64 = 0,
     ui_request_value: ?*const sdk.UiRequest = null,
     ui_response_json: ?[]u8 = null,
     close_finished: bool = false,
@@ -771,6 +792,7 @@ pub const Session = struct {
         self.terminal_diagnostic_len = 0;
         self.terminal_diagnostic_truncated = false;
         self.model_error = null;
+        self.environment_fault = null;
         self.output_segment = null;
         self.last_output_index = null;
         self.terminal_phase = null;
@@ -1183,6 +1205,49 @@ pub const Session = struct {
         };
     }
 
+    /// Sets the effort every later provider request of this idle Session
+    /// carries; null returns the provider to its default. Core refuses a
+    /// provider that takes no effort, and keeps the effort across `setModel`
+    /// but not across a checkpoint: a restored Session starts at the default.
+    pub fn setReasoningEffort(self: *Session, effort: ?ReasoningEffort) Error!void {
+        var request_storage: [64]u8 = undefined;
+        const request: []const u8 = if (effort) |value|
+            std.fmt.bufPrint(&request_storage, "{{\"reasoning_effort\":\"{s}\"}}", .{@tagName(value)}) catch unreachable
+        else
+            "{\"reasoning_effort\":null}";
+        self.lock();
+        defer self.unlock();
+        if (self.credential_updates_in_progress != 0) return error.SessionNotIdle;
+        if (self.agent_runtime.shutting_down.load(.acquire))
+            return error.RuntimeShuttingDown;
+        switch (self.state) {
+            .idle => {},
+            .queued, .running, .waiting_ui, .compact_queued, .compacting, .checkpointing => return error.SessionNotIdle,
+            .poisoned => return error.SessionPoisoned,
+            .closing, .closed => return error.SessionClosing,
+        }
+        var result = emptyOwnedBytes();
+        var diagnostic = emptyOwnedBytes();
+        const status_code = self.agent_runtime.api.sessionControl().setReasoningEffort()(
+            self.raw,
+            sdk.bytesView(request),
+            &result,
+            &diagnostic,
+        );
+        releaseOwned(self.agent_runtime.api, &result);
+        releaseOwned(self.agent_runtime.api, &diagnostic);
+        const status = sdk.Status.fromCode(status_code) catch
+            return self.failModelUpdateContract();
+        return switch (status) {
+            .ok => {},
+            .busy => error.SessionNotIdle,
+            // `effort_unsupported` among others: the effort stays as it was.
+            .invalid_argument => error.CoreCallFailed,
+            .invalid_state => self.failModelUpdateContract(),
+            else => error.CoreCallFailed,
+        };
+    }
+
     /// Core reads the current credential when sending a request. Retaining
     /// this Session protects the raw handle without serializing with a Run.
     pub fn updateCredential(self: *Session, credential: []const u8) Error!void {
@@ -1234,6 +1299,57 @@ pub const Session = struct {
         return error.CredentialUpdateContract;
     }
 
+    /// The lease pins the control block. Register the call before releasing the
+    /// lock so Run return cannot race the final permission observation.
+    pub fn updateRunPermissionMode(self: *Session, run_id: u64, generation: u64, target: PermissionMode) session_control.LivePermissionUpdate {
+        self.lock();
+        if (self.active_run_id != run_id or self.active_run_generation != generation or
+            !self.core_call_in_progress or self.run_done or
+            (self.state != .running and self.state != .waiting_ui) or self.permission_update_in_progress)
+        {
+            self.unlock();
+            return .busy;
+        }
+        self.permission_update_in_progress = true;
+        const pending: ?u64 = if (self.ui_active) self.ui_request_id else null;
+        self.unlock();
+        const status = self.callPermissionMutator(target);
+        self.lock();
+        defer self.unlock();
+        self.permission_update_in_progress = false;
+        self.broadcast();
+        return switch (status orelse return .unavailable) {
+            .ok => accepted: {
+                self.live_permission_target = target;
+                break :accepted .{ .accepted = pending orelse if (self.ui_active) self.ui_request_id else null };
+            },
+            .busy => .busy,
+            .invalid_argument, .out_of_memory, .resource_limit, .checkpoint_budget_required => .rejected,
+            else => .unavailable,
+        };
+    }
+
+    fn callPermissionMutator(self: *Session, target: PermissionMode) ?sdk.Status {
+        var diagnostic = emptyOwnedBytes();
+        defer releaseOwned(self.agent_runtime.api, &diagnostic);
+        const code = self.agent_runtime.api.sessionControl().updatePermissionMode()(self.raw, permissionModeCode(target), &diagnostic);
+        return sdk.Status.fromCode(code) catch null;
+    }
+
+    /// Called after the synchronous Run returns and before releasing its
+    /// Session to the checkpoint worker. Core can silently undo publication.
+    fn verifyRunPermissionLocked(self: *Session, target: PermissionMode) session_control.PermissionVerification {
+        if (self.state != .idle) return .unavailable;
+        const before = self.permissionObservationLocked() catch return .unavailable;
+        if (before.mode == target) return .matched;
+        _ = self.updateObservedPermissionLocked(before, target) catch {
+            if (self.state != .idle) return .unavailable;
+            const actual = self.permissionObservationLocked() catch return .unavailable;
+            return if (actual.mode == target) .matched else .{ .mismatch = actual.mode };
+        };
+        return .matched;
+    }
+
     /// Product owns persistence; this changes only idle Core authority.
     pub fn updatePermissionMode(self: *Session, expected: PermissionMode, target: PermissionMode) Error!PermissionModeUpdate {
         self.lock();
@@ -1249,10 +1365,11 @@ pub const Session = struct {
             return error.SessionNotIdle;
         const before = try self.permissionObservationLocked();
         if (before.mode != expected) return self.failPermissionModeContract();
-        var diagnostic = emptyOwnedBytes();
-        const code = self.agent_runtime.api.sessionControl().updatePermissionMode()(self.raw, permissionModeCode(target), &diagnostic);
-        releaseOwned(self.agent_runtime.api, &diagnostic);
-        const status = sdk.Status.fromCode(code) catch return self.failPermissionModeContract();
+        return self.updateObservedPermissionLocked(before, target);
+    }
+
+    fn updateObservedPermissionLocked(self: *Session, before: PermissionObservation, target: PermissionMode) Error!PermissionModeUpdate {
+        const status = self.callPermissionMutator(target) orelse return self.failPermissionModeContract();
         switch (status) {
             .ok => {},
             .busy => return error.SessionNotIdle,
@@ -1264,7 +1381,7 @@ pub const Session = struct {
         // A failure after OK must close admission: Product restores its old
         // confirmed checkpoint instead of reversing a grant-revoking change.
         const after = self.permissionObservationLocked() catch return self.poisonPermissionModeUpdate();
-        const changed = expected != target;
+        const changed = before.mode != target;
         const generation = if (changed)
             std.math.add(u64, before.policy_generation, 1) catch return self.failPermissionModeContract()
         else
@@ -1568,8 +1685,9 @@ pub const Session = struct {
         return self.agent_runtime.updateSessionMcpSelection(self, selection);
     }
 
-    /// Owns the Session's original selectors and connection provenance after
-    /// close/release. It contains no SDK handle or permission grants.
+    /// Owns the Session's Skill grants and permission inputs after
+    /// close/release. MCP is not among them: a restore passes the selection a
+    /// new Task would receive. It contains no SDK handle or permission grants.
     pub fn captureRestoreInputs(self: *Session) (Error || std.mem.Allocator.Error)!SessionRestoreInputs {
         self.lock();
         defer self.unlock();
@@ -1587,7 +1705,6 @@ pub const Session = struct {
         errdefer if (skill) |inputs| inputs.deinit() catch unreachable;
         return .{
             .skill = skill,
-            .mcp = if (self.mcp_restore_selection) |selection| try selection.clone(self.agent_runtime.allocator) else null,
             .permission_mode = permission.mode,
             .shell_policy = self.shell_policy,
             .permission_interaction = self.permission_interaction,
@@ -1905,6 +2022,7 @@ pub const Session = struct {
             .request_id = self.ui_request_id,
             .preceding_event_sequence = self.ui_preceding_event_sequence,
             .input_adopted_count = self.ui_input_adopted_count,
+            .raised_boot_ms = self.ui_raised_boot_ms,
         };
     }
 
@@ -1916,12 +2034,15 @@ pub const Session = struct {
         defer self.unlock();
         const json = self.ui_request_json orelse return error.NoPendingUiRequest;
         if (!self.ui_active) return error.StaleUiResponse;
+        const json_copy = try allocator.dupe(u8, json);
+        errdefer allocator.free(json_copy);
         return .{
             .session_id = self.id,
             .run_id = self.active_run_id,
             .request_id = self.ui_request_id,
             .input_adopted_count = self.ui_input_adopted_count,
-            .json = try allocator.dupe(u8, json),
+            .json = json_copy,
+            .facts = try self.ui_request_facts.clone(allocator),
             .allocator = allocator,
         };
     }
@@ -2316,7 +2437,7 @@ pub const Session = struct {
         self.lock();
         self.core_call_in_progress = false;
         self.input_ready = false;
-        while (self.input_calls_in_progress != 0) self.wait();
+        while (self.input_calls_in_progress != 0 or self.permission_update_in_progress) self.wait();
         if (self.active_callback_refs != 0) {
             self.recordCallbackRejectionLocked(.{ .boundary = .core_return, .reason = .callbacks_in_flight });
             self.failCoreIdentityLocked();
@@ -2449,7 +2570,12 @@ pub const Session = struct {
         self.run_started = false;
         self.run_done = true;
         if (self.state != .closing and self.state != .poisoned) self.state = .idle;
-        const terminal = self.takeTerminalResultLocked(
+        const verification = if (self.live_permission_target) |target| self.verifyRunPermissionLocked(target) else null;
+        self.live_permission_target = null;
+        if (verification) |value| if (value == .unavailable and self.state == .idle) {
+            self.state = .poisoned;
+        };
+        var terminal = self.takeTerminalResultLocked(
             typed_status,
             status,
             stop_reason,
@@ -2457,6 +2583,7 @@ pub const Session = struct {
             failure,
             durable_budget,
         );
+        terminal.permission_verification = verification;
         self.broadcast();
         self.unlock();
         _ = self.agent_runtime.notifyEventConsumer();
@@ -2543,6 +2670,7 @@ pub const Session = struct {
             self.terminal_diagnostic = null;
         }
         self.model_error = null;
+        self.environment_fault = null;
         self.terminal_phase = null;
         self.callback_fatal_observed = false;
         self.run_done = true;
@@ -2668,6 +2796,8 @@ pub const Session = struct {
         const final_failure: ?TerminalFailure = if (self.dependency_contract_failure) .dependency_contract else failure;
         const observed_model_error = self.model_error;
         self.model_error = null;
+        const observed_environment_fault = self.environment_fault;
+        self.environment_fault = null;
         self.terminal_phase = null;
         self.callback_fatal_observed = false;
         return .{
@@ -2690,6 +2820,7 @@ pub const Session = struct {
             .receipts = self.takeTerminalReceiptsLocked(),
             .failure = final_failure,
             .model_error = if (final_failure == .dependency_contract) null else observed_model_error,
+            .environment_fault = if (final_failure == .dependency_contract) null else observed_environment_fault,
             .session_disposition_at_completion = self.dispositionLocked(),
             .durable_budget = durable_budget,
             .input_counts = if (self.dependency_contract_failure) null else self.input_counts,
@@ -2753,12 +2884,12 @@ pub const Session = struct {
         if (self.compact_terminal_diagnostic) |buffer|
             self.agent_runtime.allocator.free(buffer);
         if (self.ui_request_json) |json| self.agent_runtime.allocator.free(json);
+        self.ui_request_facts.deinit(self.agent_runtime.allocator);
         if (self.ui_response_json) |json| self.agent_runtime.allocator.free(json);
         self.agent_runtime.allocator.free(self.provider_id);
         self.agent_runtime.allocator.free(self.workspace_root);
         self.agent_runtime.allocator.free(self.workspace_home);
         self.agent_runtime.allocator.free(self.workspace_epoch);
-        if (self.mcp_restore_selection) |selection| selection.deinit();
     }
 
     pub fn configureImageGenerationForTesting(self: *Session, input: ?ImageGenerationTestBinding) !void {
@@ -2846,7 +2977,7 @@ pub const Session = struct {
         };
         const origin: log.Origin = switch (T) {
             read_office.Failure => switch (reason) {
-                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .invalid_cursor, .cancelled => .user,
+                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
                 .source_changed, .read_failed => .environment,
                 .unavailable => .unknown,
                 .capacity => .internal,
@@ -2855,7 +2986,7 @@ pub const Session = struct {
                 .invalid_arguments, .cancelled => .user,
                 .capacity => .internal,
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
-                .unavailable, .outcome_unknown => .unknown,
+                .unavailable, .not_sent, .outcome_unknown => .unknown,
             },
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
@@ -3098,6 +3229,7 @@ pub const Session = struct {
         defer {
             self.lock();
             self.video_cancellation = null;
+            if (!call.sent) self.video_attempted = false;
             self.unlock();
         }
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
@@ -3190,7 +3322,7 @@ pub const Session = struct {
         const outcome = self.performOffice(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL);
         const bytes = switch (outcome) {
             .page => |page| page,
-            .failed => |reason| std.json.Stringify.valueAlloc(runtime.allocator, .{ .status = reason }, .{}) catch return wire.HOST_FATAL,
+            .failed => |reason| read_office.failureJson(runtime.allocator, reason) catch return wire.HOST_FATAL,
         };
         result.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
         return if (outcome == .failed) self.toolFailed(raw_run.?.run_id, outcome.failed) else wire.HOST_OK;
@@ -3492,6 +3624,10 @@ pub const Session = struct {
 
     pub fn onEvent(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
         const self: *Session = @ptrCast(@alignCast(context orelse return wire.EVENT_FATAL));
+        // An opened observation with no Run, such as `config_changed` during
+        // an idle mode change. Core calls this while that facade call runs,
+        // which may hold this Session's lock, so nothing here takes it.
+        if (raw_run == null and self.acceptsIdleObservation(event_json)) return wire.EVENT_CONTINUE;
         const run_id = self.retainCoreCallback(raw_run, true) orelse {
             recordFatalReply(context);
             return wire.EVENT_FATAL;
@@ -3513,6 +3649,15 @@ pub const Session = struct {
         const reply = self.handleUiRequest(run_id, request_json, out_response);
         if (reply == wire.UI_FATAL) recordFatalReply(context);
         return reply;
+    }
+
+    fn acceptsIdleObservation(self: *Session, event_json: wire.BytesViewV1) bool {
+        const encoded = sdk.borrowedBytes(event_json) catch return false;
+        if (encoded.len > self.agent_runtime.max_event_bytes) return false;
+        var parsed = decodeCoreEvent(self.agent_runtime.allocator, encoded) catch return false;
+        defer parsed.deinit();
+        const observation = session_wire.extendedObservation(parsed.value) orelse return false;
+        return observation == .dropped;
     }
 
     fn recordFatalReply(context: ?*anyopaque) void {
@@ -3554,6 +3699,19 @@ pub const Session = struct {
                 parsed.deinit();
                 return wire.EVENT_CONTINUE;
             },
+        }
+        if (session_wire.extendedObservation(parsed.value)) |observation| {
+            // Never queued: Product reads the breaker from the terminal result.
+            if (observation == .environment_fault) {
+                const fault = parsed.value.known.environment_fault;
+                if (session_control.EnvironmentFault.observed(fault.tool, fault.code, fault.count, fault.limit)) |next| {
+                    self.lock();
+                    self.environment_fault = session_control.EnvironmentFault.keepLatest(self.environment_fault, next);
+                    self.unlock();
+                }
+            }
+            parsed.deinit();
+            return wire.EVENT_CONTINUE;
         }
         if (parsed.value.known == .model_error) {
             self.lock();
@@ -3720,6 +3878,22 @@ pub const Session = struct {
         return wire.EVENT_CONTINUE;
     }
 
+    fn permissionFacts(self: *Session, request: sdk.UiRequest) surface.PermissionFacts {
+        const permission = switch (request) {
+            .permission => |value| value,
+            .ask_question => return .{},
+        };
+        const namespace: surface.permission_facts.Namespace = switch (permission.tool.namespace) {
+            .builtin => .builtin,
+            .host => .host,
+            .mcp => .mcp,
+        };
+        return surface.permission_facts.establish(self.agent_runtime.allocator, namespace, permission.tool.name, permission.arguments_json, .{
+            .workspace_root = self.workspace_root,
+            .home = self.workspace_home,
+        }) catch .{};
+    }
+
     fn handleUiRequest(self: *Session, callback_run_id: u64, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) u32 {
         const output = out_response orelse {
             self.recordCallbackRejection(.{ .boundary = .ui_response, .reason = .invalid_response });
@@ -3755,6 +3929,13 @@ pub const Session = struct {
             }
         else
             null;
+        // Established before the lock: resolving a path may touch the disk.
+        // A request whose facts cannot be established carries none, and
+        // Product then leaves a read or a fetch to a person.
+        var facts: surface.PermissionFacts = if (owned_request != null) self.permissionFacts(parsed.value) else .{};
+        var facts_owned = true;
+        defer if (facts_owned) facts.deinit(self.agent_runtime.allocator);
+        const raised_boot_ms = bootMilliseconds(self.agent_runtime.io);
 
         self.lock();
         if (!self.coreIdentityHealthyLocked() or
@@ -3805,6 +3986,9 @@ pub const Session = struct {
         std.debug.assert(self.ui_request_value == null);
         std.debug.assert(self.ui_response_json == null);
         self.ui_request_json = owned_request.?;
+        self.ui_request_facts = facts;
+        facts_owned = false;
+        self.ui_raised_boot_ms = raised_boot_ms;
         self.ui_request_value = &parsed.value;
         self.state = .waiting_ui;
         self.broadcast();
@@ -3838,11 +4022,15 @@ pub const Session = struct {
         self.ui_response_json = null;
         const request_copy = self.ui_request_json.?;
         self.ui_request_json = null;
+        var facts_copy = self.ui_request_facts;
+        self.ui_request_facts = .{};
+        self.ui_raised_boot_ms = 0;
         self.ui_request_value = null;
         self.broadcast();
         self.unlock();
 
         self.agent_runtime.allocator.free(request_copy);
+        facts_copy.deinit(self.agent_runtime.allocator);
         _ = self.agent_runtime.notifyEventConsumer();
 
         if (answered) {
@@ -4100,6 +4288,8 @@ fn compactStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4136,6 +4326,8 @@ fn isCompactAbortStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => false,
     };
 }
@@ -4177,6 +4369,8 @@ fn skillUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4221,6 +4415,8 @@ fn runStatusDisposition(status: sdk.Status, has_images: bool) ?SessionStatusDisp
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4285,6 +4481,8 @@ fn isAbortStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => false,
     };
 }
@@ -4326,6 +4524,8 @@ fn isSessionDestroyStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => false,
     };
 }
@@ -4367,6 +4567,8 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4396,6 +4598,12 @@ fn wakeUiLocked(self: *Session) void {
         self.ui_active = false;
         self.broadcast();
     }
+}
+
+/// Milliseconds on the boot clock, which Product's log clock also reads.
+fn bootMilliseconds(io: std.Io) u64 {
+    const nanoseconds = std.Io.Timestamp.now(io, .boot).nanoseconds;
+    return std.math.cast(u64, @divFloor(nanoseconds, std.time.ns_per_ms)) orelse 0;
 }
 
 fn secureZero(bytes: []u8) void {
@@ -4435,7 +4643,9 @@ test {
     _ = multimodal;
     _ = session_wire;
     _ = session_control;
+    _ = session_permission_facts;
     _ = session_model_error;
+    _ = session_environment_fault;
     _ = session_binding;
     _ = session_runtime;
     _ = session_prompt;

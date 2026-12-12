@@ -20,6 +20,8 @@
 //!   * `--hold-runs` -- in the first process only (floor zero), the first
 //!     Session's Run reports that it is executing tools and then waits until
 //!     it is aborted.
+//!   * `--complete-after-approval` -- return naturally after one Host answer.
+//!   * `--lose-mode-reply` -- exit after accepting a live update, before its RPC replies.
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
 //!   * `--text-events` -- the first Session's Run streams a text event.
 //!   * `--slow-events` -- the execution half waits before sending each event,
@@ -35,7 +37,8 @@
 //!   * `--exercise-effects` -- when a Run prepared with file delivery, image
 //!     or video effects is cancelled, use each the way the tools do first,
 //!     and report what came back in a last request on the video transport,
-//!     so the UI half can check both sides.
+//!     so the UI half can check both sides. During execution, also report
+//!     errors video GETs receive from the media RPC, with their HTTP diagnostics.
 //!   * `--no-runtime` -- the Agent Runtime cannot be created, so the process
 //!     ends right after agreeing on identity, every time it is started.
 //!   * `--data-root=<path>` -- as the application passes it: fault capture
@@ -54,8 +57,9 @@
 //!   * `--exercise-mcp` -- before applying an MCP configuration, drive each
 //!     member's transport the way AgentCore drives a connector: open, an
 //!     exchange whose answer is echoed back, one carrying a secret, one its
-//!     caller withdraws, a notification, close. What this half saw is
-//!     reported in further exchanges, so the UI half can check both sides.
+//!     caller withdraws, a notification, a lost connection as the connector
+//!     reports a FATAL exchange, close. What this half saw is reported in
+//!     further exchanges, so the UI half can check both sides.
 
 const std = @import("std");
 
@@ -103,6 +107,8 @@ const Flags = struct {
     callback_state: enum { open, exhausted, closed } = .open,
     hold_runs: bool = false,
     repeated_approval: bool = false,
+    complete_after_approval: bool = false,
+    lose_mode_reply: bool = false,
     text_events: bool = false,
     slow_events: bool = false,
     checkpoint_bytes: ?usize = null,
@@ -135,6 +141,8 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--exhaust-callback-ids")) flags.callback_state = .exhausted;
         if (std.mem.eql(u8, argument, "--close-callbacks")) flags.callback_state = .closed;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
+        if (std.mem.eql(u8, argument, "--complete-after-approval")) flags.complete_after_approval = true;
+        if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
@@ -202,6 +210,15 @@ const FakeRuntime = struct {
             std.log.warn("fixture grandchild not started: {s}", .{@errorName(err)});
         if (self.flags.hold_runs and self.flags.session_id_floor == 0)
             lifecycle_fixture.fake_core.setNextPlan(.controlled_executing_tools);
+        if (self.flags.lose_mode_reply) lifecycle_fixture.fake_core.after_live_permission_update = struct {
+            fn exitBeforeReply() void {
+                std.process.exit(0);
+            }
+        }.exitBeforeReply;
+        if (self.flags.complete_after_approval) {
+            lifecycle_fixture.fake_core.setNextPlan(.ui_then_complete);
+            lifecycle_fixture.fake_core.input_enabled = true;
+        }
         if (self.flags.repeated_approval) {
             lifecycle_fixture.fake_core.setNextPlan(.ui_wait_repeated);
             lifecycle_fixture.fake_core.input_enabled = true;
@@ -316,7 +333,25 @@ const FakeRuntime = struct {
         stashed_delivery = delivery;
         stashed_video = video;
         stashed_vision = vision;
-        return original_prepare(context, input, image, delivery, mcp, video, vision, office);
+        var observed_video = video;
+        if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
+        return original_prepare(context, input, image, delivery, mcp, observed_video, vision, office);
+    }
+
+    fn observeVideoResponse(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const transport = stashed_video.?.transport;
+        return transport.perform_fn(context, request, cancellation, buffer) catch |err| {
+            if (request.method == .get) {
+                var storage: [128]u8 = undefined;
+                const diagnostic = if (request.evidence) |facts| facts.diagnostic else null;
+                const detail = if (diagnostic) |d|
+                    std.fmt.bufPrint(&storage, "{s}/{s}/{s}", .{ @errorName(err), @tagName(d.phase), @tagName(d.cause) }) catch unreachable
+                else
+                    @errorName(err);
+                reportOver(transport, detail);
+            }
+            return err;
+        };
     }
 
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {
@@ -357,6 +392,7 @@ const FakeRuntime = struct {
                 .headers = &.{.{ .name = "Authorization", .value = "Bearer image", .sensitive = true }},
                 .body = "{\"prompt\":\"x\"}",
                 .connect_timeout_ms = 1000,
+                .idle_timeout_ms = 1000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("image_http={s};", .{@errorName(err)});
@@ -392,6 +428,7 @@ const FakeRuntime = struct {
                 .method = .get,
                 .stream = .{ .context = &receiver, .receive_fn = Receiver.receive },
                 .connect_timeout_ms = 1000,
+                .idle_timeout_ms = 1000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("video_stream={s};", .{@errorName(err)});
@@ -415,6 +452,7 @@ const FakeRuntime = struct {
             .headers = &.{},
             .body = text,
             .connect_timeout_ms = 1000,
+            .idle_timeout_ms = 1000,
             .source = "fixture-report",
         }, &cancellation, &body) catch {};
     }
@@ -449,6 +487,8 @@ const FakeRuntime = struct {
         const withdrawn: agent.McpCancellation = .{ .is_cancelled_fn = always };
         reportOutcome(transport, connection, "withdrawn", (transport.tool_request_fn orelse transport.request_fn)(connection, allocator, "withdrawn", 60_000, withdrawn));
         _ = transport.notify_fn(connection, "notified", 1_000, .{});
+        // As the connector reports a FATAL exchange, with the connection open.
+        if (transport.connection_lost) |lost| lost.notify();
     }
 
     fn always(_: ?*const anyopaque) bool {

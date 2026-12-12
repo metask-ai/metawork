@@ -176,6 +176,7 @@ const servers = [
     canAuthorize: false,
     desiredEnabled: true,
     runtimeStatus: "ready",
+    connectionRecovery: null,
     newTaskAccess: "available",
     safeDiagnostic: "",
     connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -219,6 +220,7 @@ const servers = [
     canAuthorize: true,
     desiredEnabled: true,
     runtimeStatus: "needs_authentication",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
     safeDiagnostic: "Sign in again to refresh this server's tools.",
     connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -247,6 +249,7 @@ const servers = [
     canAuthorize: false,
     desiredEnabled: false,
     runtimeStatus: "disabled",
+    connectionRecovery: null,
     newTaskAccess: "not_allowed",
     safeDiagnostic: "",
     connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
@@ -358,6 +361,7 @@ test("MCP marks only the current member connecting and preserves healthy rows", 
         {
           ...servers[0],
           runtimeStatus: "unreachable",
+          connectionRecovery: null,
           applyStatus: "applying",
           newTaskAccess: "unavailable",
           tools: servers[0].tools.map((tool) => ({
@@ -448,7 +452,7 @@ test("MCP toggles a server from the list without opening details", async () => {
   );
   assert.ok(
     screen.getByText(
-      "Server disabled for new tasks. Open tasks keep their current access.",
+      "Server disabled. Tasks stop using it from their next turn.",
     ),
   );
 });
@@ -670,6 +674,7 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
           {
             ...servers[0],
             runtimeStatus: "unreachable",
+            connectionRecovery: null,
             newTaskAccess: "unavailable",
             connectionTest: {
               status: "connected",
@@ -698,6 +703,61 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
   await waitFor(() => assert.deepEqual(refreshes, ["refresh"]));
 });
 
+test("a disconnected server says whether it is reconnecting and reconnects on request", async () => {
+  for (const [recovery, body, detail] of [
+    [
+      "reconnecting",
+      "The connection to this server was lost and is reconnecting automatically.",
+      "",
+    ],
+    [
+      "stopped",
+      "Several automatic attempts failed, so reconnecting has stopped.",
+      "The process started, then its STDIO closed. Check its arguments and dependencies.",
+    ],
+  ]) {
+    const refreshes = [];
+    const view = render(
+      pageElement(
+        {
+          availability: "degraded",
+          managementHealth: "ready",
+          operation: "idle",
+          desiredGeneration: "disconnected-generation",
+          runtimeAlignment: "current",
+          redacted: false,
+          servers: [
+            {
+              ...servers[0],
+              runtimeStatus: "disconnected",
+              connectionRecovery: recovery,
+              safeDiagnostic: detail,
+            },
+          ],
+        },
+        "",
+        {
+          onRefresh: async () => {
+            refreshes.push("refresh");
+            return { outcome: "started" };
+          },
+        },
+      ),
+    );
+    assert.ok(screen.getByRole("region", { name: "Needs attention" }));
+    fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+    const dialog = screen.getByRole("dialog", { name: "GitHub" });
+    assert.ok(within(dialog).getAllByText("Disconnected").length >= 1);
+    assert.ok(within(dialog).getByText(new RegExp(body.replace(/[.]/g, "\."))));
+    if (detail) assert.ok(within(dialog).getByText(detail));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Reconnect now" }),
+    );
+    await waitFor(() => assert.deepEqual(refreshes, ["refresh"]));
+    view.unmount();
+  }
+});
+
 test("MCP keeps intentionally disabled servers out of the attention group", () => {
   const disabledAwaitingSecret = {
     ...servers[2],
@@ -709,6 +769,7 @@ test("MCP keeps intentionally disabled servers out of the attention group", () =
     authorizationStatus: "missing_static_secret",
     canAuthorize: false,
     runtimeStatus: "needs_authentication",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
   };
   render(
@@ -820,7 +881,7 @@ test("MCP keeps choosing tools as the final setup step", () => {
   assert.ok(within(dialog).getByRole("button", { name: "Choose tools" }));
   assert.ok(
     within(dialog).getByText(
-      "2 tools were discovered. Choose which ones new tasks may use.",
+      "2 tools were discovered. Choose which ones tasks may use.",
     ),
   );
   assert.ok(within(dialog).getByRole("heading", { name: "Tool permissions" }));
@@ -846,6 +907,7 @@ test("MCP keeps a missing connection read-only instead of guessing repair data",
           authorizationStatus: "not_required",
           canAuthorize: false,
           runtimeStatus: "invalid_catalog",
+          connectionRecovery: null,
           newTaskAccess: "unavailable",
           tools: [],
         },
@@ -1307,6 +1369,7 @@ test("MCP saves a detected OAuth server and offers sign-in in its details", asyn
     displayName: "Protected service",
     authorizationStatus: "client_registration_required",
     runtimeStatus: "not_loaded",
+    connectionRecovery: null,
     safeDiagnostic: "",
   };
   const creates = [];
@@ -1592,6 +1655,7 @@ test("MCP gates OAuth client secret recovery and configuration on credential sub
     authorizationStatus: "capability_unavailable",
     canAuthorize: false,
     runtimeStatus: "needs_authentication",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
   };
   render(
@@ -1680,7 +1744,7 @@ test("MCP tool allowlist mutation sends exact desired tools and generation", asy
 
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   fireEvent.click(
-    screen.getByRole("checkbox", { name: /Allow create_issue for new tasks/ }),
+    screen.getByRole("checkbox", { name: /Allow tasks to use create_issue/ }),
   );
   await waitFor(() => assert.equal(calls.length, 1));
   assert.deepEqual(calls[0], ["7", "github-binding", ["search_repositories"]]);
@@ -1804,6 +1868,7 @@ test("MCP keeps approved enable intent separate from authentication readiness", 
     canAuthorize: false,
     desiredEnabled: false,
     runtimeStatus: "needs_authentication",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
   };
   render(
@@ -1836,7 +1901,7 @@ test("MCP keeps approved enable intent separate from authentication readiness", 
   });
   assert.ok(
     confirmation.textContent.includes(
-      "this restores the previous tool access (1 selected) for new tasks",
+      "this restores the previous tool access (1 selected). Tasks can use them from their next turn.",
     ),
   );
   fireEvent.click(
@@ -1894,6 +1959,7 @@ test("MCP approval and OAuth operation actions stay Host-owned and typed", async
     approvalStatus: "unapproved",
     desiredEnabled: false,
     runtimeStatus: "needs_authentication",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
   };
   const view = render(
@@ -2064,6 +2130,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
   const pending = {
     ...servers[0],
     runtimeStatus: "not_loaded",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
     safeDiagnostic: "Tool catalog is unavailable.",
     tools: [],
@@ -2280,6 +2347,7 @@ test("MCP HTTP and OAuth credentials use the same empty password form", async ()
         ? "missing_oauth_client_secret"
         : "missing_static_secret",
       runtimeStatus: "needs_authentication",
+      connectionRecovery: null,
       newTaskAccess: "unavailable",
     };
     const calls = [];
@@ -2378,6 +2446,7 @@ test("MCP keeps rejected members visible after another success and retries only 
     namespace: "bad",
     applyStatus: "rejected",
     runtimeStatus: "not_loaded",
+    connectionRecovery: null,
     newTaskAccess: "unavailable",
     tools: [],
   };
@@ -2431,20 +2500,20 @@ test("MCP shows retained members after deletion and keeps disabled edits dormant
     servers: [],
   };
   const view = render(pageElement(management));
-  assert.ok(screen.getByText(/Services kept for existing tasks: 1/));
+  assert.ok(screen.getByText(/still connected for tasks in progress: 1/));
   view.rerender(
     pageElement({
       ...management,
       servers: [{ ...servers[2], taskReferenceCount: 2 }],
     }),
   );
-  assert.ok(screen.getByText("Task references: 2"));
+  assert.ok(screen.getByText("Tasks in progress: 2"));
   const row = screen.getByRole("button", { name: /Filesystem/ });
   assert.equal(row.closest("li")?.dataset.status, "disabled");
   fireEvent.click(row);
   assert.ok(
     within(screen.getByRole("dialog")).getByText(
-      /Existing tasks keep the applied configuration/,
+      /A task in progress keeps the applied configuration/,
     ),
   );
   assert.equal(
@@ -2471,6 +2540,7 @@ test("MCP unknown takeover pauses effects while retaining canonical Desired visi
           ...servers[0],
           applyStatus: "unknown",
           runtimeStatus: "not_loaded",
+          connectionRecovery: null,
           newTaskAccess: "unavailable",
           tools: [],
         },
@@ -2509,6 +2579,7 @@ for (const projection of [
       ...servers[1],
       ...projection,
       runtimeStatus: "not_loaded",
+      connectionRecovery: null,
       tools: [],
     };
     const management = {
@@ -2575,6 +2646,7 @@ test("MCP distinguishes authorization waiting and refreshing without offering ca
       canAuthorize: false,
       applyStatus: "waiting_auth",
       runtimeStatus: "not_loaded",
+      connectionRecovery: null,
       tools: [],
     };
     render(
@@ -2644,7 +2716,7 @@ test("MCP explains the global connection wait during browser authorization", () 
   );
   assert.ok(
     screen.getByText(
-      "New server connections wait until authorization finishes. Existing tasks keep their current tools.",
+      "Until authorization finishes, this service is not offered to tasks. Other services are not affected.",
     ),
   );
 });
@@ -2812,6 +2884,7 @@ test("MCP acceptance can submit connection test on a disabled saved server", asy
             authorizationStatus: "not_required",
             desiredEnabled: false,
             runtimeStatus: "disabled",
+            connectionRecovery: null,
             newTaskAccess: "unavailable",
           },
         ],

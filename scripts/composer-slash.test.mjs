@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  composerDraftHasContent,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillProblem,
@@ -183,44 +184,31 @@ test("Run input conversion rejects unresolved Slash outside the UI layer", () =>
     }),
     null,
   );
-  assert.deepEqual(
-    composerDraftToRunInput({
+});
+
+test("a file counts as draft content and preserves the supplied message text", () => {
+  const file = {
+    token: "c".repeat(48),
+    kind: "file",
+    displayName: "notes.txt",
+    sizeBytes: "64",
+  };
+  for (const text of ["", " ", "Read this"]) {
+    const draft = {
       kind: "multimodal",
       skill: null,
-      text: "Read this",
-      attachments: [
-        {
-          token: "c".repeat(48),
-          kind: "file",
-          displayName: "notes.txt",
-          sizeBytes: "64",
-        },
-      ],
-    }),
-    {
+      text,
+      attachments: [file],
+    };
+    assert.equal(composerDraftHasContent(draft), true);
+    assert.deepEqual(composerDraftToRunInput(draft), {
       kind: "multimodal",
       skill: null,
-      text: "Read this",
-      attachmentTokens: ["c".repeat(48)],
-      skill: null,
-    },
-  );
-  assert.equal(
-    composerDraftToRunInput({
-      kind: "multimodal",
-      skill: null,
-      text: " ",
-      attachments: [
-        {
-          token: "c".repeat(48),
-          kind: "file",
-          displayName: "notes.txt",
-          sizeBytes: "64",
-        },
-      ],
-    }),
-    null,
-  );
+      text,
+      attachmentTokens: [file.token],
+    });
+  }
+  assert.equal(composerDraftHasContent({ kind: "text", text: " " }), false);
 });
 
 test("desktop Command registry is explicit and excludes CLI session controls", () => {
@@ -333,20 +321,17 @@ test("logical Skill drafts automatically follow compatible winners and preserve 
   assert.equal(skillDraftProblem(draft, next), "missing");
 });
 
-test("legacy drafts acquire a logical key only from their exact valid selection", () => {
+test("a selection without its logical key is never matched by name, even at its exact revisions", () => {
   const candidate = resolveSlashCandidates({
     input: parseSlashInput("/review src"),
     commands: [],
     catalog,
   })[0];
-  const { skillPolicyKey, ...legacy } = skillDraftFromCandidate(candidate);
-  assert.equal(
-    reconcileSkillDraft(legacy, catalog).skillPolicyKey,
-    skillPolicyKey,
-  );
-  const changed = { ...catalog, revision: "changed" };
-  assert.equal(reconcileSkillDraft(legacy, changed), legacy);
-  assert.equal(isSkillDraftCurrent(legacy, changed), false);
+  const { skillPolicyKey: _key, ...keyless } =
+    skillDraftFromCandidate(candidate);
+  assert.equal(reconcileSkillDraft(keyless, catalog), keyless);
+  assert.equal(skillDraftProblem(keyless, catalog), "missing");
+  assert.equal(isSkillDraftCurrent(keyless, catalog), false);
 });
 
 test("ordinary text uses a UTF-8 byte budget independent of Skill arguments", () => {
@@ -428,11 +413,14 @@ test("a Skill and attachments share one draft in either order and send as one me
     composerDraftToRunInput({ ...chosen, text: "/not a command" }).text,
     "/not a command",
   );
-  // A file still needs an instruction, Skill or not.
-  assert.equal(
-    composerDraftToRunInput({ ...chosen, text: " ", attachments: [file] }),
-    null,
-  );
+  const fileOnly = { ...chosen, text: "", attachments: [file] };
+  assert.equal(composerDraftHasContent(fileOnly), true);
+  assert.deepEqual(composerDraftToRunInput(fileOnly), {
+    kind: "multimodal",
+    text: "",
+    attachmentTokens: [file.token],
+    skill: selection,
+  });
 
   // Removing the Skill keeps text and attachments; removing the last
   // attachment returns to a Skill draft whose text is one value.
