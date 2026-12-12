@@ -22,7 +22,7 @@ import {
   parseNativeProductIdentity,
   readNativePackageManifest,
 } from "./package-metadata.mjs";
-import { preflightMacosIcon } from "./native-sdk-compat/macos-icon-composer.mjs";
+import { preflightMacosIcon } from "./macos-icon-preflight.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
   macosExecutableMinimumSystemVersion,
