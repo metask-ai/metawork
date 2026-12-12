@@ -8,6 +8,7 @@ import {
   NavigationProvider,
   useNavigationActions,
 } from "../frontend/src/stores/react/navigation.ts";
+import { useStore } from "../frontend/src/stores/react/use-store.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -25,7 +26,8 @@ Object.defineProperty(globalThis, "navigator", {
   value: dom.window.navigator,
 });
 
-const { cleanup, renderHook } = await import("./renderer-testing-library.mjs");
+const { act, cleanup, renderHook } =
+  await import("./renderer-testing-library.mjs");
 
 test.afterEach(() => cleanup());
 test.after(() => dom.window.close());
@@ -67,4 +69,81 @@ test("a feature reaches navigation through the provided actions", () => {
     ["openAppPage", "mcp"],
     ["openSettings", "archived"],
   ]);
+});
+
+/** A store with the read side every store exports, and a way to change it. */
+function testStore(initial) {
+  let value = initial;
+  const listeners = new Set();
+  return {
+    get: () => value,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    set(next) {
+      value = next;
+      for (const listener of [...listeners]) listener();
+    },
+    listeners,
+  };
+}
+
+test("useStore renders with the store's value and again when it changes", () => {
+  const store = testStore({ count: 1 });
+  const { result, unmount } = renderHook(() => useStore(store));
+  assert.deepEqual(result.current, { count: 1 });
+  act(() => store.set({ count: 2 }));
+  assert.deepEqual(result.current, { count: 2 });
+  assert.equal(store.listeners.size, 1);
+  unmount();
+  assert.equal(store.listeners.size, 0);
+});
+
+test("useStore renders again only when the selection changes", () => {
+  const store = testStore({ count: 1, other: 1 });
+  let renders = 0;
+  const { result } = renderHook(() => {
+    renders++;
+    return useStore(store, (state) => state.count);
+  });
+  assert.equal(result.current, 1);
+  assert.equal(renders, 1);
+  act(() => store.set({ count: 1, other: 2 }));
+  assert.equal(renders, 1);
+  act(() => store.set({ count: 3, other: 2 }));
+  assert.equal(result.current, 3);
+  assert.equal(renders, 2);
+});
+
+test("an equality function keeps a selection that builds a new value", () => {
+  const store = testStore({ items: ["a"], other: 1 });
+  const sameItems = (left, right) =>
+    left.length === right.length &&
+    left.every((item, index) => item === right[index]);
+  let renders = 0;
+  const { result } = renderHook(() => {
+    renders++;
+    return useStore(store, (state) => [...state.items], sameItems);
+  });
+  const first = result.current;
+  act(() => store.set({ items: ["a"], other: 2 }));
+  assert.equal(result.current, first);
+  assert.equal(renders, 1);
+  act(() => store.set({ items: ["a", "b"], other: 2 }));
+  assert.deepEqual(result.current, ["a", "b"]);
+  assert.equal(renders, 2);
+});
+
+test("an inline selector that reads props selects again when they change", () => {
+  const store = testStore({ a: "first", b: "second" });
+  const { result, rerender } = renderHook(
+    ({ field }) => useStore(store, (state) => state[field]),
+    { initialProps: { field: "a" } },
+  );
+  assert.equal(result.current, "first");
+  rerender({ field: "b" });
+  assert.equal(result.current, "second");
+  act(() => store.set({ a: "first", b: "third" }));
+  assert.equal(result.current, "third");
 });

@@ -78,7 +78,6 @@ import {
 import {
   attentionStatus,
   beginFeedback,
-  createFeedbackState,
   clearSecurityFeedback,
   dismissFeedback,
   observeFeedback,
@@ -88,9 +87,11 @@ import {
   settleFeedback,
   type FeedbackToken,
   type ShellStatus,
-  type ShellStatusState,
   type StatusAudience,
 } from "../stores/feedback-state.ts";
+import { feedbackStore } from "../stores/feedback.ts";
+import { feedbackWriter } from "../stores/feedback-writer.ts";
+import { useStore } from "../stores/react/use-store.ts";
 import {
   connectionFailurePresentation,
   connectionStatus,
@@ -552,15 +553,7 @@ function AppContent() {
   const fileChangeRequestGeneration = useRef(0);
   const fileChangeFocusRequest = useRef(0);
   const fileChangeRequestsInFlight = useRef(new Set<string>());
-  const [statuses, setStatuses] =
-    useState<ShellStatusState>(createFeedbackState);
-  const feedbackRef = useRef(statuses);
-  const feedbackContext = useRef({
-    taskId: null as string | null,
-    scope: "",
-    route: "workbench" as ShellRoute,
-    settingsOpen: false,
-  });
+  const statuses = useStore(feedbackStore);
   const [stopFeedback, setStopFeedback] = useState<TaskStopFeedback[]>([]);
   const stopFeedbackController = useRef(
     new TaskStopFeedbackController(setStopFeedback),
@@ -948,64 +941,14 @@ function AppContent() {
       }
     })();
   }
-  function updateFeedbackState(
-    update: (current: ShellStatusState) => ShellStatusState,
-  ) {
-    const next = update(feedbackRef.current);
-    feedbackRef.current = next;
-    setStatuses(next);
-  }
-  function beginOperationFeedback(source: string, audience: StatusAudience) {
-    const started = beginFeedback(feedbackRef.current, source, {
-      ...quietStatus("feedback.pending", audience),
-      local: true,
-    });
-    updateFeedbackState(() => started.state);
-    return started.token;
-  }
-  function settleOperationFeedback(
-    token: FeedbackToken,
-    status: ShellStatus | null,
-    diagnosticSecurityEpoch?: string,
-  ) {
-    updateFeedbackState((current) =>
-      settleFeedback(
-        current,
-        token,
-        status
-          ? {
-              ...status,
-              local: true,
-              diagnostic:
-                diagnosticSecurityEpoch &&
-                diagnosticSecurityEpoch === snapshotStore.get()?.securityEpoch
-                  ? status.diagnostic
-                  : undefined,
-            }
-          : null,
-        Boolean(status && localFeedbackApplicable(token.key, status.audience)),
-      ),
-    );
-  }
-  function observeLocalFeedback(source: string, status: ShellStatus | null) {
-    updateFeedbackState((current) =>
-      observeFeedback(
-        current,
-        source,
-        "result",
-        status ? { ...status, local: true } : null,
-        Boolean(status && localFeedbackApplicable(source, status.audience)),
-      ),
-    );
-  }
-  function localFeedbackApplicable(source: string, audience: StatusAudience) {
-    const context = feedbackContext.current;
-    if (context.settingsOpen || context.route !== "workbench") return false;
-    if (audience.scope === "task") return audience.taskId === context.taskId;
-    if (audience.scope === "workspace")
-      return source.endsWith(`:${context.scope}`);
-    return audience.scope === "execution";
-  }
+  // The feedback store's writes, under the names the call sites here use
+  // until their features take them over.
+  const {
+    update: updateFeedbackState,
+    begin: beginOperationFeedback,
+    settle: settleOperationFeedback,
+    observeLocal: observeLocalFeedback,
+  } = feedbackWriter;
   function observeAccountFeedback(
     account: AppSnapshot["account"],
     announce: boolean,
@@ -1867,12 +1810,12 @@ function AppContent() {
       return changed ? { ...current, entries } : current;
     });
   }, [composerDraftScope, snapshot.taskIndex, snapshotLoaded]);
-  feedbackContext.current = {
+  feedbackWriter.setContext({
     taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
     scope: composerDraftScope,
     route,
     settingsOpen,
-  };
+  });
   const attachmentAudience = useRef({
     scope: composerDraftScope,
     generation: bridgeGeneration,
@@ -2951,17 +2894,17 @@ function AppContent() {
       setAccountBusy(true);
     }
     const request = ++accountFeedbackRequest.current.serial;
-    const epoch = feedbackRef.current.epoch;
+    const epoch = feedbackStore.get().epoch;
     const current = () =>
       request === accountFeedbackRequest.current.serial &&
-      epoch === feedbackRef.current.epoch;
+      epoch === feedbackStore.get().epoch;
     accountFeedbackRequest.current.awaitingSync = true;
     accountFeedbackRequest.current.unknown = null;
     accountFeedbackRequest.current.attemptId = null;
     let token: FeedbackToken;
     function startCycle(id: ShellStatus["id"]) {
       const started = beginFeedback(
-        feedbackRef.current,
+        feedbackStore.get(),
         "account:operation",
         quietStatus(id, { scope: "account" }),
       );
@@ -3049,7 +2992,7 @@ function AppContent() {
     accountBusyRef.current = pending;
     setAccountBusy(true);
     const started = beginFeedback(
-      feedbackRef.current,
+      feedbackStore.get(),
       "account:recharge",
       quietStatus("account.feedback.sending", { scope: "account" }),
     );
