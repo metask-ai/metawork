@@ -1,4 +1,4 @@
-//! Test executable for process-boundary and Settings acceptance.
+//! Test executable for process-boundary acceptance.
 const std = @import("std");
 const component = @import("office_component.zig");
 const model = @import("metawork_product_office_component");
@@ -22,7 +22,7 @@ const Meter = struct {
     }
     fn download(ctx: *anyopaque, url: updates.Url, sink: *std.Io.Writer, cancel: *http.Cancellation) http.Error!u16 {
         const meter: *Meter = @ptrCast(@alignCast(ctx));
-        const counter = if (std.mem.startsWith(u8, url.slice(), model.mirror_prefix)) &meter.mirror else &meter.upstream;
+        const counter = if (model.isMirror(url.slice())) &meter.mirror else &meter.upstream;
         _ = counter.fetchAdd(1, .monotonic);
         return meter.inner.download_fn(meter.inner.context, url, sink, cancel);
     }
@@ -45,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
     var meter: Meter = .{ .inner = adapter.transport() };
     var coordinator = try component.Coordinator.init(init.gpa, io, args[1], @embedFile("office_input_lock"), if (local.input_dir != null) local.transport() else meter.port(), null);
     defer coordinator.deinit();
+    coordinator.start();
     var buffer: [1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &buffer);
     while (try input.interface.takeDelimiter('\n')) |line| {

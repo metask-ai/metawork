@@ -40,7 +40,7 @@ pub const Adapter = struct {
             const model = @import("metawork_product_office_component");
             const source = url.slice();
             const github = std.mem.startsWith(u8, source, model.runtime_prefix);
-            if (!github and !std.mem.startsWith(u8, source, model.wheel_prefix) and !std.mem.startsWith(u8, source, model.mirror_prefix)) return error.InvalidResponse;
+            if (!github and !std.mem.startsWith(u8, source, model.wheel_prefix) and !model.isMirror(source)) return error.InvalidResponse;
             var location: ?update.Url = null;
             const status = try self.streamAt(source, sink, cancellation, .fromSeconds(30 * 60), if (github) &location else null);
             if (location) |redirect| {

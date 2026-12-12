@@ -94,7 +94,7 @@ done
 
 更换 Python 或文档库时，先核对发布方提供的文件名、上游 HTTPS 地址、字节数和 SHA-256，更新锁内的输入及目标选择。用 `python3 scripts/office-component/stage_inputs.py site --refresh-inventory` 从锁定输入计算各目标安装清单的摘要和文件总大小，审阅锁的差异。
 
-发布负责人在锁变更时执行以下命令。它从上游下载原文件，逐个校验长度和摘要，已有文件也会复核，并核对四个安装清单。成功后将 `site/metawork/office-runtime/` 中的文件按原名上传至 `https://downloads.metask-ai.com/metawork/office-runtime/`，已发布的文件保持不可变。
+发布负责人在锁变更时执行以下命令。它从上游下载原文件，逐个校验长度和摘要，已有文件也会复核，并核对四个安装清单。成功后将 `site/python/cpython/` 中的 Python 归档按原名上传至 `https://downloads.metask-ai.com/python/cpython/`，`site/python/wheels/` 中的 wheel 按原名上传至 `https://downloads.metask-ai.com/python/wheels/`，已发布的文件保持不可变。路径不带应用或组件名，其他产品钉住同一份原文件时可以共用。地址中的文件名按 URL 规则做百分号编码，`+` 写作 `%2B`，与上游写法一致。
 
 ```sh
 python3 scripts/office-component/stage_inputs.py site

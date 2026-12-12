@@ -250,6 +250,8 @@ const App = struct {
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
     installer_directory: []const u8 = "",
+    /// The data directory, where product components are kept.
+    component_data_root: []const u8 = "",
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
@@ -501,12 +503,13 @@ const App = struct {
                     mcp_management_host.confirmation_available,
             },
         };
-        if (app_identity.artifact_kind != .automation and self.installer_directory.len != 0) {
+        if (app_identity.artifact_kind != .automation and self.component_data_root.len != 0) {
             self.component_transport = .{ .http = self.completion_transport.http, .download_consumer = .office_component };
-            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, std.fs.path.dirname(self.installer_directory).?, @embedFile("office_input_lock"), self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
+            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
                 if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                 break :unavailable null;
             };
+            if (self.office_python) |*component| component.start();
         }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
@@ -1841,6 +1844,7 @@ pub fn run(init: std.process.Init) !void {
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
     app.installer_directory = installer_directory;
+    app.component_data_root = paths_state.dataDir();
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2372,7 +2376,7 @@ pub fn testDistributionBrowserDownload() !void {
 }
 
 test "every Host store kept in the data directory is closed to built-in Write and Edit" {
-    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name }) |name| {
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, office_component.directory_name }) |name| {
         var found = false;
         for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
         try std.testing.expect(found);

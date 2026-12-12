@@ -1,5 +1,6 @@
-//! The Office Python component shown in Settings. The Renderer can request
-//! actions on a revision, never supply a package location or interpreter.
+//! The Office Python component: its locked inputs and its state. Callers
+//! request actions on a revision, never supply a package location or an
+//! interpreter.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -27,7 +28,10 @@ const Lock = struct {
     targets: std.json.ArrayHashMap(Platform),
 };
 
-pub const mirror_prefix = "https://downloads.metask-ai.com/metawork/office-runtime/";
+/// The download site keeps each upstream original under its own name, in
+/// paths that name neither the application nor the component.
+pub const mirror_runtime_prefix = "https://downloads.metask-ai.com/python/cpython/";
+pub const mirror_wheel_prefix = "https://downloads.metask-ai.com/python/wheels/";
 pub const runtime_prefix = "https://github.com/astral-sh/python-build-standalone/releases/download/";
 pub const wheel_prefix = "https://files.pythonhosted.org/packages/";
 
@@ -67,7 +71,7 @@ pub const Spec = struct {
             identity.update(&.{0});
             identity.update(name);
             identity.update(&digest);
-            input.* = .{ .name = name, .bytes = file.bytes, .sha256 = file.sha256, .upstream = file.url, .mirror = try std.mem.concat(a, u8, &.{ mirror_prefix, name }) };
+            input.* = .{ .name = name, .bytes = file.bytes, .sha256 = file.sha256, .upstream = file.url, .mirror = try mirrorUrl(a, if (i == 0) mirror_runtime_prefix else mirror_wheel_prefix, name) };
             sum += file.bytes;
         }
         const patch = std.mem.lastIndexOfScalar(u8, lock.python, '.') orelse return error.InvalidManifest;
@@ -87,8 +91,23 @@ pub const Spec = struct {
     }
 };
 
+/// The site path of a locked file name, percent-encoded as upstream writes
+/// it: `+` becomes `%2B`. Names hold only letters, digits and `-+_.`.
+fn mirrorUrl(a: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, prefix);
+    for (name) |c| if (c == '+') try out.appendSlice(a, "%2B") else try out.append(a, c);
+    return out.toOwnedSlice(a);
+}
+
+pub fn isMirror(url: []const u8) bool {
+    return std.mem.startsWith(u8, url, mirror_runtime_prefix) or std.mem.startsWith(u8, url, mirror_wheel_prefix);
+}
+
 pub const Phase = enum { not_installed, downloading, verifying, installing, ready, cancelled, failed, repair_required };
-pub const Failure = enum { network, checksum, archive, no_space, storage, imports, signature };
+/// Why an installation stopped. `timeout` is a local step that ran past its
+/// limit; `blocked` is the system refusing to run the interpreter.
+pub const Failure = enum { network, checksum, archive, no_space, storage, imports, blocked, timeout };
 pub const Action = enum { install, repair, reinstall, cancel };
 pub const Snapshot = struct {
     phase: Phase = .not_installed,

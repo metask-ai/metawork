@@ -22,6 +22,19 @@ async function waitFor(check) {
   throw Error("Component restart fixture timed out");
 }
 
+const busy = (phase) =>
+  phase === "downloading" || phase === "verifying" || phase === "installing";
+
+// Startup recovery runs on the host's worker; a launch has settled once its
+// snapshot leaves the busy phases.
+async function settled(host) {
+  let view;
+  await waitFor(
+    async () => !busy((view = await host.request("snapshot")).phase),
+  );
+  return view;
+}
+
 export async function prepareRestart(executable, workspace) {
   const data = join(workspace, "host-data");
   mkdirSync(data);
@@ -30,7 +43,7 @@ export async function prepareRestart(executable, workspace) {
     componentHost(executable, data, process.env.METAWORK_OFFICE_INPUT_DIR);
   let host = launch();
   async function install(action) {
-    const state = await host.request("snapshot");
+    const state = await settled(host);
     assert.equal(
       await host.request({ revision: state.revision, action }),
       true,
@@ -71,7 +84,7 @@ import fractions
     : (s) => "'" + s.replaceAll("'", "'\\''") + "'";
   const command = [
     quote(python),
-    "-I -B -S",
+    "-I -S",
     quote(script),
     quote(join(directory, "inventory.json")),
   ].join(" ");
@@ -105,7 +118,7 @@ import fractions
         }
         await host.close();
         host = launch();
-        await host.request("snapshot");
+        await settled(host);
         const retained = existsSync(directory);
         assert.ok(retained, "new primary removed the running interpreter");
         writeFileSync(join(workspace, "host-restarted"), "");
@@ -118,7 +131,7 @@ import fractions
         assert.equal(readDigest, digest);
         await host.close();
         host = launch();
-        await host.request("snapshot");
+        await settled(host);
         const collected = !existsSync(directory);
         assert.ok(collected, "next primary retained an idle generation");
         return { generation: old, retained, exitCode, readDigest, collected };

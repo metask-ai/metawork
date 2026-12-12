@@ -47,7 +47,7 @@ def fetch(directory, name, item):
         partial.unlink(missing_ok=True)
 
 
-def inventory(directory, platform, target, python):
+def inventory(runtimes, wheels, platform, target, python):
     entries = {}
     size = 0
     def add(name, stream, length):
@@ -56,7 +56,7 @@ def inventory(directory, platform, target, python):
             raise ValueError(f"duplicate file: {name}")
         entries[name] = file_digest(stream)
         size += length
-    with tarfile.open(directory / target["runtime"]) as archive:
+    with tarfile.open(runtimes / target["runtime"]) as archive:
         for entry in archive:
             if entry.isfile():
                 if not entry.name.startswith("python/") or any(p in ("", ".", "..") for p in entry.name.split("/")):
@@ -68,7 +68,7 @@ def inventory(directory, platform, target, python):
     major_minor = ".".join(python.split(".")[:2])
     site = "python/Lib/site-packages/" if platform.startswith("windows-") else f"python/lib/python{major_minor}/site-packages/"
     for wheel in target["wheels"]:
-        with zipfile.ZipFile(directory / wheel) as archive:
+        with zipfile.ZipFile(wheels / wheel) as archive:
             for entry in archive.infolist():
                 name = wheel_path(entry.filename)
                 if name and not entry.is_dir():
@@ -84,21 +84,26 @@ def main():
     parser.add_argument("--refresh-inventory", action="store_true", help="record inventories after changing pinned upstream inputs")
     args = parser.parse_args()
     lock = json.loads(LOCK.read_text())
-    directory = args.output / "metawork/office-runtime"
-    directory.mkdir(parents=True, exist_ok=True)
+    # Generic site paths: the same originals serve any product that pins them.
+    runtimes = args.output / "python/cpython"
+    wheels = args.output / "python/wheels"
+    runtime_names = {target["runtime"] for target in lock["targets"].values()}
+    for directory in (runtimes, wheels):
+        directory.mkdir(parents=True, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        futures = [pool.submit(fetch, directory, name, item) for name, item in lock["inputs"].items()]
+        futures = [pool.submit(fetch, runtimes if name in runtime_names else wheels, name, item)
+                   for name, item in lock["inputs"].items()]
         for future in futures:
             future.result()
     for platform, target in lock["targets"].items():
-        size, digest = inventory(directory, platform, target, lock["python"])
+        size, digest = inventory(runtimes, wheels, platform, target, lock["python"])
         if args.refresh_inventory:
             target.update(installedBytes=size, indexSha256=digest)
         elif (target["installedBytes"], target["indexSha256"]) != (size, digest):
             raise ValueError(f"installed inventory mismatch: {platform}")
     if args.refresh_inventory:
         LOCK.write_text(json.dumps(lock, sort_keys=True, indent=2) + "\n")
-    print(f"{len(lock['inputs'])} verified upstream files in {directory}")
+    print(f"{len(lock['inputs'])} verified upstream files in {runtimes} and {wheels}")
 
 
 if __name__ == "__main__":
