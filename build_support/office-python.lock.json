@@ -100,8 +100,8 @@
   "schema": 3,
   "targets": {
     "macos-aarch64": {
-      "indexSha256": "e061c65a699184c458bf50677b3a9c1b34f3c4c5bf3ffd53efaed2a0b21cfddb",
-      "installedBytes": 102791430,
+      "indexSha256": "85a202ab63361298152f15451b4ea1dbb7c59e641b9ab3e80d22298085740852",
+      "installedBytes": 102769278,
       "runtime": "cpython-3.14.11+20261211-aarch64-apple-darwin-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",
@@ -132,8 +132,8 @@
       ]
     },
     "windows-aarch64": {
-      "indexSha256": "d9ce3199edcfcacd148e2aca3dc9575a9d3de401c265e65ae36215be372906fb",
-      "installedBytes": 84672693,
+      "indexSha256": "2fa0e2bcdc90dcdda4bddd3b05c62a01b80216482a741dacf1b4650d1643f22f",
+      "installedBytes": 73717928,
       "runtime": "cpython-3.14.11+20261211-aarch64-pc-windows-msvc-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",
@@ -148,8 +148,8 @@
       ]
     },
     "windows-x86_64": {
-      "indexSha256": "eaee03e8a5580ff4047bdd77cd64bdcf3f6e8f5ecf8ffcb0668de6ea6a8a56d6",
-      "installedBytes": 92344544,
+      "indexSha256": "36c65299dc6ae56b8258cdc6ed55d2234916d1931f099563377d20435b874bb5",
+      "installedBytes": 81389779,
       "runtime": "cpython-3.14.11+20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
       "wheels": [
         "python_docx-1.2.0-py3-none-any.whl",

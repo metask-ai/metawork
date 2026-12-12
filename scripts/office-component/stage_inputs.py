@@ -47,6 +47,15 @@ def fetch(directory, name, item):
         partial.unlink(missing_ok=True)
 
 
+def bytecode(name):
+    """Bytecode the installer leaves out of the runtime, as its `bytecodeCache` rule."""
+    parent, _, base = name.rpartition("/")
+    if parent.rpartition("/")[2] != "__pycache__":
+        return False
+    _, marker, rest = base.rpartition(".pyc.")
+    return base.endswith(".pyc") or bool(marker and rest.isdigit() and rest.isascii())
+
+
 def inventory(runtimes, wheels, platform, target, python):
     entries = {}
     size = 0
@@ -61,6 +70,8 @@ def inventory(runtimes, wheels, platform, target, python):
             if entry.isfile():
                 if not entry.name.startswith("python/") or any(p in ("", ".", "..") for p in entry.name.split("/")):
                     raise ValueError(entry.name)
+                if bytecode(entry.name):
+                    continue
                 with archive.extractfile(entry) as stream:
                     add(entry.name, stream, entry.size)
             elif not (entry.isdir() or entry.issym()):

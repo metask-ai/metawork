@@ -426,7 +426,8 @@ pub const Installer = struct {
     /// Bytecode Python writes beside a module it imports unless run with
     /// `-B`. It is derived from the verified sources, so an unlisted one is
     /// not damage; every other file must match the inventory. Python writes
-    /// it to `<name>.pyc.<id>` first, which an interrupted write leaves.
+    /// it to `<name>.pyc.<id>` first, which an interrupted write leaves. The
+    /// archive's own bytecode is never unpacked, so none is listed either.
     fn bytecodeCache(path: []const u8) bool {
         const parent = std.fs.path.dirnamePosix(path) orelse return false;
         if (!std.mem.eql(u8, std.fs.path.basenamePosix(parent), "__pycache__")) return false;
@@ -812,6 +813,10 @@ pub const Installer = struct {
             if (path.len == 0 or std.mem.indexOfAny(u8, path, "\\:\x00") != null) return error.BadArchive;
             var parts = std.mem.splitScalar(u8, path, '/');
             while (parts.next()) |p| if (p.len == 0 or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, "..")) return error.BadArchive;
+            // Bytecode an archive ships is stale once unpacked: its header
+            // holds the build machine's source times, so Python would rewrite
+            // it in place. Python derives its own; see `bytecodeCache`.
+            if (bytecodeCache(path)) continue;
             if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(self.io, parent);
             const out = try dir.createFile(self.io, path, .{ .exclusive = true });
             defer out.close(self.io);
@@ -1419,7 +1424,7 @@ fn gzipTar(a: Allocator, build: *const fn (*std.tar.Writer) anyerror!void) ![]u8
     return out.toOwnedSlice();
 }
 
-test "Office component unpacks only regular files below the interpreter root" {
+test "Office component unpacks only regular files below the interpreter root, without their bytecode" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1452,10 +1457,13 @@ test "Office component unpacks only regular files below the interpreter root" {
             }
         }.f },
         // A link is never materialized, so nothing can be written through it.
+        // Shipped bytecode is left out, and its bytes are not counted.
         .{ .accepted = true, .build = struct {
             fn f(w: *std.tar.Writer) anyerror!void {
                 try w.writeLink("python/link", "../../outside", .{});
+                try w.writeFileBytes("python/Lib/__pycache__/ok.cpython-314.pyc", "bytecode", .{});
                 try w.writeFileBytes("python/ok.txt", "x", .{});
+                try w.writeFileBytes("python/Lib/__pycache__/notes.txt", "y", .{});
             }
         }.f },
     };
@@ -1471,9 +1479,11 @@ test "Office component unpacks only regular files below the interpreter root" {
         const payload = try tmp.dir.createDirPathOpen(io, payload_name, .{});
         defer payload.close(io);
         if (case.accepted) {
-            try std.testing.expectEqual(@as(u64, 1), try installer.unpack(archive, payload));
+            try std.testing.expectEqual(@as(u64, 2), try installer.unpack(archive, payload));
             try payload.access(io, "python/ok.txt", .{});
+            try payload.access(io, "python/Lib/__pycache__/notes.txt", .{});
             try std.testing.expectError(error.FileNotFound, payload.access(io, "python/link", .{}));
+            try std.testing.expectError(error.FileNotFound, payload.access(io, "python/Lib/__pycache__/ok.cpython-314.pyc", .{}));
         } else try std.testing.expectError(error.BadArchive, installer.unpack(archive, payload));
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escape.txt", .{}));
