@@ -40,7 +40,8 @@
 //!       Calls of the store port's write and readback methods on a value of
 //!       the port type, however it is held, and any use of the port's
 //!       function fields: in `writers` they are reported as writes, anywhere
-//!       else in production code as violations.
+//!       else in production code as violations. Outside the writers the port
+//!       also may not escape into a value the guard cannot follow.
 //!
 //! A marker is a `// guard: <kind>` comment in the comment lines directly
 //! above the declaration.
@@ -1038,14 +1039,27 @@ const StoreNames = struct {
     }
 };
 
-/// The name a value expression ends in: `a.b.c` is `c`, `x` is `x`.
-fn lastName(tree: *const Ast, node: Node.Index) ?[]const u8 {
-    const root = valueRoot(tree, node);
-    return switch (tree.nodeTag(root)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(root)),
-        .field_access => tree.tokenSlice(tree.nodeData(root).node_and_token[1]),
-        else => null,
-    };
+/// `@field(value, "name")`: its value and the name it reads.
+fn fieldBuiltin(tree: *const Ast, node: Node.Index) ?struct { value: Node.Index, name: []const u8 } {
+    switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+        else => return null,
+    }
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) return null;
+    var buffer: [2]Node.Index = undefined;
+    const params = tree.builtinCallParams(&buffer, node) orelse return null;
+    if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) return null;
+    const literal = tree.tokenSlice(tree.nodeMainToken(params[1]));
+    if (literal.len < 2) return null;
+    return .{ .value = params[0], .name = literal[1 .. literal.len - 1] };
+}
+
+fn isBuiltin(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+        else => return false,
+    }
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 fn containsName(list: []const []const u8, name: []const u8) bool {
@@ -1053,24 +1067,112 @@ fn containsName(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+fn inCommaList(list: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |raw| if (std.mem.eql(u8, std.mem.trim(u8, raw, " "), name)) return true;
+    return false;
+}
+
+/// A function's parameter types, `null` for `anytype`, with the names its
+/// file uses for the store.
+const Signature = struct { names: *const StoreNames, params: []const ?[]const u8 };
+
+/// What holds the port in one production function.
+const PortScope = struct {
+    tree: *const Ast,
+    names: *const StoreNames,
+    /// Parameters and locals that hold it, in source order.
+    locals: *std.ArrayList([]const u8),
+    /// Fields of the port type, in any file.
+    fields: []const []const u8,
+    /// Functions, in any file, that return the port type.
+    returns: []const []const u8,
+
+    fn holds(self: PortScope, value: Node.Index) bool {
+        const tree = self.tree;
+        const root = valueRoot(tree, value);
+        switch (tree.nodeTag(root)) {
+            .identifier => return containsName(self.locals.items, tree.tokenSlice(tree.nodeMainToken(root))),
+            .field_access => return containsName(self.fields, tree.tokenSlice(tree.nodeData(root).node_and_token[1])),
+            .call, .call_comma, .call_one, .call_one_comma => {
+                var one: [1]Node.Index = undefined;
+                const callee = tree.fullCall(&one, root).?.ast.fn_expr;
+                const name = switch (tree.nodeTag(callee)) {
+                    .identifier => tree.tokenSlice(tree.nodeMainToken(callee)),
+                    .field_access => tree.tokenSlice(tree.nodeData(callee).node_and_token[1]),
+                    else => return false,
+                };
+                return containsName(self.returns, name);
+            },
+            else => {
+                const field = fieldBuiltin(tree, root) orelse return false;
+                return containsName(self.fields, field.name);
+            },
+        }
+    }
+
+    /// The port type itself, as a receiver: `Type.commit(port, ...)`.
+    fn isType(self: PortScope, node: Node.Index) bool {
+        return self.names.isType(self.tree.getNodeSource(node));
+    }
+};
+
+/// Whether a function of that name takes the port, by its type, at that
+/// argument: the parameter there, or one further on for a method's `self`.
+fn takesPort(signatures: *const std.StringHashMapUnmanaged(std.ArrayList(Signature)), callee: []const u8, index: usize) bool {
+    const list = signatures.get(callee) orelse return false;
+    for (list.items) |signature| for ([_]usize{ index, index + 1 }) |at| {
+        if (at >= signature.params.len) continue;
+        const text = signature.params[at] orelse continue;
+        if (signature.names.isType(text)) return true;
+    };
+    return false;
+}
+
 /// Calls that write history or read it back through the store port: one of
 /// its methods on a value of the port type (a field of that type under any
-/// name, a parameter, a local or alias of either, a capture), the method
-/// through the type (`Type.commit(port, ...)`), or any use of the port's
-/// function fields. Calls in `writers` are reported as `writes`; any other
-/// one in production code is a violation. The store's own file is skipped.
+/// name, a parameter, a local or alias of either, a capture, `@field`, a
+/// function that returns it), the method through the type or `@field` on
+/// it, or any use of the port's function fields. Calls in `writers` are
+/// reported as `writes`; any other one in production code is a violation.
+/// Outside the writers the port may also not escape the types the guard
+/// follows: passed where a parameter is not of the port type (`anytype`, a
+/// generic, a function the guard cannot see), copied into an anonymous
+/// struct or a tuple, stored in a field of another type, returned as
+/// another type, or named through `@TypeOf`. The store's own file is
+/// skipped.
 fn historyWrites(gpa: Allocator, files: []File, store: *const Store, writers: []const u8, violations: *std.ArrayList(Violation), writes: *std.ArrayList(Violation)) !void {
     const names = try gpa.alloc(StoreNames, files.len);
     for (files, names) |*file, *n| n.* = try StoreNames.of(gpa, file, store);
-    // Fields of the port type, in any file: `x.<field>` holds the port.
+    // Fields of the port type and functions returning it, in any file, and
+    // every function's parameter types.
     var fields: std.ArrayList([]const u8) = .empty;
+    var returns: std.ArrayList([]const u8) = .empty;
+    var signatures: std.StringHashMapUnmanaged(std.ArrayList(Signature)) = .empty;
     for (files, names) |*file, *n| {
         const tree = &file.tree;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @enumFromInt(i);
-            const field = tree.fullContainerField(node) orelse continue;
-            const type_expr = field.ast.type_expr.unwrap() orelse continue;
-            if (n.isType(tree.getNodeSource(type_expr))) try fields.append(gpa, tree.tokenSlice(field.ast.main_token));
+            if (tree.fullContainerField(node)) |field| {
+                const type_expr = field.ast.type_expr.unwrap() orelse continue;
+                if (n.isType(tree.getNodeSource(type_expr))) try fields.append(gpa, tree.tokenSlice(field.ast.main_token));
+                continue;
+            }
+            if (tree.nodeTag(node) != .fn_decl) continue;
+            var one: [1]Node.Index = undefined;
+            const proto = tree.fullFnProto(&one, tree.nodeData(node).node_and_node[0]).?;
+            const name = tree.tokenSlice(proto.name_token orelse continue);
+            if (proto.ast.return_type.unwrap()) |return_type| {
+                if (n.isType(std.mem.trimStart(u8, tree.getNodeSource(return_type), "!"))) try returns.append(gpa, name);
+            }
+            var params: std.ArrayList(?[]const u8) = .empty;
+            var it = proto.iterate(tree);
+            while (it.next()) |param| {
+                try params.append(gpa, if (param.type_expr) |type_expr| tree.getNodeSource(type_expr) else null);
+            }
+            const entry = try signatures.getOrPut(gpa, name);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(gpa, .{ .names = n, .params = params.items });
         }
     }
     for (files, names) |*file, *n| {
@@ -1085,10 +1187,16 @@ fn historyWrites(gpa: Allocator, files: []File, store: *const Store, writers: []
             const entry = std.mem.trim(u8, raw, " ");
             if (entry.len != 0 and pathMatches(file.path, entry)) writer_file = true;
         }
+        const report = struct {
+            fn add(list: *std.ArrayList(Violation), allocator: Allocator, f: *const File, token: TokenIndex, detail: []const u8) !void {
+                try list.append(allocator, .{ .file = f.path, .line = f.line(token), .detail = detail });
+            }
+        };
+        const hits = if (writer_file) writes else violations;
         for (outline.functions, groups) |f, group| {
             if (!productionFunction(file, &test_only, f)) continue;
-            // Locals that hold the port, in source order.
             var locals: std.ArrayList([]const u8) = .empty;
+            const scope: PortScope = .{ .tree = tree, .names = n, .locals = &locals, .fields = fields.items, .returns = returns.items };
             var one: [1]Node.Index = undefined;
             const proto = tree.fullFnProto(&one, tree.nodeData(f.node).node_and_node[0]).?;
             var params = proto.iterate(tree);
@@ -1097,18 +1205,13 @@ fn historyWrites(gpa: Allocator, files: []File, store: *const Store, writers: []
                 const type_expr = param.type_expr orelse continue;
                 if (n.isType(tree.getNodeSource(type_expr))) try locals.append(gpa, tree.tokenSlice(name_token));
             }
+            const returns_port = if (proto.ast.return_type.unwrap()) |return_type|
+                n.isType(std.mem.trimStart(u8, tree.getNodeSource(return_type), "!"))
+            else
+                false;
             for (group.items) |node| {
                 const tag = tree.nodeTag(node);
-                const holds = struct {
-                    fn port(t: *const Ast, value: Node.Index, l: []const []const u8, fs: []const []const u8) bool {
-                        const root = valueRoot(t, value);
-                        const name = lastName(t, root) orelse return false;
-                        return switch (t.nodeTag(root)) {
-                            .identifier => containsName(l, name),
-                            else => containsName(fs, name),
-                        };
-                    }
-                };
+                const first = tree.firstToken(node);
                 switch (tag) {
                     .simple_var_decl, .local_var_decl, .aligned_var_decl => {
                         const var_decl = tree.fullVarDecl(node).?;
@@ -1118,7 +1221,7 @@ fn historyWrites(gpa: Allocator, files: []File, store: *const Store, writers: []
                             continue;
                         }
                         const init = var_decl.ast.init_node.unwrap() orelse continue;
-                        if (holds.port(tree, init, locals.items, fields.items)) try locals.append(gpa, name);
+                        if (scope.holds(init)) try locals.append(gpa, name);
                     },
                     .if_simple, .@"if", .while_simple, .while_cont, .@"while" => {
                         const condition, const payload = if (tag == .if_simple or tag == .@"if") blk: {
@@ -1130,39 +1233,73 @@ fn historyWrites(gpa: Allocator, files: []File, store: *const Store, writers: []
                         };
                         var token = payload orelse continue;
                         if (tree.tokenTag(token) == .asterisk) token += 1;
-                        if (holds.port(tree, condition, locals.items, fields.items)) try locals.append(gpa, tree.tokenSlice(token));
+                        if (scope.holds(condition)) try locals.append(gpa, tree.tokenSlice(token));
                     },
                     .field_access => {
                         const receiver, const name_token = tree.nodeData(node).node_and_token;
-                        if (!holds.port(tree, receiver, locals.items, fields.items)) continue;
                         const name = tree.tokenSlice(name_token);
-                        var field_names = std.mem.splitScalar(u8, store.fields, ',');
-                        while (field_names.next()) |raw| if (std.mem.eql(u8, std.mem.trim(u8, raw, " "), name)) {
-                            try (if (writer_file) writes else violations).append(gpa, .{
-                                .file = file.path,
-                                .line = file.line(tree.firstToken(node)),
-                                .detail = name,
-                            });
-                        };
+                        if (scope.holds(receiver) and inCommaList(store.fields, name)) {
+                            try report.add(hits, gpa, file, first, name);
+                        } else if (scope.isType(receiver) and inCommaList(store.methods, name)) {
+                            // The method through the type, called or not.
+                            try report.add(hits, gpa, file, name_token, name);
+                        }
                     },
                     .call, .call_comma, .call_one, .call_one_comma => {
                         const call = tree.fullCall(&one, node).?;
-                        if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
-                        const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
-                        const method = tree.tokenSlice(method_token);
-                        var methods = std.mem.splitScalar(u8, store.methods, ',');
-                        const is_method = while (methods.next()) |raw| {
-                            if (std.mem.eql(u8, std.mem.trim(u8, raw, " "), method)) break true;
-                        } else false;
-                        if (!is_method) continue;
-                        if (!holds.port(tree, receiver, locals.items, fields.items) and !n.isType(tree.getNodeSource(receiver))) continue;
-                        try (if (writer_file) writes else violations).append(gpa, .{
-                            .file = file.path,
-                            .line = file.line(method_token),
-                            .detail = method,
-                        });
+                        const callee = call.ast.fn_expr;
+                        if (tree.nodeTag(callee) == .field_access) {
+                            const receiver, const method_token = tree.nodeData(callee).node_and_token;
+                            const method = tree.tokenSlice(method_token);
+                            if (inCommaList(store.methods, method) and scope.holds(receiver))
+                                try report.add(hits, gpa, file, method_token, method);
+                        } else if (fieldBuiltin(tree, callee)) |field| {
+                            if ((inCommaList(store.methods, field.name) and scope.isType(field.value)) or
+                                (inCommaList(store.fields, field.name) and scope.holds(field.value)))
+                                try report.add(hits, gpa, file, first, field.name);
+                        }
+                        if (writer_file) continue;
+                        const callee_name = switch (tree.nodeTag(callee)) {
+                            .identifier => tree.tokenSlice(tree.nodeMainToken(callee)),
+                            .field_access => tree.tokenSlice(tree.nodeData(callee).node_and_token[1]),
+                            else => "(expression)",
+                        };
+                        for (call.ast.params, 0..) |argument, index| {
+                            if (!scope.holds(argument) or takesPort(&signatures, callee_name, index)) continue;
+                            try report.add(violations, gpa, file, tree.firstToken(argument), try std.fmt.allocPrint(gpa, "passes the port to {s}, whose parameter is not of its type", .{callee_name}));
+                        }
                     },
-                    else => {},
+                    else => {
+                        if (writer_file) continue;
+                        var buffer: [2]Node.Index = undefined;
+                        if (tree.fullStructInit(&buffer, node)) |init| {
+                            for (init.ast.fields) |value| {
+                                const name = tree.tokenSlice(tree.firstToken(value) - 2);
+                                if (scope.holds(value) and !containsName(fields.items, name))
+                                    try report.add(violations, gpa, file, tree.firstToken(value), try std.fmt.allocPrint(gpa, "copies the port into .{s}", .{name}));
+                            }
+                        } else if (tree.fullArrayInit(&buffer, node)) |init| {
+                            for (init.ast.elements) |value| if (scope.holds(value))
+                                try report.add(violations, gpa, file, tree.firstToken(value), "copies the port into a tuple");
+                        } else if (tag == .assign) {
+                            const target, const value = tree.nodeData(node).node_and_node;
+                            if (!scope.holds(value)) continue;
+                            if (tree.nodeTag(target) == .identifier) {
+                                try locals.append(gpa, tree.tokenSlice(tree.nodeMainToken(target)));
+                            } else if (!scope.holds(target)) {
+                                try report.add(violations, gpa, file, first, "stores the port in a field of another type");
+                            }
+                        } else if (tag == .@"return") {
+                            const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
+                            if (scope.holds(value) and !returns_port)
+                                try report.add(violations, gpa, file, first, "returns the port as another type");
+                        } else if (isBuiltin(tree, node, "@TypeOf")) {
+                            var params_buffer: [2]Node.Index = undefined;
+                            const arguments = tree.builtinCallParams(&params_buffer, node) orelse continue;
+                            for (arguments) |argument| if (scope.holds(argument))
+                                try report.add(violations, gpa, file, first, "names the port's type through @TypeOf");
+                        }
+                    },
                 }
             }
         }

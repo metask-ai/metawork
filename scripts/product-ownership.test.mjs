@@ -329,7 +329,7 @@ test("Task declares function types only in registered capabilities (G3)", () => 
   const { violations } = guard(
     "functions",
     { capabilities: TASK_CAPABILITIES.join(",") },
-    zigFiles("src/product/task"),
+    zigTree("src/product/task"),
   );
   assertRatchet("taskCallbacks", violations.length, describe(violations));
 });
@@ -392,7 +392,7 @@ test("Control keeps to its counted Task methods, fields and reads (G1, G5, G8)",
   const { reads, taskCalls, fields } = guard(
     "control",
     controlScope(runtime, "task_runtime", CONTROL_AGGREGATES),
-    zigFiles("src/product/control"),
+    zigTree("src/product/control"),
   );
   assertRatchet(
     "taskMethodsCalledByControl",
