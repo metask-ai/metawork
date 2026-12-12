@@ -44,6 +44,8 @@ export const registeredRootFiles = ["main.tsx", "bootstrap.ts", "index.css"];
 export const registeredServiceEntries = {
   "client.ts":
     "every Host command and event: transport, timeouts and connection-level state",
+  "command-timeout.ts":
+    "the error a Host command raises when the client stops waiting for it, which features tell apart without the client",
   "requests/":
     "the typed requests of one Host namespace each, split out of client.ts (D13)",
   "react/":
@@ -172,10 +174,7 @@ function isHostAccessPoint(path) {
  * value, each with the PR that removes it. The real tree must still need each
  * entry.
  */
-export const hostAccessExceptions = {
-  "features/scheduled-tasks/ScheduledTasksPage.tsx":
-    "BridgeCommandTimeoutError for instanceof; PR 1 moves the error classes out of client.ts (plan §13)",
-};
+export const hostAccessExceptions = {};
 
 /**
  * R8: a store's write side, `stores/<name>-writer.ts`, which holds the store

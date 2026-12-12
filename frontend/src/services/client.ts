@@ -1,4 +1,3 @@
-import { MetaWorkError } from "../contracts/metawork-error.ts";
 import type { Locale } from "../platform/local-preferences.ts";
 import type {
   SkillReadScope,
@@ -169,10 +168,12 @@ import { RendererBridgeContractError } from "../contracts/contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
+import { BridgeCommandTimeoutError } from "./command-timeout.ts";
 export {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
 } from "../contracts/contract-error.ts";
+export { BridgeCommandTimeoutError } from "./command-timeout.ts";
 export type NativeBridge = NonNullable<typeof window.zero>;
 const defaultCommandTimeoutMs = 10000;
 // The state that says a file operation did what it was asked. Every other
@@ -192,20 +193,6 @@ const saveOnlyFileStates = new Set<FileActionState>([
   "target_changed",
   "cleanup_failed",
 ]);
-export class BridgeCommandTimeoutError extends MetaWorkError {
-  readonly command: string;
-  readonly timeoutMs: number;
-  constructor(command: string, timeoutMs: number) {
-    super(
-      "BridgeCommandTimeoutError",
-      `Native Host command timed out after ${timeoutMs} ms: ${command}`,
-      Object.values(commands).some((known) => known === command),
-    );
-    this.name = "BridgeCommandTimeoutError";
-    this.command = command;
-    this.timeoutMs = timeoutMs;
-  }
-}
 export type BridgeClientOptions = {
   bridge?: NativeBridge;
   commandTimeoutMs?: number;

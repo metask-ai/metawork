@@ -391,6 +391,15 @@ const violationSamples = [
     },
   ],
   ["R7", { "features/mcp/model.ts": 'import "../../services/client.ts";' }],
+  // The error classes the client re-exports count as the client too: a
+  // feature takes the timeout from services/command-timeout.ts.
+  [
+    "R7",
+    {
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+    },
+  ],
   // A hooks file by name only: hooks.ts or a file under hooks/.
   [
     "R7",
@@ -743,9 +752,9 @@ test("the boundary check reads real imports, not text", () => {
       // Capped by R10 while it migrates.
       "app/App.tsx":
         'import { useHostClient } from "../services/react/host.tsx";',
-      // A registered exception, until PR 1 moves the error classes.
+      // The command timeout has a module of its own.
       "features/scheduled-tasks/ScheduledTasksPage.tsx":
-        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+        'import { BridgeCommandTimeoutError } from "../../services/command-timeout.ts";',
       "stores/snapshot.ts":
         'import { snapshotSource } from "./snapshot-writer.ts";',
       "stores/run-input.ts":
