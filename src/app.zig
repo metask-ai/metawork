@@ -31,6 +31,7 @@ const mcp_bridge_adapter = @import("app/mcp_bridge_adapter.zig");
 const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
+const sensitive_places = @import("app/sensitive_places.zig");
 const office_skills = @import("app/office_skills.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
@@ -1455,6 +1456,17 @@ const App = struct {
     }
 };
 
+/// The words that make an interactive Session ask about a command that names
+/// a sensitive place on this platform (Product's table).
+fn sensitiveCommandWords() []const []const u8 {
+    const table = product_control.sensitive_places;
+    return switch (builtin.os.tag) {
+        .windows => table.commandWords(.windows),
+        .macos => table.commandWords(.macos),
+        else => &.{},
+    };
+}
+
 fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
@@ -1467,6 +1479,7 @@ fn createAgentRuntime(
         .max_sessions = 50,
         .state_dir = state_dir,
         .protected_write_patterns = protected_write_patterns,
+        .sensitive_command_words = sensitiveCommandWords(),
         .max_ui_request_bytes = pending_ui_json_capacity,
         .max_terminal_diagnostic_bytes = terminal_diagnostic_capacity,
         .event_ready_notifier = notifier,
@@ -1721,6 +1734,14 @@ pub fn run(init: std.process.Init) !void {
         app.automation.canonicalUserHome(),
     );
     defer paths_state.deinit();
+    // Reading these is a person's call; resolved once, for Product Control.
+    var sensitive_state = try sensitive_places.resolve(std.heap.c_allocator, .{
+        .home = paths_state.canonical_user_home,
+        .data = paths_state.dataDir(),
+        .roaming_app_data = init.environ_map.get("APPDATA"),
+        .local_app_data = init.environ_map.get("LOCALAPPDATA"),
+    });
+    defer sensitive_state.deinit(std.heap.c_allocator);
     app.account_path = paths_state.accountDir();
     const switching = app_single_instance.awaitPrevious(init.io, init.gpa, init.minimal.args, paths_state.dataDir()) catch |err| {
         launch_report.stage = .after_exit;
@@ -1903,6 +1924,8 @@ pub fn run(init: std.process.Init) !void {
             .canonical_user_home = paths_state.canonical_user_home,
             .product_data_root = paths_state.dataDir(),
             .automatic_workspace_system_root = paths_state.automaticWorkspaceSystemRoot(),
+            .sensitive_places = sensitive_state.places,
+            .attachments_root = paths_state.attachmentsDir(),
             .automatic_workspace_configuration_store = if (stores_state.automatic_workspace_configuration) |*store|
                 store
             else
@@ -2530,6 +2553,7 @@ pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
 
 test {
     _ = app_stores;
+    _ = sensitive_places;
     _ = @import("app/history_store.zig");
     _ = @import("app/message_cache.zig");
 }

@@ -331,6 +331,9 @@ pub const SessionPort = struct {
         /// In process the Agent enqueues directly into that queue.
         events_forwarded: bool = true,
         input_adopted_count: u32 = 0,
+        /// When the Agent raised the request, in milliseconds on the boot
+        /// clock every process on the machine shares; 0 when unknown.
+        raised_boot_ms: u64 = 0,
     };
 
     pub fn retainReference(self: SessionPort) bool {

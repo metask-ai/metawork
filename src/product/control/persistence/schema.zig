@@ -27,7 +27,8 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 22, .name = "run_environment_fault", .sql = @embedFile("migrations/0022_run_environment_fault.sql") },
     .{ .version = 23, .name = "owned_task_floor", .sql = @embedFile("migrations/0023_owned_task_floor.sql") },
     .{ .version = 24, .name = "task_permission_grants", .sql = @embedFile("migrations/0024_task_permission_grants.sql") },
-    .{ .version = 25, .name = "data_root_relocations", .sql = @embedFile("migrations/0025_data_root_relocations.sql") },
+    .{ .version = 25, .name = "permission_reads_and_fetches", .sql = @embedFile("migrations/0025_permission_reads_and_fetches.sql") },
+    .{ .version = 26, .name = "data_root_relocations", .sql = @embedFile("migrations/0026_data_root_relocations.sql") },
 };
 
 pub const codec = @import("codec.zig");

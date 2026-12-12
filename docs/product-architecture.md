@@ -710,16 +710,28 @@ Task 授权保存的是用户在审批卡片上选择「记住」的结果（判
 - **存储**：存在 `task_permission_grants`，一行一个授权，payload 是带 rule schema 版本的 typed JSON。删 Task 时在同一事务里显式删除，外键延迟检查、不级联。
 - **记录内容**：
   - 效果：allow 或 deny；
-  - 种类：`exact_call` 以 AgentCore 的 canonical arguments digest 为键，`file_target` 以 AgentCore 候选目标的规范化路径为键；
-  - 工具身份：namespace、name、binding；
+  - 种类，以及各自的键和适用范围：
+    - `exact_call`：键是 AgentCore 的 canonical arguments digest；
+    - `file_target`：键是 AgentCore 候选目标的规范化路径；
+    - `sensitive_read`：键是敏感位置里那个路径的最终路径规范化后的结果，另记它所在的位置 `place` 和访问方式 `access`：`read`（读这个文件：Read、ViewImage、ReadOffice）、`list`（列出文件名的搜索：Glob）、`search`（读内容的搜索：Grep）。三种访问方式精确匹配、互不覆盖；只管这一个路径，不含其下的其他路径；
+    - `domain`：键是 WebFetch 的规范化主机；只管 WebFetch，精确匹配，不支持通配；
+  - 工具身份：namespace、name、binding。`sensitive_read` 和 `domain` 匹配时不看工具身份；
   - 产生它的 Run 和请求。
 - **MCP 工具的匹配**：MCP 工具按 server/schema binding 区分。工具因为服务断连暂时离开选择、之后以同一个 binding 回来时，授权仍然命中；binding 一变，授权就不再命中。
 - **容量**：每个 Task 最多 64 条，满了以后卡片不再提供「记住」。
-- **谁能产生**：只有用户在卡片上的选择能产生授权；自动审核只给「这一次」。hard-to-undo 的请求和上一个审批策略下提出的请求，都不提供「记住」。
+- **谁能产生**：只有用户在卡片上的选择能产生授权；自动审核只给「这一次」。hard-to-undo 的请求、上一个审批策略下提出的请求，以及目标或主机无法核对的读取和抓取，都不提供「记住」。
+- **由谁提供「记住」**：
+  - 读取和抓取的「记住」范围由 Product 提供，不看 AgentCore 有没有给出它的会话选择：它们是由 MetaWork 的 ask 规则送来的，AgentCore 本来就不提供；
+  - 其他工具仍要 AgentCore 给出了会话选择才提供；
+  - 两种情况下，回答 AgentCore 都只用 `allow_once`、`deny_once`。
 - **ui_history 记录**：
   - 用户选「记住」的那条记录带 `grant_id`；
-  - 被授权或硬限制直接回答的请求记 `answered_by=policy`：allow 一定带 `grant_id`，硬限制的 deny 不带；
-  - 两者都不带审核理由。
+  - 被 MetaWork 直接回答的请求记 `answered_by=policy`，并记 `policy_basis`：
+    - `grant`：带 `grant_id`；
+    - `hard_limit`：只会是 deny，不带 `grant_id`；
+    - `user_named_host`：只会是 allow，不带 `grant_id`；
+  - 普通读取和完全访问下的 WebFetch 直接放行，不写记录，这和 AgentCore 自行放行时一样；
+  - 以上记录都不带审核理由。
 - **解码**：严格解码。被凭据扫描遮盖过的 digest 仍是合法历史，但不再命中任何请求。
 - **切换模式**：不清除授权。完全访问模式下，记住的允许不起作用，记住的拒绝照样生效。
 - **一次性硬切换**：MetaWork 从此不再把 Session 授权交给 AgentCore，Host 规则也随之改变。从旧 checkpoint 恢复的 Core Session 授权会被 Core 判为失效，用户以前的「记住」选择要再确认一次。不做迁移。
@@ -744,7 +756,12 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 - 新建 Task 授权表；
 - 作为 ui_history payload 两处变化的 migration identity：`answered_by` 增加 `policy`，记录增加 `grant_id`。
 
-此后旧版本会在解码前拒绝这个库。
+迁移 0025（`permission_reads_and_fetches`）不改 DDL，作为下面这些 typed JSON 变化的 migration identity：
+- 授权 payload 增加 kind `sensitive_read`（带 `place` 和 `access`）和 `domain`；
+- ui_history 记录增加 `policy_basis`；
+- 审核审计的 cause 增加 `sensitive_location` 和 `unverifiable_target`。
+
+0024 写下的 `answered_by=policy` 记录只有两种：带 `grant_id` 的授权答复和不带 `grant_id` 的硬限制拒绝。0025 按这一点给它们补上 `policy_basis`（`grant` 或 `hard_limit`），严格解码才能继续接受这些 Task；不补的话，整个历史库会读失败，所有 Task 都打不开。此后旧版本会在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

@@ -1941,6 +1941,48 @@ export const enUS = {
   "approval.scope_session_available":
     "The full operation details must match this request exactly.",
   "approval.session_expiry": "Applies only to this task, never to other tasks.",
+  "approval.handoff.sensitive_location":
+    "This involves a sensitive location. Please confirm.",
+  "approval.handoff.unverifiable_target":
+    "MetaWork can't verify this operation's target. Please confirm.",
+  "approval.note.sensitive_location": "This is a sensitive location: {place}.",
+  "approval.note.sensitive_search":
+    "The search covers a sensitive location: {place}.",
+  "approval.note.sensitive_command":
+    "The command names a sensitive location: {place}.",
+  "approval.note.unverifiable_path":
+    "MetaWork can't verify whether this path leads to a sensitive location.",
+  "approval.note.unverifiable_url":
+    "MetaWork can't verify which site this address actually reaches.",
+  "approval.allow_session_place": "Allow future reads of this location",
+  "approval.deny_session_place": "Deny future reads of this location",
+  "approval.allow_session_host": "Allow future visits to {host}",
+  "approval.deny_session_host": "Deny future visits to {host}",
+  "approval.scope_place_read":
+    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_list":
+    "Only listing file names in this location is covered, not reading their contents.",
+  "approval.scope_place_search":
+    "Only searching file contents in this location is covered. Results show the matching content.",
+  "approval.scope_host_session":
+    "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
+  "approval.place.ssh": "SSH keys (~/.ssh)",
+  "approval.place.gnupg": "GPG keys (~/.gnupg)",
+  "approval.place.aws": "AWS credentials (~/.aws)",
+  "approval.place.azure": "Azure credentials (~/.azure)",
+  "approval.place.gcloud": "Google Cloud credentials",
+  "approval.place.kube": "Kubernetes configuration (~/.kube)",
+  "approval.place.docker": "Docker sign-in (~/.docker)",
+  "approval.place.gh": "GitHub CLI token",
+  "approval.place.git_credentials": "Git credentials (~/.git-credentials)",
+  "approval.place.netrc": "Sign-in file (.netrc)",
+  "approval.place.package_tokens": "Package registry tokens (.npmrc, .pypirc)",
+  "approval.place.ai_tools": "Other AI tools' credentials and conversations",
+  "approval.place.browser_profiles":
+    "Browser profiles (cookies, passwords, history)",
+  "approval.place.os_credentials": "System credential store",
+  "approval.place.metawork_data":
+    "MetaWork data (other tasks' records, settings and logs)",
   "approval.why_again": "Why MetaWork is asking again",
   "approval.reason_allowed_once":
     "The previous approval applied only to that request.",

@@ -7,6 +7,7 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const product_skill = @import("metawork_product_skill");
 const task_state = @import("product_task_state");
+const permission_decision = @import("product_permission_decision");
 const task_policy = @import("product_task_policy");
 const task_recovery = @import("product_task_recovery");
 const view_contract = @import("product_task_view_contract");
@@ -841,9 +842,18 @@ fn writeFileChanges(
 pub const PendingUiChoices = struct {
     /// Raised under the approval policy the Task has since left.
     previous_policy: bool = false,
-    /// Product may remember the answer for the Task: the Task runtime's
-    /// `rememberAvailable`. Core must still offer its Session choice.
+    /// Product may remember the answer for the Task with Core's candidate:
+    /// the Task runtime's `rememberAvailable`. Core must still offer its
+    /// Session choice.
     remember: bool = true,
+    /// MetaWork's own scope a remembered answer covers (a read's path in a
+    /// sensitive place, a fetch's host). Both Session choices are offered,
+    /// whatever Core offered; Core is answered once.
+    scope: ?permission_decision.Remember = null,
+    /// The path a `sensitive_read` scope covers, as the OS names it.
+    scope_target: ?[]const u8 = null,
+    /// Why MetaWork left the request to a person, when it knows.
+    reason: ?permission_decision.Reason = null,
 };
 
 pub fn writePendingUi(
@@ -892,15 +902,21 @@ pub fn writePendingUi(
     if (previous_policy) writer.writeAll(",\"previousPolicy\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
+    const own_scope = choices.scope != null and !previous_policy;
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
-            if (visible_candidate == null or previous_policy or !choices.remember) continue;
+            if (own_scope or visible_candidate == null or previous_policy or !choices.remember) continue;
         }
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;
         wrote_choice = true;
     }
+    if (own_scope) for ([_][]const u8{ "allow_session", "deny_session" }) |choice| {
+        if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        jsonValue(writer, choice) catch return error.SnapshotTooLarge;
+        wrote_choice = true;
+    };
     writer.print("],\"policyGeneration\":\"{d}\",\"canonicalArgumentsDigest\":", .{
         permission.policy_generation,
     }) catch return error.SnapshotTooLarge;
@@ -916,6 +932,30 @@ pub fn writePendingUi(
             try text.writeJson(writer, target);
         }
         writer.writeByte('}') catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"remember\":") catch return error.SnapshotTooLarge;
+    if (if (own_scope) choices.scope else null) |scope| switch (scope) {
+        .sensitive_read => |read| {
+            writer.print("{{\"kind\":\"sensitive_read\",\"place\":\"{s}\",\"access\":\"{s}\",\"target\":", .{ @tagName(read.place), @tagName(read.access) }) catch return error.SnapshotTooLarge;
+            const target = choices.scope_target orelse "";
+            if (target.len == 0 or text.containsSensitive(target))
+                writer.writeAll("null") catch return error.SnapshotTooLarge
+            else
+                try text.writeJson(writer, target);
+            writer.writeByte('}') catch return error.SnapshotTooLarge;
+        },
+        .domain => |host| {
+            writer.writeAll("{\"kind\":\"domain\",\"host\":") catch return error.SnapshotTooLarge;
+            try text.writeJson(writer, host);
+            writer.writeByte('}') catch return error.SnapshotTooLarge;
+        },
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
+    if (choices.reason) |reason| switch (reason) {
+        .sensitive_location => |place| writer.print("{{\"kind\":\"sensitive_location\",\"place\":\"{s}\"}}", .{@tagName(place)}) catch return error.SnapshotTooLarge,
+        .sensitive_command => |place| writer.print("{{\"kind\":\"sensitive_command\",\"place\":\"{s}\"}}", .{@tagName(place)}) catch return error.SnapshotTooLarge,
+        .unverifiable_path => writer.writeAll("{\"kind\":\"unverifiable_path\"}") catch return error.SnapshotTooLarge,
+        .unverifiable_url => writer.writeAll("{\"kind\":\"unverifiable_url\"}") catch return error.SnapshotTooLarge,
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
@@ -2450,6 +2490,59 @@ test "interrupted Compact serializer matches the independent Renderer fixture" {
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").interrupted_compact, "\r\n"), writer.buffered());
     writer = std.Io.Writer.fixed(storage[0..8]);
     try std.testing.expectError(error.SnapshotTooLarge, writeCompact(&writer, &compact));
+}
+
+test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {
+    const Text = struct {
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
+            std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) Error!bool {
+            unreachable;
+        }
+    };
+    const text: TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Text.contains,
+        .write_json_fn = Text.write,
+        .write_json_output_fn = Text.output,
+        .write_json_parts_fn = Text.parts,
+    };
+    // An explicit ask: Core offers no allow_session; MetaWork offers its own scope.
+    const request: agent.PermissionRequest = .{
+        .type = "permission",
+        .request_id = "r",
+        .session_id = "s",
+        .run_id = 7,
+        .tool_call_id = "t",
+        .hard_to_undo = false,
+        .tool = .{ .namespace = .builtin, .name = "Read", .binding = "0" ** 64 },
+        .canonical_arguments_digest = "4" ** 64,
+        .policy_generation = 2,
+        .arguments_json = "{\"file_path\":\"~/.ssh/config\"}",
+        .responses = &.{ .deny_once, .deny_session, .allow_once, .deny_tool },
+        .candidate = .{ .rule_id = "5" ** 64, .scope = .exact_arguments, .target = null },
+    };
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{
+        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
+        .scope_target = "C:/Users/me/.ssh/config",
+        .reason = .{ .sensitive_location = .ssh },
+    });
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_sensitive_read, "\r\n"), writer.buffered());
+
+    // Without a scope of its own, Core's choices stand and nothing is remembered.
+    writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{ .remember = false, .reason = .unverifiable_path });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
 }
 
 test "a multimodal input with a selected Skill matches the independent Renderer fixture" {

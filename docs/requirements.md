@@ -237,27 +237,47 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 同一 Run 连续第三次有效自动拒绝判定只把当前请求转人工，前两次须已确认提交并交付；第三次不自动回答、不预建历史。用户成功允许或拒绝后清零，下一请求恢复自动，不停止 Run、不改变 Task 模式或全局默认值。自动允许、人工等待、新 Run 和明确模式切换结束原连续序列，无效 / 迟到结果不计数；
 - 审批卡的显示时机和拒绝授权后的效果说明由 [UI 设计规范](ui-design.md#101-permission-request) 定义。有效人工决定与自动结果仍由谁先被 Host 接纳谁生效，后来的结果按过期处理；Host 审计区分用户与审核器，并保存有界脱敏理由。取消、删除、关闭和 shutdown 后的迟到结果不得生效；
 - 用户可以响应当前 typed permission；结构化 Agent 问答、计划批准或拒绝只有在对应 built-in/control capability 进入 MetaWork 产品集合并通过验收后才显示；
-- 当前 permission 卡只能提交 AgentCore 当次 request 真实发布的 choice。主操作固定为“允许一次”。「记住」的选项（「后续相同操作，直接允许 / 直接拒绝」、「后续修改此文件，直接允许 / 直接拒绝」）放在同一批准操作的展开选项里，只在以下条件同时满足时出现：
-  - request 提供了 Session choice 和 candidate；
-  - request 不是 hard-to-undo；
-  - 不是上一个审批策略下发出的请求；
-  - Task 的授权数没有满（每个 Task 最多 64 条）。
-  选项按 candidate scope 区分：
+- 当前 permission 卡只能提交 Host 发布的 choice。「记住」的选项与本次的选项一起直接作为按钮平铺（布局见 [UI 设计规范](ui-design.md#101-permission-request)），有四种：
+  - 「后续相同操作，直接允许 / 直接拒绝」；
+  - 「后续修改此文件，直接允许 / 直接拒绝」；
+  - 「后续读取此位置，直接允许 / 直接拒绝」；
+  - 「后续访问 {主机}，直接允许 / 直接拒绝」。
+  出现条件：
+  - 读取和 WebFetch 的「记住」由 MetaWork 提供：读取只在目标位于敏感位置时提供，WebFetch 只在主机能解析时提供；目标或主机无法核对的，不提供；
+  - 其他工具的「记住」要求 request 提供了 Session choice 和 candidate，并且不是 hard-to-undo；
+  - 都要求不是上一个审批策略下发出的请求，并且 Task 的授权数没有满（每个 Task 最多 64 条）。
+  各选项覆盖的范围：
   - 「相同操作」要求工具相同、AgentCore 的 canonical arguments digest 相同；
-  - 「此文件」只覆盖当前工具对同一文件的后续修改，内容可以不同，不跨 Write/Edit 工具，也不跨文件；文件目标必须来自 Host typed projection。
+  - 「此文件」只覆盖当前工具对同一文件的后续修改，内容可以不同，不跨 Write/Edit 工具，也不跨文件；文件目标必须来自 Host typed projection；
+  - 「此位置」只覆盖敏感位置里的这一个路径和这一种访问方式，以 OS 解析出的最终路径为准，不含同一位置里的其他文件。访问方式分三种，互不覆盖：读这个文件（Read、ViewImage、ReadOffice）、列出文件名（Glob）、搜索文件内容（Grep）；
+  - 「{主机}」只覆盖 WebFetch 对这个主机的访问，精确匹配，不含子域名。
   拒绝保持为独立操作。用户选了「记住」，MetaWork 就为这个 Task 记下一条授权，AgentCore 只收到 `allow_once` 或 `deny_once`。这条授权只对这个 Task 生效，不用于其他 Task，切换模式也不清除；目前没有撤销入口，删除 Task 时一并删除。不得为了减少点击而伪造 request 未提供的范围，也不得开放跨 Task 的范围；
-- MetaWork 在显示卡片和交给自动审核之前，先自己判断能不能直接回答，判断结果写进审批历史，记为 `policy`：
+- MetaWork 在显示卡片和交给自动审核之前，先自己判断能不能直接回答。除普通读取外，判断结果都写进审批历史，记为 `policy`，并注明依据：
   - Task 记住的拒绝在所有模式下生效；
-  - Task 记住的允许只在 `approval_required` 下生效，并且不用于 hard-to-undo 的请求；
-  - built-in Write/Edit 写进 MetaWork 数据目录时一律拒绝，自动 Workspace 根目录除外。这一条在所有模式下都由 Agent 的固定规则拦截；在会回调的模式下，Product 还会按规范化路径再查一次。完全访问模式下这类写入不会回调，Windows 的 8.3 短名、junction 等写法能绕过 Agent 规则，这是已知缺口；
-  - 完全访问模式下，AgentCore 只会因为自身的安全上限回调，这类请求仍交给人决定；
+  - Task 记住的允许不用于 hard-to-undo 的请求；在完全访问模式下，只有读取、WebFetch 用得上它；
+  - built-in Write/Edit 写进 MetaWork 数据目录时一律拒绝，自动 Workspace 根目录除外。这一条在所有模式下都由 Agent 的固定规则拦截；在会回调的模式下，Product 还会按字面路径和 OS 解析出的最终路径各查一次。完全访问模式下这类写入不会回调，Windows 的 8.3 短名、junction 等写法能绕过 Agent 规则，这是已知缺口；
+  - 读取（Read、Grep、Glob、ViewImage、ReadOffice）在所有模式下都要过判断：目标不在敏感位置的直接放行，不写记录；目标在敏感位置里、或 Grep 和 Glob 的搜索范围包含敏感位置的，交给人；路径写法无法核对的（网络路径、设备前缀、数据流等，包括经链接指向网络共享的本地路径），也交给人，且不提供「记住」；
+  - WebFetch：完全访问模式下直接放行；否则，用户在本 Task 消息里写过的主机、本 Task 记住的主机直接放行，其余交给审核或卡片；网址的主机无法核对的，交给人，不提供「记住」；
+  - 完全访问模式下，还会询问的只有 AgentCore 自身的安全上限（命令提到凭据库），以及命令里写到敏感位置的 Bash，两者都交给人决定；
+  - 敏感位置、无法核对的目标、写到敏感位置的命令，在自动审批模式下也不送审核，直接显示卡片，并说明转交原因；请求出现后才切到自动审批的，送审核前会重新判断，同样不送审核；
   - 自动回答不显示卡片，也不发通知；
+- 敏感位置是 MetaWork 维护的一张表，读取它们要由人决定。初版包括：
+  - SSH、GPG 密钥（`~/.ssh`、`~/.gnupg`）；
+  - 云服务和开发工具的凭据（`~/.aws`、`~/.azure`、Google Cloud、`~/.kube`、`~/.docker`、GitHub CLI、`~/.git-credentials`、`.netrc`、HOME 下的 `.npmrc`、`.pypirc`）；
+  - 其他 AI 工具的凭据和对话（`~/.claude`、`~/.codex`）；
+  - 浏览器资料（Chrome、Edge、Brave、Firefox，macOS 上还有 Safari 和 Cookies）；
+  - 系统凭据库（Windows 的 Credentials、Vault、Protect，macOS 的 Keychains）；
+  - MetaWork 自己的数据（其他 Task 的记录、设置和日志）。本 Task 自己的附件和内置 Office Skill 除外。
+  项目里的 `.env` 不在初版清单内。设置页展示和用户自行增加位置，留到设置页那一步；
+- 命令行读取只按命令文字识别：命令里直接写出敏感位置时会询问；换一种写法（通配符、拆开引号、先切换目录）就识别不出来。这不是保护边界，命令仍能读到电脑上的文件；
+- WebFetch 按主机判断：主机名不区分大小写，去掉结尾的点，不看端口。带用户名、反斜杠、百分号转义的网址，以及非标准写法的数字 IP，主机无法核对。「用户写过的主机」只取用户自己输入的消息（包括补充消息、所选 Skill 的参数）里写明 `http://` 或 `https://` 的网址，不算附件、工具结果、模型输出和以 `> ` 开头的引用行。网址的主机部分写了非 ASCII 字符的，整个网址不算；主机之后紧跟的中文标点（如「，」「。」）当作网址结束。AgentCore 会自行跟随网页跳转，所以允许一个网站，也就允许了它跳转去的网站；
+- 定时任务等无人值守的 Task 暂时不做敏感读取和主机判断，读取和 WebFetch 照 AgentCore 原来的方式放行，要等无人值守改为由 Product 代答以后再补；
 - Product 必须保留足以解释重复请求的有界诊断事实：Task/Run/request identity、tool identity/binding、canonical arguments digest、policy generation、candidate/rule identity、decision source、Session rule 命中与 restore 结果。它们只能来自 AgentCore typed request/provenance，不得记录原始参数、credential 或可重放 response，也不得用 tool 文本推断 effect；
 - Renderer 可以用同一 Task 内的该诊断事实说明“为什么又请求”，但不维护本地 grant cache，不自行决定允许或实现自动审批。相同 digest 不等于可绕过 AgentCore；
 - 审批和回答必须绑定 Task、Run 和请求标识，拒绝过期或重复响应；
 - 同步等待必须支持 deadline、用户取消、Task close 和 Application shutdown 唤醒；
 - 同步等待区间发生 Host/Core crash 后，Run 标记 `interrupted`，工具不得自动执行；
-- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。新建和恢复会话对这两项配置固定放行。该规则不进入用户设置、授权记录或永久授权界面。用户在卡片上选择的「记住」存在 MetaWork 的历史里，不再依赖 checkpoint。Host 固定规则（包括上面这两项放行，以及数据目录的写入拒绝）变化后，旧 checkpoint 里的 Core 会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
+- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。交互式会话里，它们和其他读取一样送进判断，普通路径直接放行；无人值守的会话对这两项配置固定放行。该规则不进入用户设置或永久授权界面。用户在卡片上选择的「记住」存在 MetaWork 的历史里，不再依赖 checkpoint。Host 固定规则（包括上面这两项放行，以及数据目录的写入拒绝）变化后，旧 checkpoint 里的 Core 会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
 - 文本模型收到图片原件引用，可按需请同服务的视觉模型描述图片。用户可只发一张图，再切换模型继续对话。处理过程给出文件名和实际视觉模型，所属 Run 的用量包含视觉请求消耗的 token。
 - 当前产品不创建、管理或展示跨 Session 持久权限规则；AgentCore candidate 只能形成当前 Session scope choice，不得被 Renderer 显示成永久授权，也不得被 Host 复制成平行规则存储；
 - async pending、跨重启 pending request 恢复和 subagent suspend 不属于当前产品范围。

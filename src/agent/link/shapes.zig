@@ -472,6 +472,7 @@ pub const PendingUiRequest = struct {
     request_id: u64,
     input_adopted_count: u32,
     json: []const u8,
+    facts: surface.PermissionFacts,
 
     pub fn from(value: *const surface.PendingUiRequest) PendingUiRequest {
         return .{
@@ -480,6 +481,7 @@ pub const PendingUiRequest = struct {
             .request_id = value.request_id,
             .input_adopted_count = value.input_adopted_count,
             .json = value.json,
+            .facts = value.facts,
         };
     }
 
@@ -487,12 +489,15 @@ pub const PendingUiRequest = struct {
         self: PendingUiRequest,
         allocator: std.mem.Allocator,
     ) std.mem.Allocator.Error!surface.PendingUiRequest {
+        const json = try allocator.dupe(u8, self.json);
+        errdefer allocator.free(json);
         return .{
             .session_id = self.session_id,
             .run_id = self.run_id,
             .request_id = self.request_id,
             .input_adopted_count = self.input_adopted_count,
-            .json = try allocator.dupe(u8, self.json),
+            .json = json,
+            .facts = try self.facts.clone(allocator),
             .allocator = allocator,
         };
     }
@@ -677,11 +682,17 @@ test "every shape round-trips through the structural codec" {
         .request_id = 5,
         .input_adopted_count = 6,
         .json = "{\"permission\":{}}",
+        .facts = .{ .target = .{ .path = .{ .opened = "C:/w/a", .final = "C:/w/A", .state = .missing } } },
     };
     const pending_bytes = try payload.encodeAlloc(PendingUiRequest, allocator, pending);
     const pending_back = try payload.decodeExact(PendingUiRequest, allocator, pending_bytes);
     try testing.expectEqualStrings(pending.json, pending_back.json);
     try testing.expectEqual(pending.request_id, pending_back.request_id);
+    try testing.expectEqualStrings("C:/w/A", pending_back.facts.target.path.final);
+    try testing.expectEqual(surface.permission_facts.PathState.missing, pending_back.facts.target.path.state);
+    const fetch: PendingUiRequest = .{ .session_id = 3, .run_id = 4, .request_id = 6, .input_adopted_count = 0, .json = "{}", .facts = .{ .target = .{ .url = .{ .host = "example.com" } } } };
+    const fetch_back = try payload.decodeExact(PendingUiRequest, allocator, try payload.encodeAlloc(PendingUiRequest, allocator, fetch));
+    try testing.expectEqualStrings("example.com", fetch_back.facts.target.url.host);
 
     const terminal: TerminalResult = .{
         .diagnostic = "core said no",
