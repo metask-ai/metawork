@@ -12,6 +12,7 @@ const execution_binding = @import("product_task_execution_binding");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
+const terminal_rules = @import("product_task_terminal");
 const worker_lease = @import("product_task_worker_lease");
 const agent_protocol = @import("product_agent_protocol_adapter");
 
@@ -620,25 +621,30 @@ pub fn commitRunTerminal(
     event_delivery_lost: bool,
 ) bool {
     std.debug.assert(state.isTerminalPhase(phase));
+    std.debug.assert(terminal_rules.phaseOutcomeLegal(phase, outcome));
     if (run.terminal_publication.cmpxchgStrong(.open, .publishing, .acq_rel, .acquire) == null) {
+        // A terminal commits no-fail and write-once: what history would
+        // refuse is brought within its bounds here, never refused.
         const projected = projector.project(run.terminal_diagnostic, diagnostic, &run.initialRedactionSecrets());
+        const diagnostic_len = terminal_rules.legalTextLength(run.terminal_diagnostic[0..projected.len], run.terminal_diagnostic.len);
         run.terminal_payload = .{
             .exclude_on_product_terminal = exclude_on_product_terminal,
             .phase = phase,
             .outcome = outcome,
             .cause = cause,
             .session_disposition_at_completion = session_disposition,
-            .diagnostic_len = projected.len,
-            .diagnostic_truncated = source_diagnostic_truncated or projected.truncated,
+            .diagnostic_len = diagnostic_len,
+            .diagnostic_truncated = source_diagnostic_truncated or projected.truncated or diagnostic_len != projected.len,
             .diagnostic_redacted = projected.redacted,
             .event_delivery_lost = event_delivery_lost,
             .model_error = if (model_error) |value| saved: {
+                const kept = terminal_rules.keptModelError(value) orelse break :saved null;
                 const storage = run.model_error_storage.?;
-                storage.* = value;
+                storage.* = kept;
                 storage.source = run.model_error_source;
                 break :saved storage;
             } else null,
-            .environment_fault = if (cause == .environment_unavailable) environment_fault else null,
+            .environment_fault = terminal_rules.keptFault(cause, environment_fault),
         };
         run.terminal_publication.store(.published, .release);
         return true;
@@ -656,7 +662,11 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;
     }
-    var decision = policy.classifyAgentTerminal(result);
+    // A fault whose texts history would refuse is as if none was observed,
+    // as the Agent treats one; the Run's cause follows from that.
+    var observed = result.*;
+    observed.environment_fault = terminal_rules.observedFault(result.environment_fault);
+    var decision = policy.classifyAgentTerminal(&observed);
     if (decision.cause == .admission_budget_unknown) {
         if (run.durable_budget) |budget| if (result.durable_budget) |observation| {
             const reserve = budget.provider_result_cap_bytes + budget.audit_reserve_bytes + budget.terminal_reserve_bytes;
@@ -713,7 +723,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         truncated,
         false,
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
-        result.environment_fault,
+        observed.environment_fault,
         result.event_delivery_lost,
     );
 }
@@ -802,6 +812,7 @@ pub fn commitCompactProductTerminal(
             diagnostic,
             &.{compact.redaction_secret},
         );
+        const diagnostic_len = terminal_rules.legalTextLength(compact.terminal_diagnostic[0..projected.len], compact.terminal_diagnostic.len);
         compact.terminal_payload = .{
             .exclude_on_product_terminal = exclude_on_product_terminal,
             .phase = phase,
@@ -810,8 +821,8 @@ pub fn commitCompactProductTerminal(
             .after_context_tokens = after_context_tokens,
             .usage = usage,
             .session_disposition_at_completion = session_disposition,
-            .diagnostic_len = projected.len,
-            .diagnostic_truncated = source_diagnostic_truncated or projected.truncated,
+            .diagnostic_len = diagnostic_len,
+            .diagnostic_truncated = source_diagnostic_truncated or projected.truncated or diagnostic_len != projected.len,
             .diagnostic_redacted = projected.redacted,
         };
         compact.terminal_publication.store(.published, .release);
@@ -1000,11 +1011,11 @@ const terminal_acceptance = struct {
     const rows = [_]Row{
         .{ .name = "fault", .cause = .environment_unavailable, .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" }, .kept_fault = .{ .tool = "Bash", .code = "working_dir_unavailable" } },
         .{ .name = "fault without a code", .cause = .environment_unavailable, .fault = .{ .tool = "Bash", .code = "" }, .kept_fault = .{ .tool = "Bash", .code = "" } },
-        .{ .name = "fault without a tool", .cause = .environment_unavailable, .fault = .{ .tool = "", .code = "working_dir_unavailable" }, .kept_fault = .{ .tool = "", .code = "working_dir_unavailable" } },
+        .{ .name = "fault without a tool", .cause = .environment_unavailable, .fault = .{ .tool = "", .code = "working_dir_unavailable" } },
         .{ .name = "fault of another cause", .cause = .tool_failure, .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" } },
         .{ .name = "diagnostic", .cause = .provider_failure, .diagnostic = "plain", .kept_diagnostic = "plain" },
-        .{ .name = "diagnostic ending in part of a character", .cause = .provider_failure, .diagnostic = "abc\xc3", .kept_diagnostic = "abc\xc3" },
-        .{ .name = "diagnostic holding a byte that is not UTF-8", .cause = .provider_failure, .diagnostic = "abc\xffdef", .kept_diagnostic = "abc\xffdef" },
+        .{ .name = "diagnostic ending in part of a character", .cause = .provider_failure, .diagnostic = "abc\xc3", .kept_diagnostic = "abc", .kept_truncated = true },
+        .{ .name = "diagnostic holding a byte that is not UTF-8", .cause = .provider_failure, .diagnostic = "abc\xffdef", .kept_diagnostic = "abc", .kept_truncated = true },
     };
 };
 
@@ -1035,6 +1046,12 @@ test "terminal values Task keeps when it accepts a Run's terminal are pinned (S2
         } else try std.testing.expect(terminal.environment_fault == null);
         try std.testing.expectEqualStrings(row.kept_diagnostic, record.terminal_diagnostic[0..terminal.diagnostic_len]);
         try std.testing.expectEqual(row.kept_truncated, terminal.diagnostic_truncated);
+        // Whatever acceptance keeps, history's rules accept.
+        try std.testing.expect(terminal_rules.diagnosticLegal(record.terminal_diagnostic[0..terminal.diagnostic_len], storage.len));
+        if (terminal.environment_fault) |*kept| {
+            try std.testing.expect(terminal_rules.faultBelongsTo(terminal.cause));
+            try std.testing.expect(terminal_rules.faultTextsLegal(kept.toolName(), kept.codeName()));
+        }
     }
 }
 
