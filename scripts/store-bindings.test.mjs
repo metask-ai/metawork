@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
-import { createElement } from "react";
+import { createElement, useState } from "react";
+import { createRoot } from "react-dom/client";
 
 import {
   NavigationProvider,
@@ -146,4 +147,40 @@ test("an inline selector that reads props selects again when they change", () =>
   assert.equal(result.current, "second");
   act(() => store.set({ a: "first", b: "third" }));
   assert.equal(result.current, "third");
+});
+
+test("a store write renders in the batch of the code that wrote it", async () => {
+  // Outside act, as the connection's callbacks run: React's own scheduling.
+  const previous = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  const store = testStore(0);
+  let setLocal;
+  const renders = [];
+  function View() {
+    const value = useStore(store);
+    const [local, set] = useState(0);
+    setLocal = set;
+    renders.push([value, local]);
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  try {
+    root.render(createElement(View));
+    await settle();
+    renders.length = 0;
+    // A store write, then, a microtask later in the same task, state the
+    // component keeps itself: the way a security epoch change clears the
+    // feedback and readiness follows. They render together, or a render
+    // in between shows a combination that never existed.
+    setTimeout(() => {
+      store.set(1);
+      void Promise.resolve().then(() => setLocal(1));
+    }, 0);
+    await settle();
+    assert.deepEqual(renders, [[1, 1]]);
+  } finally {
+    root.unmount();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
 });

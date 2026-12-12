@@ -1163,6 +1163,39 @@ test("restore failure stays actionable on the archived settings row", async (ctx
   );
 });
 
+test("the Task list first shows with the session ready", async (ctx) => {
+  // Every state the DOM settles in while the App starts: once the Task list
+  // shows, actions are open. A render of the list ahead of readiness let a
+  // shortcut sent as soon as the list appeared be dropped as unavailable.
+  const newTask = () =>
+    [...document.querySelectorAll("button")].find(
+      (button) =>
+        (button.getAttribute("aria-label") ?? button.textContent.trim()) ===
+        "New task",
+    );
+  const seen = [];
+  const observer = new MutationObserver(() => {
+    if (taskRows("3").length > 0) seen.push(newTask()?.disabled ?? null);
+  });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled"],
+  });
+  try {
+    await renderApp(ctx);
+    await waitFor(() => assert.equal(newTask()?.disabled, false));
+  } finally {
+    observer.disconnect();
+  }
+  assert.ok(seen.length > 0);
+  assert.deepEqual(
+    seen.filter((disabled) => disabled !== false),
+    [],
+  );
+});
+
 test("newer-version archived records remain listed with disabled actions", async (ctx) => {
   const app = await renderApp(ctx, {
     archivedTask: {
