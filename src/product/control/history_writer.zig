@@ -1,15 +1,23 @@
 //! Product Control's history writer (docs/plans/product-owner-architecture.md
-//! §1.5): what is written when, how writes are merged and ordered, and what
-//! happens after a write whose outcome is unknown. The owner of a fact decides
-//! what to write and how strictly; the writer executes it.
+//! §1.5). The owner of a fact decides what is written and how strictly; the
+//! writer decides when a write may start, merges ordinary writes, orders
+//! confirmed writes before projections, and handles a write whose outcome is
+//! unknown. It is a component of Control, not an aggregate: Task history and
+//! Workspace registration share one store.
+//!
+//! The writer has two halves until S5 of the plan: the writes it makes on
+//! the main thread, and the jobs on the approval lane, whose slots are still
+//! Task's. Task reaches the writer through three approval callbacks
+//! (`capture_history_fn`, `projection_finished_fn`, `history_health_fn`) and
+//! asks it through `history_blocked_fn`; all four land here.
 
 const std = @import("std");
 const product_log = @import("metawork_log_contract");
-const control = @import("runtime.zig");
-const Runtime = control.Runtime;
-const Error = control.Error;
-const PersistenceRecoveryOutcome = control.PersistenceRecoveryOutcome;
-const HandoffTransaction = control.HandoffTransaction;
+const control_runtime = @import("runtime.zig");
+const Runtime = control_runtime.Runtime;
+const Error = control_runtime.Error;
+const PersistenceRecoveryOutcome = control_runtime.PersistenceRecoveryOutcome;
+const HandoffTransaction = control_runtime.HandoffTransaction;
 const product_task = @import("metawork_product_task");
 const task_persistence = product_task.history;
 const task_runtime = product_task;
@@ -28,380 +36,616 @@ pub const SlowHistoryCommits = struct {
 
 pub const HistoryWritePurpose = enum { projection, required };
 
-pub fn handoffReady(self: *Runtime) Error!void {
-    if (self.shutting_down) return error.ExecutorShuttingDown;
-    if (!self.task_persistence.enabled or self.task_persistence_health == .degraded or
-        !self.task_persistence_health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
-    if (!self.resolveOrdinaryHistoryCommit() or self.pending_handoff != null) return error.TaskPersistenceOutcomeUnknown;
-    if (self.requiredHistoryBlocked() or self.task_runtime.approvalChangePending()) return error.TaskBusy;
-}
+/// A one-shot monotonic timer for the writer's readback backoff. The writer
+/// asks for it and Application runs it, then calls
+/// `Runtime.onHistoryReadbackTimer`: the same shape as MCP's refresh timer.
+pub const ReadbackTimer = struct {
+    context: ?*anyopaque = null,
+    enabled: bool = false,
+    arm_after: *const fn (?*anyopaque, u64) bool = noArm,
+    cancel: *const fn (?*anyopaque) void = noCancel,
 
-pub fn approvalHistoryBlocked(self: *const Runtime) bool {
-    return self.ordinary_history_unknown != null or self.backgroundHistoryBlocked();
-}
-
-pub fn backgroundHistoryBlocked(self: *const Runtime) bool {
-    return self.approval_history_unknown != null or self.task_runtime.approvalHistoryBlocked();
-}
-
-pub fn resolveOrdinaryHistoryCommit(self: *Runtime) bool {
-    const token = self.ordinary_history_unknown orelse return self.pending_handoff == null;
-    self.syncHistoryCredentials(null, null);
-    const outcome = self.task_persistence.resolveCommit(token);
-    if (outcome == .outcome_unknown) return false;
-    self.ordinary_history_unknown = null;
-    if (self.pending_handoff) |*transaction| {
-        if (transaction.created) |*created| created.task.reveal();
-        self.finishHandoff(transaction, outcome == .committed);
-        self.pending_handoff = null;
-        self.setTaskPersistenceHealth(if (outcome == .committed) .ready else .write_failed, .unknown);
-        self.bumpRevision();
+    fn noArm(_: ?*anyopaque, _: u64) bool {
+        return false;
     }
-    return true;
-}
 
-pub fn requiredHistoryBlocked(self: *Runtime) bool {
-    if (self.backgroundHistoryBlocked()) return true;
-    if (self.ordinary_history_unknown == null) return self.pending_handoff != null;
-    if (!self.resolveOrdinaryHistoryCommit()) return true;
-    if (!self.shutting_down) _ = self.change_notifier.notify();
-    return false;
-}
+    fn noCancel(_: ?*anyopaque) void {}
+};
 
-pub fn captureTaskHistoryCandidate(self: *Runtime, checkpoint: ?CheckpointPersistenceOverride) Error!task_persistence.OwnedCandidate {
-    self.syncHistoryCredentials(null, null);
-    var scratch = try self.buildTaskStateWireWithCheckpoint(checkpoint);
-    defer scratch.deinit();
-    if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
-    return task_persistence.OwnedCandidate.capture(self.allocator, .{ .value = scratch.state, .preserved = scratch.preserved });
-}
+/// What is about to be written, for `Writer.gate`.
+pub const WriteKind = enum {
+    /// A best-effort commit on the main thread, after a command or a change
+    /// a lifecycle pass found.
+    projection,
+    /// A commit its caller must see land: a Schedule occurrence, a deletion.
+    required,
+    /// An Inbox handoff's confirmed commit.
+    handoff,
+    /// A model selection's confirmed commit.
+    model_intent,
+    /// A restore's binding, confirmed on the approval lane.
+    recovery_binding,
+    /// The writer's own best-effort commit on the approval lane.
+    background_projection,
+    /// A Session detach that exports a checkpoint first.
+    checkpoint_detach,
+};
 
-pub fn queueApprovalProjection(self: *Runtime, resolve_only: bool) !void {
-    if (!self.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
-    if (resolve_only and !self.task_runtime.approvalHistoryWorkerActive()) self.syncHistoryCredentials(null, null);
-    var input: task_runtime.HistoryInput = if (resolve_only)
-        .{ .resolution = self.approval_history_unknown orelse return error.TaskBusy }
-    else
-        .{ .candidate = try self.captureTaskHistoryCandidate(null) };
-    errdefer input.deinit();
-    try self.task_runtime.queueApprovalProjection(input, self.task_persistence, self.approvalExecutor(), self.approvalNotifier());
-    if (!resolve_only) self.approval_history_dirty = false;
-}
+/// Whether a write of one kind may start now. The one place every writer
+/// question is answered; its callers only map the answer to their errors.
+pub const Gate = enum {
+    open,
+    /// No history store is configured: nothing to write.
+    not_configured,
+    /// The writer, or a transaction that owns it, is busy.
+    busy,
+    /// An earlier write's outcome is unknown and must be read back first.
+    outcome_unknown,
+    /// The store does not take this kind of write in its current health.
+    unavailable,
+};
 
-pub fn finishApprovalProjection(context: *anyopaque, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
-    const self: *Runtime = @ptrCast(@alignCast(context));
-    if (completion.commit) |result| switch (result) {
-        .committed, .failed => {
-            if (completion.readback) {
-                if (self.task_runtime.settleModelIntent(result == .committed)) |task_id| {
-                    self.rememberTaskModelPreference(task_id);
-                }
-                self.approval_history_unknown = null;
-                self.approval_history_dirty = true;
-            }
-            if (completion.readback or result == .committed)
-                self.setTaskPersistenceHealth(.ready, .unknown)
-            else {
-                self.approval_history_dirty = true;
-                self.markTaskPersistenceWriteFailed(completion.failure_origin);
-            }
-        },
-        .outcome_unknown => {
-            if (!completion.readback) {
-                std.debug.assert(self.approval_history_unknown == null);
-                self.approval_history_unknown = completion.token;
-            }
-            self.approval_history_dirty = true;
-            self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
-        },
-    } else if (!completion.readback) {
-        self.approval_history_dirty = true;
-        if (!self.shutting_down) self.markTaskPersistenceWriteFailed(.unknown);
+pub const Writer = struct {
+    /// A durable change no commit has covered yet.
+    dirty: bool = false,
+    /// A durable Agent event boundary the current drain pass applied that no
+    /// whole-history commit has covered yet. The pass commits once before it
+    /// returns, however many boundaries it crossed.
+    event_pending: bool = false,
+    /// The main thread's write whose outcome is unknown.
+    ordinary_unknown: ?task_persistence.CommitToken = null,
+    /// The approval lane's write for the writer, or a model selection's
+    /// confirmed write, whose outcome is unknown. It keeps its exact
+    /// candidate until a readback decides the canonical record.
+    background_unknown: ?task_persistence.CommitToken = null,
+    /// An Inbox handoff whose confirmed commit is `ordinary_unknown`.
+    pending_handoff: ?HandoffTransaction = null,
+    /// Re-entry guard of the approval half; S5 of the plan removes it.
+    syncing: bool = false,
+    slow_commits: SlowHistoryCommits = .{},
+    timer: ReadbackTimer = .{},
+    /// Whether `timer` is armed.
+    timer_armed: bool = false,
+
+    fn control(self: *Writer) *Runtime {
+        return @alignCast(@fieldParentPtr("history_writer", self));
     }
-}
 
-pub fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
-    const self: *Runtime = @ptrCast(@alignCast(context));
-    switch (health) {
-        .ready => self.setTaskPersistenceHealth(.ready, .unknown),
-        .write_failed => self.markTaskPersistenceWriteFailed(origin),
-        .outcome_unknown => self.setTaskPersistenceHealth(.outcome_unknown, .unknown),
+    fn controlConst(self: *const Writer) *const Runtime {
+        return @alignCast(@fieldParentPtr("history_writer", self));
     }
-}
 
-pub fn approvalWriterBlocked(context: *anyopaque) bool {
-    const self: *Runtime = @ptrCast(@alignCast(context));
-    return self.approvalHistoryBlocked();
-}
+    /// Whether no write may start: an unknown outcome is outstanding, or a
+    /// transaction on the approval lane owns the store.
+    pub fn blocked(self: *const Writer) bool {
+        return self.ordinary_unknown != null or self.backgroundBlocked();
+    }
 
-pub fn captureApprovalHistory(context: *anyopaque, checkpoint: ?CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
-    const self: *Runtime = @ptrCast(@alignCast(context));
-    return self.captureTaskHistoryCandidate(checkpoint);
-}
+    fn backgroundBlocked(self: *const Writer) bool {
+        return self.background_unknown != null or self.controlConst().task_runtime.approvalHistoryBlocked();
+    }
 
-pub fn syncApprovalChanges(self: *Runtime) bool {
-    if (self.approval_syncing) return false;
-    self.approval_syncing = true;
-    defer self.approval_syncing = false;
-    const effects = self.approvalEffects();
-    var changed = self.task_runtime.reapApprovalJobs(effects);
-    if (self.shutting_down) if (self.task_runtime.takeShutdownRestoreWitness()) |token| {
-        std.debug.assert(self.approval_history_unknown == null);
-        self.approval_history_unknown = token;
-    };
-    if (!self.shutting_down) if (self.checkpoint_store) |store| {
-        self.task_runtime.flushCheckpointRetirements(store, effects.executor, effects.notifier);
-    };
-    changed = self.task_runtime.advanceApprovalChanges(effects) or changed;
-    if (changed) self.bumpRevision();
-    return changed;
-}
-
-pub fn flushApprovalProjectionNoFail(self: *Runtime) void {
-    if (self.approval_history_dirty and !self.shutting_down and
-        self.task_persistence_health.operational() and !self.approvalHistoryBlocked())
-    {
-        self.queueApprovalProjection(false) catch |err| switch (err) {
-            error.QueueFull, error.TaskBusy => {},
-            else => self.markTaskPersistenceWriteFailed(.unknown),
+    pub fn gate(self: *Writer, kind: WriteKind) Gate {
+        const c = self.control();
+        const configured = c.task_persistence.enabled or c.task_persistence.restore_failed;
+        const unconfigured = c.task_persistence_health == .unavailable and !configured;
+        return switch (kind) {
+            .projection => if (!self.resolveOrdinary())
+                .outcome_unknown
+            else if (c.task_runtime.approvalChangePending() or self.blocked())
+                .busy
+            else
+                .open,
+            .required => if (self.requiredBlocked())
+                .busy
+            else if (!self.resolveOrdinary())
+                .outcome_unknown
+            else
+                .open,
+            .handoff => if (!c.task_persistence.enabled or c.task_persistence_health == .degraded or
+                !c.task_persistence_health.allowsWrite(.after_readback))
+                .unavailable
+            else if (!self.resolveOrdinary() or self.pending_handoff != null)
+                .outcome_unknown
+            else if (self.requiredBlocked() or c.task_runtime.approvalChangePending())
+                .busy
+            else
+                .open,
+            .model_intent => if (self.blocked())
+                .busy
+            else if (!configured)
+                .not_configured
+            else if (!c.task_persistence_health.allowsWrite(.retry_failed))
+                .unavailable
+            else
+                .open,
+            .recovery_binding => if (unconfigured)
+                .not_configured
+            else if (!c.task_persistence_health.operational())
+                .unavailable
+            else if (self.blocked())
+                .busy
+            else
+                .open,
+            .background_projection => if (!self.dirty or c.shutting_down or
+                !c.task_persistence_health.operational() or self.blocked())
+                .busy
+            else
+                .open,
+            .checkpoint_detach => if (c.task_persistence_health.operational()) .open else .unavailable,
         };
     }
-}
 
-pub fn waitingInputHistoryBlocked(context: *anyopaque) bool {
-    const self: *Runtime = @ptrCast(@alignCast(context));
-    return self.approvalHistoryBlocked();
-}
-
-pub fn taskHistoryRecoveryAvailable(self: *const Runtime) bool {
-    if (self.task_persistence.restore_incompatible) return false;
-    if (!self.task_persistence.enabled) return false;
-    if (self.task_runtime.approvalHistoryWorkerActive()) return false;
-    return switch (self.task_persistence_health) {
-        .read_failed, .corrupt, .write_failed, .outcome_unknown => true,
-        .unavailable, .ready, .degraded => false,
-    };
-}
-
-pub fn recoverTaskHistory(
-    self: *Runtime,
-    expected_revision: u64,
-) PersistenceRecoveryOutcome {
-    self.syncLifecycle();
-    if (self.shutting_down) return .shutting_down;
-    if (expected_revision != self.revision) return .stale_revision;
-    // An approval candidate owns the indeterminate history transaction.
-    // Resolve it on the bounded executor; never quarantine or rewrite it.
-    const resolved_pending = self.ordinary_history_unknown != null;
-    if (!self.resolveOrdinaryHistoryCommit()) return .outcome_unknown;
-    defer if (resolved_pending and !self.approvalHistoryBlocked()) {
-        _ = self.change_notifier.notify();
-    };
-    if (self.approval_history_unknown != null) {
-        self.queueApprovalProjection(true) catch return .unavailable;
-        self.bumpRevision();
-        return .outcome_unknown;
+    fn resolveOrdinary(self: *Writer) bool {
+        const c = self.control();
+        const token = self.ordinary_unknown orelse return self.pending_handoff == null;
+        c.syncHistoryCredentials(null, null);
+        const outcome = c.task_persistence.resolveCommit(token);
+        if (outcome == .outcome_unknown) return false;
+        self.ordinary_unknown = null;
+        if (self.pending_handoff) |*transaction| {
+            if (transaction.created) |*created| created.task.reveal();
+            c.finishHandoff(transaction, outcome == .committed);
+            self.pending_handoff = null;
+            self.setHealth(if (outcome == .committed) .ready else .write_failed, .unknown);
+            c.bumpRevision();
+        }
+        return true;
     }
-    if (self.approval_history_dirty and !self.approvalHistoryBlocked() and self.task_persistence_health == .write_failed) {
-        self.queueApprovalProjection(false) catch return .unavailable;
-        self.bumpRevision();
-        return .outcome_unknown;
+
+    /// Whether a required commit must wait. Required commits get every wake
+    /// before an opportunistic projection.
+    pub fn requiredBlocked(self: *Writer) bool {
+        const c = self.control();
+        if (self.backgroundBlocked()) return true;
+        if (self.ordinary_unknown == null) return self.pending_handoff != null;
+        if (!self.resolveOrdinary()) return true;
+        if (!c.shutting_down) _ = c.change_notifier.notify();
+        return false;
     }
-    if (self.approvalHistoryBlocked()) {
-        self.task_runtime.queueTaskHistoryReadback(self.task_persistence, self.approvalExecutor(), self.approvalNotifier()) catch return .unavailable;
-        self.bumpRevision();
-        return .outcome_unknown;
+
+    /// Application ran the readback timer out.
+    pub fn onTimer(self: *Writer) void {
+        self.timer_armed = false;
     }
-    if (!self.taskHistoryRecoveryAvailable()) return switch (self.task_persistence_health) {
-        .ready, .degraded => .not_required,
-        else => .unavailable,
-    };
-    var scratch = self.buildTaskStateWire() catch return .failed;
-    defer scratch.deinit();
-    if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return .failed;
-    var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
-    return switch (if (resolved_pending) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.recover(&candidate)) {
-        .committed => recovered: {
-            self.setTaskPersistenceHealth(.ready, .unknown);
-            self.approval_history_dirty = false;
-            self.bumpRevision();
-            break :recovered .recovered;
-        },
-        .failed => .failed,
-        .outcome_unknown => unknown: {
-            self.ordinary_history_unknown = candidate.token;
-            self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
-            self.bumpRevision();
-            break :unknown .outcome_unknown;
-        },
-    };
-}
 
-pub fn commitDrainedEventHistory(self: *Runtime) void {
-    if (!self.event_history_pending) return;
-    self.event_history_pending = false;
-    self.commitTaskStateNoFail();
-}
-
-pub fn queueTaskRuntimeBinding(context: *anyopaque, task_id: u64) !?task_runtime.DurableCommit {
-    const self: *Runtime = @ptrCast(@alignCast(context));
-    if (self.task_persistence_health == .unavailable and !self.task_persistence.enabled and !self.task_persistence.restore_failed)
-        return .committed;
-    if (!self.task_persistence_health.operational()) return .failed;
-    if (self.approvalHistoryBlocked()) return error.TaskBusy;
-    if (!self.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
-    var input: task_runtime.HistoryInput = .{ .candidate = try self.captureTaskHistoryCandidate(null) };
-    errdefer input.deinit();
-    try self.task_runtime.queueRecoveryHistory(task_id, input, self.task_persistence, self.approvalExecutor(), self.approvalNotifier());
-    return null;
-}
-
-pub fn commitTaskStateIfConfigured(self: *Runtime, purpose: HistoryWritePurpose) Error!void {
-    if (self.task_persistence_health == .unavailable and
-        !self.task_persistence.enabled and
-        !self.task_persistence.restore_failed)
-        return;
-    return self.commitTaskStateWithCheckpoint(null, purpose);
-}
-
-pub fn commitTaskStateBestEffort(self: *Runtime) Error!void {
-    self.commitTaskStateIfConfigured(.projection) catch |err| return switch (err) {
-        error.TaskBusy => {},
-        error.TaskPersistenceOutcomeUnknown,
-        error.TaskPersistenceUnavailable,
-        error.TaskPersistenceFailed,
-        => {},
-        else => err,
-    };
-}
-
-pub fn commitTaskStateNoFail(self: *Runtime) void {
-    self.commitTaskStateIfConfigured(.projection) catch |err| switch (err) {
-        error.TaskBusy => {},
-        error.TaskPersistenceOutcomeUnknown,
-        error.TaskPersistenceUnavailable,
-        error.TaskPersistenceFailed,
-        => {},
-        else => {
-            if (self.task_persistence_health.operational()) {
-                self.setTaskPersistenceHealth(.write_failed, .unknown);
-                self.bumpRevision();
-            }
-        },
-    };
-}
-
-pub fn setTaskPersistenceHealth(self: *Runtime, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
-    const previous = self.task_persistence_health;
-    if (previous == health) return;
-    self.task_persistence_health = health;
-    if (origin) |cause| product_log.storageHealthChanged(self.log_sink, .history, previous, health, cause);
-}
-
-pub fn markTaskPersistenceWriteFailed(self: *Runtime, origin: ?product_log.Origin) void {
-    if (self.task_persistence_health == .write_failed) return;
-    self.setTaskPersistenceHealth(.write_failed, origin);
-    self.bumpRevision();
-}
-
-pub fn commitTaskState(self: *Runtime) Error!void {
-    return self.commitTaskStateWithCheckpoint(null, .projection);
-}
-
-pub fn commitTaskStateWithCheckpoint(
-    self: *Runtime,
-    checkpoint_override: ?CheckpointPersistenceOverride,
-    purpose: HistoryWritePurpose,
-) Error!void {
-    return self.commitTaskHistory(checkpoint_override, purpose, null);
-}
-
-/// A whole-history commit holds the main thread. One that takes longer
-/// than a frame is recorded, at most once an hour; the others in between
-/// are counted, so the log shows when real histories reach that size.
-pub fn noteHistoryCommitDuration(self: *Runtime, started_ms: ?u64, rows: usize) void {
-    const sink = self.log_sink orelse return;
-    const now_ms = self.run_clock.now() orelse return;
-    const duration_ms = now_ms -| (started_ms orelse return);
-    if (duration_ms <= SlowHistoryCommits.threshold_ms) return;
-    const slow = &self.slow_history_commits;
-    if (slow.next_record_ms) |next| if (now_ms < next) {
-        slow.suppressed +|= 1;
-        return;
-    };
-    sink.record(.info, .@"task.history_commit_slow", .{
-        .duration_ms = duration_ms,
-        .history_rows = rows,
-        .history_bytes = self.projection_bytes,
-        .suppressed = slow.suppressed,
-    });
-    slow.* = .{ .next_record_ms = now_ms +| SlowHistoryCommits.interval_ms };
-}
-
-pub fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
-    if (self.log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
-        .scope = failure.scope,
-        .code = failure.code,
-        .origin = product_log.Origin.internal,
-    });
-}
-
-pub fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
-    const started_ms = self.run_clock.now();
-    if (purpose == .required and self.requiredHistoryBlocked()) return error.TaskBusy;
-    const resolved_pending = self.ordinary_history_unknown != null;
-    if (!self.resolveOrdinaryHistoryCommit()) return error.TaskPersistenceOutcomeUnknown;
-    defer if (resolved_pending and !self.shutting_down and !self.approvalHistoryBlocked()) {
-        _ = self.change_notifier.notify();
-    };
-    // During an approval transaction, ordinary lifecycle facts join the
-    // existing bounded history writer. Even a gap between its jobs must
-    // not turn cancel/terminal reconciliation into synchronous disk I/O.
-    if (purpose == .projection and (self.task_runtime.approvalChangePending() or self.approvalHistoryBlocked())) {
-        self.approval_history_dirty = true;
-        return error.TaskBusy;
+    pub fn cancelTimer(self: *Writer) void {
+        if (!self.timer_armed) return;
+        self.timer.cancel(self.timer.context);
+        self.timer_armed = false;
     }
-    // Retry failed memory scrubs using the Store's retained credential
-    // lease, even if its execution owner has already retired.
-    self.syncHistoryCredentials(null, null);
-    if (!self.task_persistence_health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
-    var scratch = self.buildTaskStateWireWithCheckpoint(checkpoint_override) catch |err| {
-        self.markTaskPersistenceWriteFailed(if (err == error.OutOfMemory) .internal else .unknown);
-        return err;
-    };
-    defer scratch.deinit();
-    if (transaction) |tx| tx.plan.project(scratch.state.tasks);
-    const persistence_limits = self.taskPersistenceLimits();
-    if (task_persistence.validateCandidate(&scratch.state, persistence_limits)) |failure| {
-        self.recordHistoryInvariantRejected(failure);
-        self.markTaskPersistenceWriteFailed(.internal);
-        return error.TaskStoreEncodeFailed;
+
+    /// An owner reported a durable change; the writer commits it with the
+    /// next write it makes.
+    pub fn noteDurableChange(self: *Writer) void {
+        self.dirty = true;
     }
-    // The store refuses a candidate holding a known credential. It holds
-    // every credential synchronized above, and retired ones besides.
-    var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
-    if (transaction) |tx| candidate.header_scope = .{ .task_ids = tx.plan.ids.items, .created_workspace = tx.workspace };
-    const outcome = if (transaction != null) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.commit(&candidate);
-    switch (outcome) {
-        .committed => {
-            self.approval_history_dirty = false;
-            self.event_history_pending = false;
-            if (self.task_persistence_health != .ready) {
-                self.setTaskPersistenceHealth(.ready, .unknown);
-                self.bumpRevision();
-            }
-            self.noteHistoryCommitDuration(started_ms, candidate.rows);
-        },
-        .failed => {
-            if (candidate.failure) |failure| self.recordHistoryInvariantRejected(failure);
-            self.markTaskPersistenceWriteFailed(if (candidate.failure != null) .internal else candidate.failure_origin);
-            return error.TaskPersistenceFailed;
-        },
-        .outcome_unknown => {
-            self.ordinary_history_unknown = candidate.token;
-            self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
-            self.bumpRevision();
-            return error.TaskPersistenceOutcomeUnknown;
-        },
+
+    /// An Agent event the current drain pass applied crossed a durable
+    /// boundary.
+    pub fn noteEventBoundary(self: *Writer) void {
+        self.event_pending = true;
     }
+
+    /// The drain pass is over: one commit covers every boundary it crossed.
+    pub fn commitDrainedEvents(self: *Writer) void {
+        if (!self.event_pending) return;
+        self.event_pending = false;
+        self.commitProjection();
+    }
+
+    pub fn captureCandidate(self: *Writer, checkpoint: ?CheckpointPersistenceOverride) Error!task_persistence.OwnedCandidate {
+        const c = self.control();
+        c.syncHistoryCredentials(null, null);
+        var scratch = try c.buildTaskStateWireWithCheckpoint(checkpoint);
+        defer scratch.deinit();
+        if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
+        return task_persistence.OwnedCandidate.capture(c.allocator, .{ .value = scratch.state, .preserved = scratch.preserved });
+    }
+
+    pub fn queueProjection(self: *Writer, resolve_only: bool) !void {
+        const c = self.control();
+        if (!c.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
+        if (resolve_only and !c.task_runtime.approvalHistoryWorkerActive()) c.syncHistoryCredentials(null, null);
+        var input: task_runtime.HistoryInput = if (resolve_only)
+            .{ .resolution = self.background_unknown orelse return error.TaskBusy }
+        else
+            .{ .candidate = try self.captureCandidate(null) };
+        errdefer input.deinit();
+        try c.task_runtime.queueApprovalProjection(input, c.task_persistence, c.approvalExecutor(), c.approvalNotifier());
+        if (!resolve_only) self.dirty = false;
+    }
+
+    /// The approval lane finished the writer's own job: a projection or the
+    /// readback of `background_unknown`.
+    fn finishProjection(self: *Writer, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
+        const c = self.control();
+        if (completion.commit) |result| switch (result) {
+            .committed, .failed => {
+                if (completion.readback) {
+                    if (c.task_runtime.settleModelIntent(result == .committed)) |task_id| {
+                        c.rememberTaskModelPreference(task_id);
+                    }
+                    self.background_unknown = null;
+                    self.dirty = true;
+                }
+                if (completion.readback or result == .committed)
+                    self.setHealth(.ready, .unknown)
+                else {
+                    self.dirty = true;
+                    self.markWriteFailed(completion.failure_origin);
+                }
+            },
+            .outcome_unknown => {
+                if (!completion.readback) {
+                    std.debug.assert(self.background_unknown == null);
+                    self.background_unknown = completion.token;
+                }
+                self.dirty = true;
+                self.setHealth(.outcome_unknown, .unknown);
+            },
+        } else if (!completion.readback) {
+            self.dirty = true;
+            if (!c.shutting_down) self.markWriteFailed(.unknown);
+        }
+    }
+
+    /// What a confirmed write on the approval lane did to the store's health.
+    fn noteLaneHealth(self: *Writer, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
+        switch (health) {
+            .ready => self.setHealth(.ready, .unknown),
+            .write_failed => self.markWriteFailed(origin),
+            .outcome_unknown => self.setHealth(.outcome_unknown, .unknown),
+        }
+    }
+
+    /// Reaps the approval lane and advances approval changes.
+    pub fn syncApproval(self: *Writer) bool {
+        const c = self.control();
+        if (self.syncing) return false;
+        self.syncing = true;
+        defer self.syncing = false;
+        const effects = c.approvalEffects();
+        var changed = c.task_runtime.reapApprovalJobs(effects);
+        if (c.shutting_down) if (c.task_runtime.takeShutdownRestoreWitness()) |token| {
+            std.debug.assert(self.background_unknown == null);
+            self.background_unknown = token;
+        };
+        if (!c.shutting_down) if (c.checkpoint_store) |store| {
+            c.task_runtime.flushCheckpointRetirements(store, effects.executor, effects.notifier);
+        };
+        changed = c.task_runtime.advanceApprovalChanges(effects) or changed;
+        if (changed) c.bumpRevision();
+        return changed;
+    }
+
+    /// Hands a pending projection to the approval lane when nothing blocks.
+    pub fn flushProjection(self: *Writer) void {
+        if (self.gate(.background_projection) != .open) return;
+        self.queueProjection(false) catch |err| switch (err) {
+            error.QueueFull, error.TaskBusy => {},
+            else => self.markWriteFailed(.unknown),
+        };
+    }
+
+    /// Whether the user's "recover history" has anything to do.
+    pub fn recoveryAvailable(self: *const Writer) bool {
+        const c = self.controlConst();
+        if (c.task_persistence.restore_incompatible) return false;
+        if (!c.task_persistence.enabled) return false;
+        if (c.task_runtime.approvalHistoryWorkerActive()) return false;
+        return switch (c.task_persistence_health) {
+            .read_failed, .corrupt, .write_failed, .outcome_unknown => true,
+            .unavailable, .ready, .degraded => false,
+        };
+    }
+
+    /// The user's "recover history".
+    pub fn recover(self: *Writer, expected_revision: u64) PersistenceRecoveryOutcome {
+        const c = self.control();
+        c.syncLifecycle();
+        if (c.shutting_down) return .shutting_down;
+        if (expected_revision != c.revision) return .stale_revision;
+        // An approval candidate owns the indeterminate history transaction.
+        // Resolve it on the bounded executor; never quarantine or rewrite it.
+        const resolved_pending = self.ordinary_unknown != null;
+        if (!self.resolveOrdinary()) return .outcome_unknown;
+        defer if (resolved_pending and !self.blocked()) {
+            _ = c.change_notifier.notify();
+        };
+        if (self.background_unknown != null) {
+            self.queueProjection(true) catch return .unavailable;
+            c.bumpRevision();
+            return .outcome_unknown;
+        }
+        if (self.dirty and !self.blocked() and c.task_persistence_health == .write_failed) {
+            self.queueProjection(false) catch return .unavailable;
+            c.bumpRevision();
+            return .outcome_unknown;
+        }
+        if (self.blocked()) {
+            c.task_runtime.queueTaskHistoryReadback(c.task_persistence, c.approvalExecutor(), c.approvalNotifier()) catch return .unavailable;
+            c.bumpRevision();
+            return .outcome_unknown;
+        }
+        if (!self.recoveryAvailable()) return switch (c.task_persistence_health) {
+            .ready, .degraded => .not_required,
+            else => .unavailable,
+        };
+        var scratch = c.buildTaskStateWire() catch return .failed;
+        defer scratch.deinit();
+        if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return .failed;
+        var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
+        return switch (if (resolved_pending) c.task_persistence.commitConfirmed(&candidate) else c.task_persistence.recover(&candidate)) {
+            .committed => recovered: {
+                self.setHealth(.ready, .unknown);
+                self.dirty = false;
+                c.bumpRevision();
+                break :recovered .recovered;
+            },
+            .failed => .failed,
+            .outcome_unknown => unknown: {
+                self.ordinary_unknown = candidate.token;
+                self.setHealth(.outcome_unknown, .unknown);
+                c.bumpRevision();
+                break :unknown .outcome_unknown;
+            },
+        };
+    }
+
+    /// A restore's binding asks for its confirmed write on the approval lane.
+    fn queueRecoveryBinding(self: *Writer, task_id: u64) !?task_runtime.DurableCommit {
+        const c = self.control();
+        switch (self.gate(.recovery_binding)) {
+            .not_configured => return .committed,
+            .unavailable => return .failed,
+            .busy => return error.TaskBusy,
+            .open => {},
+            .outcome_unknown => unreachable,
+        }
+        if (!c.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
+        var input: task_runtime.HistoryInput = .{ .candidate = try self.captureCandidate(null) };
+        errdefer input.deinit();
+        try c.task_runtime.queueRecoveryHistory(task_id, input, c.task_persistence, c.approvalExecutor(), c.approvalNotifier());
+        return null;
+    }
+
+    /// A model selection's confirmed write. On an unknown outcome the
+    /// selection stays prepared until a readback decides it.
+    pub fn commitModelIntent(self: *Writer) Error!void {
+        const c = self.control();
+        var scratch = try c.buildTaskStateWire();
+        defer scratch.deinit();
+        if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
+        var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
+        switch (c.task_persistence.commitConfirmed(&candidate)) {
+            .committed => self.setHealth(.ready, .unknown),
+            .failed => {
+                self.markWriteFailed(candidate.failure_origin);
+                return error.TaskPersistenceFailed;
+            },
+            .outcome_unknown => {
+                self.background_unknown = candidate.token orelse return error.TaskPersistenceFailed;
+                self.dirty = true;
+                self.setHealth(.outcome_unknown, .unknown);
+                c.bumpRevision();
+                return error.TaskPersistenceOutcomeUnknown;
+            },
+        }
+    }
+
+    /// An Inbox handoff's confirmed commit. On an unknown outcome the
+    /// transaction waits, concealed, for the readback.
+    pub fn commitHandoff(self: *Writer, transaction: *HandoffTransaction) Error!void {
+        const c = self.control();
+        if (transaction.plan.ids.items.len == 0) {
+            transaction.plan.deinit(c.allocator);
+            return;
+        }
+        self.commit(null, .required, transaction) catch |err| {
+            if (err == error.TaskPersistenceOutcomeUnknown) {
+                if (transaction.created) |*created| created.task.conceal();
+                self.pending_handoff = transaction.*;
+            } else c.finishHandoff(transaction, false);
+            return err;
+        };
+        c.finishHandoff(transaction, true);
+        c.bumpRevision();
+    }
+
+    /// A handoff whose outcome no readback decided before shutdown: the
+    /// database witness decides on the next launch.
+    pub fn releaseHandoff(self: *Writer) void {
+        const c = self.control();
+        if (self.pending_handoff) |*tx| {
+            // Release the staged Session before its runtime goes away.
+            if (tx.created) |*created| created.task.reveal();
+            c.finishHandoff(tx, false);
+        }
+    }
+
+    pub fn commitIfConfigured(self: *Writer, purpose: HistoryWritePurpose) Error!void {
+        const c = self.control();
+        if (c.task_persistence_health == .unavailable and
+            !c.task_persistence.enabled and
+            !c.task_persistence.restore_failed)
+            return;
+        return self.commit(null, purpose, null);
+    }
+
+    pub fn commitBestEffort(self: *Writer) Error!void {
+        self.commitIfConfigured(.projection) catch |err| return switch (err) {
+            error.TaskBusy => {},
+            error.TaskPersistenceOutcomeUnknown,
+            error.TaskPersistenceUnavailable,
+            error.TaskPersistenceFailed,
+            => {},
+            else => err,
+        };
+    }
+
+    /// A best-effort commit of what changed. A writer that is busy keeps the
+    /// change for its next write.
+    pub fn commitProjection(self: *Writer) void {
+        const c = self.control();
+        self.commitIfConfigured(.projection) catch |err| switch (err) {
+            error.TaskBusy => {},
+            error.TaskPersistenceOutcomeUnknown,
+            error.TaskPersistenceUnavailable,
+            error.TaskPersistenceFailed,
+            => {},
+            else => {
+                if (c.task_persistence_health.operational()) {
+                    self.setHealth(.write_failed, .unknown);
+                    c.bumpRevision();
+                }
+            },
+        };
+    }
+
+    pub fn setHealth(self: *Writer, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
+        const c = self.control();
+        const previous = c.task_persistence_health;
+        if (previous == health) return;
+        c.task_persistence_health = health;
+        if (origin) |cause| product_log.storageHealthChanged(c.log_sink, .history, previous, health, cause);
+    }
+
+    pub fn markWriteFailed(self: *Writer, origin: ?product_log.Origin) void {
+        const c = self.control();
+        if (c.task_persistence_health == .write_failed) return;
+        self.setHealth(.write_failed, origin);
+        c.bumpRevision();
+    }
+
+    /// A whole-history commit holds the main thread. One that takes longer
+    /// than a frame is recorded, at most once an hour; the others in between
+    /// are counted, so the log shows when real histories reach that size.
+    fn noteCommitDuration(self: *Writer, started_ms: ?u64, rows: usize) void {
+        const c = self.control();
+        const sink = c.log_sink orelse return;
+        const now_ms = c.run_clock.now() orelse return;
+        const duration_ms = now_ms -| (started_ms orelse return);
+        if (duration_ms <= SlowHistoryCommits.threshold_ms) return;
+        const slow = &self.slow_commits;
+        if (slow.next_record_ms) |next| if (now_ms < next) {
+            slow.suppressed +|= 1;
+            return;
+        };
+        sink.record(.info, .@"task.history_commit_slow", .{
+            .duration_ms = duration_ms,
+            .history_rows = rows,
+            .history_bytes = c.projection_bytes,
+            .suppressed = slow.suppressed,
+        });
+        slow.* = .{ .next_record_ms = now_ms +| SlowHistoryCommits.interval_ms };
+    }
+
+    fn recordInvariantRejected(self: *Writer, failure: task_persistence.ValidationFailure) void {
+        if (self.control().log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
+            .scope = failure.scope,
+            .code = failure.code,
+            .origin = product_log.Origin.internal,
+        });
+    }
+
+    pub fn commitWith(self: *Writer, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose) Error!void {
+        return self.commit(checkpoint_override, purpose, null);
+    }
+
+    /// One whole-history commit on the main thread.
+    pub fn commit(self: *Writer, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
+        const c = self.control();
+        const started_ms = c.run_clock.now();
+        // A required check first resolves what it can; what it resolved is
+        // not this commit's to announce.
+        if (purpose == .required and self.requiredBlocked()) return error.TaskBusy;
+        const resolved_pending = self.ordinary_unknown != null;
+        switch (self.gate(if (purpose == .required) .required else .projection)) {
+            .open => {},
+            .outcome_unknown => return error.TaskPersistenceOutcomeUnknown,
+            .busy => {
+                // During an approval transaction, ordinary lifecycle facts
+                // join the existing bounded history writer. Even a gap
+                // between its jobs must not turn cancel/terminal
+                // reconciliation into synchronous disk I/O.
+                if (purpose == .projection) self.dirty = true;
+                return error.TaskBusy;
+            },
+            .not_configured, .unavailable => unreachable,
+        }
+        defer if (resolved_pending and !c.shutting_down and !self.blocked()) {
+            _ = c.change_notifier.notify();
+        };
+        // Retry failed memory scrubs using the Store's retained credential
+        // lease, even if its execution owner has already retired.
+        c.syncHistoryCredentials(null, null);
+        if (!c.task_persistence_health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
+        var scratch = c.buildTaskStateWireWithCheckpoint(checkpoint_override) catch |err| {
+            self.markWriteFailed(if (err == error.OutOfMemory) .internal else .unknown);
+            return err;
+        };
+        defer scratch.deinit();
+        if (transaction) |tx| tx.plan.project(scratch.state.tasks);
+        const persistence_limits = c.taskPersistenceLimits();
+        if (task_persistence.validateCandidate(&scratch.state, persistence_limits)) |failure| {
+            self.recordInvariantRejected(failure);
+            self.markWriteFailed(.internal);
+            return error.TaskStoreEncodeFailed;
+        }
+        // The store refuses a candidate holding a known credential. It holds
+        // every credential synchronized above, and retired ones besides.
+        var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
+        if (transaction) |tx| candidate.header_scope = .{ .task_ids = tx.plan.ids.items, .created_workspace = tx.workspace };
+        const outcome = if (transaction != null) c.task_persistence.commitConfirmed(&candidate) else c.task_persistence.commit(&candidate);
+        switch (outcome) {
+            .committed => {
+                self.dirty = false;
+                self.event_pending = false;
+                if (c.task_persistence_health != .ready) {
+                    self.setHealth(.ready, .unknown);
+                    c.bumpRevision();
+                }
+                self.noteCommitDuration(started_ms, candidate.rows);
+            },
+            .failed => {
+                if (candidate.failure) |failure| self.recordInvariantRejected(failure);
+                self.markWriteFailed(if (candidate.failure != null) .internal else candidate.failure_origin);
+                return error.TaskPersistenceFailed;
+            },
+            .outcome_unknown => {
+                self.ordinary_unknown = candidate.token;
+                self.setHealth(.outcome_unknown, .unknown);
+                c.bumpRevision();
+                return error.TaskPersistenceOutcomeUnknown;
+            },
+        }
+    }
+};
+
+fn writerOf(context: *anyopaque) *Writer {
+    const c: *Runtime = @ptrCast(@alignCast(context));
+    return &c.history_writer;
+}
+
+/// Task's approval callbacks and history queries, adapted to the writer. The
+/// context is Control's Runtime, as for every Task effect.
+pub fn blockedFor(context: *anyopaque) bool {
+    return writerOf(context).blocked();
+}
+
+pub fn captureFor(context: *anyopaque, checkpoint: ?CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
+    return writerOf(context).captureCandidate(checkpoint);
+}
+
+pub fn projectionFinishedFor(context: *anyopaque, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
+    writerOf(context).finishProjection(completion);
+}
+
+pub fn laneHealthFor(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
+    writerOf(context).noteLaneHealth(health, origin);
+}
+
+pub fn recoveryBindingFor(context: *anyopaque, task_id: u64) !?task_runtime.DurableCommit {
+    return writerOf(context).queueRecoveryBinding(task_id);
 }

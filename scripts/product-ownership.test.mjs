@@ -37,7 +37,7 @@ const RATCHET = {
   controlInternalReads: 63,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6).
-  controlFields: 84,
+  controlFields: 78,
 };
 
 // G3: the only containers a Task file may declare a function type in. Each is

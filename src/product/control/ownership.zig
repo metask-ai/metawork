@@ -66,13 +66,7 @@ const control_fields = [_]Field{
     .{ .name = "task_persistence", .type_name = "persistence.Capability", .category = .component },
     .{ .name = "task_persistence_health", .type_name = "persistence.Health", .category = .loose_component_state },
     .{ .name = "drafts_port", .type_name = "?runtime.DraftsPort", .category = .component },
-    .{ .name = "approval_syncing", .type_name = "bool", .category = .loose_component_state },
-    .{ .name = "approval_history_dirty", .type_name = "bool", .category = .loose_component_state },
-    .{ .name = "approval_history_unknown", .type_name = "?[32]u8", .category = .loose_component_state },
-    .{ .name = "ordinary_history_unknown", .type_name = "?[32]u8", .category = .loose_component_state },
-    .{ .name = "event_history_pending", .type_name = "bool", .category = .loose_component_state },
-    .{ .name = "slow_history_commits", .type_name = "history_writer.SlowHistoryCommits", .category = .loose_component_state },
-    .{ .name = "pending_handoff", .type_name = "?runtime.HandoffTransaction", .category = .loose_component_state },
+    .{ .name = "history_writer", .type_name = "history_writer.Writer", .category = .component },
     .{ .name = "checkpoint_store", .type_name = "?*checkpoint_store.FileStore", .category = .component },
     .{ .name = "checkpoint_store_health", .type_name = "atomic.Value(checkpoint_store.Health)", .category = .component },
     .{ .name = "schedule", .type_name = "runtime.Runtime", .category = .facade },
@@ -137,7 +131,7 @@ const control_fields = [_]Field{
 
 /// Control fields in the categories that must reach 0. Ratchet: it only
 /// falls, and each PR lowers it by what it moves out.
-const misplaced_control_fields = 12;
+const misplaced_control_fields = 5;
 
 fn typeNameMatches(comptime pattern: []const u8, comptime actual: []const u8) bool {
     if (pattern.len > 0 and pattern[pattern.len - 1] == '#') {

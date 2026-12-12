@@ -8214,9 +8214,9 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     const workspace: product_control.TaskWorkspaceRequest = .{ .manual = .{ .workspace_id = wid, .expected_epoch = epoch } };
     const instance = try control.handoffInstance();
     // A background history write awaiting readback prevents handoff creation.
-    control.approval_history_unknown = @splat(23);
+    control.history_writer.background_unknown = @splat(23);
     try std.testing.expectError(error.TaskBusy, control.createHandoffTask(source, &instance, "busy", workspace, null, model, null, null, .manual));
-    control.approval_history_unknown = null;
+    control.history_writer.background_unknown = null;
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "TaskBusy", .origin = "internal" });
     persistence.result = .failed;
@@ -8225,7 +8225,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     persistence.store_on_outcome_unknown = true;
     persistence.result = .outcome_unknown;
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual));
-    try std.testing.expect(control.pending_handoff != null);
+    try std.testing.expect(control.history_writer.pending_handoff != null);
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.lookupHandoffReceipt(binding, source.account, &instance, "create-1"));
     persistence.result = .committed;
     const id = (try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1")).?;
@@ -12150,7 +12150,7 @@ test "approval recovery owns restore before waiting input" {
             // A queued history write would mask the input admission window.
             for (0..5000) |_| {
                 control.syncLifecycle();
-                if (!control.task_runtime.approvalHistoryWorkerActive() and !control.approval_history_dirty) break;
+                if (!control.task_runtime.approvalHistoryWorkerActive() and !control.history_writer.dirty) break;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             } else return error.DeferredHistoryDidNotSettle;
             // Keep the admitted restore queued while checking who acquired it.

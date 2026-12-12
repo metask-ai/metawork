@@ -684,6 +684,8 @@ pub const Configuration = struct {
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
+    /// The history writer's readback backoff (history_writer.zig).
+    history_readback_timer: history_writer.ReadbackTimer = .{},
     mcp_refresh_timer: McpRefreshTimer = .{},
     mcp_catalog: ?product_mcp.Catalog = null,
     schedule_persistence: SchedulePersistence = .{},
@@ -1686,8 +1688,6 @@ pub const DraftsLive = struct {
     }
 };
 
-const SlowHistoryCommits = history_writer.SlowHistoryCommits;
-
 pub const Runtime = struct {
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
@@ -1714,18 +1714,8 @@ pub const Runtime = struct {
     task_persistence_health: TaskPersistenceHealth,
     /// Set by Application once its drafts store runs.
     drafts_port: ?DraftsPort = null,
-    approval_syncing: bool = false,
-    // Deferred lifecycle facts share the approval writer; unknown keeps its
-    // exact candidate until an explicit readback decides the canonical record.
-    approval_history_dirty: bool = false,
-    approval_history_unknown: ?task_persistence.CommitToken = null,
-    ordinary_history_unknown: ?task_persistence.CommitToken = null,
-    /// A durable Agent event boundary the current drain pass applied that no
-    /// whole-history commit has covered yet. The pass commits once before it
-    /// returns, however many boundaries it crossed.
-    event_history_pending: bool = false,
-    slow_history_commits: SlowHistoryCommits = .{},
-    pending_handoff: ?HandoffTransaction = null,
+    /// When Task history is written, and what follows an unknown outcome.
+    history_writer: history_writer.Writer = .{},
     /// Bounded diagnostic count of canonical Agent events that arrived after
     /// their Run's terminal drain was finalized. Runtime-only evidence for
     /// the Stop-barrier investigation; never persisted or published.
@@ -2066,6 +2056,7 @@ pub const Runtime = struct {
             .change_notifier = configuration.change_notifier,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
+            .history_writer = .{ .timer = configuration.history_readback_timer },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .updates = update.Runtime.init(configuration.product_version, .{
@@ -2105,7 +2096,7 @@ pub const Runtime = struct {
             if (configuration.task_persistence.restore_fn) |restore| {
                 const loaded = restore(configuration.task_persistence.context) catch |err| failed: {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    control.setTaskPersistenceHealth(.corrupt, .unknown);
+                    control.history_writer.setHealth(.corrupt, .unknown);
                     break :failed null;
                 };
                 if (loaded) |value| {
@@ -2115,7 +2106,7 @@ pub const Runtime = struct {
                     control.restoreTaskState(&recovered) catch |err| {
                         control.clearRestoredTaskStateNoFail();
                         if (err == error.OutOfMemory) return error.OutOfMemory;
-                        control.setTaskPersistenceHealth(.corrupt, .unknown);
+                        control.history_writer.setHealth(.corrupt, .unknown);
                     };
                 }
             }
@@ -2309,7 +2300,7 @@ pub const Runtime = struct {
     }
 
     pub fn beginOutputRegistration(self: *Runtime, completion_id: u64, task_id: u64, run_id: u64, change_id: []const u8) FileActionAdmission {
-        if (self.requiredHistoryBlocked()) return .{ .immediate = .busy };
+        if (self.history_writer.requiredBlocked()) return .{ .immediate = .busy };
         const registration: file_action.Subject.Registration = .{ .task_id = task_id, .run_id = run_id, .change_id = change_id };
         const location = self.registrationLocation(registration) catch |err|
             return .{ .immediate = fileActionAuthorityState(err) };
@@ -2375,7 +2366,7 @@ pub const Runtime = struct {
     }
 
     fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_target.Delivered) FileActionState {
-        if (self.requiredHistoryBlocked()) return .busy;
+        if (self.history_writer.requiredBlocked()) return .busy;
         self.revalidateFileAction(input) catch |err| return fileActionAuthorityState(err);
         const target = input.subject.registration;
         var id: [16]u8 = undefined;
@@ -2384,7 +2375,7 @@ pub const Runtime = struct {
         const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err|
             return if (err == error.ToolCapacity) .busy else .failed;
         if (!added and self.task_persistence_health == .ready) return .registered;
-        self.commitTaskStateIfConfigured(.required) catch |err| {
+        self.history_writer.commitIfConfigured(.required) catch |err| {
             if (added and err != error.TaskPersistenceOutcomeUnknown) {
                 self.task_runtime.discardUserOutput(target.task_id, target.run_id, id);
             }
@@ -3210,7 +3201,7 @@ pub const Runtime = struct {
                         write.redacted,
                     );
                     if (retained) {
-                        self.commitTaskStateNoFail();
+                        self.history_writer.commitProjection();
                         self.bumpRevision();
                     } else if (write.identity) |identity| {
                         if (self.file_change_store) |store| store.delete(
@@ -4068,7 +4059,7 @@ pub const Runtime = struct {
         const workspace = self.workspace.preparedFacts(&preparation);
         if (try product_workspace.registrationBytes(&self.workspace) > self.limits.max_workspace_list_bytes)
             return error.WorkspaceDirectoryCapacity;
-        self.commitTaskStateBestEffort() catch |err| {
+        self.history_writer.commitBestEffort() catch |err| {
             self.workspace.rollbackOpen(&preparation, self.workspaceStorage());
             return err;
         };
@@ -4760,7 +4751,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const previous = try self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, false);
         errdefer self.workspace.restoreProjectEntry(workspace_id, previous);
-        try self.commitTaskStateBestEffort();
+        try self.history_writer.commitBestEffort();
         self.bumpRevision();
     }
 
@@ -4771,8 +4762,8 @@ pub const Runtime = struct {
         const previous = try self.workspace.setProjectPinned(workspace_id, expected_workspace_epoch, pinned);
         if (previous.pinned == pinned) return;
         errdefer self.workspace.restoreProjectEntry(workspace_id, previous);
-        self.approval_history_dirty = true;
-        try self.commitTaskStateBestEffort();
+        self.history_writer.noteDurableChange();
+        try self.history_writer.commitBestEffort();
         self.bumpRevision();
     }
 
@@ -4801,7 +4792,7 @@ pub const Runtime = struct {
         );
         errdefer if (preparation.isActive()) self.workspace.rollbackRemoval(&preparation);
         const workspace = self.workspace.preparedRemovalFacts(&preparation);
-        self.commitTaskStateBestEffort() catch |err| {
+        self.history_writer.commitBestEffort() catch |err| {
             self.workspace.rollbackRemoval(&preparation);
             return err;
         };
@@ -4816,12 +4807,12 @@ pub const Runtime = struct {
             self.workspace.failRemovalStart(workspace_id);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
             self.updateBoundSkillWorkspace(restored);
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
             return error.TaskClosing;
         }
         if (self.finalizeWorkspaceRemovalsNoFail()) {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
     }
@@ -4926,15 +4917,21 @@ pub const Runtime = struct {
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
         if (remembered_mode) |mode| self.default_approval_mode = mode;
         errdefer self.default_approval_mode = previous_default_mode;
-        try self.commitTaskStateBestEffort();
+        try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
         self.bumpRevision();
         return task_id;
     }
 
-    pub fn handoffReady(self: *Runtime) Error!void {
-        return history_writer.handoffReady(self);
+    fn handoffReady(self: *Runtime) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        return switch (self.history_writer.gate(.handoff)) {
+            .open => {},
+            .not_configured, .unavailable => error.TaskPersistenceUnavailable,
+            .outcome_unknown => error.TaskPersistenceOutcomeUnknown,
+            .busy => error.TaskBusy,
+        };
     }
 
     pub fn handoffInstance(self: *Runtime) Error![32]u8 {
@@ -5023,7 +5020,7 @@ pub const Runtime = struct {
         try self.handoffReady();
         const plan = try handoff.prepare(&self.task_runtime, self.allocator, source.account, source.referenced, source.canonical, action, target);
         var transaction: HandoffTransaction = .{ .plan = plan };
-        try self.commitHandoff(&transaction);
+        try self.history_writer.commitHandoff(&transaction);
     }
 
     pub fn createHandoffTask(self: *Runtime, source: HandoffSource, instance: []const u8, operation: []const u8, workspace: TaskWorkspaceRequest, project_id: ?u64, selection: NewTaskModelSelectionInput, catalog: ?[]const u8, skills: ?u64, approval: ApprovalMode) Error!struct { id: u64, existing: bool } {
@@ -5043,7 +5040,7 @@ pub const Runtime = struct {
         _ = self.task_runtime.setProject(id, project_id orelse if (facts.project_entry) facts.id else null) catch unreachable;
         self.task_runtime.setCreationReceipt(id, handoff.receipt(source.account, operation));
         var transaction: HandoffTransaction = .{ .plan = plan, .created = created, .workspace = facts.id };
-        try self.commitHandoff(&transaction);
+        try self.history_writer.commitHandoff(&transaction);
         self.rememberTaskModelPreference(id);
         return .{ .id = id, .existing = false };
     }
@@ -5056,22 +5053,6 @@ pub const Runtime = struct {
                 _ = created.complete(self);
             } else created.rollback(self);
         }
-    }
-
-    fn commitHandoff(self: *Runtime, transaction: *HandoffTransaction) Error!void {
-        if (transaction.plan.ids.items.len == 0) {
-            transaction.plan.deinit(self.allocator);
-            return;
-        }
-        self.commitTaskHistory(null, .required, transaction) catch |err| {
-            if (err == error.TaskPersistenceOutcomeUnknown) {
-                if (transaction.created) |*created| created.task.conceal();
-                self.pending_handoff = transaction.*;
-            } else self.finishHandoff(transaction, false);
-            return err;
-        };
-        self.finishHandoff(transaction, true);
-        self.bumpRevision();
     }
 
     fn prepareTaskInWorkspaceInternal(
@@ -5347,7 +5328,7 @@ pub const Runtime = struct {
     }
 
     fn releaseIdleTaskSession(self: *Runtime, except_task_id: ?u64) Error!bool {
-        if (!self.task_persistence_health.operational() or self.checkpoint_store == null or
+        if (self.history_writer.gate(.checkpoint_detach) != .open or self.checkpoint_store == null or
             self.checkpoint_store_health.load(.acquire) != .ready) return false;
         return self.task_runtime.releaseIdleSession(except_task_id, self.taskRuntimeOperationEffects().worker.notifier);
     }
@@ -5422,7 +5403,7 @@ pub const Runtime = struct {
             error.McpRestoreBusy => return if (approval_revision != null) err else error.RecoveryUnavailable,
             else => return err,
         };
-        if (facts.attached and (!self.task_persistence_health.operational() or self.checkpoint_store == null or self.checkpoint_store_health.load(.acquire) != .ready))
+        if (facts.attached and (self.history_writer.gate(.checkpoint_detach) != .open or self.checkpoint_store == null or self.checkpoint_store_health.load(.acquire) != .ready))
             return error.RecoveryUnavailable;
         const workspace = try self.workspace.taskRunAuthority(facts.workspace_id, facts.workspace_epoch);
         const binding = self.workspace.recoveryBinding(workspace.id) orelse return error.RecoveryUnavailable;
@@ -5532,8 +5513,8 @@ pub const Runtime = struct {
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
         self.bumpRevision();
-        _ = self.syncApprovalChanges();
-        self.flushApprovalProjectionNoFail();
+        _ = self.history_writer.syncApproval();
+        self.history_writer.flushProjection();
         return revision;
     }
 
@@ -5555,30 +5536,6 @@ pub const Runtime = struct {
         return .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
     }
 
-    pub fn approvalHistoryBlocked(self: *const Runtime) bool {
-        return history_writer.approvalHistoryBlocked(self);
-    }
-
-    pub fn backgroundHistoryBlocked(self: *const Runtime) bool {
-        return history_writer.backgroundHistoryBlocked(self);
-    }
-
-    pub fn resolveOrdinaryHistoryCommit(self: *Runtime) bool {
-        return history_writer.resolveOrdinaryHistoryCommit(self);
-    }
-
-    pub fn requiredHistoryBlocked(self: *Runtime) bool {
-        return history_writer.requiredHistoryBlocked(self);
-    }
-
-    pub fn captureTaskHistoryCandidate(self: *Runtime, checkpoint: ?CheckpointPersistenceOverride) Error!task_persistence.OwnedCandidate {
-        return history_writer.captureTaskHistoryCandidate(self, checkpoint);
-    }
-
-    pub fn queueApprovalProjection(self: *Runtime, resolve_only: bool) !void {
-        return history_writer.queueApprovalProjection(self, resolve_only);
-    }
-
     fn startApprovalRecovery(context: *anyopaque, task_id: u64, binding_epoch: u64, revision: u64) task_runtime.ApprovalRecoveryOutcome {
         const self: *Runtime = @ptrCast(@alignCast(context));
         _ = self.admitTaskConversationRestore(task_id, binding_epoch, revision) catch |err|
@@ -5592,14 +5549,6 @@ pub const Runtime = struct {
         return self.agent_runtime.restoreAdmission(null) == .mcp_busy;
     }
 
-    pub fn finishApprovalProjection(context: *anyopaque, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
-        return history_writer.finishApprovalProjection(context, completion);
-    }
-
-    pub fn approvalHistoryHealth(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
-        return history_writer.approvalHistoryHealth(context, health, origin);
-    }
-
     pub fn approvalEffects(self: *Runtime) task_runtime.Runtime.ApprovalEffects {
         return .{
             .context = self,
@@ -5609,10 +5558,10 @@ pub const Runtime = struct {
             .recovery = .{ .context = self, .start_fn = startApprovalRecovery, .mcp_apply_pending_fn = approvalMcpApplyPending },
             .shutting_down = self.shutting_down,
             .operation_fn = approvalOperationEffects,
-            .history_blocked_fn = approvalWriterBlocked,
-            .capture_history_fn = captureApprovalHistory,
-            .projection_finished_fn = finishApprovalProjection,
-            .history_health_fn = approvalHistoryHealth,
+            .history_blocked_fn = history_writer.blockedFor,
+            .capture_history_fn = history_writer.captureFor,
+            .projection_finished_fn = history_writer.projectionFinishedFor,
+            .history_health_fn = history_writer.laneHealthFor,
             .publish_fn = publishApprovalChange,
             .retire_fn = retireRecoveryCheckpoint,
         };
@@ -5623,25 +5572,9 @@ pub const Runtime = struct {
         return self.taskRuntimeOperationEffects();
     }
 
-    pub fn approvalWriterBlocked(context: *anyopaque) bool {
-        return history_writer.approvalWriterBlocked(context);
-    }
-
-    pub fn captureApprovalHistory(context: *anyopaque, checkpoint: ?CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
-        return history_writer.captureApprovalHistory(context, checkpoint);
-    }
-
     fn publishApprovalChange(context: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.bumpRevision();
-    }
-
-    pub fn syncApprovalChanges(self: *Runtime) bool {
-        return history_writer.syncApprovalChanges(self);
-    }
-
-    pub fn flushApprovalProjectionNoFail(self: *Runtime) void {
-        return history_writer.flushApprovalProjectionNoFail(self);
     }
 
     pub fn runTask(
@@ -5679,7 +5612,7 @@ pub const Runtime = struct {
         };
         result.outcome = .accepted;
         self.advanceTaskInputs();
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
         return result;
     }
@@ -5710,7 +5643,7 @@ pub const Runtime = struct {
         result.outcome = .accepted;
         self.reapTaskInputResources();
         self.advanceTaskInputs();
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
         return result;
     }
@@ -5815,7 +5748,7 @@ pub const Runtime = struct {
         result.reason = null;
         result.outcome = .accepted;
         self.advanceTaskInputs();
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
         return result;
     }
@@ -5889,7 +5822,7 @@ pub const Runtime = struct {
         _ = self.task_runtime.stopInputs(task_id);
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
         self.reapTaskInputResources();
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
     }
 
@@ -5903,7 +5836,7 @@ pub const Runtime = struct {
         const result = try self.task_runtime.beginSendInputOperation(task_id, operation_id);
         defer {
             self.syncLifecycle();
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
         self.admitInput(task_id, binding_epoch, target, input) catch |err| {
@@ -6002,33 +5935,24 @@ pub const Runtime = struct {
             .expected_catalog_generation = input.expected_catalog_generation,
         }) == null)
             return error.ModelSelectionChanged;
-        if (self.approvalHistoryBlocked()) return error.TaskBusy;
+        // Task decides the intent is confirmed before it is installed; the
+        // writer decides whether that write may start.
+        const gate = self.history_writer.gate(.model_intent);
+        if (gate == .busy) return error.TaskBusy;
         const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
         var rollback = true;
         defer if (rollback) {
             _ = self.task_runtime.settleModelIntent(false);
         };
-        if (self.task_persistence.enabled or self.task_persistence.restore_failed) {
-            if (!self.task_persistence_health.allowsWrite(.retry_failed)) return error.TaskPersistenceUnavailable;
-            var scratch = try self.buildTaskStateWire();
-            defer scratch.deinit();
-            if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
-            var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
-            switch (self.task_persistence.commitConfirmed(&candidate)) {
-                .committed => self.setTaskPersistenceHealth(.ready, .unknown),
-                .failed => {
-                    self.markTaskPersistenceWriteFailed(candidate.failure_origin);
-                    return error.TaskPersistenceFailed;
-                },
-                .outcome_unknown => {
-                    self.approval_history_unknown = candidate.token orelse return error.TaskPersistenceFailed;
-                    rollback = false;
-                    self.approval_history_dirty = true;
-                    self.setTaskPersistenceHealth(.outcome_unknown, .unknown);
-                    self.bumpRevision();
-                    return error.TaskPersistenceOutcomeUnknown;
-                },
-            }
+        switch (gate) {
+            .not_configured => {},
+            .unavailable => return error.TaskPersistenceUnavailable,
+            .open => self.history_writer.commitModelIntent() catch |err| {
+                // An unknown outcome keeps the prepared intent for the readback.
+                if (err == error.TaskPersistenceOutcomeUnknown) rollback = false;
+                return err;
+            },
+            .busy, .outcome_unknown => unreachable,
         }
         const settled_task_id = self.task_runtime.settleModelIntent(true).?;
         std.debug.assert(settled_task_id == task_id);
@@ -6302,13 +6226,13 @@ pub const Runtime = struct {
         else
             try self.task_runtime.startRun(task_id, expected_binding_epoch, task_input, .user, workspace_effect, operation_effects);
         if (source) |id| self.task_runtime.markInputTransferred(task_id, id, prepared.id());
-        self.commitTaskStateBestEffort() catch |err| {
+        self.history_writer.commitBestEffort() catch |err| {
             if (source) |id| self.task_runtime.markInputTransferred(task_id, id, null);
             prepared.rollback();
             return err;
         };
         const run_id = prepared.submit() catch |err| {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             if (order_preparation.isActive())
                 self.workspace.commitOrder(&order_preparation);
             self.bumpRevision();
@@ -6354,12 +6278,12 @@ pub const Runtime = struct {
             expected_binding_epoch,
             self.taskRuntimeOperationEffects(),
         );
-        self.commitTaskStateBestEffort() catch |err| {
+        self.history_writer.commitBestEffort() catch |err| {
             prepared.rollback();
             return err;
         };
         const operation_id = prepared.submit() catch {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
             return prepared.id();
         };
@@ -6384,7 +6308,7 @@ pub const Runtime = struct {
             origin,
             self.taskRuntimeOperationEffects(),
         );
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.syncLifecycle();
         self.bumpRevision();
     }
@@ -6436,7 +6360,7 @@ pub const Runtime = struct {
             origin,
             self.taskRuntimeOperationEffects(),
         )) {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
         self.syncLifecycle();
@@ -6460,18 +6384,18 @@ pub const Runtime = struct {
             response,
         ) catch |err| {
             if (err == error.UiRequestIdentityCollision) {
-                self.commitTaskStateNoFail();
+                self.history_writer.commitProjection();
                 self.bumpRevision();
                 self.syncLifecycle();
             }
             return err;
         };
-        self.commitTaskStateBestEffort() catch |err| {
+        self.history_writer.commitBestEffort() catch |err| {
             prepared.rollback();
             return err;
         };
         prepared.deliver() catch |err| {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             return err;
         };
         self.bumpRevision();
@@ -6493,7 +6417,7 @@ pub const Runtime = struct {
             task_id,
             self.taskRuntimeOperationEffects(),
         )) {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
     }
@@ -6518,8 +6442,8 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         if (try self.task_runtime.setPinned(task_id, pinned)) {
-            self.approval_history_dirty = true;
-            self.commitTaskStateNoFail();
+            self.history_writer.noteDurableChange();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
     }
@@ -6529,8 +6453,8 @@ pub const Runtime = struct {
         self.syncLifecycle();
         if ((try self.task_runtime.taskProjectId(task_id)) != project_id) try self.validateProject(project_id);
         if (try self.task_runtime.setProject(task_id, project_id)) {
-            self.approval_history_dirty = true;
-            self.commitTaskStateNoFail();
+            self.history_writer.noteDurableChange();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
     }
@@ -6543,7 +6467,7 @@ pub const Runtime = struct {
             self.limits.max_task_title_bytes,
             self.taskRuntimeTextProjection(),
         );
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
     }
 
@@ -6662,6 +6586,13 @@ pub const Runtime = struct {
         self.syncLifecycle();
     }
 
+    /// The history writer's readback timer fired.
+    pub fn onHistoryReadbackTimer(self: *Runtime) void {
+        self.history_writer.onTimer();
+        if (self.shutting_down) return;
+        self.syncLifecycle();
+    }
+
     /// When each running scheduled Task's plan is due again, read from
     /// Schedule and handed to Task by value: an unattended wait ends then at
     /// the latest, which its card shows. Display only, so memory pressure
@@ -6696,7 +6627,7 @@ pub const Runtime = struct {
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         if (try self.task_runtime.setArchived(task_id, archived)) {
             self.reapTaskInputResources();
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
     }
@@ -6751,18 +6682,15 @@ pub const Runtime = struct {
     }
 
     pub fn taskHistoryRecoveryAvailable(self: *const Runtime) bool {
-        return history_writer.taskHistoryRecoveryAvailable(self);
+        return self.history_writer.recoveryAvailable();
     }
 
     pub fn scheduledTaskRecoveryAvailable(self: *const Runtime) bool {
         return self.schedule.persistenceRecoveryAvailable();
     }
 
-    pub fn recoverTaskHistory(
-        self: *Runtime,
-        expected_revision: u64,
-    ) PersistenceRecoveryOutcome {
-        return history_writer.recoverTaskHistory(self, expected_revision);
+    pub fn recoverTaskHistory(self: *Runtime, expected_revision: u64) PersistenceRecoveryOutcome {
+        return self.history_writer.recover(expected_revision);
     }
 
     pub fn recoverScheduledTaskStore(
@@ -6811,7 +6739,7 @@ pub const Runtime = struct {
 
     fn syncPermissionReviews(self: *Runtime) void {
         defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         };
         for (&self.permission_jobs) |*slot| {
@@ -6953,7 +6881,7 @@ pub const Runtime = struct {
 
     fn commitPermissionReviewCandidate(context: *anyopaque) task_runtime.DurableCommit {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.commitTaskState() catch |err| return switch (err) {
+        self.history_writer.commit(null, .projection, null) catch |err| return switch (err) {
             error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
             else => .failed,
         };
@@ -6982,7 +6910,7 @@ pub const Runtime = struct {
     fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
         const mcp_refresh_needed = self.syncLifecycleFactsWithScheduleTimer(timer_elapsed);
         self.advanceTaskInputs();
-        self.flushApprovalProjectionNoFail();
+        self.history_writer.flushProjection();
         self.syncPermissionReviews();
         // A request the reviewer just handed to a person waits on one from
         // now: its clock starts here, not on whatever wakes the next pass.
@@ -7007,7 +6935,7 @@ pub const Runtime = struct {
         // A completed history writer can confirm a restore candidate. Consume
         // it before Task reconciliation so this wake also installs/rejects the
         // candidate; snapshot reads never supply another lifecycle turn.
-        changed = self.syncApprovalChanges() or changed;
+        changed = self.history_writer.syncApproval() or changed;
         // One Account sample serves this pass's plan due times, reconcile
         // and timer alike.
         const schedule_authority = self.scheduleAuthority();
@@ -7034,7 +6962,7 @@ pub const Runtime = struct {
         changed = self.syncMcpTaskRunsNoFail() or changed;
         changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
         // Reconciled Task facts can in turn unblock an approval transition.
-        changed = self.syncApprovalChanges() or changed;
+        changed = self.history_writer.syncApproval() or changed;
         var durable_changed = task_sync.durable_changed;
         if (self.finalizeWorkspaceRemovalsNoFail()) {
             changed = true;
@@ -7047,13 +6975,13 @@ pub const Runtime = struct {
             self.scheduleTaskEffects(),
         )) changed = true;
         changed = self.task_runtime.settleScheduledContinuations(&self.schedule, scheduleContinuationConfirmation) or changed;
-        if (durable_changed) self.approval_history_dirty = true;
+        if (durable_changed) self.history_writer.noteDurableChange();
         if (self.task_runtime.syncDeletions(
             self.checkpoint_store_health.load(.acquire) != .unavailable,
             self.taskRuntimeDeletionEffects(),
         ).changed) changed = true;
         const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
-            !self.requiredHistoryBlocked() and self.schedule.releaseTaskHistoryWaits();
+            !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
         if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
             self.schedule.onTimer(
                 schedule_authority.binding(),
@@ -7073,11 +7001,11 @@ pub const Runtime = struct {
         self.rearmUnattendedWaitTimerNoFail();
         // Required history commits get this wake before an opportunistic projection.
         // A confirmed full snapshot already includes the ordinary lifecycle facts.
-        if (durable_changed and self.approval_history_dirty) self.commitTaskStateNoFail();
+        if (durable_changed and self.history_writer.dirty) self.history_writer.commitProjection();
         for (0..self.skill.catalogScopeCount()) |index| {
             if (self.skill.retainedScopeAt(index)) |scope| self.releaseUnusedSkillScope(scope);
         }
-        self.flushApprovalProjectionNoFail();
+        self.history_writer.flushProjection();
         if (changed) self.bumpRevision();
         return task_sync.mcp_refresh_needed;
     }
@@ -7109,7 +7037,7 @@ pub const Runtime = struct {
                 .context = self,
                 .restore_fn = restoreWaitingInput,
                 .run_fn = admitWaitingInput,
-                .history_blocked_fn = waitingInputHistoryBlocked,
+                .history_blocked_fn = history_writer.blockedFor,
                 .release = self.taskRuntimeReleaseEffects(),
             },
             .projection = self.taskRuntimeProjectionEffects(&text),
@@ -7119,11 +7047,7 @@ pub const Runtime = struct {
             .rejection_reason_fn = sendInputRejection,
             .changed_fn = publishWaitingInputChange,
         });
-        if (self.task_runtime.takeInputFailureChanges()) self.approval_history_dirty = true;
-    }
-
-    pub fn waitingInputHistoryBlocked(context: *anyopaque) bool {
-        return history_writer.waitingInputHistoryBlocked(context);
+        if (self.task_runtime.takeInputFailureChanges()) self.history_writer.noteDurableChange();
     }
 
     fn checkWaitingInputWorkspace(context: *anyopaque, workspace_id: u64, epoch: u64) ?task_runtime.SendInputReason {
@@ -7292,7 +7216,7 @@ pub const Runtime = struct {
         // One whole-history commit covers every durable boundary of the pass.
         // It is made before the pass returns, so terminal finalization and the
         // next main-loop turn observe committed history.
-        defer self.commitDrainedEventHistory();
+        defer self.history_writer.commitDrainedEvents();
         while (remaining.* != 0) {
             if (started.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds >=
                 self.limits.max_event_drain_ns) return;
@@ -7310,7 +7234,7 @@ pub const Runtime = struct {
                 }
                 if (first_projection_error.* == null) first_projection_error.* = err;
                 // Events applied before the failure are durable before the Run stops.
-                self.commitDrainedEventHistory();
+                self.history_writer.commitDrainedEvents();
                 self.agent_runtime.requestRunTermination(
                     envelope.session_id,
                     envelope.run_id,
@@ -7318,12 +7242,8 @@ pub const Runtime = struct {
                 ) catch {};
                 continue;
             };
-            if (durable) self.event_history_pending = true;
+            if (durable) self.history_writer.noteEventBoundary();
         }
-    }
-
-    pub fn commitDrainedEventHistory(self: *Runtime) void {
-        return history_writer.commitDrainedEventHistory(self);
     }
 
     fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
@@ -7349,7 +7269,7 @@ pub const Runtime = struct {
     /// Applies one event and commits history at its durable boundary. The
     /// event drain uses `applyEventUncommitted` and commits once per pass.
     pub fn applyEvent(self: *Runtime, envelope: *const lifecycle.OwnedCoreEvent) Error!void {
-        if (try self.applyEventUncommitted(envelope)) self.commitTaskStateNoFail();
+        if (try self.applyEventUncommitted(envelope)) self.history_writer.commitProjection();
     }
 
     /// Applies and publishes one event. True when it crossed a durable
@@ -7409,13 +7329,13 @@ pub const Runtime = struct {
         run_id: u64,
     ) void {
         if (!self.task_runtime.recordEventProjectionFailure(route_id, run_id)) return;
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
     }
 
     fn recordEventPipelineFailure(self: *Runtime, route_id: u64, run_id: u64) void {
         if (!self.task_runtime.recordEventPipelineFailure(route_id, run_id)) return;
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
     }
 
@@ -8113,14 +8033,14 @@ pub const Runtime = struct {
             finished_at_unix_ms,
         );
         if (changed) {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
         }
     }
 
     fn publishTerminalOutputFailure(context: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
         self.bumpRevision();
     }
 
@@ -8699,13 +8619,9 @@ pub const Runtime = struct {
         self.schedule_dues.deinit(self.allocator);
         self.plan_dues.deinit(self.allocator);
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
+        self.history_writer.cancelTimer();
         self.inbox.deinit();
-        if (self.pending_handoff) |*tx| {
-            // The database witness decides on the next launch. Release the
-            // staged Session before its runtime goes away.
-            if (tx.created) |*created| created.task.reveal();
-            self.finishHandoff(tx, false);
-        }
+        self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
         for (&self.reference_inputs) |*slot| if (slot.*) |*entry| entry.deinit(self.allocator);
@@ -8809,7 +8725,7 @@ pub const Runtime = struct {
         self.executor_shutdown = true;
         // Adopt confirmed history and release approval leases after join,
         // before the final event/checkpoint barrier. No new work is admitted.
-        _ = self.syncApprovalChanges();
+        _ = self.history_writer.syncApproval();
         self.skill.finishShutdownAfterExecutorJoin(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -8824,7 +8740,7 @@ pub const Runtime = struct {
         }
         self.settleCheckpointTransactionsForShutdown();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
-        self.commitTaskStateNoFail();
+        self.history_writer.commitProjection();
     }
 
     /// The same drain as the barrier after the join, run while the join
@@ -9252,7 +9168,7 @@ pub const Runtime = struct {
 
     fn scheduleTaskPreflight(context: *anyopaque, input: product_schedule.TaskLaunch) product_schedule.TaskPreflight {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.requiredHistoryBlocked()) return .wait;
+        if (self.history_writer.requiredBlocked()) return .wait;
         if (self.shutting_down or !self.skill.identitySourceTrusted()) return .{ .retry = error.ExecutionUnavailable };
         self.validateScheduledLaunch(input) catch |err| return switch (err) {
             error.ExecutionUnavailable, error.ExecutionInUse, error.ExecutionGenerationMismatch => .{ .retry = err },
@@ -9297,7 +9213,7 @@ pub const Runtime = struct {
             },
         }
         _ = prepared.submit() catch |err| {
-            self.commitTaskStateNoFail();
+            self.history_writer.commitProjection();
             self.bumpRevision();
             return .{ .rejected = .{
                 .cause = err,
@@ -9539,7 +9455,7 @@ pub const Runtime = struct {
             recovered.value.owned_task_floor,
         );
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
-            self.setTaskPersistenceHealth(.degraded, .unknown);
+            self.history_writer.setHealth(.degraded, .unknown);
         self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
         try self.data_root_relocations.adopt(self.allocator, recovered.relocations);
     }
@@ -9778,7 +9694,7 @@ pub const Runtime = struct {
     }
 
     fn commitPreparedScheduleCandidate(self: *Runtime) task_runtime.DurableCommit {
-        self.commitTaskStateWithCheckpoint(null, .required) catch |err| return switch (err) {
+        self.history_writer.commitWith(null, .required) catch |err| return switch (err) {
             error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
             else => .failed,
         };
@@ -9790,7 +9706,7 @@ pub const Runtime = struct {
         checkpoint_override: ?task_persistence.CheckpointPersistenceOverride,
     ) task_runtime.DurableCommit {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.commitTaskStateWithCheckpoint(checkpoint_override, .projection) catch |err| return switch (err) {
+        self.history_writer.commitWith(checkpoint_override, .projection) catch |err| return switch (err) {
             error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
             else => .failed,
         };
@@ -9832,7 +9748,7 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         var removed_workspace = self.workspace.takeAutomatic(workspace_id);
         const outcome: task_runtime.DurableCommit = outcome: {
-            self.commitTaskStateIfConfigured(.required) catch |err| break :outcome switch (err) {
+            self.history_writer.commitIfConfigured(.required) catch |err| break :outcome switch (err) {
                 error.TaskBusy => {
                     if (removed_workspace) |*removed| self.workspace.rollbackAutomatic(removed);
                     return error.TaskBusy;
@@ -10055,15 +9971,11 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn queueTaskRuntimeBinding(context: *anyopaque, task_id: u64) !?task_runtime.DurableCommit {
-        return history_writer.queueTaskRuntimeBinding(context, task_id);
-    }
-
     fn taskRuntimeRecoveryEffects(self: *Runtime) task_runtime.RecoveryEffects {
         return .{
             .context = self,
             .authority_fn = taskRuntimeRecoveryAuthority,
-            .queue_binding_fn = queueTaskRuntimeBinding,
+            .queue_binding_fn = history_writer.recoveryBindingFor,
             .executor = .{ .context = self, .enqueue_fn = enqueueTaskRuntimeExecutor, .cancel_fn = cancelTaskRuntimeExecutor },
             .refresh_capabilities_fn = refreshModelRestoreCapabilities,
             .retire_checkpoint_fn = retireRecoveryCheckpoint,
@@ -10079,50 +9991,6 @@ pub const Runtime = struct {
     }
 
     const HistoryWritePurpose = history_writer.HistoryWritePurpose;
-
-    pub fn commitTaskStateIfConfigured(self: *Runtime, purpose: HistoryWritePurpose) Error!void {
-        return history_writer.commitTaskStateIfConfigured(self, purpose);
-    }
-
-    pub fn commitTaskStateBestEffort(self: *Runtime) Error!void {
-        return history_writer.commitTaskStateBestEffort(self);
-    }
-
-    pub fn commitTaskStateNoFail(self: *Runtime) void {
-        return history_writer.commitTaskStateNoFail(self);
-    }
-
-    pub fn setTaskPersistenceHealth(self: *Runtime, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
-        return history_writer.setTaskPersistenceHealth(self, health, origin);
-    }
-
-    pub fn markTaskPersistenceWriteFailed(self: *Runtime, origin: ?product_log.Origin) void {
-        return history_writer.markTaskPersistenceWriteFailed(self, origin);
-    }
-
-    pub fn commitTaskState(self: *Runtime) Error!void {
-        return history_writer.commitTaskState(self);
-    }
-
-    pub fn commitTaskStateWithCheckpoint(
-        self: *Runtime,
-        checkpoint_override: ?CheckpointPersistenceOverride,
-        purpose: HistoryWritePurpose,
-    ) Error!void {
-        return history_writer.commitTaskStateWithCheckpoint(self, checkpoint_override, purpose);
-    }
-
-    pub fn noteHistoryCommitDuration(self: *Runtime, started_ms: ?u64, rows: usize) void {
-        return history_writer.noteHistoryCommitDuration(self, started_ms, rows);
-    }
-
-    pub fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
-        return history_writer.recordHistoryInvariantRejected(self, failure);
-    }
-
-    pub fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
-        return history_writer.commitTaskHistory(self, checkpoint_override, purpose, transaction);
-    }
 
     fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
         const had_root = self.workspace.automaticRootAvailable();
@@ -10468,7 +10336,7 @@ pub const Runtime = struct {
             // The snapshot historically projects write_failed here even when
             // the initial open failed. No credential write was attempted then.
             const initial_failure = status.restore_failed and self.task_persistence_health == .read_failed;
-            self.markTaskPersistenceWriteFailed(if (initial_failure) null else .unknown);
+            self.history_writer.markWriteFailed(if (initial_failure) null else .unknown);
         }
     }
 
@@ -10488,7 +10356,7 @@ pub const Runtime = struct {
     /// not shown.
     fn redactAllProductProjectionsNoFail(self: *Runtime, credential: []const u8) bool {
         if (credential.len == 0) return false;
-        self.task_runtime.redactPreservedHistory(credential) catch self.markTaskPersistenceWriteFailed(.unknown);
+        self.task_runtime.redactPreservedHistory(credential) catch self.history_writer.markWriteFailed(.unknown);
         var rewrote = self.redactWorkspaceProjectionsNoFail(credential);
         rewrote = self.redactCatalogProjectionsNoFail(credential) or rewrote;
         rewrote = self.schedule.redactInMemoryNoFail(
@@ -11706,7 +11574,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         control.finishModelsCommitNoFail();
     }
     pub fn captureHistoryFixture(control: *Runtime) !task_persistence.OwnedCandidate {
-        return control.captureTaskHistoryCandidate(null);
+        return control.history_writer.captureCandidate(null);
     }
     pub fn initHistoryFixture(allocator: std.mem.Allocator, control: *Runtime, limits: Limits, configuration: Configuration) !void {
         control.* = try Runtime.init(allocator, std.testing.io, test_agent_port, limits, configuration);
@@ -11903,7 +11771,7 @@ pub const TestSupport = if (builtin.is_test) struct {
 
     /// Exercises the writer while a test deliberately holds lifecycle reconciliation.
     pub fn commitTaskHistory(control: *Runtime) Error!void {
-        return control.commitTaskStateIfConfigured(.projection);
+        return control.history_writer.commitIfConfigured(.projection);
     }
 
     pub fn taskPermissionReviewText(control: *Runtime) task_runtime.TextProjection {
@@ -13503,7 +13371,7 @@ const TestHeldApprovalJob = struct {
     }
 
     fn hold(self: *@This(), control: *Runtime) !void {
-        var input: task_runtime.HistoryInput = .{ .candidate = try control.captureTaskHistoryCandidate(null) };
+        var input: task_runtime.HistoryInput = .{ .candidate = try control.history_writer.captureCandidate(null) };
         errdefer input.deinit();
         try control.task_runtime.queueApprovalProjection(input, control.task_persistence, self.executor(), control.approvalNotifier());
     }
@@ -13979,7 +13847,7 @@ test "an Agent event drain resolves an unknown history outcome once per pass" {
     defer control.agent_runtime.* = test_agent_port;
     try startTestTools(&control, 5);
     history.outcome = .outcome_unknown;
-    control.commitTaskStateNoFail();
+    control.history_writer.commitProjection();
     try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
     const commits = history.commits;
     for (0..5) |index| try queue.pushResult(index);
@@ -14024,24 +13892,24 @@ test "task.history_commit_slow records a slow commit at most once an hour" {
     defer control.deinit();
     // A commit of exactly one frame is not slow.
     history.commit_ms = 16;
-    control.commitTaskStateNoFail();
+    control.history_writer.commitProjection();
     try std.testing.expectEqual(0, records.count);
     history.commit_ms = 40;
-    control.commitTaskStateNoFail();
+    control.history_writer.commitProjection();
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.history_commit_slow", .info, .{ .duration_ms = 40, .history_rows = 123, .history_bytes = control.projection_bytes, .suppressed = 0 });
-    control.commitTaskStateNoFail();
-    control.commitTaskStateNoFail();
+    control.history_writer.commitProjection();
+    control.history_writer.commitProjection();
     try std.testing.expectEqual(1, records.count);
     clock.now_ms += std.time.ms_per_hour;
     history.commit_ms = 25;
-    control.commitTaskStateNoFail();
+    control.history_writer.commitProjection();
     try std.testing.expectEqual(2, records.count);
     try records.expect(1, .@"task.history_commit_slow", .info, .{ .duration_ms = 25, .suppressed = 2 });
     // A failed commit is the health owner's to report.
     history.outcome = .failed;
     clock.now_ms += std.time.ms_per_hour;
-    control.commitTaskStateNoFail();
+    control.history_writer.commitProjection();
     try std.testing.expectEqual(2, records.count);
 }
 
@@ -15041,7 +14909,7 @@ test "a Task saved by a newer build restores read-only and commits keep its fram
         source.task_runtime.next_recent_order = 2;
         source.task_persistence = persistence.capability(null);
         source.task_persistence_health = .ready;
-        try source.commitTaskState();
+        try source.history_writer.commit(null, .projection, null);
     }
     const newer_storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(newer_storage);
@@ -15067,7 +14935,7 @@ test "a Task saved by a newer build restores read-only and commits keep its fram
     try std.testing.expectError(error.TaskReadOnly, restored.deleteTask(3));
 
     const commits = persistence.commits;
-    try restored.commitTaskState();
+    try restored.history_writer.commit(null, .projection, null);
     try std.testing.expectEqual(commits + 1, persistence.commits);
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -15098,7 +14966,7 @@ test "Task state round trip restores product history without fabricating a Sessi
         source.task_runtime.next_recent_order = 2;
         source.task_persistence = persistence.capability(null);
         source.task_persistence_health = .ready;
-        try source.commitTaskState();
+        try source.history_writer.commit(null, .projection, null);
         try std.testing.expectEqual(@as(usize, 1), persistence.commits);
         var running_tool = try testEnvelope(
             3,
@@ -15126,7 +14994,7 @@ test "Task state round trip restores product history without fabricating a Sessi
         const persisted_run = &source.testTaskSlots()[0].?.durable.runs[0].?;
         persisted_run.assistant_output_kind = .final;
         persisted_run.assistant_output_start = 0;
-        try source.commitTaskState();
+        try source.history_writer.commit(null, .projection, null);
         try std.testing.expectEqual(@as(usize, 4), persistence.commits);
         try std.testing.expect(persistence.len != 0);
         var verified = try task_persistence.decode(
@@ -15535,7 +15403,7 @@ test "Automatic Workspace history survives an unavailable allocator" {
         source.task_runtime.next_recent_order = 2;
         source.task_persistence = persistence.capability(null);
         source.task_persistence_health = .ready;
-        try source.commitTaskState();
+        try source.history_writer.commit(null, .projection, null);
     }
 
     var restored = try Runtime.init(
@@ -15694,20 +15562,20 @@ test "ordinary unknown retains original token and backfills newer memory only af
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
     try control.renameTask(3, "first candidate");
-    const token = control.ordinary_history_unknown.?;
+    const token = control.history_writer.ordinary_unknown.?;
     const commits = persistence.commits;
-    try std.testing.expect(control.approvalHistoryBlocked());
+    try std.testing.expect(control.history_writer.blocked());
     try control.renameTask(3, "newer memory");
     try std.testing.expectEqual(commits, persistence.commits);
-    try std.testing.expectEqualSlices(u8, &token, &control.ordinary_history_unknown.?);
+    try std.testing.expectEqualSlices(u8, &token, &control.history_writer.ordinary_unknown.?);
     try std.testing.expectEqualStrings("newer memory", control.testTaskSlots()[0].?.durable.title);
     persistence.resolution_result = .committed;
     persistence.result = .committed;
     try control.renameTask(3, "confirmed backfill");
     try std.testing.expectEqual(commits + 1, persistence.commits);
     try std.testing.expectEqual(@as(usize, 2), persistence.resolutions);
-    try std.testing.expect(control.ordinary_history_unknown == null);
-    try std.testing.expect(!control.approvalHistoryBlocked());
+    try std.testing.expect(control.history_writer.ordinary_unknown == null);
+    try std.testing.expect(!control.history_writer.blocked());
     var restored = try task_persistence.decode(std.testing.allocator, persistence.storage[0..persistence.len], control.taskPersistenceLimits());
     defer restored.deinit();
     try std.testing.expectEqualStrings("confirmed backfill", restored.value.tasks[0].title);
@@ -15729,7 +15597,7 @@ test "credential maintenance not ready preserves ordinary unknown health through
     control.task_persistence.credentials_fn = Harness.credentials;
     control.task_persistence_health = .ready;
     try control.renameTask(3, "unconfirmed candidate");
-    const token = control.ordinary_history_unknown.?;
+    const token = control.history_writer.ordinary_unknown.?;
     try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
     const revision = control.currentRevision();
     control.syncHistoryCredentials(null, null);
@@ -15739,14 +15607,14 @@ test "credential maintenance not ready preserves ordinary unknown health through
     try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
     try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
     try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
-    try std.testing.expectEqualSlices(u8, &token, &control.ordinary_history_unknown.?);
+    try std.testing.expectEqualSlices(u8, &token, &control.history_writer.ordinary_unknown.?);
     try std.testing.expectEqual(@as(usize, 1), persistence.commits);
-    try std.testing.expect(control.approvalHistoryBlocked());
+    try std.testing.expect(control.history_writer.blocked());
     persistence.resolution_result = .committed;
     persistence.result = .committed;
     try std.testing.expectEqual(PersistenceRecoveryOutcome.recovered, control.recoverTaskHistory(control.currentRevision()));
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
-    try std.testing.expect(control.ordinary_history_unknown == null);
+    try std.testing.expect(control.history_writer.ordinary_unknown == null);
     try std.testing.expectEqual(@as(usize, 0), persistence.recoveries);
 }
 
@@ -15837,13 +15705,13 @@ const history_unknown_dispositions = struct {
         switch (write) {
             .ordinary => try control.renameTask(3, "unknown ordinary write"),
             .background_projection => {
-                control.approval_history_dirty = true;
+                control.history_writer.noteDurableChange();
                 try settleTestHistoryWriter(control);
-                try std.testing.expect(control.approval_history_unknown != null);
+                try std.testing.expect(control.history_writer.background_unknown != null);
             },
             .required, .handoff => try std.testing.expectError(
                 error.TaskPersistenceOutcomeUnknown,
-                control.commitTaskStateWithCheckpoint(null, .required),
+                control.history_writer.commitWith(null, .required),
             ),
             .model_intent => try std.testing.expectError(
                 error.TaskPersistenceOutcomeUnknown,
@@ -15856,14 +15724,14 @@ const history_unknown_dispositions = struct {
                 .unknown_history = .{ .token = @splat(31), .mode_commit = false },
             },
         }
-        try std.testing.expect(control.approvalHistoryBlocked());
+        try std.testing.expect(control.history_writer.blocked());
     }
 
     /// Attempts the next write of the same kind; none may go through.
     fn writeAgain(control: *Runtime, write: Write) !void {
         switch (write) {
             .ordinary, .background_projection, .approval => try control.renameTask(3, "newer memory"),
-            .required => try std.testing.expect(control.requiredHistoryBlocked()),
+            .required => try std.testing.expect(control.history_writer.requiredBlocked()),
             .handoff => try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.handoffReady()),
             .model_intent => try std.testing.expectError(
                 error.TaskBusy,
@@ -15903,7 +15771,7 @@ test "Product ownership: history writer readbacks after an unknown outcome are p
         const after_recovery = history.readbacks();
         try std.testing.expectEqual(row.recovery.main, after_recovery.main - after_write.main);
         try std.testing.expectEqual(row.recovery.worker, after_recovery.worker - after_write.worker);
-        try std.testing.expect(control.approvalHistoryBlocked());
+        try std.testing.expect(control.history_writer.blocked());
         try std.testing.expectEqual(commits, history.commits.load(.acquire));
     }
 }
@@ -15921,7 +15789,7 @@ test "Task invariant rejection preserves the last good persistence candidate" {
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
 
-    try control.commitTaskState();
+    try control.history_writer.commit(null, .projection, null);
     const committed_len = persistence.len;
     const committed = try std.testing.allocator.dupe(
         u8,
@@ -15933,7 +15801,7 @@ test "Task invariant rejection preserves the last good persistence candidate" {
     control.task_runtime.next_recent_order = 1;
     try std.testing.expectError(
         error.TaskStoreEncodeFailed,
-        control.commitTaskState(),
+        control.history_writer.commit(null, .projection, null),
     );
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.history_invariant_rejected", .@"error", .{ .scope = "state", .code = "invalid_workbench_state", .origin = "internal" });
@@ -16019,7 +15887,7 @@ test "idle history writer admits unrelated model selection and deletion during a
     // A has local checkpoint work in progress, without a history writer.
     const pending = control.testTask(3).?;
     pending.approval_change = .{ .revision = 2, .target = .full_access, .phase = .baseline_export };
-    try std.testing.expect(!control.approvalHistoryBlocked());
+    try std.testing.expect(!control.history_writer.blocked());
     const before = persistence.commits;
     _ = try control.selectTaskModel(4, testTaskModelSelectionInput(&control, 0, "fixture-model"));
     try control.deleteTask(4);
@@ -16048,16 +15916,16 @@ test "writer release advances pending deletion before deferred history projectio
     defer held.finish();
     try control.deleteTask(3);
     try std.testing.expectEqual(.deleting, control.testTask(3).?.deletion);
-    try std.testing.expect(!control.approval_history_dirty);
+    try std.testing.expect(!control.history_writer.dirty);
     try std.testing.expectEqual(@as(usize, 0), persistence.commits);
 
-    control.approval_history_dirty = true;
+    control.history_writer.noteDurableChange();
     held.finish();
     control.syncLifecycle();
     try std.testing.expect(control.testTask(3) == null);
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
-    try std.testing.expect(!control.approval_history_dirty);
-    try std.testing.expect(!control.approvalHistoryBlocked());
+    try std.testing.expect(!control.history_writer.dirty);
+    try std.testing.expect(!control.history_writer.blocked());
     control.syncLifecycle();
     try std.testing.expectEqual(@as(usize, 2), persistence.commits);
 }
@@ -16085,15 +15953,15 @@ test "pending Task deletion reads back an earlier ordinary history write" {
     });
     defer control.deinit();
 
-    try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.commitTaskState());
-    const token = control.ordinary_history_unknown.?;
+    try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.history_writer.commit(null, .projection, null));
+    const token = control.history_writer.ordinary_unknown.?;
     persistence.result = .committed;
     try control.deleteTask(3);
     try std.testing.expectEqual(.deleting, control.testTask(3).?.deletion);
-    try std.testing.expectEqual(token, control.ordinary_history_unknown.?);
+    try std.testing.expectEqual(token, control.history_writer.ordinary_unknown.?);
     try std.testing.expectEqual(@as(usize, 1), persistence.resolutions);
     try std.testing.expectEqual(@as(usize, 1), persistence.commits);
-    try std.testing.expect(!control.approval_history_dirty);
+    try std.testing.expect(!control.history_writer.dirty);
 
     persistence.resolution_result = .committed;
     control.syncLifecycle();
@@ -16101,7 +15969,7 @@ test "pending Task deletion reads back an earlier ordinary history write" {
     try std.testing.expectEqual(@as(usize, 2), persistence.resolutions);
     try std.testing.expectEqual(@as(usize, 2), persistence.commits);
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.task_persistence_health);
-    try std.testing.expect(control.ordinary_history_unknown == null);
+    try std.testing.expect(control.history_writer.ordinary_unknown == null);
 }
 
 test "Task persistence failure keeps Workspace state and retries later" {
@@ -16314,7 +16182,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
         .recurrence = .{ .once = .{ .at_unix_seconds = 2500 } },
     });
     task_history.result = .outcome_unknown;
-    try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.commitTaskState());
+    try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.history_writer.commit(null, .projection, null));
     task_history.result = .committed;
     const before_readback_claim = persistence.commits;
     const before_readback = task_history.resolutions;
@@ -16337,7 +16205,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(@as(u64, 2500), admitted.occurrences()[0].planned_at_unix_seconds);
     try std.testing.expectEqual(before_readback_claim + 2, persistence.commits);
     try std.testing.expectEqual(before_readback + 2, task_history.resolutions);
-    try std.testing.expect(control.ordinary_history_unknown == null);
+    try std.testing.expect(control.history_writer.ordinary_unknown == null);
 
     control.task_persistence_health = .ready;
     const waiting_id = try control.createScheduledTask(.{
@@ -16362,7 +16230,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(before_claim, persistence.commits);
     try std.testing.expectEqual(@as(?u64, null), clock.armed_at);
 
-    control.approval_history_dirty = true;
+    control.history_writer.noteDurableChange();
     held.finish();
     control.syncLifecycle();
     const resumed = control.schedule.store.find(waiting_id).?;
@@ -18438,16 +18306,16 @@ test "Task model selection unknown commit resolves the original candidate before
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model-2")));
         try std.testing.expect(task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
-        const witness = control.approval_history_unknown.?;
+        const witness = control.history_writer.background_unknown.?;
         const digest = std.crypto.hash.sha2.Sha256.hash;
         var original_digest: [32]u8 = undefined;
         digest(&witness, &original_digest, .{});
         try std.testing.expectError(error.TaskBusy, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 1, "fixture-model")));
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.runTask(3, .{ .text = "must not use an unconfirmed selection" }));
         try control.renameTask(3, "later title");
-        try std.testing.expectEqualSlices(u8, &witness, &control.approval_history_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
         var retained_digest: [32]u8 = undefined;
-        digest(&control.approval_history_unknown.?, &retained_digest, .{});
+        digest(&control.history_writer.background_unknown.?, &retained_digest, .{});
         try std.testing.expectEqualSlices(u8, &original_digest, &retained_digest);
         var snapshot_bytes: [16 * 1024]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&snapshot_bytes), "\"state\":\"outcome_unknown\"") != null);
@@ -24857,7 +24725,7 @@ test "projection gap preserves completion, continuation and completion-seen pers
     control.task_persistence = persistence.capability(null);
     control.task_persistence_health = .ready;
     try control.replaceTracked(&control.testTaskSlots()[0].?.durable.workspace_root, "/tmp/metawork-test", control.limits.max_workspace_bytes);
-    try control.commitTaskState();
+    try control.history_writer.commit(null, .projection, null);
     var restored = try task_persistence.decode(std.testing.allocator, storage[0..persistence.len], control.taskPersistenceLimits());
     defer restored.deinit();
     try std.testing.expectEqual(@as(?u64, 7), restored.value.tasks[0].completion_seen_run_id);
@@ -26389,15 +26257,15 @@ test "full approval lane keeps confirmation pending and retires confirmed blob a
     Runtime.retireRecoveryCheckpoint(&control, retired);
     try store.verify(retired);
     try std.testing.expectEqual(retired, task.pending_checkpoint_retirements[0].?);
-    try std.testing.expectError(error.QueueFull, control.queueApprovalProjection(false));
-    _ = control.syncApprovalChanges();
+    try std.testing.expectError(error.QueueFull, control.history_writer.queueProjection(false));
+    _ = control.history_writer.syncApproval();
     try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
     try std.testing.expect(task.approval_result == null);
     try std.testing.expectEqual(@as(usize, 0), history.commits);
 
     for (&held) |*job| job.finish();
     for (0..2000) |_| {
-        _ = control.syncApprovalChanges();
+        _ = control.history_writer.syncApproval();
         if (task.approval_result != null) break;
         std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
@@ -26445,7 +26313,7 @@ test "approval shutdown settles joined history outcomes before releasing Task re
         // this synchronization cannot reap an existing completion.
         try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
         for (control.task_runtime.approval_jobs) |entry| try std.testing.expect(entry == null);
-        _ = control.syncApprovalChanges();
+        _ = control.history_writer.syncApproval();
         const pending = pending: {
             for (control.task_runtime.approval_jobs) |entry| if (entry) |slot| {
                 if (slot.recipient.taskId() == 3) break :pending slot.job;
@@ -26586,7 +26454,7 @@ test "approval projection writes deferred facts off-thread and unknown readback 
         const task = control.testTask(3).?;
         _ = commitTerminal(&task.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
         finalizeTestTerminalEvents(&control);
-        control.commitTaskStateNoFail();
+        control.history_writer.commitProjection();
         const main_commits = history.main_commits;
         _ = try control.setApprovalMode(3, .auto_review, task.durable.binding_epoch, 1);
         control.syncLifecycle();
@@ -26597,17 +26465,17 @@ test "approval projection writes deferred facts off-thread and unknown readback 
         try std.testing.expect(history.entered.load(.acquire));
         try control.renameTask(3, "renamed while mode writer is held");
         try control.setTaskProject(3, null);
-        try std.testing.expect(control.approval_history_dirty);
+        try std.testing.expect(control.history_writer.dirty);
         try std.testing.expectEqual(main_commits, history.main_commits);
         history.released.store(true, .release);
         for (0..2000) |_| {
             control.syncLifecycle();
-            if (control.approval_history_unknown != null or control.task_persistence_health == .write_failed) break;
+            if (control.history_writer.background_unknown != null or control.task_persistence_health == .write_failed) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         if (case.projection == .failed) {
-            try std.testing.expect(control.approval_history_unknown == null);
-            try std.testing.expect(control.approval_history_dirty);
+            try std.testing.expect(control.history_writer.background_unknown == null);
+            try std.testing.expect(control.history_writer.dirty);
             try std.testing.expectEqual(.write_failed, control.task_persistence_health);
             try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
             try std.testing.expectEqual(@as(u64, 2), task.durable.approval_revision);
@@ -26618,11 +26486,11 @@ test "approval projection writes deferred facts off-thread and unknown readback 
             try std.testing.expect(!control.taskHistoryRecoveryAvailable());
             for (0..2000) |_| {
                 control.syncLifecycle();
-                if (!control.approvalHistoryBlocked()) break;
+                if (!control.history_writer.blocked()) break;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqual(.ready, control.task_persistence_health);
-            try std.testing.expect(!control.approval_history_dirty);
+            try std.testing.expect(!control.history_writer.dirty);
             try std.testing.expectEqual(@as(usize, 3), history.worker_commits);
             try std.testing.expectEqual(@as(usize, 0), history.resolutions);
             try std.testing.expectEqual(@as(usize, 0), history.recoveries);
@@ -26635,7 +26503,7 @@ test "approval projection writes deferred facts off-thread and unknown readback 
             try std.testing.expect(canonical.value.tasks[0].permission_review_delegated);
             continue;
         }
-        const retained = control.approval_history_unknown orelse return error.TestUnexpectedResult;
+        const retained = control.history_writer.background_unknown orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
@@ -26658,7 +26526,7 @@ test "approval projection writes deferred facts off-thread and unknown readback 
         try control.task_runtime.queueApprovalProjection(.{ .resolution = copy }, history.capability(), .{ .context = &held, .enqueue_fn = HeldExecutor.enqueue, .cancel_fn = HeldExecutor.cancel }, control.approvalNotifier());
         try std.testing.expect(HeldExecutor.cancel(&held, &held));
         control.syncLifecycle();
-        try std.testing.expectEqualSlices(u8, &retained, &control.approval_history_unknown.?);
+        try std.testing.expectEqualSlices(u8, &retained, &control.history_writer.background_unknown.?);
         try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
         try std.testing.expect(!control.task_runtime.approval_cleanup_leases.hasLive());
         try std.testing.expectEqual(@as(usize, 0), history.resolutions);
@@ -26669,18 +26537,18 @@ test "approval projection writes deferred facts off-thread and unknown readback 
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(@as(usize, 1), history.resolutions);
-        try std.testing.expectEqualSlices(u8, &retained, &control.approval_history_unknown.?);
+        try std.testing.expectEqualSlices(u8, &retained, &control.history_writer.background_unknown.?);
         try std.testing.expectEqual(@as(usize, 2), history.worker_commits);
         history.resolution_result = case.resolved;
         try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
         for (0..2000) |_| {
             control.syncLifecycle();
-            if (!control.approvalHistoryBlocked() and !control.approval_history_dirty) break;
+            if (!control.history_writer.blocked() and !control.history_writer.dirty) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
-        try std.testing.expect(control.approval_history_unknown == null);
-        try std.testing.expect(!control.approvalHistoryBlocked());
-        try std.testing.expect(!control.approval_history_dirty);
+        try std.testing.expect(control.history_writer.background_unknown == null);
+        try std.testing.expect(!control.history_writer.blocked());
+        try std.testing.expect(!control.history_writer.dirty);
         try std.testing.expectEqual(.ready, control.task_persistence_health);
         try std.testing.expectEqual(@as(usize, 2), history.resolutions);
         try std.testing.expectEqual(@as(usize, 3), history.worker_commits);
@@ -28666,7 +28534,7 @@ test "history allowance admits more than sixteen Runs beyond the old shared proj
         if (entry != null) count += 1;
     }
     try std.testing.expectEqual(@as(usize, 25), count);
-    var owned = try control.captureTaskHistoryCandidate(null);
+    var owned = try control.history_writer.captureCandidate(null);
     defer owned.deinit();
     try std.testing.expectEqual(@as(usize, 25), owned.candidate.value.tasks[0].runs.len);
     try std.testing.expect(task_persistence.validateCandidate(&owned.candidate.value, control.taskPersistenceLimits()) == null);
