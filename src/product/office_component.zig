@@ -23,8 +23,10 @@ const File = struct { bytes: u64, sha256: []const u8, url: []const u8 };
 const Platform = struct { runtime: []const u8, wheels: []const []const u8, installedBytes: u64, indexSha256: []const u8 };
 const Lock = struct {
     schema: u8,
+    /// The date the lock was made, `YYYY.MM.DD`: the version the component
+    /// reports. Its identity is still the digest of the inputs below.
+    version: []const u8,
     python: []const u8,
-    upstreamRelease: []const u8,
     inputs: std.json.ArrayHashMap(File),
     targets: std.json.ArrayHashMap(Platform),
 };
@@ -49,7 +51,9 @@ pub const Spec = struct {
 
     pub fn selected(a: std.mem.Allocator, raw: []const u8) !Spec {
         const lock = try std.json.parseFromSliceLeaky(Lock, a, raw, .{});
-        if (lock.schema != 2) return error.InvalidManifest;
+        if (lock.schema != 3) return error.InvalidManifest;
+        if (lock.version.len == 0 or lock.version.len > 32) return error.InvalidManifest;
+        for (lock.version) |c| if (!(std.ascii.isDigit(c) or c == '.')) return error.InvalidManifest;
         const platform = lock.targets.map.get(target) orelse return error.UnsupportedTarget;
         if (platform.wheels.len == 0 or platform.wheels.len > 32 or platform.installedBytes == 0 or platform.installedBytes > 512 * 1024 * 1024) return error.InvalidManifest;
         var digest: [32]u8 = undefined;
@@ -79,7 +83,7 @@ pub const Spec = struct {
         const series = lock.python[0..patch];
         const windows = builtin.os.tag == .windows;
         return .{
-            .version = try std.fmt.allocPrint(a, "{s}+{s}", .{ lock.python, lock.upstreamRelease }),
+            .version = lock.version,
             .python = lock.python,
             .bytes = sum,
             .inputs = files,
@@ -287,7 +291,38 @@ pub const Runtime = struct {
     }
 };
 
-const test_description: Description = .{ .version = "3.13.15+20260901", .python = "3.13.15", .bytes = 1000, .installed_bytes = 4000 };
+const test_description: Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 1000, .installed_bytes = 4000 };
+
+fn testLock(a: std.mem.Allocator, schema: []const u8, version: []const u8) ![]const u8 {
+    const runtime = "cpython-3.14.11+20261211-x-install_only_stripped.tar.gz";
+    const digest = "\"" ++ ("ab" ** 32) ++ "\"";
+    const template = "{\"schema\":@S@,\"version\":\"@V@\",\"python\":\"3.14.11\",\"inputs\":{" ++
+        "\"" ++ runtime ++ "\":{\"bytes\":10,\"sha256\":" ++ digest ++ ",\"url\":\"" ++ runtime_prefix ++ "20261211/cpython-3.14.11%2B20261211-x-install_only_stripped.tar.gz\"}," ++
+        "\"a-1.0-py3-none-any.whl\":{\"bytes\":5,\"sha256\":" ++ digest ++ ",\"url\":\"" ++ wheel_prefix ++ "ab/a-1.0-py3-none-any.whl\"}}," ++
+        "\"targets\":{\"" ++ target ++ "\":{\"runtime\":\"" ++ runtime ++ "\",\"wheels\":[\"a-1.0-py3-none-any.whl\"],\"installedBytes\":100,\"indexSha256\":" ++ digest ++ "}}}";
+    return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, template, "@S@", schema), "@V@", version);
+}
+
+test "Office component reports the lock's version and keeps the inputs as its identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const spec = try Spec.selected(a, try testLock(a, "3", "2026.12.12"));
+    try std.testing.expectEqualStrings("2026.12.12", spec.version);
+    try std.testing.expectEqualStrings("3.14.11", spec.python);
+    try std.testing.expectEqual(@as(u64, 15), spec.bytes);
+    // The interpreter and site paths follow the locked Python series.
+    const windows = builtin.os.tag == .windows;
+    try std.testing.expectEqualStrings(if (windows) "python/python.exe" else "python/bin/python3.14", spec.executable);
+    try std.testing.expectEqualStrings(if (windows) "python/Lib/site-packages" else "python/lib/python3.14/site-packages", spec.site);
+    // Relocking the same inputs on another day changes only what is reported.
+    const relocked = try Spec.selected(a, try testLock(a, "3", "2027.1.5"));
+    try std.testing.expectEqualStrings("2027.1.5", relocked.version);
+    try std.testing.expectEqualStrings(spec.sha256, relocked.sha256);
+    for ([_][]const u8{ "", "3.14.11+20261211", "1" ** 33 }) |version|
+        try std.testing.expectError(error.InvalidManifest, Spec.selected(a, try testLock(a, "3", version)));
+    try std.testing.expectError(error.InvalidManifest, Spec.selected(a, try testLock(a, "2", "2026.12.12")));
+}
 
 fn testRuntime() Runtime {
     return .{};
@@ -297,7 +332,7 @@ test "Office component state starts verifying and settles on what recovery found
     var runtime = testRuntime();
     try std.testing.expectEqual(Phase.verifying, runtime.snapshot().phase);
     const recovery = runtime.recover(test_description);
-    try std.testing.expectEqualStrings("3.13.15+20260901", runtime.snapshot().version);
+    try std.testing.expectEqualStrings("2026.12.12", runtime.snapshot().version);
     try std.testing.expectEqual(@as(u64, 4000), runtime.snapshot().installedBytes);
     // Nothing can be installed until recovery has reported.
     try std.testing.expect(!runtime.request(1, .install).accepted);

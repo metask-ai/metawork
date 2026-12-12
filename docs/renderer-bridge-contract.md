@@ -710,6 +710,12 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 - `metawork.settings.update`：payload 恰好带一项 `displayLanguage`、`automaticErrorReports` 或 `modelSetupIntroduced`，结果为 `{ accepted, settings }`；`accepted = false` 表示没有记录，`settings` 是 Host 当前的值。
 - `metawork.settings.importLegacy`：过渡兼容，见[过渡兼容](transition-compatibility.md)。payload 带上述三项中的至少一项，是 0.3.x 及更早版本留在 WebView localStorage 里的值；Host 只填补用户尚未决定的项，结果同 `update`。
 
+## 旧版留下的凭据
+
+过渡兼容，见[过渡兼容](transition-compatibility.md#正式版身份迁移)。macOS 上读旧钥匙串条目会弹系统对话框，身份迁移在启动时一个都不读，把旧条目按 owner、按条目记在迁移记录里，留给用户；Renderer 只显示一次性说明和设置里的入口，并把用户的回答交给 Host。导入不在这条命令里发生：Host 把它安排到下次启动，在任何 owner 读凭据之前由主程序逐项读取，macOS 每项询问一次。
+
+- `metawork.identity.legacyCredentials`：同步命令，要求当前连接的窗口并在主线程处理。payload 为 `{ action }`，`action = describe | request | dismiss`，未知字段和其他取值拒绝。`request` 安排下次启动时导入，并视为已回答说明；`dismiss` 只回答说明，入口仍保留。结果为 `{ items, notice, requested, signIn }`：`items` 是可以导入的项数：还在等用户、旧条目确实存在、新服务名下还没有值的模型 API Key 和连接器里填的密钥；`notice` 表示一次性说明还没回答；`requested` 表示导入已安排在下次启动；`signIn` 表示登录状态没有迁移、用户也还没有重新登录。只有切换到正式版身份以后的 macOS 正式版构建会有内容，其他构建的结果各项为 0 或 false。Host 读不出或记不下时返回错误。
+
 ## Composer 草稿
 
 Task、New task 槽位和收件箱交接的草稿由 Product Control 保存（[Product 草稿合同](product-architecture.md#47-composer-草稿)）；Renderer 只缓存当前连接读到和写出的值，不在 WebView 存储中保存草稿。草稿不进入 Snapshot：只有 Renderer 写它，Host 自己发起的删除（删除 Task、清理孤儿）已由 Task 与 Workspace 投影反映。四条命令都要求当前连接的窗口并在主线程处理，payload 未知字段拒绝。

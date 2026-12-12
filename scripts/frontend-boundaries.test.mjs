@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import {
+  checkBoundaries,
+  clientMemberCaps,
+  clientMemberCounts,
+  layerOf,
+  layers,
+  registeredDirectories,
+} from "./test-support/frontend-boundaries.mjs";
 
 const sourceRoot = fileURLToPath(new URL("../frontend/src/", import.meta.url));
 
@@ -19,10 +27,6 @@ async function sourceFiles(directory) {
   return files;
 }
 
-function sourceParts(path) {
-  return relative(sourceRoot, path).split(sep);
-}
-
 function relativeImports(source) {
   return new Set(
     [
@@ -34,68 +38,265 @@ function relativeImports(source) {
   );
 }
 
-test("Renderer modules preserve the approved dependency direction", async () => {
-  const files = await sourceFiles(sourceRoot);
-  const paths = new Set(files.map((path) => relative(sourceRoot, path)));
-  assert.equal(paths.has("App.tsx"), false, "App composition belongs in app/");
-  assert.equal(paths.has(`app${sep}App.tsx`), true);
-  assert.equal(
-    [...paths].some(
-      (path) => path.startsWith(`app-state${sep}`) && path.endsWith(".tsx"),
-    ),
-    false,
-    "app-state/ owns projection consumption, not React product views",
-  );
-
-  for (const file of files) {
-    const source = await readFile(file, "utf8");
-    const parts = sourceParts(file);
-    const layer = parts[0];
-    if (layer === "app-state")
-      assert.equal(
-        /from\s+["']react/.test(source),
-        false,
-        `${relative(sourceRoot, file)} must stay React-free`,
+/** Every file under frontend/src; only .ts/.tsx contents are read. */
+async function sourceTree(directory = sourceRoot, tree = new Map()) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = resolve(directory, entry.name);
+    if (entry.isDirectory()) await sourceTree(path, tree);
+    else
+      tree.set(
+        relative(sourceRoot, path).split(sep).join("/"),
+        /\.(?:ts|tsx)$/.test(entry.name) ? await readFile(path, "utf8") : "",
       );
-    if (layer !== "bridge")
-      assert.equal(
-        source.includes("window.zero"),
-        false,
-        `${relative(sourceRoot, file)} bypasses the Host client boundary`,
-      );
-
-    for (const specifier of relativeImports(source)) {
-      const targetParts = sourceParts(resolve(dirname(file), specifier));
-      if (layer === "bridge")
-        assert.equal(
-          ["app", "features", "app-state", "components", "i18n"].includes(
-            targetParts[0],
-          ),
-          false,
-          `${relative(sourceRoot, file)} imports product layer ${specifier}`,
-        );
-      if (layer === "app-state")
-        assert.equal(
-          ["app", "features", "components", "i18n"].includes(targetParts[0]),
-          false,
-          `${relative(sourceRoot, file)} imports UI layer ${specifier}`,
-        );
-      if (layer === "components")
-        assert.equal(
-          ["app", "features", "bridge", "app-state"].includes(targetParts[0]),
-          false,
-          `${relative(sourceRoot, file)} is not a reusable UI primitive`,
-        );
-      if (
-        layer === "features" &&
-        targetParts[0] === "features" &&
-        targetParts[1] !== parts[1]
-      )
-        assert.fail(
-          `${relative(sourceRoot, file)} reaches into feature ${targetParts[1]}`,
-        );
-    }
   }
+  return tree;
+}
+
+function rulesBroken(files, options) {
+  return checkBoundaries(new Map(Object.entries(files)), options).map(
+    (violation) => violation.rule,
+  );
+}
+
+test("Renderer modules preserve the approved dependency direction", async () => {
+  const tree = await sourceTree();
+  assert.deepEqual(checkBoundaries(tree), []);
+
+  // App composition belongs in app/.
+  assert.equal(tree.has("app/App.tsx"), true);
+  // Every registered directory has a row in the layer table.
+  for (const directory of registeredDirectories)
+    assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
+
+  // The ratchet only goes down: a PR that moves client calls out of an app/
+  // file lowers its cap in the same change, and drops the cap of a file it
+  // removes.
+  const counts = clientMemberCounts(tree);
+  for (const [path, cap] of Object.entries(clientMemberCaps))
+    assert.equal(
+      counts.get(path),
+      cap,
+      `${path}: set its client member cap to what it names now`,
+    );
+});
+
+/**
+ * One synthetic violation per case, and the rule the checker must name. The
+ * assertions of the regex-based check this table replaced are marked "was:".
+ */
+const violationSamples = [
+  // R1: only registered top-level entries; no import may leave the table.
+  ["R1", { "lib/x.ts": "export const x = 1;" }],
+  ["R1", { "app-state2/store.ts": "export const x = 1;" }],
+  // was: App composition belongs in app/.
+  ["R1", { "App.tsx": "export default function App() { return null; }" }],
+  ["R1", { "features/x/a.ts": 'import { y } from "../../lib/y.ts";' }],
+  [
+    "R1",
+    { "features/x/a.ts": "export const load = (n: string) => import(n);" },
+  ],
+  // R2: features never reach the composition layer, not even for a type.
+  [
+    "R2",
+    {
+      "features/x/A.tsx":
+        'import { useHostSettings } from "../../app/host-settings.ts";',
+    },
+  ],
+  [
+    "R2",
+    {
+      "features/x/A.tsx":
+        'import type { HostSettingsControl } from "../../app/host-settings.ts";',
+    },
+  ],
+  [
+    "R2",
+    {
+      "features/x/a.ts":
+        'export { productVersion } from "../../app/product-identity.ts";',
+    },
+  ],
+  ["R2", { "features/x/a.ts": 'void import("../../main.tsx");' }],
+  // R3, was: features do not reach into each other.
+  ["R3", { "features/mcp/A.tsx": 'import { B } from "../skills/B.ts";' }],
+  ["R3", { "features/mcp/a.ts": 'type S = import("../skills/B.ts").Skill;' }],
+  // R4: lower layers and side branches never import features or app/.
+  ["R4", { "app-state/s.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "i18n/x.ts": 'import App from "../app/App.tsx";' }],
+  // was: bridge/ imports no product layer.
+  ["R4", { "bridge/client.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "bridge/contracts.ts": 'import "../app/App.tsx";' }],
+  // was: components are reusable UI, below app/ and features.
+  [
+    "R4",
+    { "components/ui/x.tsx": 'import { y } from "../../features/x/y.ts";' },
+  ],
+  ["R4", { "components/x.tsx": 'import { App } from "../app/App.tsx";' }],
+  ["R4", { "platform/x.ts": 'import { y } from "../app/y.ts";' }],
+  // R5: the order among lower layers.
+  [
+    "R5",
+    { "bridge/client.ts": 'import { store } from "../app-state/store.ts";' },
+  ],
+  [
+    "R5",
+    { "bridge/contracts.ts": 'import { BridgeClient } from "./client.ts";' },
+  ],
+  [
+    "R5",
+    {
+      "app-state/x.ts":
+        'import type { BridgeClient } from "../bridge/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "bridge/x.ts": 'import { readLocalPreference } from "../platform/x.ts";',
+    },
+  ],
+  // was: bridge/ and app-state/ import no UI layer.
+  [
+    "R5",
+    { "bridge/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
+  ],
+  [
+    "R5",
+    { "bridge/x.ts": 'import type { MessageId } from "../i18n/context.ts";' },
+  ],
+  [
+    "R5",
+    { "app-state/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
+  ],
+  ["R5", { "app-state/x.ts": 'export * from "../i18n/context.ts";' }],
+  // was: components import neither bridge/ nor app-state/. Strict today, even
+  // for contract types; PR B allows contract types once they have their own
+  // directory.
+  [
+    "R5",
+    {
+      "components/FileMenu.tsx":
+        'import type { FileView } from "../bridge/contracts.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/ai/x.tsx":
+        'import { selectors } from "../../app-state/selectors.ts";',
+    },
+  ],
+  // i18n may take contract types only.
+  ["R5", { "i18n/x.ts": 'import { commands } from "../bridge/contracts.ts";' }],
+  ["R5", { "i18n/x.ts": 'import type { C } from "../bridge/client.ts";' }],
+  ["R5", { "platform/x.ts": 'import { t } from "../i18n/runtime.ts";' }],
+  // R6: the transport and the store stay React-free.
+  ["R6", { "bridge/x.ts": 'import { useState } from "react";' }],
+  ["R6", { "bridge/x.ts": 'import type { ReactNode } from "react";' }],
+  ["R6", { "bridge/view.tsx": "export const view = <div />;" }],
+  [
+    "R6",
+    {
+      "bridge/decode-contracts.ts":
+        'import { createRoot } from "react-dom/client";',
+    },
+  ],
+  // was: app-state/ is React-free and holds no .tsx.
+  ["R6", { "app-state/x.ts": 'import { useMemo } from "react";' }],
+  ["R6", { "app-state/x.tsx": "export const x = 1;" }],
+  // R9, was: window.zero only in bridge/.
+  ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
+  ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
+  ["R9", { "bridge/contracts.ts": "export const raw = window.zero;" }],
+];
+
+test("each boundary rule rejects its synthetic violation", () => {
+  for (const [rule, files] of violationSamples)
+    assert.deepEqual(
+      rulesBroken(files),
+      [rule],
+      `${rule}: ${JSON.stringify(files)}`,
+    );
+});
+
+test("the boundary check reads real imports, not text", () => {
+  for (const files of [
+    // Comments and strings are not imports.
+    {
+      "features/x/a.ts":
+        '// import { App } from "../../app/App.tsx";\nconst path = "../../app/App.tsx";',
+    },
+    // A feature takes its own files and the lower layers.
+    {
+      "features/mcp/a.ts": [
+        'import { b } from "./b.ts";',
+        'import { c } from "./nested/c.ts";',
+        'import { BridgeCommandTimeoutError } from "../../bridge/client.ts";',
+        'import { store } from "../../app-state/store.ts";',
+        'import { Button } from "../../components/ui/button.tsx";',
+        'import { useI18n } from "../../i18n/context.ts";',
+        'import { readLocalPreference } from "../../platform/local-preferences.ts";',
+      ].join("\n"),
+    },
+    // Type-only, in every spelling, where only types are allowed.
+    {
+      "i18n/a.ts": 'import type { TaskView } from "../bridge/contracts.ts";',
+      "i18n/b.ts": 'import { type TaskView } from "../bridge/contracts.ts";',
+      "i18n/c.ts": 'export type { TaskView } from "../bridge/contracts.ts";',
+      "i18n/d.ts": 'type T = import("../bridge/contracts.ts").TaskView;',
+      "bridge/settings.ts":
+        'import type { Locale } from "../platform/local-preferences.ts";',
+      "bridge/client.ts":
+        'import type { P } from "../platform/local-preferences.ts";',
+    },
+    // app-state takes contract values; bridge/ takes its own contracts.
+    {
+      "app-state/store.ts":
+        'import { emptyView } from "../bridge/contracts.ts";',
+      "bridge/client.ts": 'import { commands } from "./commands.ts";',
+      "bridge/snapshot/view-cache.ts":
+        'import { decode } from "../decode-contracts.ts";',
+    },
+    // Assets and stylesheets have no layer; the root entries compose all.
+    {
+      "components/ui/Logo.tsx":
+        'import logo from "../../../../assets/brand/logo.svg?url";',
+      "features/inbox/Inbox.tsx": 'import "./inbox.css";',
+      "main.tsx": 'import "./index.css";\nimport App from "./app/App.tsx";',
+      "bootstrap.ts": 'void import("./main.tsx");',
+      "vite-env.d.ts": "declare const version: string;",
+      "index.css": "",
+      "styles/tokens.css": "",
+      "bridge/__fixtures__/view.fixture": "",
+      "components/ai/README.md": "",
+    },
+  ])
+    assert.deepEqual(rulesBroken(files), [], JSON.stringify(files));
+});
+
+test("R10 caps the distinct client members each app/ file names", () => {
+  const app = {
+    "app/App.tsx": [
+      "client.renameTask(id);",
+      "void client",
+      "  .fileChangeDiff(taskId);",
+      "props.client.renameTask(id);",
+      "// client.notCounted()",
+    ].join("\n"),
+  };
+  assert.deepEqual(
+    rulesBroken(app, { clientMemberCaps: { "app/App.tsx": 2 } }),
+    [],
+  );
+  assert.deepEqual(
+    rulesBroken(app, { clientMemberCaps: { "app/App.tsx": 1 } }),
+    ["R10"],
+  );
+  // An app/ file without a cap may name none.
+  assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
+  // Features are not ratcheted; R7 governs them later.
+  assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
 });
 
 test("AI UI stays above Foundation UI and below product features", async () => {
@@ -739,6 +940,93 @@ test("transition T6 keeps the old preference keys and their import in one module
     ),
     [],
   );
+});
+
+// Transition T4: the import of old credentials is one feature, used only
+// by the App composition, and only it calls its Bridge command.
+const legacyImportFeature = "features/legacy-import/";
+const legacyImportUsers = ["app/App.tsx"];
+
+function legacyImportViolations(path, source) {
+  const violations = [];
+  if (
+    !path.startsWith(legacyImportFeature) &&
+    !legacyImportUsers.includes(path) &&
+    [...relativeImports(source)].some(
+      (target) =>
+        target.includes("features/legacy-import/") ||
+        target.includes("../legacy-import/"),
+    )
+  )
+    violations.push(`${path} imports ${legacyImportFeature}`);
+  if (
+    !path.startsWith(legacyImportFeature) &&
+    path !== "bridge/client.ts" &&
+    /\.legacyCredentials\(/u.test(source)
+  )
+    violations.push(`${path} calls the T4 command`);
+  if (
+    path !== "bridge/commands.ts" &&
+    path !== "bridge/client.ts" &&
+    /identityLegacyCredentials|metawork\.identity\.legacyCredentials/u.test(
+      source,
+    )
+  )
+    violations.push(`${path} names the T4 command`);
+  return violations;
+}
+
+test("transition T4 keeps the import of old credentials in one feature that only the App uses", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyImportViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  const app = await readFile(resolve(sourceRoot, "app/App.tsx"), "utf8");
+  assert.equal(
+    [...relativeImports(app)].filter((target) =>
+      target.includes("features/legacy-import/"),
+    ).length,
+    1,
+  );
+  for (const [path, source] of [
+    [
+      "features/settings/SettingsPage.tsx",
+      'import { LegacyImportSettingsRow } from "../legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "app/AppShell.tsx",
+      'import { LegacyImportNotice } from "../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "features/models/ModelSetup.tsx",
+      'void client.legacyCredentials("request");',
+    ],
+    ["bridge/drafts.ts", "commands.identityLegacyCredentials"],
+  ])
+    assert.notDeepEqual(
+      legacyImportViolations(path, source),
+      [],
+      `the T4 rule must reject ${source} in ${path}`,
+    );
+  for (const [path, source] of [
+    [
+      "app/App.tsx",
+      'import { useLegacyImport } from "../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "features/legacy-import/LegacyImport.tsx",
+      'void client.legacyCredentials("describe");',
+    ],
+  ])
+    assert.deepEqual(
+      legacyImportViolations(path, source),
+      [],
+      `the T4 rule must accept ${source} in ${path}`,
+    );
 });
 
 const legacyHandoffModule = "app/legacy-handoff-drafts-import.ts";

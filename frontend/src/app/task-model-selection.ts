@@ -1,4 +1,4 @@
-import { readyModelOptions } from "./new-task-model-selection.ts";
+import { readyModelOptions } from "../app-state/new-task-model-selection.ts";
 import type { ModelsView, ModelRef, TaskView } from "../bridge/contracts.ts";
 
 export type TaskModelSelectionPolicy = {

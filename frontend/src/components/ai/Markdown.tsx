@@ -366,12 +366,22 @@ function safeHref(href: string | undefined): string | null {
   return null;
 }
 
-function WebLink({
+/**
+ * A web link the Host opens in the system browser; the WebView itself never
+ * navigates. Without an opener, from `webLink` or the enclosing Markdown,
+ * it is plain text.
+ */
+export function WebLink({
   href,
   children,
+  webLink: opener,
   ...props
-}: ComponentPropsWithoutRef<"a"> & { href: string }) {
-  const webLink = useContext(WebLinkContext);
+}: ComponentPropsWithoutRef<"a"> & {
+  href: string;
+  webLink?: MarkdownWebLink;
+}) {
+  const context = useContext(WebLinkContext);
+  const webLink = opener ?? context;
   const [failed, setFailed] = useState(false);
   const [opening, setOpening] = useState(false);
   const open = useCallback(
@@ -389,12 +399,7 @@ function WebLink({
     [href, opening, webLink],
   );
 
-  if (!webLink)
-    return (
-      <a {...props} href={href} target="_blank" rel="noreferrer noopener">
-        {children}
-      </a>
-    );
+  if (!webLink) return <span>{children}</span>;
 
   return (
     <span className="ai-markdown-web-link">

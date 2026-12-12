@@ -117,6 +117,11 @@ import {
   type SettingsFocusTarget,
 } from "../features/settings/SettingsPage.tsx";
 import {
+  LegacyImportNotice,
+  LegacyImportSettingsRow,
+  useLegacyImport,
+} from "../features/legacy-import/LegacyImport.tsx";
+import {
   TaskApprovalRequests,
   type ApprovalObservation,
 } from "../features/approvals/mode-state.ts";
@@ -206,7 +211,7 @@ import {
 import {
   modelDisplayLabel,
   newTaskModelSelectionState,
-} from "./new-task-model-selection.ts";
+} from "../app-state/new-task-model-selection.ts";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -289,7 +294,7 @@ import { PendingScopes } from "../app-state/pendingScopes.ts";
 import {
   readyModelOptions,
   modelOptionId,
-} from "./new-task-model-selection.ts";
+} from "../app-state/new-task-model-selection.ts";
 import {
   taskModelCandidates,
   taskModelSelectionPolicy,
@@ -634,6 +639,8 @@ export default function App() {
   const client = useMemo(() => new BridgeClient(), []);
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
+  // Transition T4: old credentials the identity migration left for the user.
+  const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
   // The Host keeps whether the introduction was handled. Until it answers,
   // the introduction does not open on its own.
   const modelSetupHandled =
@@ -1098,11 +1105,20 @@ export default function App() {
     updateFeedbackState(clearSecurityFeedback);
   }
   const snapshot = appState.snapshot;
+  const updateHostSettings = hostSettings.update;
+  const recordAutomaticErrorReports = useCallback(
+    (enabled: boolean) =>
+      updateHostSettings({ automaticErrorReports: enabled }),
+    [updateHostSettings],
+  );
   const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
     client,
     bridgeReady,
     snapshot.taskIndex,
-    hostSettings,
+    {
+      enabled: hostSettings.settings?.automaticErrorReports ?? null,
+      record: recordAutomaticErrorReports,
+    },
   );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
@@ -6838,6 +6854,12 @@ export default function App() {
       overlay={
         settingsOpen ? (
           <SettingsPage
+            legacyImport={
+              <LegacyImportSettingsRow
+                control={legacyImport}
+                disabled={bridgeUnavailable}
+              />
+            }
             aboutContent={
               <AboutSettingsContent
                 updates={snapshot.updates}
@@ -6853,6 +6875,7 @@ export default function App() {
             // The model settings hold only what the person typed; a security
             // epoch replaces the Host facts they are shown with, not the form.
             modelContext={bridgeGeneration}
+            webLink={markdownWebLink}
             archiveManagement={{
               tasks: snapshot.taskIndex,
               query: archivedQuery,
@@ -7511,6 +7534,16 @@ export default function App() {
         onClose={finishModelSetupIntroduction}
         onLogin={() => runModelSetupAction("login")}
         onConfigure={() => openSettings("models")}
+      />
+      <LegacyImportNotice
+        control={legacyImport}
+        open={
+          route === "workbench" &&
+          !modelSetupOpen &&
+          !settingsOpen &&
+          !searchOpen &&
+          !bridgeUnavailable
+        }
       />
 
       {archiveNotice && (

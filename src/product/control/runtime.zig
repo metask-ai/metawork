@@ -1584,6 +1584,9 @@ pub const Runtime = struct {
     canonical_user_home: ?[]u8,
     custom_provider_capabilities: CustomProviderCapabilities,
     file_readers: ?@import("file_readers.zig").Effects,
+    /// Where the data root moved as a whole, as history recorded it; the file
+    /// readers resolve old paths through it.
+    data_root_relocations: @import("file_readers.zig").Relocations = .{},
     office_cursor_secret: [32]u8,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
@@ -8597,6 +8600,7 @@ pub const Runtime = struct {
         self.schedule.deinit();
         self.skill.deinit();
         if (self.canonical_user_home) |home| self.allocator.free(home);
+        self.data_root_relocations.deinit(self.allocator);
         if (self.mcp) |*mcp| mcp.deinit();
         self.custom_providers.deinit();
         self.account_projection.deinit();
@@ -9386,6 +9390,7 @@ pub const Runtime = struct {
         if (recovered.degraded or recovered.dropped_workspaces != 0 or recovered.dropped_tasks != 0)
             self.setTaskPersistenceHealth(.degraded, .unknown);
         self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
+        try self.data_root_relocations.adopt(self.allocator, recovered.relocations);
     }
 
     fn retainRestoredWorkspace(self: *Runtime, recovered: *const task_persistence.RecoveredState, index: usize) Error!void {
@@ -9474,6 +9479,7 @@ pub const Runtime = struct {
         self.workspace.reset(self.workspaceStorage());
         self.task_runtime.clearRetained();
         self.task_runtime.resetIdentity();
+        self.data_root_relocations.deinit(self.allocator);
     }
 
     const CheckpointPersistenceOverride = task_persistence.CheckpointPersistenceOverride;
@@ -11536,7 +11542,7 @@ test "Office component state lives in Control and is logged as it changes" {
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     const management = control.officeComponentManagement();
-    const description: office_component.Description = .{ .version = "3.13.15+20260901", .python = "3.13.15", .bytes = 100, .installed_bytes = 400 };
+    const description: office_component.Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 };
     const recovery = management.recover_fn(management.context, description).?.recover;
     try std.testing.expectEqual(office_component.Phase.verifying, control.office_python.snapshot().phase);
     management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } });
@@ -11544,7 +11550,7 @@ test "Office component state lives in Control and is logged as it changes" {
         .stage = "repair_required",
         .reason = "checksum",
         .origin = "environment",
-        .version = "3.13.15+20260901",
+        .version = "2026.12.12",
         .component = "office-python",
         .target = office_component.target,
     });
@@ -11558,7 +11564,7 @@ test "Office component state lives in Control and is logged as it changes" {
     try records.expect(2, .@"component.state_changed", .info, .{
         .stage = "ready",
         .elapsed_ms = @as(i64, 500),
-        .version = "3.13.15+20260901",
+        .version = "2026.12.12",
         .component = "office-python",
         .target = office_component.target,
     });
@@ -11606,6 +11612,7 @@ test "updates Control publishes committed facts through the canonical live conte
 pub const TestSupport = if (builtin.is_test) struct {
     pub const RunLog = TestRunLog;
     pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
+    pub const visionRelocatedRead = @import("file_readers.zig").testRelocatedRead;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 
@@ -27943,6 +27950,7 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
 
 test {
     _ = file_action;
+    _ = @import("file_readers.zig");
 }
 
 test "Save As keeps waiting for its decision through waits that end early" {

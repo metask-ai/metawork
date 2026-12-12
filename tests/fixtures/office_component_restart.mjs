@@ -13,6 +13,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { componentHost } from "./office_component_host.mjs";
 import { windowsPowerShell } from "../../scripts/test-support/windows-powershell.mjs";
 
+// The POSIX interpreter is named for the locked Python series.
+const lockedSeries = JSON.parse(
+  readFileSync(
+    new URL("../../build_support/office-python.lock.json", import.meta.url),
+    "utf8",
+  ),
+).python
+  .split(".")
+  .slice(0, 2)
+  .join(".");
+
 async function waitFor(check) {
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
@@ -62,7 +73,7 @@ export async function prepareRestart(executable, workspace) {
   const win = process.platform === "win32";
   const python = join(
     directory,
-    win ? "python/python.exe" : "python/bin/python3.13",
+    win ? "python/python.exe" : `python/bin/python${lockedSeries}`,
   );
   const script = join(workspace, "read-generation.py");
   writeFileSync(

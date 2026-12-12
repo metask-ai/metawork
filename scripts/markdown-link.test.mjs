@@ -96,6 +96,12 @@ test("managed Markdown links show a local error when the Host cannot open them",
   );
 });
 
+test("Markdown without a link opener shows web links as text, not a WebView link", () => {
+  render(createElement(Markdown, {}, "[Open](https://example.com)"));
+  assert.equal(screen.queryByRole("link"), null);
+  assert.equal(screen.getByText("Open").tagName, "SPAN");
+});
+
 test("provisional Markdown remains inert even when a link opener exists", () => {
   render(
     createElement(

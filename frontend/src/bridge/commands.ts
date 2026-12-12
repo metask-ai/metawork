@@ -36,6 +36,7 @@ export const commands = {
   draftsRead: "metawork.drafts.read",
   draftsWrite: "metawork.drafts.write",
   draftsImportLegacy: "metawork.drafts.importLegacy",
+  identityLegacyCredentials: "metawork.identity.legacyCredentials",
   addProject: "metawork.workspaces.addProject",
   chooseWorkspace: "metawork.workspaces.choose",
   openWorkspace: "metawork.workspaces.open",

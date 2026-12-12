@@ -10,7 +10,7 @@ import type {
 import {
   modelOptionId,
   readyModelOptions,
-} from "../../app/new-task-model-selection.ts";
+} from "../../app-state/new-task-model-selection.ts";
 import { metaskAdmission } from "../../app-state/model-setup.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { BrandIcon } from "../../components/ui/BrandIcon.tsx";

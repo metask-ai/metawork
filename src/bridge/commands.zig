@@ -40,6 +40,8 @@ pub const drafts_describe = "metawork.drafts.describe";
 pub const drafts_read = "metawork.drafts.read";
 pub const drafts_write = "metawork.drafts.write";
 pub const drafts_import_legacy = "metawork.drafts.importLegacy";
+/// Transition T4: the old credentials the identity migration left for the user.
+pub const identity_legacy_credentials = "metawork.identity.legacyCredentials";
 pub const add_project = "metawork.workspaces.addProject";
 pub const choose_workspace = "metawork.workspaces.choose";
 pub const open_workspace = "metawork.workspaces.open";
@@ -193,6 +195,7 @@ pub const product = [_][]const u8{
     drafts_read,
     drafts_write,
     drafts_import_legacy,
+    identity_legacy_credentials,
     inbox_list_people,
     choose_workspace,
     add_project,
