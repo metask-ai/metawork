@@ -415,7 +415,13 @@ pub const Store = struct {
         if (self.credential_capacity_failed) return .failed;
         for (self.credentials.items) |slot| if (slot.length != 0) {
             if ((wire.security.contains(self.allocator, candidate.value, slot.bytes[0..slot.length]) catch true) or
-                (wire.security.contains(self.allocator, candidate.preserved, slot.bytes[0..slot.length]) catch true)) return .failed;
+                (wire.security.contains(self.allocator, candidate.preserved, slot.bytes[0..slot.length]) catch true))
+            {
+                // Product projections redact every known credential, so one
+                // left in a candidate is MetaWork's own defect.
+                candidate.failure_origin = .internal;
+                return .failed;
+            }
         };
         const token = self.newToken() catch return .failed;
         var prepared = self.repository.?.prepareHeaders(candidate.value, candidate.preserved, token, candidate.header_scope) catch |err| {

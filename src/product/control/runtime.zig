@@ -10036,10 +10036,8 @@ pub const Runtime = struct {
             self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
-        if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) {
-            self.markTaskPersistenceWriteFailed(.internal);
-            return error.TaskStoreEncodeFailed;
-        }
+        // The store refuses a candidate holding a known credential. It holds
+        // every credential synchronized above, and retired ones besides.
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         if (transaction) |tx| candidate.header_scope = .{ .task_ids = tx.plan.ids.items, .created_workspace = tx.workspace };
         const outcome = if (transaction != null) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.commit(&candidate);
@@ -26670,24 +26668,6 @@ test "history import degradation survives normalized startup metadata" {
     var control = try testRuntimeWith(.{ .task_persistence = capability });
     defer control.deinit();
     try std.testing.expectEqual(TaskPersistenceHealth.degraded, control.task_persistence_health);
-}
-
-test "rejected credential-bearing history frees the encoded candidate on every attempt" {
-    const Account = struct {
-        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
-            try callback(context, "unredacted-history-key");
-        }
-    };
-    var owner: u8 = 0;
-    var storage: [96 * 1024]u8 = undefined;
-    var history: TestTaskPersistence = .{ .storage = &storage };
-    var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
-    defer control.deinit();
-    control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
-    try control.replaceTracked(&control.testTask(3).?.durable.title, "unredacted-history-key", control.limits.max_task_title_bytes);
-    const before = history.commits;
-    for (0..8) |_| try std.testing.expectError(error.TaskStoreEncodeFailed, control.commitTaskState());
-    try std.testing.expectEqual(before, history.commits);
 }
 
 test "learned short credentials scrub Runtime retained and readonly originals without changing tags" {

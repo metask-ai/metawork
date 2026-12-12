@@ -384,6 +384,53 @@ test "SQLite history records applied migrations and attributes a failed commit t
     }
 }
 
+test "SQLite history refuses a Product candidate holding a known credential as MetaWork's own fault" {
+    const Account = struct {
+        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            try callback(context, "unredacted-history-key");
+        }
+    };
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var paths: app_paths.Paths = undefined;
+    try initTestPaths(&paths, root);
+    defer paths.deinit();
+    var stores: Stores = undefined;
+    stores.init(std.testing.io, a, &paths, null);
+    defer stores.deinit();
+    var changes: log.testing.Records = .{ .only = .@"storage.health_changed" };
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try product_control.TestSupport.initHistoryFixture(a, control, .{}, .{
+        .log_sink = changes.sink(),
+        .task_persistence = .{
+            .enabled = true,
+            .context = &stores,
+            .restore_fn = takeTaskRestore,
+            .generation_commit_fn = commitTaskStoreGeneration,
+            .credentials_fn = taskStoreCredentials,
+        },
+    });
+    defer control.deinit();
+    // A Workspace's own path is never redacted, so once Account reports the
+    // credential, only the store's check keeps it out of the database.
+    try temporary.dir.createDir(std.testing.io, "unredacted-history-key", .default_dir);
+    const leaky = try temporary.dir.realPathFileAlloc(std.testing.io, "unredacted-history-key", a);
+    defer a.free(leaky);
+    _ = try control.openWorkspace(.{ .workspace_root = leaky, .trust = .explicitly_trusted });
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    var owner: u8 = 0;
+    control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
+    defer control.clearAccountProjectionCredentials();
+    for (0..8) |_| try std.testing.expectError(error.TaskPersistenceFailed, product_control.TestSupport.commitTaskHistory(control));
+    try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+    try std.testing.expectEqual(1, changes.count);
+    try changes.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "internal" });
+}
+
 /// A data directory launched the way App launches it: real stores, real
 /// history, a Product Control that recovers and cleans up.
 const RecoveryFixture = struct {
