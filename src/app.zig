@@ -209,6 +209,9 @@ const FrozenFileDelivery = struct {
     }
 };
 
+const office_component = @import("app/office_component.zig");
+const office_component_download = @import("app/office_component_download.zig");
+
 const App = struct {
     env_map: *std.process.Environ.Map,
     io: std.Io,
@@ -262,10 +265,14 @@ const App = struct {
     interactive_launch: bool = true,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
+    office_component: ?office_component.Coordinator = null,
+    component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
     installer_directory: []const u8 = "",
+    /// The data directory, where product components are kept.
+    component_data_root: []const u8 = "",
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
@@ -689,6 +696,18 @@ const App = struct {
                 .channel = self.env_map.get("METAWORK_UPDATE_CHANNEL"),
             };
             startUpdateChecks(&self.updates.?);
+            if (self.component_data_root.len != 0) {
+                // Product Control holds the component's state; this
+                // coordinator runs its jobs, as the update one does.
+                self.component_downloads = .{ .engine = self.completion_transport.http };
+                const component_management = control_storage.officeComponentManagement();
+                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
+                    if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
+                    office_component.reportUnavailable(std.heap.c_allocator, component_management, @embedFile("office_input_lock"), @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds())));
+                    break :unavailable null;
+                };
+                if (self.office_component) |*component| component.start();
+            }
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
             self.startInbox(control_storage, native_runtime.app_active);
@@ -1011,6 +1030,10 @@ const App = struct {
             coordinator.beginShutdown();
         self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
+        if (self.office_component) |*component| {
+            component.deinit();
+            self.office_component = null;
+        }
         if (self.updates) |*coordinator| coordinator.shutdown();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
@@ -1279,6 +1302,7 @@ const App = struct {
                 // dialog that kept the prompt busy may have settled now.
                 if (self.recovery_deferred == .busy) self.promptRecovery(native_runtime);
                 self.vision_decodes.drain(&self.platform, false);
+                if (self.office_component) |*component| component.drain();
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
@@ -1902,6 +1926,7 @@ pub fn run(init: std.process.Init) !void {
     const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
     defer std.heap.c_allocator.free(installer_directory);
     app.installer_directory = installer_directory;
+    app.component_data_root = paths_state.dataDir();
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2449,7 +2474,7 @@ pub fn testDistributionBrowserDownload() !void {
 }
 
 test "every Host store kept in the data directory is closed to built-in Write and Edit" {
-    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name }) |name| {
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, office_component.directory_name }) |name| {
         var found = false;
         for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
         try std.testing.expect(found);
@@ -2478,6 +2503,7 @@ test {
     std.testing.refAllDecls(feedback_coordinator);
     std.testing.refAllDecls(inbox_http);
     std.testing.refAllDecls(inbox_coordinator);
+    std.testing.refAllDecls(office_component);
     std.testing.refAllDecls(models_automation_vault);
     std.testing.refAllDecls(models_coordinator);
     std.testing.refAllDecls(attachment_images);

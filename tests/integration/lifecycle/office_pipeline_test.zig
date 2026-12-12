@@ -24,7 +24,7 @@ const Provider = struct {
         const trace = try std.fs.path.join(std.testing.allocator, &.{ root, "trace.jsonl" });
         defer std.testing.allocator.free(trace);
         var child = try std.process.spawn(std.testing.io, .{
-            .argv = &.{ options.node_path, options.fixture_path, trace, mode, options.office_archive },
+            .argv = &.{ options.node_path, options.fixture_path, trace, mode, options.office_archive, options.component_host },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -203,7 +203,8 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
     const task = control.testTask(task_id).?;
     var answered: ?u64 = null;
     var cancelled = false;
-    for (0..15000) |_| {
+    const attempts: usize = if (std.mem.eql(u8, mode, "managed-interpreter")) 90000 else 15000;
+    for (0..attempts) |_| {
         try control.drainAgentEvents();
         const run = state.findRun(task.durable.runs, id).?;
         if (std.mem.eql(u8, mode, "cancel") and !cancelled and run.output_segment.list.items.len != 0) {
@@ -456,6 +457,10 @@ fn qualify(mode: []const u8) !void {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
             try std.testing.expect(std.mem.indexOf(u8, trace, "Controlled fixture assertion") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
+        if (std.mem.eql(u8, mode, "managed-interpreter")) {
+            const start = std.mem.indexOf(u8, trace, "{\"kind\":\"generation-restart\"") orelse return error.MissingRestartEvidence;
+            std.debug.print("{s}\n", .{std.mem.sliceTo(trace[start..], '\n')});
+        }
         if (std.mem.eql(u8, mode, "missing-environment")) {
             const message = if (builtin.os.tag == .windows) "Office environment missing." else "Office environment missing or unavailable";
             try std.testing.expect(std.mem.indexOf(u8, trace, message) != null);
@@ -473,6 +478,11 @@ fn qualify(mode: []const u8) !void {
     var snapshot: [256 * 1024]u8 = undefined;
     const encoded = try control.writeAggregateFixture(&snapshot);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "office-pipeline-synthetic-key") == null);
+}
+
+test "Office component production Bash reads its retired generation across primary Host restart" {
+    if (!try std.testing.environ.contains(std.testing.allocator, "METAWORK_OFFICE_INPUT_DIR")) return error.SkipZigTest;
+    try qualify("managed-interpreter");
 }
 
 test "Bash file changes and approvals reach their owning Product Run" {

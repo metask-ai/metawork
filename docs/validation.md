@@ -808,3 +808,9 @@ Windows 工作区文件树证据（`git show 6018338e203aa8550473ecea735aedbce4f
 - 长期证据 ID 是稳定引用；既有 ID 的证据对象、结论与有效范围不得改写为另一项验收，新证据使用新 ID 追加。
 - 新增普通测试、测试改名、测试文件移动、artifact rebuild、checksum 或 lock refresh 不要求更新本文；只有测试层或归属规则、标准入口、证据结论或未闭合缺口变化时才更新。
 - `rg`、格式检查、文件存在性和源码关键词检查只属于卫生或结构验证，不能替代合同、运行时和平台行为测试。
+
+## Office Python 组件验收
+
+运行 `zig build test-office-component` 验证用户确认、并发、取消、摘要失败、磁盘空间不足及崩溃清理。将 `METAWORK_OFFICE_INPUT_DIR` 指向按锁校验的原文件目录，可实测安装、冷启动修复和生产 Shell 跨重启读取旧代次。
+
+真实安装的代次用其解释器执行 `-I -B scripts/office-component/smoke.py`，记录实际架构、扩展加载及三种格式的新建、修改和重开结果。区分正式站命中与上游回退；应用升级而输入摘要不变时应能在零传输下恢复同一代次。

@@ -274,6 +274,34 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 管理资产关联必须同时证明 query purpose、provider、固定 source identity/scope 与 invocation，不能仅凭同名 winner 借用外部来源的健康、policy 或文件权限。管理记录与同名 external winner 可同时存在。验证 job 绑定 install identity、operation、scope/epoch 和 request generation；普通刷新不得完成 pending transaction，取消只清理匹配的 active verification，不丢弃 durable pending。发布验证还必须核对授权目标的实际 package 与 candidate 摘要；卸载验证证明该精确管理目标不存在，不要求其他来源的同名 Skill 一并消失。未登记的个人 Skill 仅可按当前目录 revision 与确切贡献身份移除个人共享根内的直接目录条目。Host 以不跟随链接的方式打开管理根及目标。卸载由临时 inventory 记录复用同一文件事务，回滚时恢复目录并移除临时记录。
 
+#### Office Python 组件
+
+组件身份由目标架构、组装布局和所选上游输入摘要决定。应用升级而输入不变时复用原代次。安装失败保留原来的已发布目录；重新安装产生新代次。
+
+职责按「更新」的拆法分两层：
+- **Product**（`src/product/office_component.zig` 的 `Runtime`）：管阶段、原因、revision、当前作业和用户动作，只在主线程运行，不做 I/O。它和更新的 Runtime 一样由 Product Control 持有，状态变化的日志也由 Product Control 写；Application 经 `office_component.Management` 的 recover、request、report 三个入口调用它。动作按 revision 提交，通过后交给 Application 一个作业：恢复、安装或取消，每个作业有自己的 id。Application 的汇报按作业 id 认领，不是当前作业的汇报一律丢弃。重复的安装请求共享正在运行的作业；作业结束后才到的取消不接受，状态也不退回。
+- **Application**（`src/app/office_component.zig` 的 `Installer`）：只跑作业，不判断状态。它在一个 worker 上逐文件下载、核对长度与摘要、在本机组装、验证清单及导入后原子发布，并经主线程唤醒汇报各阶段、进度和结果；进度每秒最多唤醒几次。Application 的 `Coordinator` 只把命令交给 `Installer`、把汇报交回 Product，自己不持有状态。
+- 取消与切换当前代次在同一提交边界排序：替换 `current` 之前收到的取消使作业结束为已取消，之后收到的不再生效。
+
+下载规则由组件自己的模块（`src/app/office_component_download.zig`）负责。调用方只交出锁定的输入和来源，不交出地址。自家下载站与更新一样不跟随跳转；只有上游 GitHub 的运行时归档允许跳转一次，并且只能跳到 `release-assets.githubusercontent.com`。下载站可用时，上游一个请求都不发；下载站不可达或字节不符时，才读同一文件的锁定上游地址。
+
+组件保存在数据目录的 `components` 下，该目录与其他状态目录一样对 built-in Write/Edit 关闭。启动时组件先显示校验中，由 worker 在安装锁内完成恢复后再报告结果：
+- 收拾未提交的 staging；
+- 把带产品归属标记、空闲的旧代次先改名为退役名再删除，删除中断留下的退役目录在下次启动时删除；
+- 检查已发布的代次，全部通过才是就绪：`current` 指向有效；归属标记和清单的摘要与锁一致；清单里每个文件都存在，大小与组装时记录在清单旁的一致；没有清单外的文件。这一步只取文件元数据，不读内容；
+- 从未安装过时尽快落到「未安装」。
+
+启动线程不等待这些工作。完整的内容摘要只在这几个时机计算：组装完成、发布之前；修复时；安装时复用已有代次之前。修复和安装都先对已发布的代次做一次完整校验，通过就重写清单旁的记账文件、直接就绪，不再下载；失败才重新下载组装。记账文件整份替换写入，内容不变就不写。安装后内容被改动但大小不变的情况，启动时有意不检查，留给使用解释器时发现。Shell 启动的解释器仍在使用旧代次，或宿主无法确认代次空闲时，须保留整个目录到后续启动。解释器自己写在 `__pycache__/` 下的 `.pyc`（包括写入中断留下的 `.pyc.<数字>` 临时文件）不在清单内也不算损坏，其他额外文件仍判为需要修复。下载地址、解释器路径、文件内容均由 Host 持有。
+
+发布时 staging 改名为代次若被扫描或索引程序暂时占用而拒绝，有限次退避重试，总时长有上限；只有替换 `current` 才是提交。失败原因按发生的步骤区分：
+- 下载失败为 network；
+- 本机步骤超时为 timeout；
+- 系统拒绝运行解释器为 blocked；
+- 组装脚本按退出码区分归档无效、磁盘已满与存储失败；
+- 解释器无法完成步骤为 imports。
+
+取消和退出应用会立即结束正在运行的子进程。
+
 #### 内置 Office Skill
 
 普通 Office 读取由 Product 冻结本轮授权的附件原件和 Workspace 文件范围，Application 在 worker 上有界读取 OOXML 部件。创作依赖和 Skill 状态不影响读取。
