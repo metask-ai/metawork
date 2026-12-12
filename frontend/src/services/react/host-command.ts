@@ -100,10 +100,15 @@ export type HostCommandCall<T> = {
 };
 
 export type HostCommand<T> = {
-  run(
-    call: () => Promise<T>,
-    each?: HostCommandCall<T>,
-  ): Promise<HostCommandOutcome<T>>;
+  /**
+   * Runs one call. `T` bounds what this instance's calls return, as its
+   * options see it; each call keeps its own result type `R`, so one instance
+   * can serve several commands (a feature's `pending`, one `exclusive`).
+   */
+  run<R extends T>(
+    call: () => Promise<R>,
+    each?: HostCommandCall<R>,
+  ): Promise<HostCommandOutcome<R>>;
   /** This instance has a call in flight in the current generation. */
   pending: boolean;
 };
@@ -179,10 +184,10 @@ export function useHostCommand<T>(
   const [began, setBegan] = useState<readonly string[]>([]);
 
   const run = useCallback(
-    async (
-      call: () => Promise<T>,
-      each: HostCommandCall<T> = {},
-    ): Promise<HostCommandOutcome<T>> => {
+    async <R extends T>(
+      call: () => Promise<R>,
+      each: HostCommandCall<R> = {},
+    ): Promise<HostCommandOutcome<R>> => {
       const { options, session } = latest.current;
       if (session.unavailable) return { kind: "unavailable" };
       const fence = runtime.fence();

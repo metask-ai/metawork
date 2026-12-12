@@ -47,14 +47,8 @@ async function settledValue<T>(
  */
 export function useScheduledTaskCommands() {
   const client: ScheduledTaskHost = useHostClient();
-  const command = useHostCommand<unknown>({
-    refresh: true,
-    refreshOnError: true,
-  });
-  // One instance serves six result types, and its `run` takes the
-  // instance's type: the value goes back to the type of its call.
-  const send = <T>(call: () => Promise<T>) =>
-    settledValue(command.run(call)) as Promise<T>;
+  const command = useHostCommand({ refresh: true, refreshOnError: true });
+  const send = <T>(call: () => Promise<T>) => settledValue(command.run(call));
   return {
     create: (input: ScheduledTaskMutation) =>
       send(() => client.createScheduledTask(input)),
