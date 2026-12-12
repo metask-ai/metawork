@@ -1,10 +1,11 @@
-//! Product-owned package state with one Application worker for transfer,
-//! integrity verification and publication. Only the active pointer is mutable.
+//! Application's half of the Office Python component: the jobs Product's
+//! `Runtime` starts. The installer downloads, verifies, assembles, publishes
+//! and recovers, on one worker, and reports each job's stages and end by job
+//! id. It decides no state; `Component` composes it with the Runtime.
 const std = @import("std");
 const builtin = @import("builtin");
 const model = @import("metawork_product_office_component");
-const updates = @import("metawork_product_update");
-const http = @import("update_http_transport.zig");
+const download = @import("office_component_download.zig");
 const log = @import("metawork_log_contract");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -14,147 +15,229 @@ const Allocator = std.mem.Allocator;
 /// The directory in the data directory that holds every product component.
 pub const directory_name = "components";
 
-pub const Coordinator = struct {
+/// Wakes the main thread to collect what a job reported.
+pub const Wake = struct {
+    context: ?*anyopaque = null,
+    wake_fn: ?*const fn (?*anyopaque) anyerror!void = null,
+
+    fn signal(self: Wake) void {
+        if (self.wake_fn) |wake| wake(self.context) catch {};
+    }
+};
+
+/// The Product Runtime and the Application installer, composed: actions go
+/// to the Runtime, the work it starts goes to the installer, and what the
+/// installer reports goes back to the Runtime on the main thread.
+pub const Component = struct {
+    installer: Installer,
+    runtime: model.Runtime,
+    log_sink: ?log.Sink,
+    started: ?Io.Timestamp = null,
+
+    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, sink: ?log.Sink) !Component {
+        const installer = try Installer.init(a, io, data_dir, input_lock, fetcher, wake, sink);
+        const spec = installer.spec;
+        return .{ .installer = installer, .runtime = .init(spec.version, spec.python, spec.bytes, spec.installedBytes), .log_sink = sink };
+    }
+
+    /// Starts recovery once the Component has its final address. Until it
+    /// reports, the component shows verifying.
+    pub fn start(self: *Component) void {
+        self.installer.run(self.runtime.recover());
+    }
+
+    pub fn deinit(self: *Component) void {
+        self.installer.deinit();
+    }
+
+    pub fn snapshot(self: *const Component) model.Snapshot {
+        return self.runtime.snapshot();
+    }
+
+    pub fn request(self: *Component, revision: u32, action: model.Action) bool {
+        const before = self.runtime.snapshot();
+        const answer = self.runtime.request(revision, action);
+        if (answer.accepted) if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
+            .component = log.literal("office-python"),
+            .target = log.literal(model.target),
+            .version = log.Version.init(self.installer.spec.version),
+            .action = action,
+        });
+        if (answer.command) |command| {
+            if (command == .install) self.started = Io.Timestamp.now(self.installer.io, .awake);
+            self.installer.run(command);
+        }
+        self.recordChange(before);
+        return answer.accepted;
+    }
+
+    /// On the main thread, after a wake: hand each report to the Runtime.
+    pub fn drain(self: *Component) void {
+        var buffer: [Installer.mailbox_capacity + 1]Installer.Posted = undefined;
+        for (self.installer.take(&buffer)) |posted| {
+            const before = self.runtime.snapshot();
+            if (self.runtime.report(posted.job, posted.event)) self.recordChange(before);
+            if (posted.event == .finished) self.installer.settle(posted.job);
+        }
+    }
+
+    fn recordChange(self: *Component, before: model.Snapshot) void {
+        const after = self.runtime.snapshot();
+        if (after.phase == before.phase and after.reason == before.reason) return;
+        if (after.phase == .not_installed) return; // nothing was ever installed
+        const sink = self.log_sink orelse return;
+        sink.record(if (after.reason != null) .warn else .info, .@"component.state_changed", .{
+            .component = log.literal("office-python"),
+            .target = log.literal(model.target),
+            .version = log.Version.init(self.installer.spec.version),
+            .stage = after.phase,
+            .elapsed_ms = if (self.started) |begun| begun.durationTo(.now(self.installer.io, .awake)).toMilliseconds() else @as(i64, 0),
+            .origin = if (after.reason) |why| @as(log.Origin, switch (why) {
+                .network, .archive => .external_service,
+                .checksum => if (after.phase == .repair_required) .environment else .external_service,
+                .no_space, .storage, .imports, .blocked, .timeout => .environment,
+            }) else @as(?log.Origin, null),
+            .reason = after.reason,
+            .bytes = after.received,
+        });
+    }
+};
+
+pub const Installer = struct {
     arena: std.heap.ArenaAllocator,
     io: Io,
     root: Dir,
     root_path: []const u8,
     spec: model.Spec,
-    transport: http.Transport,
+    fetcher: download.Fetcher,
     log_sink: ?log.Sink,
+    wake: Wake,
+    /// Orders cancellation with the commit, and guards the mailbox.
     mutex: Io.Mutex = .init,
-    cancellation: http.Cancellation,
+    cancel: Io.Event = .unset,
+    /// Set by the commit, which reports the job's end itself.
+    committed: bool = false,
+    mailbox: [mailbox_capacity]Posted = undefined,
+    mailbox_len: usize = 0,
     received: std.atomic.Value(u64) = .init(0),
-    view: model.Snapshot,
+    /// The job on the worker, written before it starts.
+    working: model.Job = 0,
+    last_wake: ?Io.Timestamp = null,
+    // Main thread only.
     thread: ?std.Thread = null,
-    /// A job owns `thread` until it clears this, in the same critical section
-    /// as its last state change; it touches the mutex no more after that.
-    running: bool = false,
-    /// The published generation awaiting its on-demand verification.
-    unchecked: ?Gen = null,
-    started: ?Io.Timestamp = null,
+    job: ?model.Job = null,
+    reported: u64 = 0,
     /// Test seams: publication renames refused as if a scanner held a handle,
-    /// and how long such refusals are retried.
+    /// how long such refusals are retried, and the longest a local step runs.
     rename_faults: u8 = 0,
     rename_budget_ms: u64 = 5000,
-    /// The longest a local step of the installation may run.
     step_limit_ms: i64 = 30_000,
 
-    const Job = union(enum) { startup, verify, install: model.Action };
-    const Outcome = union(enum) { absent, unchecked: Gen, repair: model.Failure, ready, committed };
+    pub const Posted = struct { job: model.Job, event: model.Event };
+    const mailbox_capacity = 8;
+    const Work = union(enum) { recover, install: bool };
 
-    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, transport: http.Transport, sink: ?log.Sink) !Coordinator {
+    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, sink: ?log.Sink) !Installer {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const spec = try model.Spec.selected(arena.allocator(), input_lock);
         const path = try std.fs.path.join(arena.allocator(), &.{ data_dir, directory_name, "office-python" });
         const root = try Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
-        return .{ .arena = arena, .io = io, .root = root, .root_path = path, .spec = spec, .transport = transport, .log_sink = sink, .cancellation = .{ .io = io }, .view = .{ .phase = .verifying, .version = spec.version, .python = spec.python, .bytes = spec.bytes, .installedBytes = spec.installedBytes } };
+        return .{ .arena = arena, .io = io, .root = root, .root_path = path, .spec = spec, .fetcher = fetcher, .log_sink = sink, .wake = wake };
     }
 
-    /// Starts recovery on the worker once the Coordinator has its final
-    /// address: wait for the install lock, clean up interrupted and retired
-    /// work, then report what is installed. The calling thread never waits.
-    pub fn start(self: *Coordinator) void {
+    pub fn deinit(self: *Installer) void {
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.spawnJob(.startup);
-    }
-
-    pub fn deinit(self: *Coordinator) void {
-        self.cancellation.cancel();
+        self.cancel.set(self.io);
+        self.mutex.unlock(self.io);
         if (self.thread) |t| t.join();
         self.root.close(self.io);
         self.arena.deinit();
     }
 
-    pub fn snapshot(self: *Coordinator) model.Snapshot {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.unchecked != null and !self.running) {
-            self.unchecked = null;
-            self.spawnJob(.verify);
+    /// Runs what the Runtime started, on the main thread.
+    pub fn run(self: *Installer, command: model.Command) void {
+        switch (command) {
+            .cancel => |job| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.job != null and self.job.? == job) self.cancel.set(self.io);
+            },
+            .recover => |job| self.spawn(job, .recover),
+            .install => |work| self.spawn(work.job, .{ .install = work.reuse }),
         }
-        var view = self.view;
-        view.received = self.received.load(.acquire);
-        return view;
     }
 
-    // Actions arrive on the main thread. A worker holds mutex through the
-    // atomic pointer replacement, making cancellation and publication ordered.
-    pub fn request(self: *Coordinator, revision: u32, action: model.Action) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (revision != self.view.revision or !self.view.allows(action)) return false;
-        if (action != .cancel and self.running) return false;
-        if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
-            .component = log.literal("office-python"),
-            .target = log.literal(model.target),
-            .version = log.Version.init(self.spec.version),
-            .action = action,
-        });
-        if (action == .cancel) {
-            if (self.running) {
-                self.cancellation.cancel();
-            } else {
-                // Verification was still waiting to be asked for.
-                self.unchecked = null;
-                self.transition(.cancelled, null);
-            }
-            return true;
-        }
-        self.received.store(0, .release);
-        self.started = Io.Timestamp.now(self.io, .awake);
-        self.view.revision +%= 1;
-        self.transition(.downloading, null);
-        self.spawnJob(.{ .install = action });
-        return self.running;
-    }
-
-    /// Joins the finished job and runs the next one. Holds the mutex.
-    fn spawnJob(self: *Coordinator, job: Job) void {
-        if (self.thread) |t| t.join(); // its last critical section is over
+    fn spawn(self: *Installer, job: model.Job, work: Work) void {
+        if (self.thread) |t| t.join(); // its end was already collected
         self.thread = null;
-        self.cancellation = .{ .io = self.io };
-        self.running = true;
-        self.thread = std.Thread.spawn(.{}, runJob, .{ self, job }) catch {
-            self.running = false;
-            self.transition(.failed, .storage);
+        self.mutex.lockUncancelable(self.io);
+        self.cancel = .unset;
+        self.committed = false;
+        self.working = job;
+        self.mutex.unlock(self.io);
+        self.job = job;
+        self.received.store(0, .release);
+        self.reported = 0;
+        self.thread = std.Thread.spawn(.{}, runJob, .{ self, job, work }) catch {
+            self.post(job, .{ .finished = .{ .failed = .storage } });
             return;
         };
     }
 
-    fn runJob(self: *Coordinator, job: Job) void {
-        const result: anyerror!Outcome = switch (job) {
-            .startup => self.recoverAtStartup(),
-            .verify => self.verifyPublished(),
-            .install => |action| self.install(action),
-        };
-        // A commit already ended the job inside its critical section, and a
-        // waiting request may be joining this thread while holding the mutex.
-        if (result) |outcome| {
-            if (outcome == .committed) return;
-        } else |_| {}
+    /// What the worker reported since the last call, progress first.
+    pub fn take(self: *Installer, out: *[mailbox_capacity + 1]Posted) []Posted {
+        var count: usize = 0;
+        if (self.job) |job| {
+            const bytes = self.received.load(.acquire);
+            if (bytes != self.reported) {
+                self.reported = bytes;
+                out[0] = .{ .job = job, .event = .{ .progress = bytes } };
+                count = 1;
+            }
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.running = false;
-        const outcome = result catch |err| {
-            if (self.cancellation.state.isSet() or err == error.Cancelled) {
-                self.transition(.cancelled, null);
-            } else switch (job) {
-                .install => self.transition(.failed, failure(err)),
-                .verify => self.transition(.repair_required, .checksum),
-                .startup => self.transition(.repair_required, .storage),
-            }
-            return;
+        @memcpy(out[count..][0..self.mailbox_len], self.mailbox[0..self.mailbox_len]);
+        count += self.mailbox_len;
+        self.mailbox_len = 0;
+        return out[0..count];
+    }
+
+    /// Joins the job whose end was collected.
+    pub fn settle(self: *Installer, job: model.Job) void {
+        if (self.job == null or self.job.? != job) return;
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.job = null;
+    }
+
+    fn post(self: *Installer, job: model.Job, event: model.Event) void {
+        self.mutex.lockUncancelable(self.io);
+        self.postLocked(job, event);
+        self.mutex.unlock(self.io);
+        self.wake.signal();
+    }
+    fn postLocked(self: *Installer, job: model.Job, event: model.Event) void {
+        std.debug.assert(self.mailbox_len < self.mailbox.len);
+        self.mailbox[self.mailbox_len] = .{ .job = job, .event = event };
+        self.mailbox_len += 1;
+    }
+
+    fn runJob(self: *Installer, job: model.Job, work: Work) void {
+        const result: model.Result = switch (work) {
+            .recover => self.recover() catch |err| self.ended(err, .{ .repair = .storage }),
+            .install => |reuse| self.install(reuse) catch |err| self.ended(err, .{ .failed = failure(err) }),
         };
-        switch (outcome) {
-            .absent => self.view.phase = .not_installed,
-            .unchecked => |gen| self.unchecked = gen, // verified on demand
-            .repair => |reason| self.transition(.repair_required, reason),
-            .ready => self.transition(.ready, null),
-            .committed => {},
-        }
+        self.mutex.lockUncancelable(self.io);
+        const committed = self.committed;
+        if (!committed) self.postLocked(job, .{ .finished = result });
+        self.mutex.unlock(self.io);
+        if (!committed) self.wake.signal();
+    }
+
+    fn ended(self: *Installer, err: anyerror, otherwise: model.Result) model.Result {
+        return if (self.cancel.isSet() or err == error.Cancelled) .cancelled else otherwise;
     }
 
     fn failure(err: anyerror) model.Failure {
@@ -170,36 +253,24 @@ pub const Coordinator = struct {
         };
     }
 
-    fn transition(self: *Coordinator, phase: model.Phase, reason: ?model.Failure) void {
-        self.view.phase = phase;
-        self.view.reason = reason;
-        if (self.log_sink) |sink| sink.record(if (reason != null) .warn else .info, .@"component.state_changed", .{
-            .component = log.literal("office-python"),
-            .target = log.literal(model.target),
-            .version = log.Version.init(self.spec.version),
-            .stage = phase,
-            .elapsed_ms = if (self.started) |begun| begun.durationTo(.now(self.io, .awake)).toMilliseconds() else @as(i64, 0),
-            .origin = if (reason) |why| @as(log.Origin, switch (why) {
-                .network, .archive => .external_service,
-                .checksum => if (phase == .repair_required) .environment else .external_service,
-                .no_space, .storage, .imports, .blocked, .timeout => .environment,
-            }) else @as(?log.Origin, null),
-            .reason = reason,
-            .bytes = self.received.load(.acquire),
-        });
-    }
-
-    fn stage(self: *Coordinator, phase: model.Phase) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+    fn stage(self: *Installer, phase: model.Phase) !void {
         try self.checkCancel();
-        self.transition(phase, null);
+        self.post(self.working, .{ .stage = phase });
     }
-    fn checkCancel(self: *Coordinator) !void {
-        if (self.cancellation.state.isSet()) return error.Cancelled;
+    fn checkCancel(self: *Installer) !void {
+        if (self.cancel.isSet()) return error.Cancelled;
     }
 
-    fn tryInstallLock(self: *Coordinator) !?Io.File {
+    /// Progress is collected on wakes, at most a few a second.
+    fn noteProgress(self: *Installer, bytes: u64) void {
+        self.received.store(bytes, .release);
+        const now = Io.Timestamp.now(self.io, .awake);
+        if (self.last_wake) |last| if (last.durationTo(now).toMilliseconds() < 200) return;
+        self.last_wake = now;
+        self.wake.signal();
+    }
+
+    fn tryInstallLock(self: *Installer) !?Io.File {
         const file = try self.root.createFile(self.io, "install.lock", .{
             .read = true,
             .truncate = false,
@@ -211,7 +282,7 @@ pub const Coordinator = struct {
         file.close(self.io);
         return null;
     }
-    fn acquireInstallLock(self: *Coordinator) !Io.File {
+    fn acquireInstallLock(self: *Installer) !Io.File {
         while (true) {
             try self.checkCancel();
             if (try self.tryInstallLock()) |lock| return lock;
@@ -241,60 +312,58 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn recoverAtStartup(self: *Coordinator) !Outcome {
-        const lock = try self.acquireInstallLock();
-        defer lock.close(self.io);
-        return self.inspect(true);
-    }
+    const Found = union(enum) { absent, published: Gen, repair: model.Failure };
 
-    /// Another process may have published since startup, so the pointer is
-    /// read again under the lock before its generation is verified.
-    fn verifyPublished(self: *Coordinator) !Outcome {
+    /// Startup recovery under the install lock: clean up interrupted and
+    /// retired work, then verify the published generation.
+    fn recover(self: *Installer) !model.Result {
         const lock = try self.acquireInstallLock();
         defer lock.close(self.io);
-        const found = try self.inspect(false);
-        const gen = switch (found) {
-            .unchecked => |gen| gen,
-            else => return found,
+        const gen = switch (try self.inspect()) {
+            .absent => return .absent,
+            .repair => |reason| return .{ .repair = reason },
+            .published => |gen| gen,
         };
-        try self.verifyGeneration(&gen);
+        self.verifyGeneration(&gen) catch |err| {
+            if (err == error.Cancelled) return err;
+            return .{ .repair = .checksum };
+        };
         return .ready;
     }
 
-    /// What `current` names, under the install lock and without the mutex.
-    /// At startup it also removes interrupted staging and retires idle
-    /// generations.
-    fn inspect(self: *Coordinator, startup: bool) !Outcome {
+    /// What `current` names, after removing interrupted staging and retiring
+    /// idle generations.
+    fn inspect(self: *Installer) !Found {
         var buf: [128]u8 = undefined;
-        if (startup) self.root.deleteTree(self.io, "staging") catch {};
+        self.root.deleteTree(self.io, "staging") catch {};
         var active: ?Gen = if (self.root.readFile(self.io, "current", &buf)) |data| generation(data) orelse
             return .{ .repair = .storage } // Preserve generations until a repaired pointer is published.
         else |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
-        var outcome: Outcome = .absent;
+        var found: Found = .absent;
         if (active) |gen| {
             if (self.root.openDir(self.io, &gen, .{ .follow_symlinks = false })) |d| {
                 defer d.close(self.io);
                 var sha: [128]u8 = undefined;
                 const marker = d.readFile(self.io, "owner.sha256", &sha) catch "";
                 if (std.mem.eql(u8, marker, self.spec.sha256)) {
-                    outcome = .{ .unchecked = gen };
+                    found = .{ .published = gen };
                 } else if (validMarker(marker)) {
                     try self.root.deleteFile(self.io, "current");
                     active = null;
-                } else outcome = .{ .repair = .storage };
-            } else |_| outcome = .{ .repair = .storage };
+                } else found = .{ .repair = .storage };
+            } else |_| found = .{ .repair = .storage };
         }
-        if (startup) try self.retire(active);
-        return outcome;
+        try self.retire(active);
+        return found;
     }
 
     /// Generations other than `active` that carry an ownership mark and that
     /// no interpreter uses are renamed out of the generation namespace before
     /// they are deleted, so a deletion cut short is never taken for one.
-    fn retire(self: *Coordinator, active: ?Gen) !void {
+    fn retire(self: *Installer, active: ?Gen) !void {
         var names: [64]Gen = undefined;
         var count: usize = 0;
         var it = self.root.iterate();
@@ -322,7 +391,7 @@ pub const Coordinator = struct {
         }
     }
 
-    fn retirable(self: *Coordinator, gen: []const u8) bool {
+    fn retirable(self: *Installer, gen: []const u8) bool {
         var d = self.root.openDir(self.io, gen, .{ .follow_symlinks = false }) catch return false;
         defer d.close(self.io);
         var mark: [80]u8 = undefined;
@@ -341,7 +410,7 @@ pub const Coordinator = struct {
     const image_reference = "interpreter.ref";
     extern "c" fn metawork_office_generation_idle(directory: [*:0]const u8, reference: [*:0]const u8) bool;
 
-    fn interpreterIdle(self: *Coordinator, dir: Dir) bool {
+    fn interpreterIdle(self: *Installer, dir: Dir) bool {
         switch (builtin.os.tag) {
             .macos => {
                 const path = dir.realPathFileAlloc(self.io, ".", self.arena.child_allocator) catch return false;
@@ -374,7 +443,7 @@ pub const Coordinator = struct {
         return std.mem.eql(u8, std.fs.path.basenamePosix(parent), "__pycache__") and std.mem.endsWith(u8, path, ".pyc");
     }
 
-    fn verifyGeneration(self: *Coordinator, gen: []const u8) !void {
+    fn verifyGeneration(self: *Installer, gen: []const u8) !void {
         const a = self.arena.child_allocator;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -435,7 +504,7 @@ pub const Coordinator = struct {
         }
     }
 
-    fn probe(self: *Coordinator, directory: []const u8) !void {
+    fn probe(self: *Installer, directory: []const u8) !void {
         const a = self.arena.child_allocator;
         const exe = try std.fs.path.join(a, &.{ self.root_path, directory, self.spec.executable });
         defer a.free(exe);
@@ -445,7 +514,7 @@ pub const Coordinator = struct {
 
     /// Runs one local step of the installation. Cancellation and the step's
     /// time limit end the child at once; neither waits for it to finish.
-    fn runStep(self: *Coordinator, argv: []const []const u8) !std.process.Child.Term {
+    fn runStep(self: *Installer, argv: []const []const u8) !std.process.Child.Term {
         const a = self.arena.child_allocator;
         var child = std.process.spawn(self.io, .{
             .argv = argv,
@@ -486,10 +555,10 @@ pub const Coordinator = struct {
         return term;
     }
 
-    fn install(self: *Coordinator, action: model.Action) !Outcome {
+    fn install(self: *Installer, reuse: bool) !model.Result {
         const lock = try self.acquireInstallLock();
         defer lock.close(self.io);
-        if (action == .install) {
+        if (reuse) {
             var buf: [128]u8 = undefined;
             if (self.root.readFile(self.io, "current", &buf)) |pointer| {
                 if (generation(pointer)) |gen| {
@@ -521,7 +590,7 @@ pub const Coordinator = struct {
         var payload = try dir.openDir(self.io, "payload", .{ .follow_symlinks = false });
         defer payload.close(self.io);
         var completed: u64 = 0;
-        for (self.spec.inputs) |input| {
+        for (self.spec.inputs) |*input| {
             const file = try dir.createFile(self.io, input.name, .{ .exclusive = true, .read = true });
             defer file.close(self.io);
             try self.fetchInput(input, file, completed);
@@ -554,12 +623,13 @@ pub const Coordinator = struct {
         try self.probe("staging/payload");
         try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
         try self.publish(dir);
-        return .committed;
+        return .ready;
     }
 
     /// Moves the verified payload to a new generation, then makes it current.
-    /// Only replacing `current` commits, and it is ordered with cancellation.
-    fn publish(self: *Coordinator, staging: Dir) !void {
+    /// Only replacing `current` commits, and it is ordered with cancellation;
+    /// the commit reports the job's end itself.
+    fn publish(self: *Installer, staging: Dir) !void {
         var nonce: [16]u8 = undefined;
         self.io.random(&nonce);
         var gen: Gen = undefined;
@@ -567,22 +637,25 @@ pub const Coordinator = struct {
         gen[prefix.len..].* = std.fmt.bytesToHex(nonce, .lower);
         try self.moveIntoPlace(staging, &gen);
         errdefer self.root.deleteTree(self.io, &gen) catch {};
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        try self.checkCancel();
-        var pointer = try self.root.createFileAtomic(self.io, "current", .{ .replace = true });
-        defer pointer.deinit(self.io);
-        try pointer.file.writeStreamingAll(self.io, &gen);
-        try pointer.file.sync(self.io);
-        try pointer.replace(self.io);
-        self.running = false;
-        self.transition(.ready, null);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.checkCancel();
+            var pointer = try self.root.createFileAtomic(self.io, "current", .{ .replace = true });
+            defer pointer.deinit(self.io);
+            try pointer.file.writeStreamingAll(self.io, &gen);
+            try pointer.file.sync(self.io);
+            try pointer.replace(self.io);
+            self.committed = true;
+            self.postLocked(self.working, .{ .finished = .ready });
+        }
+        self.wake.signal();
     }
 
     /// On Windows a scanner or the indexer may still hold a handle in the
     /// payload just written and refuse the rename for a moment. That refusal
     /// is retried with backoff, within a bounded total.
-    fn moveIntoPlace(self: *Coordinator, staging: Dir, gen: []const u8) !void {
+    fn moveIntoPlace(self: *Installer, staging: Dir, gen: []const u8) !void {
         var delay_ms: u64 = 25;
         var waited_ms: u64 = 0;
         while (true) {
@@ -607,32 +680,33 @@ pub const Coordinator = struct {
     }
 
     /// Reads one input from the site, then from its locked upstream when the
-    /// site is unreachable or serves other bytes.
-    fn fetchInput(self: *Coordinator, input: model.Input, file: Io.File, completed: u64) !void {
-        self.fetch(input, input.mirror, file, completed) catch |err| switch (err) {
+    /// site is unreachable or serves other bytes. A site that answers sends
+    /// nothing upstream.
+    fn fetchInput(self: *Installer, input: *const model.Input, file: Io.File, completed: u64) !void {
+        self.fetch(input, .mirror, file, completed) catch |err| switch (err) {
             error.Network, error.Checksum => {
                 try self.checkCancel();
                 try file.setLength(self.io, 0);
                 self.received.store(completed, .release);
-                try self.fetch(input, input.upstream, file, completed);
+                try self.fetch(input, .upstream, file, completed);
             },
             else => return err,
         };
     }
 
-    fn fetch(self: *Coordinator, input: model.Input, url: []const u8, file: Io.File, completed: u64) !void {
+    fn fetch(self: *Installer, input: *const model.Input, source: download.Source, file: Io.File, completed: u64) !void {
         var buffer: [65536]u8 = undefined;
         var sink = Download{ .interface = .{ .vtable = &.{ .drain = Download.drain }, .buffer = &buffer }, .owner = self, .file = file, .limit = input.bytes, .completed = completed };
-        const status = self.transport.download_fn(self.transport.context, try updates.Url.init(url), &sink.interface, &self.cancellation) catch |err| return sink.failure orelse switch (err) {
+        const status = self.fetcher.fetch(input, source, &sink.interface, &self.cancel) catch |err| return sink.failure orelse switch (err) {
             error.Cancelled => error.Cancelled,
-            else => error.Network,
+            error.Network => error.Network,
         };
         if (status != 200) return error.Network;
         sink.interface.flush() catch return sink.failure orelse error.WriteFailed;
         if (sink.count != input.bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(sink.sha.finalResult(), .lower), input.sha256)) return error.Checksum;
     }
 
-    fn unpack(self: *Coordinator, file: Io.File, dir: Dir) !u64 {
+    fn unpack(self: *Installer, file: Io.File, dir: Dir) !u64 {
         var input_buffer: [16384]u8 = undefined;
         var input = file.reader(self.io, &input_buffer);
         var window: [std.compress.flate.max_window_len]u8 = undefined;
@@ -676,7 +750,7 @@ pub const Coordinator = struct {
 
 const Download = struct {
     interface: Io.Writer,
-    owner: *Coordinator,
+    owner: *Installer,
     file: Io.File,
     count: u64 = 0,
     limit: u64,
@@ -689,7 +763,7 @@ const Download = struct {
         try self.file.writePositionalAll(self.owner.io, data, self.count);
         self.sha.update(data);
         self.count += data.len;
-        self.owner.received.store(self.completed + self.count, .release);
+        self.owner.noteProgress(self.completed + self.count);
     }
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *Download = @alignCast(@fieldParentPtr("interface", w));
@@ -710,60 +784,69 @@ const Download = struct {
     }
 };
 
-pub const TestDownload = struct {
+/// Serves the locked inputs from a directory, or fails as told.
+pub const TestFetcher = struct {
     input_dir: ?[]const u8 = null,
     reject: bool = false,
     pause: bool = false,
     full: bool = false,
-    calls: usize = 0,
+    mirror_calls: usize = 0,
+    upstream_calls: usize = 0,
 
-    pub fn transport(self: *TestDownload) http.Transport {
-        return .{ .context = self, .download_fn = download, .perform_fn = unused };
+    pub fn fetcher(self: *TestFetcher) download.Fetcher {
+        return .{ .context = self, .fetch_fn = fetch };
     }
-    fn unused(_: *anyopaque, _: http.Request, _: []u8, _: *http.Cancellation, _: *?updates.CheckDiagnostic) http.Error!http.Response {
-        return error.InvalidResponse;
+    fn calls(self: *const TestFetcher) usize {
+        return self.mirror_calls + self.upstream_calls;
     }
-    fn download(ctx: *anyopaque, url: updates.Url, sink: *Io.Writer, cancel: *http.Cancellation) http.Error!u16 {
-        const self: *TestDownload = @ptrCast(@alignCast(ctx));
-        self.calls += 1;
+    fn fetch(context: *anyopaque, input: *const model.Input, source: download.Source, sink: *Io.Writer, cancel: *Io.Event) download.Error!u16 {
+        const self: *TestFetcher = @ptrCast(@alignCast(context));
+        // The installer's own sink, whose owner carries the Io.
+        const dest: *Download = @alignCast(@fieldParentPtr("interface", sink));
+        const io = dest.owner.io;
+        switch (source) {
+            .mirror => self.mirror_calls += 1,
+            .upstream => self.upstream_calls += 1,
+        }
         if (self.pause) {
-            while (!cancel.state.isSet()) Io.sleep(cancel.io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
+            while (!cancel.isSet()) Io.sleep(io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
         }
         if (self.full) {
-            const dest: *Download = @alignCast(@fieldParentPtr("interface", sink));
             dest.failure = error.NoSpaceLeft;
-            return error.InvalidResponse;
+            return error.Network;
         }
         if (self.reject) {
-            tryWrite(sink, "incomplete") catch return error.Network;
+            sink.writeAll("incomplete") catch return error.Network;
             return 200;
         }
         const directory = self.input_dir orelse return error.Network;
-        const dir = Dir.cwd().openDir(cancel.io, directory, .{}) catch return error.Network;
-        defer dir.close(cancel.io);
-        var name_buffer: [256]u8 = undefined;
-        const base = std.fs.path.basename(url.slice());
-        if (base.len > name_buffer.len) return error.Network;
-        @memcpy(name_buffer[0..base.len], base);
-        const file = dir.openFile(cancel.io, std.Uri.percentDecodeInPlace(name_buffer[0..base.len]), .{}) catch return error.Network;
-        defer file.close(cancel.io);
+        const dir = Dir.cwd().openDir(io, directory, .{}) catch return error.Network;
+        defer dir.close(io);
+        const file = dir.openFile(io, input.name, .{}) catch return error.Network;
+        defer file.close(io);
         var buffer: [65536]u8 = undefined;
-        var reader = file.reader(cancel.io, &buffer);
+        var reader = file.reader(io, &buffer);
         _ = reader.interface.streamRemaining(sink) catch return error.Network;
         return 200;
     }
-    fn tryWrite(w: *Io.Writer, b: []const u8) !void {
-        try w.writeAll(b);
-    }
 };
 
-fn awaitTest(self: *Coordinator) !void {
+test {
+    _ = download;
+}
+
+fn awaitTest(c: *Component) !void {
     for (0..60000) |_| {
-        if (!self.snapshot().busy()) return;
-        try Io.sleep(self.io, .fromMilliseconds(2), .awake);
+        c.drain();
+        if (!c.snapshot().busy()) return;
+        try Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
     }
     return error.InstallTimeout;
+}
+
+fn testComponent(path: []const u8, fetcher: *TestFetcher, sink: ?log.Sink) !Component {
+    return Component.init(std.testing.allocator, std.testing.io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, sink);
 }
 
 test "Office component consent, cancellation, bad digest, storage failure and crash cleanup" {
@@ -774,31 +857,33 @@ test "Office component consent, cancellation, bad digest, storage failure and cr
     try tmp.dir.createDirPath(io, "components/office-python/staging/partial");
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
-    var download: TestDownload = .{ .pause = true };
-    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), null);
+    var fetcher: TestFetcher = .{ .pause = true };
+    var c = try testComponent(path, &fetcher, null);
     defer c.deinit();
     try std.testing.expectEqual(model.Phase.verifying, c.snapshot().phase);
     c.start();
     try awaitTest(&c);
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);
-    try std.testing.expectEqual(0, download.calls);
-    try std.testing.expectError(error.FileNotFound, c.root.access(io, "staging", .{}));
+    try std.testing.expectEqual(0, fetcher.calls());
+    try std.testing.expectError(error.FileNotFound, c.installer.root.access(io, "staging", .{}));
     const revision = c.snapshot().revision;
     try std.testing.expect(c.request(revision, .install));
-    try std.testing.expect(!c.request(revision, .install));
+    try std.testing.expect(c.request(revision, .install)); // shares the running job
     try std.testing.expect(c.request(c.snapshot().revision, .cancel));
     try awaitTest(&c);
     try std.testing.expectEqual(model.Phase.cancelled, c.snapshot().phase);
-    download.pause = false;
-    download.reject = true;
+    try std.testing.expect(!c.request(c.snapshot().revision, .cancel));
+    try std.testing.expectEqual(model.Phase.cancelled, c.snapshot().phase);
+    fetcher.pause = false;
+    fetcher.reject = true;
     try std.testing.expect(c.request(c.snapshot().revision, .install));
     try awaitTest(&c);
     try std.testing.expectEqual(model.Failure.checksum, c.snapshot().reason.?);
-    download.full = true;
+    fetcher.full = true;
     try std.testing.expect(c.request(c.snapshot().revision, .install));
     try awaitTest(&c);
     try std.testing.expectEqual(model.Failure.no_space, c.snapshot().reason.?);
-    try std.testing.expectError(error.FileNotFound, c.root.access(io, "current", .{}));
+    try std.testing.expectError(error.FileNotFound, c.installer.root.access(io, "current", .{}));
 }
 
 test "Office component mirror paths are generic and spell names as upstream does" {
@@ -818,7 +903,7 @@ test "Office component mirror paths are generic and spell names as upstream does
     try std.testing.expect(std.mem.indexOf(u8, spec.inputs[0].mirror, "%2B") != null);
 }
 
-/// The site and upstream as one scripted transport.
+/// The site and upstream as one scripted fetcher.
 const ScriptedSite = struct {
     mirror_status: u16 = 200,
     mirror_body: []const u8,
@@ -826,20 +911,27 @@ const ScriptedSite = struct {
     mirror_calls: usize = 0,
     upstream_calls: usize = 0,
 
-    fn transport(self: *ScriptedSite) http.Transport {
-        return .{ .context = self, .download_fn = download, .perform_fn = TestDownload.unused };
+    fn fetcher(self: *ScriptedSite) download.Fetcher {
+        return .{ .context = self, .fetch_fn = fetch };
     }
-    fn download(ctx: *anyopaque, url: updates.Url, sink: *Io.Writer, _: *http.Cancellation) http.Error!u16 {
-        const self: *ScriptedSite = @ptrCast(@alignCast(ctx));
-        const mirror = model.isMirror(url.slice());
-        if (mirror) self.mirror_calls += 1 else self.upstream_calls += 1;
-        if (mirror and self.mirror_status != 200) return self.mirror_status;
-        sink.writeAll(if (mirror) self.mirror_body else self.upstream_body) catch return error.Network;
+    fn fetch(context: *anyopaque, _: *const model.Input, source: download.Source, sink: *Io.Writer, _: *Io.Event) download.Error!u16 {
+        const self: *ScriptedSite = @ptrCast(@alignCast(context));
+        switch (source) {
+            .mirror => {
+                self.mirror_calls += 1;
+                if (self.mirror_status != 200) return self.mirror_status;
+                sink.writeAll(self.mirror_body) catch return error.Network;
+            },
+            .upstream => {
+                self.upstream_calls += 1;
+                sink.writeAll(self.upstream_body) catch return error.Network;
+            },
+        }
         return 200;
     }
 };
 
-test "Office component reads an input from its upstream when the site fails or serves other bytes" {
+test "Office component reads an input from its upstream only when the site fails or serves other bytes" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -857,44 +949,48 @@ test "Office component reads an input from its upstream when the site fails or s
         .mirror = model.mirror_wheel_prefix ++ "example-1.0-py3-none-any.whl",
         .upstream = model.wheel_prefix ++ "ab/cd/example-1.0-py3-none-any.whl",
     };
-    for ([_]ScriptedSite{
-        .{ .mirror_status = 404, .mirror_body = "", .upstream_body = data },
-        .{ .mirror_body = "other upstream bytes!", .upstream_body = data },
-        .{ .mirror_body = "a longer body than the locked one", .upstream_body = data },
-    }) |scripted| {
-        var site = scripted;
-        var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), site.transport(), null);
-        defer c.deinit();
+    const Case = struct { site: ScriptedSite, upstream_calls: usize };
+    for ([_]Case{
+        // The site answers: nothing is requested upstream.
+        .{ .site = .{ .mirror_body = data, .upstream_body = "" }, .upstream_calls = 0 },
+        .{ .site = .{ .mirror_status = 404, .mirror_body = "", .upstream_body = data }, .upstream_calls = 1 },
+        .{ .site = .{ .mirror_status = 302, .mirror_body = "", .upstream_body = data }, .upstream_calls = 1 },
+        .{ .site = .{ .mirror_body = "other upstream bytes!", .upstream_body = data }, .upstream_calls = 1 },
+        .{ .site = .{ .mirror_body = "a longer body than the locked one", .upstream_body = data }, .upstream_calls = 1 },
+    }) |case| {
+        var site = case.site;
+        var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), site.fetcher(), .{}, null);
+        defer installer.deinit();
         const file = try tmp.dir.createFile(io, "input", .{ .read = true, .truncate = true });
         defer file.close(io);
-        try c.fetchInput(input, file, 7);
+        try installer.fetchInput(&input, file, 7);
         var buffer: [64]u8 = undefined;
         try std.testing.expectEqualStrings(data, buffer[0..try file.readPositionalAll(io, &buffer, 0)]);
         try std.testing.expectEqual(@as(usize, 1), site.mirror_calls);
-        try std.testing.expectEqual(@as(usize, 1), site.upstream_calls);
-        try std.testing.expectEqual(@as(u64, 7 + data.len), c.received.load(.acquire));
+        try std.testing.expectEqual(case.upstream_calls, site.upstream_calls);
+        try std.testing.expectEqual(@as(u64, 7 + data.len), installer.received.load(.acquire));
     }
     var both: ScriptedSite = .{ .mirror_status = 503, .mirror_body = "", .upstream_body = "other upstream bytes!" };
-    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), both.transport(), null);
-    defer c.deinit();
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), both.fetcher(), .{}, null);
+    defer installer.deinit();
     const file = try tmp.dir.createFile(io, "input", .{ .read = true, .truncate = true });
     defer file.close(io);
-    try std.testing.expectError(error.Checksum, c.fetchInput(input, file, 0));
+    try std.testing.expectError(error.Checksum, installer.fetchInput(&input, file, 0));
 }
 
 /// A small published generation, the way an installation leaves one, with
-/// the Coordinator's expectations narrowed to it.
+/// the installer's expectations narrowed to it.
 const SmallGeneration = struct {
     const name = "generation-0123456789abcdef0123456789abcdef";
     const module = "python/Lib/mod.py";
     const source = "VALUE = 1\n";
     index: [64]u8 = undefined,
 
-    fn publish(self: *SmallGeneration, c: *Coordinator) !void {
-        const io = c.io;
-        const dir = try c.root.createDirPathOpen(io, name ++ "/python/Lib", .{});
+    fn publish(self: *SmallGeneration, installer: *Installer) !void {
+        const io = installer.io;
+        const dir = try installer.root.createDirPathOpen(io, name ++ "/python/Lib", .{});
         dir.close(io);
-        const gen = try c.root.openDir(io, name, .{});
+        const gen = try installer.root.openDir(io, name, .{});
         defer gen.close(io);
         try gen.writeFile(io, .{ .sub_path = module, .data = source });
         var digest: [32]u8 = undefined;
@@ -902,24 +998,24 @@ const SmallGeneration = struct {
         var inventory: [128]u8 = undefined;
         const index = try std.fmt.bufPrint(&inventory, "{{\"{s}\":\"{s}\"}}", .{ module, std.fmt.bytesToHex(digest, .lower) });
         try gen.writeFile(io, .{ .sub_path = "inventory.json", .data = index });
-        try gen.writeFile(io, .{ .sub_path = "owner.sha256", .data = c.spec.sha256 });
-        try c.root.writeFile(io, .{ .sub_path = "current", .data = name });
+        try gen.writeFile(io, .{ .sub_path = "owner.sha256", .data = installer.spec.sha256 });
+        try installer.root.writeFile(io, .{ .sub_path = "current", .data = name });
         Sha256.hash(index, &digest, .{});
         self.index = std.fmt.bytesToHex(digest, .lower);
     }
 
-    fn narrow(self: *const SmallGeneration, c: *Coordinator) void {
-        c.spec.indexSha256 = &self.index;
-        c.spec.installedBytes = 1024;
-        c.spec.executable = module;
+    fn narrow(self: *const SmallGeneration, installer: *Installer) void {
+        installer.spec.indexSha256 = &self.index;
+        installer.spec.installedBytes = 1024;
+        installer.spec.executable = module;
     }
 
     /// A launch of the Host over the same data directory.
     fn relaunch(self: *const SmallGeneration, path: []const u8) !model.Phase {
-        var download: TestDownload = .{};
-        var c = try Coordinator.init(std.testing.allocator, std.testing.io, path, @embedFile("office_input_lock"), download.transport(), null);
+        var fetcher: TestFetcher = .{};
+        var c = try testComponent(path, &fetcher, null);
         defer c.deinit();
-        self.narrow(&c);
+        self.narrow(&c.installer);
         c.start();
         try awaitTest(&c);
         return c.snapshot().phase;
@@ -935,10 +1031,10 @@ test "Office component stays ready after Python writes bytecode beside the modul
     defer a.free(path);
     var small: SmallGeneration = .{};
     {
-        var download: TestDownload = .{};
-        var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), null);
-        defer c.deinit();
-        try small.publish(&c);
+        var fetcher: TestFetcher = .{};
+        var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+        defer installer.deinit();
+        try small.publish(&installer);
     }
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
     const gen = try tmp.dir.openDir(io, "components/office-python/" ++ SmallGeneration.name, .{});
@@ -964,31 +1060,36 @@ test "Office component publication retries a rename refused for a moment, within
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
-    var download: TestDownload = .{};
-    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), null);
-    defer c.deinit();
-    try c.root.createDirPath(io, "staging/payload");
-    try c.root.writeFile(io, .{ .sub_path = "staging/payload/marker", .data = "verified" });
-    var staging = try c.root.openDir(io, "staging", .{});
+    var fetcher: TestFetcher = .{};
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+    defer installer.deinit();
+    try installer.root.createDirPath(io, "staging/payload");
+    try installer.root.writeFile(io, .{ .sub_path = "staging/payload/marker", .data = "verified" });
+    var staging = try installer.root.openDir(io, "staging", .{});
     defer staging.close(io);
-    c.rename_faults = 2;
-    c.running = true;
-    try c.publish(staging);
-    try std.testing.expectEqual(@as(u8, 0), c.rename_faults);
-    try std.testing.expect(!c.running);
-    try std.testing.expectEqual(model.Phase.ready, c.view.phase);
+    installer.working = 3;
+    installer.rename_faults = 2;
+    try installer.publish(staging);
+    try std.testing.expectEqual(@as(u8, 0), installer.rename_faults);
+    try std.testing.expect(installer.committed);
+    // The commit itself reports the job's end.
+    var buffer: [Installer.mailbox_capacity + 1]Installer.Posted = undefined;
+    const posted = installer.take(&buffer);
+    try std.testing.expectEqual(@as(usize, 1), posted.len);
+    try std.testing.expectEqual(@as(model.Job, 3), posted[0].job);
+    try std.testing.expectEqual(model.Result.ready, posted[0].event.finished);
     var pointer: [128]u8 = undefined;
-    const first = Coordinator.generation(try c.root.readFile(io, "current", &pointer)).?;
+    const first = Installer.generation(try installer.root.readFile(io, "current", &pointer)).?;
     const marker = try std.fs.path.join(a, &.{ &first, "marker" });
     defer a.free(marker);
-    try c.root.access(io, marker, .{});
+    try installer.root.access(io, marker, .{});
 
     // A refusal that outlasts the budget fails and leaves the pointer alone.
-    try c.root.createDirPath(io, "staging/payload");
-    c.rename_faults = 255;
-    c.rename_budget_ms = 60;
-    try std.testing.expectError(error.AccessDenied, c.publish(staging));
-    try std.testing.expectEqualStrings(&first, try c.root.readFile(io, "current", &pointer));
+    try installer.root.createDirPath(io, "staging/payload");
+    installer.rename_faults = 255;
+    installer.rename_budget_ms = 60;
+    try std.testing.expectError(error.AccessDenied, installer.publish(staging));
+    try std.testing.expectEqualStrings(&first, try installer.root.readFile(io, "current", &pointer));
 }
 
 test "Office component retires an idle generation under another name and removes one cut short" {
@@ -1002,22 +1103,23 @@ test "Office component retires an idle generation under another name and removes
     const unmarked = "generation-22222222222222222222222222222222";
     const cut_short = "retired-33333333333333333333333333333333";
     var records: log.testing.Records = .{ .only = .@"component.retired" };
-    var download: TestDownload = .{};
-    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), records.sink());
+    var fetcher: TestFetcher = .{};
+    var c = try testComponent(path, &fetcher, records.sink());
     defer c.deinit();
-    for ([_][]const u8{ idle, unmarked, cut_short }) |name| try c.root.createDirPath(io, name);
-    try c.root.writeFile(io, .{ .sub_path = idle ++ "/owner.sha256", .data = "ab" ** 32 });
+    const root = c.installer.root;
+    for ([_][]const u8{ idle, unmarked, cut_short }) |name| try root.createDirPath(io, name);
+    try root.writeFile(io, .{ .sub_path = idle ++ "/owner.sha256", .data = "ab" ** 32 });
     // No process maps an image of this generation.
-    try c.root.writeFile(io, .{ .sub_path = idle ++ "/" ++ Coordinator.image_reference, .data = "" });
-    try c.root.writeFile(io, .{ .sub_path = cut_short ++ "/leftover", .data = "" });
+    try root.writeFile(io, .{ .sub_path = idle ++ "/" ++ Installer.image_reference, .data = "" });
+    try root.writeFile(io, .{ .sub_path = cut_short ++ "/leftover", .data = "" });
     c.start();
     try awaitTest(&c);
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);
-    try std.testing.expectError(error.FileNotFound, c.root.access(io, cut_short, .{}));
-    try c.root.access(io, unmarked, .{});
+    try std.testing.expectError(error.FileNotFound, root.access(io, cut_short, .{}));
+    try root.access(io, unmarked, .{});
     if (builtin.os.tag == .windows or builtin.os.tag == .macos) {
-        try std.testing.expectError(error.FileNotFound, c.root.access(io, idle, .{}));
-        try std.testing.expectError(error.FileNotFound, c.root.access(io, "retired-11111111111111111111111111111111", .{}));
+        try std.testing.expectError(error.FileNotFound, root.access(io, idle, .{}));
+        try std.testing.expectError(error.FileNotFound, root.access(io, "retired-11111111111111111111111111111111", .{}));
         try records.expect(0, .@"component.retired", .info, .{ .component = "office-python", .target = model.target });
     }
 }
@@ -1041,9 +1143,9 @@ test "Office component unpacks only regular files below the interpreter root" {
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
-    var download: TestDownload = .{};
-    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), null);
-    defer c.deinit();
+    var fetcher: TestFetcher = .{};
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+    defer installer.deinit();
     const Case = struct { build: *const fn (*std.tar.Writer) anyerror!void, accepted: bool };
     const cases = [_]Case{
         .{ .accepted = false, .build = struct {
@@ -1086,10 +1188,10 @@ test "Office component unpacks only regular files below the interpreter root" {
         const payload = try tmp.dir.createDirPathOpen(io, payload_name, .{});
         defer payload.close(io);
         if (case.accepted) {
-            try std.testing.expectEqual(@as(u64, 1), try c.unpack(archive, payload));
+            try std.testing.expectEqual(@as(u64, 1), try installer.unpack(archive, payload));
             try payload.access(io, "python/ok.txt", .{});
             try std.testing.expectError(error.FileNotFound, payload.access(io, "python/link", .{}));
-        } else try std.testing.expectError(error.BadArchive, c.unpack(archive, payload));
+        } else try std.testing.expectError(error.BadArchive, installer.unpack(archive, payload));
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escape.txt", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside", .{}));
@@ -1102,42 +1204,42 @@ test "Office component names a refused, a missing, a slow and a cancelled local 
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
-    var download: TestDownload = .{};
-    var c = try Coordinator.init(a, io, path, @embedFile("office_input_lock"), download.transport(), null);
-    defer c.deinit();
+    var fetcher: TestFetcher = .{};
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+    defer installer.deinit();
     // Not an executable image: Windows refuses its format, POSIX its mode.
     const fake = if (builtin.os.tag == .windows) "not-a-program.exe" else "not-a-program";
     try tmp.dir.writeFile(io, .{ .sub_path = fake, .data = "plain text\n" });
     const text = try std.fs.path.join(a, &.{ path, fake });
     defer a.free(text);
-    try std.testing.expectError(error.Blocked, c.runStep(&.{text}));
+    try std.testing.expectError(error.Blocked, installer.runStep(&.{text}));
     const missing = try std.fs.path.join(a, &.{ path, "missing-interpreter" });
     defer a.free(missing);
-    try std.testing.expectError(error.BadArchive, c.runStep(&.{missing}));
+    try std.testing.expectError(error.BadArchive, installer.runStep(&.{missing}));
 
     const waiting: []const []const u8 = if (builtin.os.tag == .windows) &.{ "ping", "-n", "60", "127.0.0.1" } else &.{ "sleep", "60" };
-    c.step_limit_ms = 300;
+    installer.step_limit_ms = 300;
     var begun = Io.Timestamp.now(io, .awake);
-    try std.testing.expectError(error.LocalTimeout, c.runStep(waiting));
+    try std.testing.expectError(error.LocalTimeout, installer.runStep(waiting));
     try std.testing.expect(begun.durationTo(.now(io, .awake)).toMilliseconds() < 10_000);
-    try std.testing.expectEqual(model.Failure.timeout, Coordinator.failure(error.LocalTimeout));
+    try std.testing.expectEqual(model.Failure.timeout, Installer.failure(error.LocalTimeout));
 
     // Cancelling, as quitting the application does, ends the child at once.
-    c.step_limit_ms = 60_000;
+    installer.step_limit_ms = 60_000;
     const Canceller = struct {
-        fn run(target: *Coordinator) void {
+        fn run(target: *Installer) void {
             Io.sleep(target.io, .fromMilliseconds(200), .awake) catch {};
-            target.cancellation.cancel();
+            target.cancel.set(target.io);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&c});
+    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&installer});
     begun = Io.Timestamp.now(io, .awake);
-    try std.testing.expectError(error.Cancelled, c.runStep(waiting));
+    try std.testing.expectError(error.Cancelled, installer.runStep(waiting));
     thread.join();
     try std.testing.expect(begun.durationTo(.now(io, .awake)).toMilliseconds() < 10_000);
-    try std.testing.expectEqual(model.Failure.blocked, Coordinator.failure(error.Blocked));
-    try std.testing.expectEqual(model.Failure.imports, Coordinator.failure(error.ImportFailed));
-    try std.testing.expectEqual(model.Failure.storage, Coordinator.failure(error.StorageFailed));
+    try std.testing.expectEqual(model.Failure.blocked, Installer.failure(error.Blocked));
+    try std.testing.expectEqual(model.Failure.imports, Installer.failure(error.ImportFailed));
+    try std.testing.expectEqual(model.Failure.storage, Installer.failure(error.StorageFailed));
 }
 
 test "Office component installs and repairs the real pinned runtime and collects retired generations" {
@@ -1152,14 +1254,13 @@ test "Office component installs and repairs the real pinned runtime and collects
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
-    const input_lock = @embedFile("office_input_lock");
-    var download: TestDownload = .{ .input_dir = input_dir };
-    var old: Coordinator.Gen = undefined;
+    var fetcher: TestFetcher = .{ .input_dir = input_dir };
+    var old: Installer.Gen = undefined;
     {
-        var c = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
+        var c = try testComponent(path, &fetcher, null);
         defer c.deinit();
-        var other_download: TestDownload = .{ .input_dir = input_dir };
-        var other = try Coordinator.init(a, io, path, input_lock, other_download.transport(), null);
+        var other_fetcher: TestFetcher = .{ .input_dir = input_dir };
+        var other = try testComponent(path, &other_fetcher, null);
         defer other.deinit();
         c.start();
         other.start();
@@ -1171,40 +1272,41 @@ test "Office component installs and repairs the real pinned runtime and collects
         try awaitTest(&other);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
         try std.testing.expectEqual(model.Phase.ready, other.snapshot().phase);
-        try std.testing.expectEqual(c.spec.inputs.len, download.calls + other_download.calls);
+        try std.testing.expectEqual(c.installer.spec.inputs.len, fetcher.calls() + other_fetcher.calls());
+        try std.testing.expectEqual(@as(usize, 0), fetcher.upstream_calls + other_fetcher.upstream_calls);
         var buf: [128]u8 = undefined;
-        old = Coordinator.generation(try c.root.readFile(io, "current", &buf)).?;
-        const name = try std.fs.path.join(a, &.{ &old, c.spec.executable });
+        old = Installer.generation(try c.installer.root.readFile(io, "current", &buf)).?;
+        const name = try std.fs.path.join(a, &.{ &old, c.installer.spec.executable });
         defer a.free(name);
         // A script run without -B writes bytecode into the generation; the
         // next launch still finds it ready.
-        const exe = try std.fs.path.join(a, &.{ c.root_path, &old, c.spec.executable });
+        const exe = try std.fs.path.join(a, &.{ c.installer.root_path, &old, c.installer.spec.executable });
         defer a.free(exe);
         const ran = try std.process.run(a, io, .{ .argv = &.{ exe, "-I", "-c", "import docx, pptx, openpyxl, lxml.etree" } });
         defer a.free(ran.stdout);
         defer a.free(ran.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ran.term);
         {
-            var again = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
+            var again = try testComponent(path, &fetcher, null);
             defer again.deinit();
             again.start();
             try awaitTest(&again);
             try std.testing.expectEqual(model.Phase.ready, again.snapshot().phase);
         }
         if (builtin.os.tag == .macos) {
-            const installed = try c.root.openDir(io, &old, .{});
+            const installed = try c.installer.root.openDir(io, &old, .{});
             defer installed.close(io);
-            try installed.deleteFile(io, Coordinator.image_reference);
-            try installed.writeFile(io, .{ .sub_path = Coordinator.image_reference, .data = "unrelated inode" });
-            try std.testing.expectError(error.Checksum, c.verifyGeneration(&old));
-            try installed.deleteFile(io, Coordinator.image_reference);
-            try c.verifyGeneration(&old); // Existing verified installs gain a reference without a download.
+            try installed.deleteFile(io, Installer.image_reference);
+            try installed.writeFile(io, .{ .sub_path = Installer.image_reference, .data = "unrelated inode" });
+            try std.testing.expectError(error.Checksum, c.installer.verifyGeneration(&old));
+            try installed.deleteFile(io, Installer.image_reference);
+            try c.installer.verifyGeneration(&old); // Existing verified installs gain a reference without a download.
         }
-        try c.root.deleteFile(io, name);
+        try c.installer.root.deleteFile(io, name);
     }
     {
         var records: log.testing.Records = .{ .only = .@"component.state_changed" };
-        var c = try Coordinator.init(a, io, path, input_lock, download.transport(), records.sink());
+        var c = try testComponent(path, &fetcher, records.sink());
         defer c.deinit();
         c.start();
         try awaitTest(&c);
@@ -1212,7 +1314,7 @@ test "Office component installs and repairs the real pinned runtime and collects
             .stage = "repair_required",
             .reason = "checksum",
             .origin = "environment",
-            .version = c.spec.version,
+            .version = c.installer.spec.version,
             .component = "office-python",
             .target = model.target,
         });
@@ -1220,31 +1322,31 @@ test "Office component installs and repairs the real pinned runtime and collects
         try std.testing.expect(c.request(c.snapshot().revision, .repair));
         try awaitTest(&c);
         try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
-        try c.root.access(io, &old, .{});
+        try c.installer.root.access(io, &old, .{});
     }
     {
         const lease_name = try std.fs.path.join(a, &.{ "components", "office-python", &old, "in-use" });
         defer a.free(lease_name);
         const lease = try tmp.dir.createFile(io, lease_name, .{ .read = true, .lock = .shared });
         defer lease.close(io);
-        var held = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
+        var held = try testComponent(path, &fetcher, null);
         defer held.deinit();
         held.start();
         try awaitTest(&held);
-        try held.root.access(io, &old, .{});
+        try held.installer.root.access(io, &old, .{});
     }
-    var c = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
+    var c = try testComponent(path, &fetcher, null);
     defer c.deinit();
     c.start();
     try awaitTest(&c);
     try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
-    try std.testing.expectError(error.FileNotFound, c.root.access(io, &old, .{}));
+    try std.testing.expectError(error.FileNotFound, c.installer.root.access(io, &old, .{}));
 
     // A second process holds the same OS lock through a partial install, then
     // exits without cleaning it up. A newly launched owner must wait for it.
     var pointer: [128]u8 = undefined;
-    const active = Coordinator.generation(try c.root.readFile(io, "current", &pointer)).?;
-    const exe = try std.fs.path.join(a, &.{ c.root_path, &active, c.spec.executable });
+    const active = Installer.generation(try c.installer.root.readFile(io, "current", &pointer)).?;
+    const exe = try std.fs.path.join(a, &.{ c.installer.root_path, &active, c.installer.spec.executable });
     defer a.free(exe);
     const hold_lock =
         \\import os, pathlib, sys
@@ -1261,19 +1363,20 @@ test "Office component installs and repairs the real pinned runtime and collects
         \\sys.stdin.buffer.read(1)
         \\os._exit(17)
     ;
-    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "-I", "-c", hold_lock }, .cwd = .{ .path = c.root_path }, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "-I", "-c", hold_lock }, .cwd = .{ .path = c.installer.root_path }, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(io);
     var child_buffer: [32]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &child_buffer);
     try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
-    var observer = try Coordinator.init(a, io, path, input_lock, download.transport(), null);
+    var observer = try testComponent(path, &fetcher, null);
     defer observer.deinit();
     observer.start();
+    observer.drain();
     try std.testing.expectEqual(model.Phase.verifying, observer.snapshot().phase);
-    try observer.root.access(io, "staging/pending", .{});
+    try observer.installer.root.access(io, "staging/pending", .{});
     try child.stdin.?.writeStreamingAll(io, "x");
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 17 }, try child.wait(io));
     try awaitTest(&observer);
     try std.testing.expectEqual(model.Phase.ready, observer.snapshot().phase);
-    try std.testing.expectError(error.FileNotFound, observer.root.access(io, "staging", .{}));
+    try std.testing.expectError(error.FileNotFound, observer.installer.root.access(io, "staging", .{}));
 }

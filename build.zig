@@ -136,6 +136,13 @@ pub fn build(b: *std.Build) void {
     const component_test_step = b.step("test-office-component", "Exercise the Office component installation lifecycle");
     component_test_step.dependOn(&component_tests.step);
     artifacts.tests.step.dependOn(&component_tests.step);
+    // Product's component state, without I/O.
+    const component_state_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-product-office-component",
+        .root_module = existingImport(test_modules.app, "metawork_product_office_component"),
+    }));
+    component_test_step.dependOn(&component_state_tests.step);
+    artifacts.tests.step.dependOn(&component_state_tests.step);
     // The Foundation fs family's own tests. Application composes its own
     // engine in wireAgentCore, without fault points.
     const metawork_fs_contract = b.createModule(.{

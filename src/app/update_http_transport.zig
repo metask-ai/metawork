@@ -27,7 +27,6 @@ pub const Transport = struct {
 
 pub const Adapter = struct {
     http: *http.Engine,
-    download_consumer: http.Consumer = .update,
 
     pub fn transport(self: *Adapter) Transport {
         return .{ .context = self, .perform_fn = perform, .download_fn = download };
@@ -36,34 +35,17 @@ pub const Adapter = struct {
     fn download(context: *anyopaque, url: update.Url, sink: *std.Io.Writer, cancellation: *Cancellation) Error!u16 {
         const self: *Adapter = @ptrCast(@alignCast(context));
         if (cancellation.state.isSet()) return error.Cancelled;
-        if (self.download_consumer == .office_component) {
-            const model = @import("metawork_product_office_component");
-            const source = url.slice();
-            const github = std.mem.startsWith(u8, source, model.runtime_prefix);
-            if (!github and !std.mem.startsWith(u8, source, model.wheel_prefix) and !model.isMirror(source)) return error.InvalidResponse;
-            var location: ?update.Url = null;
-            const status = try self.streamAt(source, sink, cancellation, .fromSeconds(30 * 60), if (github) &location else null);
-            if (location) |redirect| {
-                if (!std.mem.startsWith(u8, redirect.slice(), "https://release-assets.githubusercontent.com/")) return error.InvalidResponse;
-                return self.downloadAt(redirect.slice(), sink, cancellation, .fromSeconds(30 * 60));
-            }
-            return status;
-        }
         if (!update.validDownloadUrl(url.slice())) return error.InvalidResponse;
         return self.downloadAt(url.slice(), sink, cancellation, .fromSeconds(30 * 60));
     }
 
     fn downloadAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *Cancellation, timeout: std.Io.Duration) Error!u16 {
-        return self.streamAt(url, sink, cancellation, timeout, null);
-    }
-
-    fn streamAt(self: *Adapter, url: []const u8, sink: *std.Io.Writer, cancellation: *Cancellation, timeout: std.Io.Duration, location: ?*?update.Url) Error!u16 {
         const result = self.http.run(.{
-            .consumer = self.download_consumer,
+            .consumer = .update,
             .isolation = .public,
             .budget = .{ .progress = .{ .connect = .fromSeconds(15), .idle = .fromSeconds(60), .deadline = .fromNow(self.http.io, .{ .raw = timeout, .clock = .boot }) } },
             .cancellation = .event(&cancellation.state),
-        }, fetchInto, .{ url, sink, location });
+        }, fetchInto, .{ url, sink });
         cancellation.http_request = result.http_request;
         return switch (result.outcome) {
             .completed => |status| status catch |err| mapError(err),
@@ -71,7 +53,7 @@ pub const Adapter = struct {
         };
     }
 
-    fn fetchInto(operation: *http.Operation, url: []const u8, sink: *std.Io.Writer, location: ?*?update.Url) http.Error!u16 {
+    fn fetchInto(operation: *http.Operation, url: []const u8, sink: *std.Io.Writer) http.Error!u16 {
         const uri = std.Uri.parse(url) catch return operation.fail(error.InvalidRequest);
         var request = try operation.open(.GET, uri, .{ .standard_headers = .{ .accept_encoding = .{ .override = "identity" } }, .headers = &.{
             .{ .name = "Cache-Control", .value = "no-cache" },
@@ -80,9 +62,6 @@ pub const Adapter = struct {
         try request.send(null);
         var response = try request.receiveHead();
         const status: u16 = @intFromEnum(response.head.status);
-        if (location) |out| if (status == 302 or status == 307) {
-            out.* = update.Url.init(response.head.location orelse return operation.fail(error.InvalidResponse)) catch return operation.fail(error.InvalidResponse);
-        };
         if (status != 200) return status;
         if (response.head.content_encoding != .identity) return operation.fail(error.InvalidResponse);
         try request.stream(&response, sink);
@@ -405,57 +384,4 @@ test "updates HTTP streams an installer body and refuses an untrusted one" {
     var bad_url: update.Url = .{ .len = "https://evil.test/setup.exe".len };
     @memcpy(bad_url.bytes[0..bad_url.len], "https://evil.test/setup.exe");
     try std.testing.expectError(error.InvalidResponse, adapter.transport().download_fn(&adapter, bad_url, &sink, &cancellation));
-}
-
-test "Office component HTTP detects a dropped body and downloads again on a fresh request" {
-    const Server = struct {
-        listener: *std.Io.net.Server,
-        failure: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            self.serve() catch |err| {
-                self.failure = err;
-            };
-        }
-        fn serve(self: *@This()) !void {
-            for ([_]bool{ false, true }) |complete| {
-                const stream = try self.listener.accept(std.testing.io);
-                defer stream.close(std.testing.io);
-                var input: [4096]u8 = undefined;
-                var output: [512]u8 = undefined;
-                var reader = stream.reader(std.testing.io, &input);
-                var writer = stream.writer(std.testing.io, &output);
-                var server: std.http.Server = .init(&reader.interface, &writer.interface);
-                _ = try server.receiveHead();
-                try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
-                try writer.interface.writeAll(if (complete) "abcd" else "ab");
-                try writer.interface.flush();
-            }
-        }
-    };
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
-    defer threaded.deinit();
-    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
-    defer listener.deinit(std.testing.io);
-    const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/component", .{listener.socket.address.getPort()});
-    defer std.testing.allocator.free(url);
-    var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, threaded.io());
-    defer engine.deinit();
-    var adapter: Adapter = .{ .http = &engine, .download_consumer = .office_component };
-    var cancellation: Cancellation = .{ .io = threaded.io() };
-    var server: Server = .{ .listener = &listener };
-    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
-    var partial: [16]u8 = undefined;
-    var first: std.Io.Writer = .fixed(&partial);
-    const dropped = adapter.downloadAt(url, &first, &cancellation, .fromSeconds(5));
-    var full: [16]u8 = undefined;
-    var retry: std.Io.Writer = .fixed(&full);
-    const status = adapter.downloadAt(url, &retry, &cancellation, .fromSeconds(5));
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-    if (dropped) |_| return error.AcceptedTruncatedBody else |err| try std.testing.expect(err == error.Network or err == error.InvalidResponse);
-    try std.testing.expectEqual(@as(u16, 200), try status);
-    try std.testing.expectEqualStrings("abcd", retry.buffered());
 }

@@ -194,6 +194,7 @@ const FrozenFileDelivery = struct {
 };
 
 const office_component = @import("app/office_component.zig");
+const office_component_download = @import("app/office_component_download.zig");
 
 const App = struct {
     env_map: *std.process.Environ.Map,
@@ -244,8 +245,8 @@ const App = struct {
     interactive_launch: bool = true,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
-    office_python: ?office_component.Coordinator = null,
-    component_transport: ?update_http.Adapter = null,
+    office_component: ?office_component.Component = null,
+    component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
@@ -504,12 +505,13 @@ const App = struct {
             },
         };
         if (app_identity.artifact_kind != .automation and self.component_data_root.len != 0) {
-            self.component_transport = .{ .http = self.completion_transport.http, .download_consumer = .office_component };
-            self.office_python = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_transport.?.transport(), self.control_configuration.log_sink) catch |err| unavailable: {
+            self.component_downloads = .{ .engine = self.completion_transport.http };
+            const host = self.platform.dispatcherPlatform();
+            self.office_component = office_component.Component.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, self.control_configuration.log_sink) catch |err| unavailable: {
                 if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                 break :unavailable null;
             };
-            if (self.office_python) |*component| component.start();
+            if (self.office_component) |*component| component.start();
         }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
@@ -989,9 +991,9 @@ const App = struct {
             coordinator.beginShutdown();
         self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
-        if (self.office_python) |*c| {
-            c.deinit();
-            self.office_python = null;
+        if (self.office_component) |*component| {
+            component.deinit();
+            self.office_component = null;
         }
         if (self.updates) |*coordinator| coordinator.shutdown();
         // Settles every pending inbox read before the Bridge proves quiescence.
@@ -1261,6 +1263,7 @@ const App = struct {
                 // dialog that kept the prompt busy may have settled now.
                 if (self.recovery_deferred == .busy) self.promptRecovery(native_runtime);
                 self.vision_decodes.drain(&self.platform, false);
+                if (self.office_component) |*component| component.drain();
                 if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();

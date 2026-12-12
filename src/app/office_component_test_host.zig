@@ -1,30 +1,24 @@
 //! Test executable for process-boundary acceptance.
 const std = @import("std");
 const component = @import("office_component.zig");
+const download = @import("office_component_download.zig");
 const model = @import("metawork_product_office_component");
 const instance = @import("single_instance_coordinator.zig");
 const Engine = @import("metawork_http_transport").Engine;
-const http = @import("update_http_transport.zig");
-const updates = @import("metawork_product_update");
-const Adapter = http.Adapter;
 
-// Count outgoing file requests at the boundary of the real HTTPS adapter.
+// Count outgoing file requests at the boundary of the real HTTPS downloads.
 const Meter = struct {
-    inner: http.Transport,
+    inner: download.Fetcher,
     mirror: std.atomic.Value(usize) = .init(0),
     upstream: std.atomic.Value(usize) = .init(0),
 
-    fn port(self: *Meter) http.Transport {
-        return .{ .context = self, .perform_fn = unused, .download_fn = download };
+    fn fetcher(self: *Meter) download.Fetcher {
+        return .{ .context = self, .fetch_fn = fetch };
     }
-    fn unused(_: *anyopaque, _: http.Request, _: []u8, _: *http.Cancellation, _: *?updates.CheckDiagnostic) http.Error!http.Response {
-        return error.InvalidResponse;
-    }
-    fn download(ctx: *anyopaque, url: updates.Url, sink: *std.Io.Writer, cancel: *http.Cancellation) http.Error!u16 {
-        const meter: *Meter = @ptrCast(@alignCast(ctx));
-        const counter = if (model.isMirror(url.slice())) &meter.mirror else &meter.upstream;
-        _ = counter.fetchAdd(1, .monotonic);
-        return meter.inner.download_fn(meter.inner.context, url, sink, cancel);
+    fn fetch(context: *anyopaque, input: *const model.Input, source: download.Source, sink: *std.Io.Writer, cancel: *std.Io.Event) download.Error!u16 {
+        const meter: *Meter = @ptrCast(@alignCast(context));
+        _ = (if (source == .mirror) &meter.mirror else &meter.upstream).fetchAdd(1, .monotonic);
+        return meter.inner.fetch(input, source, sink, cancel);
     }
 };
 
@@ -40,23 +34,25 @@ pub fn main(init: std.process.Init) !void {
     var engine: Engine = undefined;
     engine.init(init.gpa, io);
     defer engine.deinit();
-    var adapter: Adapter = .{ .http = &engine, .download_consumer = .office_component };
-    var local: component.TestDownload = .{ .input_dir = if (args.len == 3) args[2] else null };
-    var meter: Meter = .{ .inner = adapter.transport() };
-    var coordinator = try component.Coordinator.init(init.gpa, io, args[1], @embedFile("office_input_lock"), if (local.input_dir != null) local.transport() else meter.port(), null);
-    defer coordinator.deinit();
-    coordinator.start();
+    var downloads: download.Http = .{ .engine = &engine };
+    var local: component.TestFetcher = .{ .input_dir = if (args.len == 3) args[2] else null };
+    var meter: Meter = .{ .inner = downloads.fetcher() };
+    // Without a wake, reports are collected before each answer.
+    var office = try component.Component.init(init.gpa, io, args[1], @embedFile("office_input_lock"), if (local.input_dir != null) local.fetcher() else meter.fetcher(), .{}, null);
+    defer office.deinit();
+    office.start();
     var buffer: [1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &buffer);
     while (try input.interface.takeDelimiter('\n')) |line| {
+        office.drain();
         if (std.mem.eql(u8, line, "snapshot")) {
-            const bytes = try std.json.Stringify.valueAlloc(init.gpa, coordinator.snapshot(), .{});
+            const bytes = try std.json.Stringify.valueAlloc(init.gpa, office.snapshot(), .{});
             defer init.gpa.free(bytes);
             try std.Io.File.stdout().writeStreamingAll(io, bytes);
         } else if (std.mem.eql(u8, line, "diagnostics")) {
             const bytes = try std.json.Stringify.valueAlloc(init.gpa, .{
                 .appVersion = @import("metawork_app_identity").version,
-                .inputDigest = coordinator.spec.sha256,
+                .inputDigest = office.installer.spec.sha256,
                 .mirror = meter.mirror.load(.monotonic),
                 .upstream = meter.upstream.load(.monotonic),
             }, .{});
@@ -65,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const request = try std.json.parseFromSlice(struct { revision: u32, action: model.Action }, init.gpa, line, .{});
             defer request.deinit();
-            try std.Io.File.stdout().writeStreamingAll(io, if (coordinator.request(request.value.revision, request.value.action)) "true" else "false");
+            try std.Io.File.stdout().writeStreamingAll(io, if (office.request(request.value.revision, request.value.action)) "true" else "false");
         }
         try std.Io.File.stdout().writeStreamingAll(io, "\n");
     }
