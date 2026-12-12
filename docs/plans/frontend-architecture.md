@@ -931,6 +931,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 2. `refactor(renderer): move the Host connection out of App into services/react`：会话层、快照 store、`app/provider.tsx`，App.tsx 改接它们；层表给 `services/react/` 单独一行；新测试 `scripts/host-session.test.mjs`。
 3. `test(renderer): guard the Host access points and the store writers`：R7、R8 和违规样例；`project-structure.md` 加 `services/react/` 一行和两条规则。
 4. 本文 §10.1 的 B、C 两行和本节。
+5. `test(renderer): keep the Host connection in app/ and the store read module to the read side`：审阅后补的两处守卫，见下面 R7、R8 的最后一条。
 
 **做了什么**：
 - `services/react/host.tsx`：
@@ -946,9 +947,11 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 - 层表：`services/react/` 单独一行，可以用 React、放 `.tsx`，只导入 `services/react/`、`services/`、`contracts/`；features 可以导入它；`services/` 其余部分、`stores/`、`components/` 不能（R5）。R9（`window.zero`）和 R12（`@native-sdk/cli`）照样拦它。R11 登记表里 `react/` 的说明改成实际内容。
 - **R7**：拿 Host client——按名字导入 `useHostClient`、命名空间导入或 `import()` `services/react/host.tsx`、为取值导入 `services/client.ts`（含只执行的 `import "…"`）——只允许 `features/<x>/hooks.ts`、`features/<x>/hooks/**` 和 `app/provider.tsx`。只检查可以导入 `services/` 的几层（根文件、`app/`、features），其余几层 R5 已经拦住。R10 上限表里的 `app/` 文件迁移期间豁免。登记的例外只有一个：`ScheduledTasksPage.tsx` 为 `instanceof` 值导入 `BridgeCommandTimeoutError`，PR 1 把错误类搬走后删掉（§13）；真实源码树上断言这个例外仍然需要，用不上了测试就失败。
   - 违规样例：`McpPage.tsx` 导入 `useHostClient`、改名导入、命名空间导入、值导入 `BridgeClient`；功能里的普通文件 `export { useHostClient }`、`import()` host 模块、只执行地导入 `client.ts`；`hooks.tsx`（不是 `hooks.ts`）；表外的 `app/navigation.ts`；`main.tsx`。
-  - 为此 `moduleReferences` 多报一项：每个引用以值绑定了哪些名字。PR A 的一个正例（功能里的普通文件值导入 `client.ts` 的 `BridgeCommandTimeoutError`）按 R7 改成只取类型，另加 `useHostSession`。
+  - 为此 `moduleReferences` 多报两项：每个引用绑定了哪些名字（含类型）、其中哪些以值绑定。PR A 的一个正例（功能里的普通文件值导入 `client.ts` 的 `BridgeCommandTimeoutError`）按 R7 改成只取类型，另加 `useHostSession`。
+  - 审阅后补：连接句柄 `useHostConnection`（挂接纳中枢、设视图范围，比 client 权力大）只允许 `app/` 导入，功能的 `hooks` 也不行；按名字导入、改名转导出、命名空间导入或 `import()` host 模块都算，并进 R7。登记例外只管它的 `client.ts` 导入，不管连接。违规样例：`features/x/y.tsx`、`features/mcp/hooks.ts` 导入，功能里转导出，`ScheduledTasksPage.tsx` 导入，`main.tsx` 导入；正例：`app/navigation.ts` 导入。
 - **R8**：`stores/<name>-writer.ts` 只允许 `app/` 导入，类型导入也算；唯一例外是这个 store 自己的读模块 `stores/<name>.ts`。违规样例：功能导入 `snapshot-writer.ts`（值和类型各一个）、`stores/selectors.ts` 导入、别的 store 的读模块导入、`main.tsx` 导入。
-- 在真实源码树里临时植入违规（`McpPage.tsx` 导入 `useHostClient`，`TaskList.tsx` 导入 `snapshot-writer.ts`），分别报 R7、R8；把 `ScheduledTasksPage.tsx` 的导入临时改成只取类型，「例外仍然需要」的断言失败。三处都已还原。
+  - 审阅后补：读模块从写入口只能按名字取读面 `<name>Source`（驼峰，如 `snapshotSource`、`runInputSource`），可以改名转导出；取别的名字、命名空间导入、`export *`、只执行的导入、`import("…")` 类型都算违规，这样它没法把 `accept`、`clear` 转手出去。违规样例：`snapshot.ts` 导入 `snapshotWriter` 再导出 `accept`、`export { snapshotWriter as accept }`、读面和写面一起导入、命名空间、`export *`、只执行的导入、类型导入、`import()` 类型。
+- 在真实源码树里临时植入违规（`McpPage.tsx` 导入 `useHostClient`，`TaskList.tsx` 导入 `snapshot-writer.ts`），分别报 R7、R8；把 `ScheduledTasksPage.tsx` 的导入临时改成只取类型，「例外仍然需要」的断言失败。审阅后补的两处也植入过：`TaskList.tsx` 导入 `useHostConnection` 报 R7，`stores/snapshot.ts` 多取 `snapshotWriter` 并导出 `accept` 报 R8。都已还原。
 - **R10**：`App.tsx` 上限仍是 103，等于改完后的实测值（基线 `a02e35bc` 也是 103）。移出的代码里没有 `client.<member>`：连接是 `new AppConnection(client, …)`，中枢里的 `client.releaseAttachment` 留在 App。`app/provider.tsx` 为 0，不进表。
 
 **代次语义差异**：没有。下面两处结构变化核对过，都不改变行为：
@@ -961,10 +964,10 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 |---|---|---|---|
 | App.tsx 减少 | −300 ~ −350 | −72（7,752 → 7,680） | 接纳中枢四个回调约 170 行留在 App.tsx。它的 13 步写的是输入框、任务、审批、账号、命令栏这些 App 局部状态，挪进 `provider.tsx` 就要连这些状态一起搬，等于提前做后面几个功能 PR。按 §7，中枢随各功能 PR 一步一步改成 store 的同步订阅。`bridgeGenerationRef` 和 25 行续体比较留给 PR D |
 | `HostSession.securityEpoch` | §4.2 有 | 没加 | 还没有读者。PR D 的 `useHostRead`（fence）和 `useHostCommand`（`securityEpochChanged`）是第一批读者，到时一起加 |
-| `useHostConnection()` | §4.2 没有 | 加了 | 中枢在 App 里，连接在 provider 里，中枢得挂到连接上；视图范围由 app 拼好交给连接。说明里写明只给 app 层用，没有加守卫 |
+| `useHostConnection()` | §4.2 没有 | 加了，R7 只许 `app/` 导入 | 中枢在 App 里，连接在 provider 里，中枢得挂到连接上；视图范围由 app 拼好交给连接 |
 | `retry` 的参数 | `{ replaceConnection? }` | 另有 `expectedGeneration?` | 原 `retryViewSynchronization` 的第二个参数，附件恢复路径在用 |
 | 写入口 | `accept` / `invalidate` / `reset` | `accept` / `clear` | 对 store 来说，安全失效、换代、provider 卸载是同一个动作：清空。为什么清空由会话事件区分，store 不需要知道 |
-| store 放在哪 | `snapshot.ts` 是 store，写入口在 `*-writer.ts` | 值放在 `snapshot-writer.ts`，`snapshot.ts` 从它取读面 | JS 模块挡不住别人导入导出的名字。只有持有值的模块能改它，所以值放在写模块里，R8 管住谁能导入它；读模块是 R8 唯一的例外 |
+| store 放在哪 | `snapshot.ts` 是 store，写入口在 `*-writer.ts` | 值放在 `snapshot-writer.ts`，`snapshot.ts` 从它取读面 | JS 模块挡不住别人导入导出的名字。只有持有值的模块能改它，所以值放在写模块里，R8 管住谁能导入它；读模块是 R8 唯一的例外，而且只能取读面 `snapshotSource` |
 | store 里放什么 | 快照、代次、接收时间 | 只有快照，语义同 `latestSnapshotRef` | 渲染用的快照在 App 的 `useReducer` 里，是合并过的（保留已读的 Run），安全失效后是空视图而不是 `null`，和 `latestSnapshotRef` 不等价；它又和导航状态在同一个 reducer 里。等 PR D 拆 `stores/navigation` 时一起定，本 PR 不改渲染路径 |
 | `useSnapshot` | §4.2 有 | 没加 | 还没有读者；现行 R6 不许 `stores/` 导入 React（§9 最终形态的 R6 只禁 `.tsx`）。第一个用 `useSnapshot` 的 PR 一并放开 R6 |
 | R7 例外 | 没写 | `ScheduledTasksPage.tsx` 一处 | 按 §9 的字面，它值导入 `client.ts` 就违规；§13 已经安排 PR 1 处理 |
@@ -972,7 +975,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 
 **检查**（HEAD 为本节所在提交）：
 - `npm run check`、`npm run format:check`：通过。
-- 边界测试两个套件 94/94（含 R7、R8 的样例和真实源码树）。
+- 边界测试两个套件 94/94（含 R7、R8 的样例和真实源码树）。审阅后补完两处守卫，重跑 `check`、`format:check`、两个边界套件和 `host-session`：100/100。那个提交在源码里只改了两处注释，渲染整个 App 的套件没有重跑。
 - 渲染整个 App 的 8 个套件：499/499。
 - 受影响模块的使用方：`host-session`（新）、`account-panel`、`new-task-model-selection`、`scheduled-tasks`、`skills-center`、`task-completion-receipt`、`text-context-menu`、`renderer-errors`、`app-connection`、`app-store`、`app-history`、`app-navigation`、`account-menu`、`markdown-render`、`task-stop-feedback`、`probe-product-state`、`feedback-coordination`、`attachment-receive` 和两个边界套件：373/373。
 - 完整 `npm run test:node`：1,888 个用例，1,878 通过、10 跳过、0 失败（比 PR B 合入后的 1,882 多出的 6 个是 `host-session`）。

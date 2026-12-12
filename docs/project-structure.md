@@ -59,7 +59,7 @@ Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能
 | `frontend/src/i18n/`           | Renderer localization     | message catalog、formatter 与 locale runtime                                                                                                               |
 | `frontend/src/platform/`       | Renderer-local capability | browser-side 本地偏好与已登记的标准 WebView Clipboard 写入；不拥有 Product 或通用原生平台能力                                                              |
 
-React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、解析 AgentCore raw data 或拥有 Host lifecycle。feature 可以消费 `stores/` selector、`contracts/` 与 `services/` 的 typed surface、`useHostSession`，以及共享 component，不得导入其他 feature 的内部文件。Host client（`useHostClient`，或值导入 `services/client.ts`）只给 feature 的 `hooks.ts` 或 `hooks/` 与 `app/provider.tsx`；迁移期间 `app/` 里仍受 `client.` 棘轮约束的文件暂时除外。store 的写入口 `stores/*-writer.ts` 只给 `app/`。`components/ai/` 可以向下依赖 Foundation UI 和共享 Renderer 工具，不得反向导入 `features/`、`stores/`、`contracts/`、`services/` 或 `app/`。
+React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、解析 AgentCore raw data 或拥有 Host lifecycle。feature 可以消费 `stores/` selector、`contracts/` 与 `services/` 的 typed surface、`useHostSession`，以及共享 component，不得导入其他 feature 的内部文件。Host client（`useHostClient`，或值导入 `services/client.ts`）只给 feature 的 `hooks.ts` 或 `hooks/` 与 `app/provider.tsx`；迁移期间 `app/` 里仍受 `client.` 棘轮约束的文件暂时除外。连接句柄 `useHostConnection`（挂快照接纳中枢、设视图范围）只给 `app/`。store 的写入口 `stores/*-writer.ts` 只给 `app/`；store 自己的读模块 `stores/<name>.ts` 从写入口只取读面 `<name>Source`。`components/ai/` 可以向下依赖 Foundation UI 和共享 Renderer 工具，不得反向导入 `features/`、`stores/`、`contracts/`、`services/` 或 `app/`。
 
 ### 支撑根
 

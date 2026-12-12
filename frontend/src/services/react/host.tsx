@@ -243,7 +243,8 @@ export function useHostClient(): BridgeClient {
 
 /**
  * The connection's events and view scope, for the app layer: its snapshot
- * acceptance hub and the scope it composes. Features read the session.
+ * acceptance hub and the scope it composes. R7: only app/ imports this;
+ * features read the session.
  */
 export function useHostConnection(): HostConnection {
   return useHostContext().connection;

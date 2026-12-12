@@ -364,6 +364,44 @@ const violationSamples = [
     "R7",
     { "main.tsx": 'import { BridgeClient } from "./services/client.ts";' },
   ],
+  // The connection handle installs the acceptance hub and sets the view
+  // scope: only app/ takes it, not even a feature's hooks.
+  [
+    "R7",
+    {
+      "features/x/y.tsx":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/x/y.ts":
+        'export { useHostConnection as connect } from "../../services/react/host.tsx";',
+    },
+  ],
+  // The registered exception covers its client.ts import only.
+  [
+    "R7",
+    {
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "main.tsx":
+        'import { useHostConnection } from "./services/react/host.tsx";',
+    },
+  ],
   // R8: only app/ imports a store's write side, types included.
   [
     "R8",
@@ -399,6 +437,51 @@ const violationSamples = [
     {
       "main.tsx":
         'import { snapshotWriter } from "./stores/snapshot-writer.ts";',
+    },
+  ],
+  // The store's own read module takes the read side alone, so it cannot
+  // hand the writes on.
+  [
+    "R8",
+    {
+      "stores/snapshot.ts": [
+        'import { snapshotWriter } from "./snapshot-writer.ts";',
+        "export const accept = snapshotWriter.accept;",
+      ].join("\n"),
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'export { snapshotWriter as accept } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'import { snapshotSource, snapshotWriter } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    { "stores/snapshot.ts": 'import * as writer from "./snapshot-writer.ts";' },
+  ],
+  ["R8", { "stores/snapshot.ts": 'export * from "./snapshot-writer.ts";' }],
+  ["R8", { "stores/snapshot.ts": 'import "./snapshot-writer.ts";' }],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'import type { SnapshotWrite } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'type W = import("./snapshot-writer.ts").SnapshotWrite;\nexport {};',
     },
   ],
   // R9, was: window.zero only in bridge/ (now services/).
@@ -528,8 +611,13 @@ test("the boundary check reads real imports, not text", () => {
         'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
       "stores/snapshot.ts":
         'import { snapshotSource } from "./snapshot-writer.ts";',
+      "stores/run-input.ts":
+        'export { runInputSource as runInputStore } from "./run-input-writer.ts";',
       "features/x/y.ts":
         'import { snapshotStore } from "../../stores/snapshot.ts";',
+      // app/ holds the Host connection: the acceptance hub and the scope.
+      "app/navigation.ts":
+        'import { useHostConnection } from "../services/react/host.tsx";',
     },
     // services/ and the global declaration entry take the Native SDK types.
     {

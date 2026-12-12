@@ -3,8 +3,8 @@ import type { AppSnapshot } from "../contracts/contracts.ts";
 /**
  * The write side of the snapshot store, and the store itself: the module that
  * holds the value is the only one that can change it. R8 keeps this module to
- * app/; stores/snapshot.ts takes `snapshotSource` from it and is what every
- * other layer reads.
+ * app/; stores/snapshot.ts takes `snapshotSource`, and nothing else, from it
+ * and is what every other layer reads.
  */
 let accepted: AppSnapshot | null = null;
 const listeners = new Set<() => void>();
