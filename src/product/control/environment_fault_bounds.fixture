@@ -1,0 +1,20 @@
+[
+  {
+    "outcome": "failed",
+    "cause": "environment_unavailable",
+    "diagnosticDisposition": "absent",
+    "modelError": null,
+    "environmentFault": { "kind": "connector", "connectorNamespace": "metateam", "tool": "mcp__metateam__ttttttttttttttttttttttttttttttttttttttttttttttttt", "code": "" },
+    "recordingIncomplete": false,
+    "feedback": { "guidance": "review_connector", "reason": null, "offerInputPreparation": true }
+  },
+  {
+    "outcome": "failed",
+    "cause": "environment_unavailable",
+    "diagnosticDisposition": "absent",
+    "modelError": null,
+    "environmentFault": { "kind": "other", "connectorNamespace": null, "tool": "工工工工工工工工工工工工工工工工工工工工工x", "code": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+    "recordingIncomplete": false,
+    "feedback": { "guidance": "prepare_retry", "reason": null, "offerInputPreparation": true }
+  }
+]

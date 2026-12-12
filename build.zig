@@ -564,6 +564,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-task-approval-job", .root_module = test_modules.product_task_approval_job },
         .{ .name = "metawork-product-task-state", .root_module = test_modules.product_task_state },
         .{ .name = "metawork-product-task-policy", .root_module = test_modules.product_task_policy },
+        .{ .name = "metawork-product-task-terminal", .root_module = test_modules.product_task_terminal },
         .{ .name = "metawork-product-task-execution", .root_module = test_modules.product_task_execution },
         .{ .name = "metawork-product-task-view", .root_module = test_modules.product_task_view },
         .{ .name = "metawork-product-instructions", .root_module = test_modules.product_instructions },
@@ -595,6 +596,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-runtime", "Run Product Task runtime kernel tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_policy)
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_terminal)
+            b.step("test-product-task-terminal", "Run the Run terminal legality rules").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_control_runtime) {
@@ -1434,6 +1437,7 @@ const WiredModules = struct {
     product_task_approval_job: *std.Build.Module,
     product_task_state: *std.Build.Module,
     product_task_policy: *std.Build.Module,
+    product_task_terminal: *std.Build.Module,
     product_task_execution: *std.Build.Module,
     product_task_view: *std.Build.Module,
     product_instructions: *std.Build.Module,
@@ -2943,6 +2947,16 @@ fn wireAgentCore(
     task_state.addImport("product_task_worker_lease", task_worker_lease);
     task_state.addImport("product_task_execution_binding", owned_task_execution);
     task_state.addImport("product_permission_decision", product_permission_decision);
+    // One rule set for a Run's terminal facts: Task's acceptance and history
+    // validation both answer from it.
+    const task_terminal = b.createModule(.{
+        .root_source_file = b.path("src/product/task/terminal.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_terminal.addImport("metawork_agent_contract", agent_contract);
+    task_terminal.addImport("product_task_state", task_state);
+    task_persistence.addImport("product_task_terminal", task_terminal);
     task_persistence.addImport("metawork_agent_contract", agent_contract);
     task_persistence.addImport("product_task_checkpoint_record", checkpoint_record);
     task_persistence.addImport("product_task_checkpoint_store", checkpoint_store);
@@ -3019,6 +3033,7 @@ fn wireAgentCore(
     task_execution.addImport("product_task_agent_session", task_agent_session);
     task_execution.addImport("product_task_state", task_state);
     task_execution.addImport("product_task_policy", task_policy);
+    task_execution.addImport("product_task_terminal", task_terminal);
     task_execution.addImport("product_task_worker_lease", task_worker_lease);
     task_execution.addImport(
         "product_agent_protocol_adapter",
@@ -3045,6 +3060,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_state", task_state);
     task_view.addImport("product_permission_decision", product_permission_decision);
     task_view.addImport("product_task_policy", task_policy);
+    task_view.addImport("product_task_terminal", task_terminal);
     task_view.addImport("product_task_recovery", task_recovery);
     task_runtime.addImport("product_task_view", task_view);
     const product_task = b.createModule(.{
@@ -3691,6 +3707,7 @@ fn wireAgentCore(
         .product_task_approval_job = task_approval_job,
         .product_task_state = task_state,
         .product_task_policy = task_policy,
+        .product_task_terminal = task_terminal,
         .product_task_execution = task_execution,
         .product_task_view = task_view,
         .product_instructions = product_instructions,

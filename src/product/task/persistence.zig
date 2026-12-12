@@ -9,6 +9,7 @@ const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const task_state = @import("product_task_state");
+const terminal_rules = @import("product_task_terminal");
 pub const security = @import("history_security.zig");
 pub const relocation = @import("history_relocation.zig");
 test {
@@ -1019,10 +1020,7 @@ pub const EnvironmentFaultWire = struct {
     }
 
     fn toRecord(self: EnvironmentFaultWire) error{Invalid}!agent.EnvironmentFault {
-        const limit = agent.EnvironmentFault.text_bytes;
-        if (self.tool.len == 0 or self.tool.len > limit or self.code.len > limit or
-            !std.unicode.utf8ValidateSlice(self.tool) or !std.unicode.utf8ValidateSlice(self.code))
-            return error.Invalid;
+        if (!terminal_rules.faultTextsLegal(self.tool, self.code)) return error.Invalid;
         // Restored as AgentCore's own breaker observation: it ended the Run.
         return .init(self.tool, self.code, 1, 1);
     }
@@ -4329,7 +4327,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
                 !std.mem.eql(u8, run.permission_interaction, "interactive")) or
             ((!terminalRunPhase(run.phase) or run.execution_generation == task.binding.execution_generation) and !std.mem.eql(u8, run.execution_protocol, task.binding.protocol)) or
             !validText(run.assistant, limits.max_assistant_message_bytes, true) or
-            !validText(run.diagnostic, limits.max_terminal_diagnostic_bytes, true) or
+            !terminal_rules.diagnosticLegal(run.diagnostic, limits.max_terminal_diagnostic_bytes) or
             run.next_activity_order == 0)
             return error.Invalid;
         if (run.additional_inputs.len > agent.max_submitted_inputs) return error.Invalid;
@@ -4338,7 +4336,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             _ = value.toRecord() catch return error.Invalid;
         }
         if (run.environment_fault) |value| {
-            if (run.cause == null or !std.mem.eql(u8, run.cause.?, "environment_unavailable")) return error.Invalid;
+            const cause = if (run.cause) |name| parseEnum(task_state.RunCause, name) else null;
+            if (!terminal_rules.faultBelongsTo(cause)) return error.Invalid;
             _ = try value.toRecord();
         }
         var previous_input_id: u64 = 0;
@@ -4538,7 +4537,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
     for (task.compacts, 0..) |compact, index| {
         if (compact.id == 0 or compact.after_run_id == 0 or
             !oneOf(compact.coverage, &.{ "pending", "covered", "excluded" }) or
-            !validText(compact.diagnostic, limits.max_terminal_diagnostic_bytes, true))
+            !terminal_rules.diagnosticLegal(compact.diagnostic, limits.max_terminal_diagnostic_bytes))
             return error.Invalid;
         for (task.compacts[0..index]) |previous|
             if (previous.id == compact.id) return error.Invalid;
@@ -4704,12 +4703,9 @@ fn validPermissionInteraction(value: []const u8) bool {
 }
 
 fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
-    const value = outcome orelse return false;
-    if (std.mem.eql(u8, phase, "failed"))
-        return oneOf(value, &.{ "failed", "dependency_contract_failure" });
-    return std.mem.eql(u8, phase, value) and oneOf(phase, &.{
-        "completed", "stopped", "cancelled", "interrupted",
-    });
+    const run_phase = parseEnum(task_state.RunPhase, phase) orelse return false;
+    const run_outcome = parseEnum(task_state.RunOutcome, outcome orelse return false) orelse return false;
+    return terminal_rules.phaseOutcomeLegal(run_phase, run_outcome);
 }
 
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {

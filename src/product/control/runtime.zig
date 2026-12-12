@@ -24942,6 +24942,39 @@ test "a Run that shows no environment fault serializes to the shared Renderer fi
     }
 }
 
+test "a Run fault at the bounds history accepts serializes to the shared Renderer fixture" {
+    // The longest tool and code a Run keeps, and a code that is empty: Task's
+    // acceptance and history accept them (task/terminal.zig), and the
+    // Renderer decodes the same fixture.
+    const expected = try std.json.parseFromSlice([]const std.json.Value, std.testing.allocator, @embedFile("environment_fault_bounds.fixture"), .{});
+    defer expected.deinit();
+    const Fault = struct { tool: []const u8, code: []const u8 };
+    for ([_]Fault{
+        .{ .tool = "mcp__metateam__ttttttttttttttttttttttttttttttttttttttttttttttttt", .code = "" },
+        .{ .tool = "工" ** 21 ++ "x", .code = "c" ** 64 },
+    }, 0..) |fault, index| {
+        try std.testing.expectEqual(@as(usize, 64), fault.tool.len);
+        var control = try testRuntime();
+        defer control.deinit();
+        const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+        try std.testing.expect(commitTerminal(run, .failed, .failed, .environment_unavailable, .reusable, "", false));
+        // Published with its Run, as commitRunTerminal does.
+        run.terminal_payload.environment_fault = .init(fault.tool, fault.code, 3, 3);
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(&control);
+        var storage: [96 * 1024]u8 = undefined;
+        const snapshot = try control.writeAggregateFixture(&storage);
+        const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer decoded.deinit();
+        const terminal = decoded.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("terminal").?;
+        const want = try std.json.Stringify.valueAlloc(std.testing.allocator, expected.value[index], .{});
+        defer std.testing.allocator.free(want);
+        const got = try std.json.Stringify.valueAlloc(std.testing.allocator, terminal, .{});
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+}
+
 test "Product view shares Run feedback and navigation with the index, manifest and Workspace" {
     const cases = [_]struct {
         outcome: RunOutcome,
