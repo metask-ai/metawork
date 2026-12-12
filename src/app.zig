@@ -700,8 +700,10 @@ const App = struct {
                 // Product Control holds the component's state; this
                 // coordinator runs its jobs, as the update one does.
                 self.component_downloads = .{ .engine = self.completion_transport.http };
-                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, control_storage.officeComponentManagement(), self.control_configuration.log_sink) catch |err| unavailable: {
+                const component_management = control_storage.officeComponentManagement();
+                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
                     if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
+                    office_component.reportUnavailable(std.heap.c_allocator, component_management, @embedFile("office_input_lock"), @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds())));
                     break :unavailable null;
                 };
                 if (self.office_component) |*component| component.start();

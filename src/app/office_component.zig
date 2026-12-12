@@ -67,6 +67,21 @@ pub const Coordinator = struct {
     }
 };
 
+/// When the installer cannot start, Product still learns that the component
+/// is unavailable instead of showing verifying for good: a failed recovery,
+/// for storage, the component directory being what could not be opened.
+pub fn reportUnavailable(a: Allocator, management: model.Management, input_lock: []const u8, now_ms: u64) void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const spec = model.Spec.selected(arena.allocator(), input_lock) catch null;
+    const description: model.Description = if (spec) |locked|
+        .{ .version = locked.version, .python = locked.python, .bytes = locked.bytes, .installed_bytes = locked.installedBytes }
+    else
+        .{ .version = "", .python = "", .bytes = 0, .installed_bytes = 0 };
+    const command = management.recover_fn(management.context, description) orelse return;
+    management.report_fn(management.context, now_ms, command.recover, .{ .finished = .{ .failed = .storage } });
+}
+
 pub const Installer = struct {
     arena: std.heap.ArenaAllocator,
     io: Io,
@@ -338,6 +353,8 @@ pub const Installer = struct {
         var count: usize = 0;
         var it = self.root.iterate();
         while (try it.next(self.io)) |entry| {
+            // Quitting stops the cleanup; the next startup does the rest.
+            if (self.cancel.isSet()) return;
             if (entry.kind != .directory) continue;
             if (retiredName(entry.name)) {
                 self.root.deleteTree(self.io, entry.name) catch {};
@@ -351,6 +368,7 @@ pub const Installer = struct {
             }
         }
         for (names[0..count]) |gen| {
+            if (self.cancel.isSet()) return;
             if (!self.retirable(&gen)) continue;
             var retired: [retired_prefix.len + 32]u8 = undefined;
             @memcpy(retired[0..retired_prefix.len], retired_prefix);
@@ -407,10 +425,17 @@ pub const Installer = struct {
 
     /// Bytecode Python writes beside a module it imports unless run with
     /// `-B`. It is derived from the verified sources, so an unlisted one is
-    /// not damage; every other file must match the inventory.
+    /// not damage; every other file must match the inventory. Python writes
+    /// it to `<name>.pyc.<id>` first, which an interrupted write leaves.
     fn bytecodeCache(path: []const u8) bool {
         const parent = std.fs.path.dirnamePosix(path) orelse return false;
-        return std.mem.eql(u8, std.fs.path.basenamePosix(parent), "__pycache__") and std.mem.endsWith(u8, path, ".pyc");
+        if (!std.mem.eql(u8, std.fs.path.basenamePosix(parent), "__pycache__")) return false;
+        if (std.mem.endsWith(u8, path, ".pyc")) return true;
+        const marker = std.mem.lastIndexOf(u8, path, ".pyc.") orelse return false;
+        const id = path[marker + ".pyc.".len ..];
+        if (id.len == 0) return false;
+        for (id) |c| if (!std.ascii.isDigit(c)) return false;
+        return true;
     }
 
     /// Written beside the inventory right after full verification: the size
@@ -444,7 +469,17 @@ pub const Installer = struct {
             try out.writer.print(":{d}", .{stat.size});
         }
         try out.writer.writeByte('}');
-        try dir.writeFile(self.io, .{ .sub_path = sizes_name, .data = out.written() });
+        const sizes = out.written();
+        var current: [4096]u8 = undefined;
+        if (sizes.len <= current.len) if (dir.readFile(self.io, sizes_name, &current)) |existing| {
+            if (std.mem.eql(u8, existing, sizes)) return;
+        } else |_| {};
+        // Replaced whole, so an interrupted write leaves the previous record.
+        var file = try dir.createFileAtomic(self.io, sizes_name, .{ .replace = true });
+        defer file.deinit(self.io);
+        try file.file.writeStreamingAll(self.io, sizes);
+        try file.file.sync(self.io);
+        try file.replace(self.io);
     }
 
     /// The startup check: the inventory is the locked one, and every listed
@@ -470,7 +505,7 @@ pub const Installer = struct {
         var sizes_it = sizes.object.iterator();
         while (sizes_it.next()) |entry| {
             if (entry.value_ptr.* != .integer or entry.value_ptr.integer < 0 or !entries.object.contains(entry.key_ptr.*)) return error.Checksum;
-            total += @intCast(entry.value_ptr.integer);
+            total = std.math.add(u64, total, @intCast(entry.value_ptr.integer)) catch return error.Checksum;
         }
         if (total != self.spec.installedBytes) return error.Checksum;
         var walk = try dir.walk(a);
@@ -896,8 +931,11 @@ pub const TestHarness = struct {
         const self = try a.create(TestHarness);
         errdefer a.destroy(self);
         self.* = .{ .allocator = a };
-        self.coordinator = try Coordinator.init(a, io, data_dir, input_lock, fetcher, .{}, .{ .context = self, .recover_fn = recover, .request_fn = request_, .report_fn = report }, sink);
+        self.coordinator = try Coordinator.init(a, io, data_dir, input_lock, fetcher, .{}, self.management(), sink);
         return self;
+    }
+    pub fn management(self: *TestHarness) model.Management {
+        return .{ .context = self, .recover_fn = recover, .request_fn = request_, .report_fn = report };
     }
     pub fn destroy(self: *TestHarness) void {
         self.coordinator.deinit();
@@ -1138,8 +1176,11 @@ test "Office component stays ready after Python writes bytecode beside the modul
     try gen.createDirPath(io, "python/Lib/__pycache__");
     try gen.writeFile(io, .{ .sub_path = "python/Lib/__pycache__/mod.cpython-313.pyc", .data = "bytecode" });
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
+    // And the temporary name an interrupted bytecode write leaves.
+    try gen.writeFile(io, .{ .sub_path = "python/Lib/__pycache__/mod.cpython-313.pyc.2512345678", .data = "partial" });
+    try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
     // Anything else not in the inventory is still damage.
-    for ([_][]const u8{ "python/Lib/__pycache__/notes.txt", "python/Lib/stray.pyc", "python/Lib/__pycache__/nested/mod.pyc" }) |extra| {
+    for ([_][]const u8{ "python/Lib/__pycache__/notes.txt", "python/Lib/stray.pyc", "python/Lib/__pycache__/nested/mod.pyc", "python/Lib/__pycache__/mod.pyc.tmp" }) |extra| {
         if (std.fs.path.dirnamePosix(extra)) |parent| try gen.createDirPath(io, parent);
         try gen.writeFile(io, .{ .sub_path = extra, .data = "extra" });
         try std.testing.expectEqual(model.Phase.repair_required, try small.relaunch(path));
@@ -1198,8 +1239,95 @@ test "Office component records the sizes of a verified generation" {
     try installer.verifyGeneration(SmallGeneration.name);
     try installer.recordSizes(SmallGeneration.name);
     var buffer: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("{\"python/Lib/mod.py\":10}", try installer.root.readFile(io, SmallGeneration.name ++ "/" ++ Installer.sizes_name, &buffer));
+    const record = SmallGeneration.name ++ "/" ++ Installer.sizes_name;
+    try std.testing.expectEqualStrings("{\"python/Lib/mod.py\":10}", try installer.root.readFile(io, record, &buffer));
     try installer.checkPublished(SmallGeneration.name);
+    // An unchanged record is left as it is; a changed one is replaced whole.
+    const first = try installer.root.statFile(io, record, .{});
+    try installer.recordSizes(SmallGeneration.name);
+    try std.testing.expectEqual(first.inode, (try installer.root.statFile(io, record, .{})).inode);
+    try installer.root.writeFile(io, .{ .sub_path = record, .data = "{\"python/Lib/mod.py\":11}" });
+    try installer.recordSizes(SmallGeneration.name);
+    try std.testing.expectEqualStrings("{\"python/Lib/mod.py\":10}", try installer.root.readFile(io, record, &buffer));
+}
+
+test "Office component that cannot start is reported unavailable instead of verifying" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The data directory is a file, so the component directory cannot exist.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-a-directory", .data = "" });
+    const blocked = try tmp.dir.realPathFileAlloc(io, "not-a-directory", a);
+    defer a.free(blocked);
+    var fetcher: TestFetcher = .{};
+    var product: TestHarness = .{ .allocator = a };
+    if (Coordinator.init(a, io, blocked, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, product.management(), null)) |started| {
+        var coordinator = started;
+        coordinator.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectEqual(model.Phase.verifying, product.snapshot().phase);
+    reportUnavailable(a, product.management(), @embedFile("office_input_lock"), 5);
+    try std.testing.expectEqual(model.Phase.failed, product.snapshot().phase);
+    try std.testing.expectEqual(model.Failure.storage, product.snapshot().reason.?);
+    try std.testing.expect(product.snapshot().version.len != 0);
+    try std.testing.expect(product.snapshot().installedBytes != 0);
+}
+
+test "Office component startup refuses recorded sizes whose sum overflows" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var fetcher: TestFetcher = .{};
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+    defer installer.deinit();
+    const gen = "generation-44444444444444444444444444444444";
+    try installer.root.createDirPath(io, gen);
+    const index = "{\"a\":\"00\",\"b\":\"00\",\"c\":\"00\"}";
+    try installer.root.writeFile(io, .{ .sub_path = gen ++ "/inventory.json", .data = index });
+    const max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(i64)});
+    try installer.root.writeFile(io, .{ .sub_path = gen ++ "/" ++ Installer.sizes_name, .data = "{\"a\":" ++ max ++ ",\"b\":" ++ max ++ ",\"c\":" ++ max ++ "}" });
+    var digest: [32]u8 = undefined;
+    Sha256.hash(index, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    installer.spec.indexSha256 = &hex;
+    try std.testing.expectError(error.Checksum, installer.checkPublished(gen));
+}
+
+test "Office component repair keeps a generation that verifies in full, without downloading" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var small: SmallGeneration = .{};
+    {
+        var fetcher: TestFetcher = .{};
+        var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+        defer installer.deinit();
+        try small.publish(&installer);
+        // Only the size record is lost; the contents are intact.
+        try installer.root.deleteFile(io, SmallGeneration.name ++ "/" ++ Installer.sizes_name);
+    }
+    var fetcher: TestFetcher = .{};
+    const c = try testComponent(path, &fetcher, null);
+    defer c.destroy();
+    small.narrow(&c.coordinator.installer);
+    c.start();
+    try awaitTest(c);
+    try std.testing.expectEqual(model.Phase.repair_required, c.snapshot().phase);
+    try std.testing.expect(c.request(c.snapshot().revision, .repair));
+    try awaitTest(c);
+    try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
+    try std.testing.expectEqual(@as(usize, 0), fetcher.calls());
+    var pointer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(SmallGeneration.name, try c.coordinator.installer.root.readFile(io, "current", &pointer));
+    try c.coordinator.installer.checkPublished(SmallGeneration.name);
 }
 
 test "Office component publication retries a rename refused for a moment, within its budget" {
@@ -1261,6 +1389,12 @@ test "Office component retires an idle generation under another name and removes
     // No process maps an image of this generation.
     try root.writeFile(io, .{ .sub_path = idle ++ "/" ++ Installer.image_reference, .data = "" });
     try root.writeFile(io, .{ .sub_path = cut_short ++ "/leftover", .data = "" });
+    // Quitting stops the cleanup before it touches anything.
+    c.coordinator.installer.cancel.set(io);
+    try c.coordinator.installer.retire(null);
+    try root.access(io, idle, .{});
+    try root.access(io, cut_short, .{});
+    c.coordinator.installer.cancel = .unset;
     c.start();
     try awaitTest(c);
     try std.testing.expectEqual(model.Phase.not_installed, c.snapshot().phase);

@@ -145,7 +145,7 @@ pub const Command = union(enum) {
     /// Clean up interrupted and retired work, then verify what is published.
     recover: Job,
     /// Publish a verified generation. With `reuse`, a published generation
-    /// that still verifies is kept instead of downloading again.
+    /// that still verifies in full is kept instead of downloading again.
     install: struct { job: Job, reuse: bool },
     cancel: Job,
 };
@@ -239,7 +239,9 @@ pub const Runtime = struct {
         self.view.phase = .downloading;
         self.view.reason = null;
         self.view.received = 0;
-        return .{ .accepted = true, .command = .{ .install = .{ .job = self.begin(), .reuse = action == .install } } };
+        // Installing and repairing keep a published generation that verifies
+        // in full; only reinstalling always assembles a new one.
+        return .{ .accepted = true, .command = .{ .install = .{ .job = self.begin(), .reuse = action != .reinstall } } };
     }
 
     /// False when the report is for a job that is not the current one.
@@ -310,7 +312,7 @@ test "Office component state starts verifying and settles on what recovery found
     try std.testing.expect(!damaged.request(1, .install).accepted);
     const repair = damaged.request(1, .repair);
     try std.testing.expect(repair.accepted);
-    try std.testing.expect(!repair.command.?.install.reuse);
+    try std.testing.expect(repair.command.?.install.reuse);
 }
 
 test "Office component installation runs once per revision and reports progress" {
