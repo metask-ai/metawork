@@ -995,6 +995,9 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 5. `refactor(renderer): run the model configuration commands through useHostCommand`：唯一的试点调用点。
 6. `test(renderer): keep the Host runtime in services/react and the providers in app/`：R7、R8 的新检查和样例，`project-structure.md`。
 7. 本节，以及 §10.1 D 行、§5.3、§5.4 的指引。
+8. `fix(renderer): render a store change in the batch that wrote it`：开 PR（#539）后 CI 发现的问题，见下面「CI 发现的问题」。
+9. `test(renderer): wait for the batched store render, not a fixed delay`：提交 8 的批次测试不再依赖固定时长。
+10. 本节的更正和 CI 问题的记录。
 
 **`useHostCommand` 定稿合同**（`services/react/host-command.ts`）：
 
@@ -1063,8 +1066,10 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - `stores/` 因此可以只取 i18n 的**类型**（消息按目录类型命名），值导入仍违规。
 
 **在 React 里读 store：不放开 R6，加 `stores/react/` 一层。**它对 `stores/` 就像 `services/react/` 对 `services/`：store 的 React 绑定单独成层，`stores/` 本身仍不导入 React，接纳中枢和 Node 测试都能直接用 store。这一层只依赖 `stores/`、`contracts/` 和 React，不放 `.tsx`，只有组合层（根文件、app、features）能导入。§9 最终形态的 R6 本来只禁 `.tsx`；这样做更严，也和已批准的 `services/react` 分法一致。
-- `useStore(store, select?, equal?)`：`useSyncExternalStore`，selector 的缓存照 React 的 `useSyncExternalStoreWithSelector`，内联 selector 也安全。没有另加 `useSnapshot`：功能读快照写 `useStore(snapshotStore, select)`，第一个读者（PR 1）要别名再加。
-- App 用它渲染反馈。反馈的更新因此以同步优先级渲染，不再和同一续体里之后的 `setState` 合批；核对过没有 effect 依赖 `statuses`，所以只影响帧，不影响逻辑，8 个套件不变。
+- `useStore(store, select?, equal?)`：订阅 store，变化时在**写入方的那一批**里重新渲染（监听器里调 `setState`，和 App 原来的 `setStatuses` 同一个时机）；选择结果用 `equal` 判等，相等就不渲染、保持同一个引用；内联 selector 安全。**不用 `useSyncExternalStore`**：它的更新总以同步优先级在微任务里渲染，会把同一批里排在前面的其他状态一起提前提交，而排在后面的状态留到下一次。迁移期间 App 还持有大量和 store 一起变化的状态（渲染用的快照、就绪），这样会提交出今天不存在的组合。代价是并发渲染时同一个 store 可能读到两个值；我们没有读 store 的并发渲染。等 App 不再持有和 store 写入同批变化的状态时，再评估换回 `useSyncExternalStore`。
+- 最初的提交（`267e88c2`）用的是 `useSyncExternalStore`，判断是「没有 effect 依赖反馈状态，只影响帧」。这个判断错了，CI 发现了问题，见下面「CI 发现的问题」。
+- 没有另加 `useSnapshot`：功能读快照写 `useStore(snapshotStore, select)`，第一个读者（PR 1）要别名再加。
+- App 用它渲染反馈。
 
 **`NavigationActions`**（`stores/navigation.ts`）：`openTask(taskId)`、`openNewTaskDraft(projectId | null)`、`openAppPage(route)`、`openSettings(target?)`，取自 §7 的跨功能入口。`ShellRoute`、`SettingsFocusTarget` 随它移进 `stores/navigation.ts`（原在 `feedback-state.ts` 和 `SettingsPage.tsx`）。Context 在 `stores/react/navigation.ts`，`useNavigationActions()` 给功能，`NavigationProvider` 只给 app（R8）。App 提供一个身份不变的对象，调用最近一次渲染的实现；实现留在 App.tsx，PR 9 移到 `app/navigation.ts`。本 PR 没有功能使用它。
 
@@ -1078,13 +1083,24 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 每条新样例都在旧守卫下逐条跑过，13 条全部漏过；新守卫全部报对规则号。在真实源码树里临时植入：`McpPage.tsx` 导入 `HostProvider`（R7）、`useSkillScope.ts` 取 `HostRuntime` 类型（R7）、`TaskList.tsx` 导入 `NavigationProvider`（R8）、`feedback-state.ts` 值导入 i18n（R5）、`stores/selectors.ts` 导入 `useStore`（R5）、`stores/react/use-store.ts` 取 `services/client.ts` 的类型（R5），都报出对应规则，已还原。
 - R10：`App.tsx` 上限仍是 103：试点删掉的代码里没有 `client.<member>`。
 
-**测试**：新文件 `host-command`（11 个用例，含纯登记）、`host-read`（8 个）、`feedback-store`（5 个）、`store-bindings`（6 个，`useStore` 和导航 Context）。三处变异都被拦住：`useHostRead` 不按受众过滤、`useHostCommand` 不比较代次、`pending` 不按代次记账；「不比较代次」原来会让一个用例挂住，改成断言 stale 时没有发出刷新，现在 3 ms 失败。
+**测试**：新文件 `host-command`（11 个用例，含纯登记）、`host-read`（8 个）、`feedback-store`（5 个）、`store-bindings`（7 个，`useStore` 和导航 Context）；`task-archive-visibility` 另加 1 个整页用例（见「CI 发现的问题」）。三处变异都被拦住：`useHostRead` 不按受众过滤、`useHostCommand` 不比较代次、`pending` 不按代次记账；「不比较代次」原来会让一个用例挂住，改成断言 stale 时没有发出刷新，现在 3 ms 失败。
 
 **代次语义差异**：没有，行为测试的断言一行没改。核对过的结构变化：
-- 反馈 store 经 `useSyncExternalStore` 渲染：见上，只影响渲染帧。
+- 反馈 store 经 `useStore` 渲染，和原来的 `setStatuses` 同一批：用下面「CI 发现的问题」里的探针核对过，启动时的提交序列和 main 逐次相同。
 - App 的代次 ref 改读会话：provider 在调用中枢的 `onGeneration` **之前**更新它，原来 App 在中枢中途（清空历史请求之后）才更新。这之间的代码（`inputHistoryReader.clear`、`resetFeedbackContext`、清历史读取记录）都不读它。
 - 试点的「不可用」改看最近一次提交的会话，原来看定义 `runExecutionCommand` 的那次渲染的闭包；从事件处理器调用时两者相同。
 - 反馈 store 挂载时清空发生在 App 的 layout effect 之后；App 的 4 个 layout effect 都不写反馈。
+
+**CI 发现的问题（12-12，PR #539 的 macOS Node 测试）**：
+- 现象：`task-archive-visibility` 的「restore failure stays actionable on the archived settings row」在第一步失败，找不到「Archived tasks」链接，耗时 5,197 ms，正好是测试库 5 秒的等待上限。同一次运行里另外两个走同一个 `openArchives` 的用例通过；Windows 通过。main 上 macOS 最近 5 次运行里这个用例 148–545 ms，不在超时边缘。
+- 原因：测试等任务列表出现后马上发「打开设置」快捷键，App 在 `bridgeUnavailable` 时会忽略它。启动时连接的顺序是：安全代次失效 → 接纳快照 → ping → `onReady(true)`。安全代次失效会写反馈 store（`clearSecurityFeedback` 每次返回新对象）。用 `useSyncExternalStore` 时，这次写入以同步优先级在微任务里渲染，把已经排队的快照一起提前提交，`ready` 要到 ping 之后的下一个任务才提交，中间有一段「任务列表已显示、会话仍不可用」。测试只要在这段里发快捷键，快捷键就被吞掉。main 上快照和 `ready` 都是普通优先级，在同一次提交里出现。
+- 证据：
+  - 用 React `Profiler` 写了一个只在本地用的探针，记录启动时每次提交「有没有任务行」「New task 按钮是否因不可用而禁用」。main（`8570e22f`）三次都是 `-U -U -U LR LR LR LR LR LR`，从不出现「有列表且不可用」；PR 的 `beecc983` 三次都是 `-U -U -U -U -U LU LU LU LR …`，列表出现后还有 3 次提交不可用。
+  - 二分：`2ffafff1` 和 main 相同，`267e88c2`（反馈 store 和 `useStore`）起出现。
+  - 本地复现：单独跑这个用例 12 次都通过（约 0.57 秒），时机碰不上；在旧实现上一边跑完整 `test:node` 制造负载、一边循环跑整个测试文件 8 次，原来的失败复现 1 次，同样是 5 秒超时。
+- 修复：`useStore` 改为在写入方的批次里渲染（见上）。探针在修复后三次都是 `-U -U -U LR …`，和 main 相同。
+- 新增两个确定性的测试，换回旧实现都会失败：`store-bindings` 的「a store write renders in the batch of the code that wrote it」（在 React 事件之外先写 store、一个微任务后再 `setState`，两者必须同一次渲染）；`task-archive-visibility` 的「the Task list first shows with the session ready」（启动时任务列表出现的每一刻，New task 都可用）。
+- 修复后：在完整 `test:node` 的负载下循环跑整个测试文件 8 次，全部通过，这个用例 258–432 ms。
 
 **和方案的差异**：
 
@@ -1093,6 +1109,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 | App.tsx 减少 | −250 ~ −300 | −38（7,680 → 7,642） | 本 PR 按说明不搬调用点：17 处 begin/settle 和其余 39 处代次比较都还在 App 里，用旧名接到新机制上，随各功能 PR 换成 `useHostCommand`。导航接线加了 24 行，反馈 −57，试点 −7 |
 | 反馈端口 | `{ begin, settle }` | `begin` 返回 settle | 见上表 |
 | `useSnapshot` | §4.2 有 | 没加，给了通用的 `useStore` | 没有快照的读者；`useStore(snapshotStore, select)` 就是它 |
+| React 里读 store | §4.1：`useSyncExternalStore` 加 selector | 订阅后在写入方的批次里渲染 | 迁移期间 store 和 App 的状态同批变化，`useSyncExternalStore` 会提交出不存在的组合（CI 发现，见上） |
 | R6 | §9 最终形态只禁 `.tsx` | 不放开，加 `stores/react/` 一层 | 见上 |
 | `stores/` 的依赖 | 只有 `contracts/` | 另可取 i18n 的类型 | 反馈记录要显示哪条消息 |
 | `pendingScopes.ts` | §3.4：并入进行中登记 | 没动 | 它给任务操作的 `task:<id>` 用，换成登记就要搬任务列表的调用点，归 PR 10 |
@@ -1109,8 +1126,8 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。
 - 渲染整个 App 的 8 个套件：改到 App.tsx 的 5 个提交（1–5）各跑一次，每次 499/499。
 - 受影响模块的使用方：`app-navigation`、`feedback-coordination`、`skills-center`、`host-session`、`app-connection`、`account-panel`、`task-completion-receipt`、`text-context-menu`、`renderer-errors`、`new-task-model-selection` 和两个边界套件，都通过（逐个提交跑过相关的那几个）。
-- 新测试：`host-command` 11、`host-read` 8、`feedback-store` 5、`store-bindings` 6，共 30 个；边界两个套件 94/94。
-- 完整 `npm run test:node`（HEAD 为提交 6，之后只改了本文）：1,918 个用例，1,908 通过、10 跳过、0 失败；比 PR C 合入后的 1,888 多的 30 个就是上面的新测试。
+- 新测试：`host-command` 11、`host-read` 8、`feedback-store` 5、`store-bindings` 7，加上 `task-archive-visibility` 的 1 个，共 32 个；边界两个套件 94/94。
+- 完整 `npm run test:node`：提交 6 上 1,918 个用例，1,908 通过、10 跳过、0 失败。修复 CI 问题后（同时在负载下循环跑 `store-bindings` 和 `task-archive-visibility` 各 6 次，全部通过）1,920 个用例，1,910 通过、10 跳过、0 失败；比 PR C 合入后的 1,888 多的 32 个就是上面的新测试。修复后的第一次全量里，新加的批次测试因为只等了固定 20 ms、在负载下还没等到渲染而失败过一次（看到的是「没有渲染」，不是被拆开的渲染），已改成等到那次渲染为止（提交 10）。
 - `git diff --stat 8570e22f..HEAD`：没有 CSS、`i18n/`、`contracts/__fixtures__/`、`build.zig`、Zig 文件的改动；DOM 只多了三层不渲染元素的 Context provider（导航、Host 运行时、进行中登记）。
 
 ## 11. 长期文档要改的地方（问题 9）
