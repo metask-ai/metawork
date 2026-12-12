@@ -750,7 +750,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | B | **12-12 做了合同、fixture 和 `services/` 三件，实施记录见 §10.5；`app-state/` → `stores/` 挪到 PR C 做了（§10.6）。** 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
 | C | **12-12 已做，实施记录见 §10.6。** `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350（实际 −72：接纳中枢留在 App.tsx，见 §10.6） |
 | D | **12-12 已做，实施记录见 §10.7。** `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300（实际 −38：本 PR 不搬调用点，见 §10.7） |
-| 1 | 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60 |
+| 1 | **12-12 已做，实施记录见 §10.8。** 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60（实际 −62） |
 | 2 | MCP | 17 个命令，都是「提交然后刷新」，内部耦合低。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200 |
 | 3 | Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200 |
 | 4 | 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370 |
@@ -768,7 +768,9 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 
 ### 10.2 每个 PR 怎么证明行为不变
 
-1. **搬家 PR 不改行为测试的断言。** 能改的只有 import 路径。断言如果要改，只允许一种情况：§5.2 的代次语义差异（D9），而且要在 PR 正文里逐条列出，每条配一个新测试。
+1. **搬家 PR 不改行为测试的断言。** 用户可见行为的断言一条都不能改。断言如果要改，只允许一种情况：§5.2 的代次语义差异（D9），而且要在 PR 正文里逐条列出，每条配一个新测试。
+   - 测试里的接线可以改（12-12 定，功能迁移 1 之后放宽，原来只许改 import 路径）：props 怎么提供、harness 怎么搭，以及 import 路径。每处接线改动都在 PR 正文里列出。
+   - 测试调用或打桩的请求方法名，可以随 D13 改成 `services/requests/` 里的新名字（12-12 定）。这是机械改名，不算改断言，也在 PR 正文里列出；不为它单独开 PR。
 2. **每个 PR 都跑渲染整个 App 的 8 个套件**（§1）。它们经 Vite SSR 渲染整个 App，搭配假的 `window.zero`，覆盖面最大；再加上该功能自己的套件，以及引用被移动模块的测试（「定向测试要带上使用方」）。
 3. `npm run check`（wire 检查加 `tsc --noEmit`）和改写后的边界测试，包括棘轮。
 4. 审查清单：不改 i18n 文案、CSS、DOM 结构和快照 fixture。用 `git diff --stat` 确认这几类文件没有出现在改动里。
@@ -1130,6 +1132,92 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 完整 `npm run test:node`：提交 6 上 1,918 个用例，1,908 通过、10 跳过、0 失败。修复 CI 问题后（同时在负载下循环跑 `store-bindings` 和 `task-archive-visibility` 各 6 次，全部通过）1,920 个用例，1,910 通过、10 跳过、0 失败；比 PR C 合入后的 1,888 多的 32 个就是上面的新测试。修复后的第一次全量里，新加的批次测试因为只等了固定 20 ms、在负载下还没等到渲染而失败过一次（看到的是「没有渲染」，不是被拆开的渲染），已改成等到那次渲染为止（提交 10）。
 - `git diff --stat 8570e22f..HEAD`：没有 CSS、`i18n/`、`contracts/__fixtures__/`、`build.zig`、Zig 文件的改动；DOM 只多了三层不渲染元素的 Context provider（导航、Host 运行时、进行中登记）。
 
+### 10.8 功能迁移 1 实施记录：定时任务（12-12，基于 main `e58887f1`）
+
+**提交**（每个提交单独通过 `npm run check`、边界测试和定时任务的套件；改到 App.tsx 或 `services/` 的都跑了渲染整个 App 的 8 个套件，每次 501/501）：
+1. `refactor(renderer): give the command timeout error a module of its own`：纯搬动。`BridgeCommandTimeoutError` 原样移到 `services/command-timeout.ts`，R11 登记它服务的通道。`client.ts` 照旧抛出并转导出（和它转导出 `RendererBridgeContractError` 一样），所以 App 和 5 个测试的导入路径不变。页面改从新模块导入，R7 唯一的登记例外删掉（§13）。守卫样例：原来「登记例外」的正例改为从新模块导入；新增反例「页面从 `client.ts` 值导入超时类」，报 R7。
+2. `refactor(renderer): move the scheduled task commands out of App`：纯搬动。6 个命令和 `commitScheduleMutation` 原样进 `features/scheduled-tasks/hooks.ts` 的 `useScheduledTaskCommands`，窄端口是 `Pick<BridgeClient, 6 个方法>`；页面接线（加载态、`disabled` 的规则、打开 Task 前的检查）原样进 `ScheduledTasks.tsx`。App 渲染 `<ScheduledTasks snapshot openTask />`。R10：103 → 97。
+3. `refactor(renderer): run the scheduled task commands through useHostCommand`：改用新机制，加上三条代次语义差异的测试（见下）。
+4. `refactor(renderer): type each useHostCommand call by its own result`：机制改进（见「机制好不好用」第 2 条）。
+5. `refactor(renderer): move the scheduled task requests into services/requests`：D13 的第一个命名空间（见「机制好不好用」第 4 条）。
+6. 本节、§10.1 第 1 行、§10.2 和 §13。
+
+**结构**：
+- `ScheduledTasksPage.tsx`（视图）的 props 不变：回调返回 Promise，忙闲、错误、编辑器都由页面自己管。原因是 `scheduled-tasks.test.mjs` 52 个用例里有 48 个经 props 驱动页面，而 §10.2 只许改导入路径。
+- `ScheduledTasks.tsx`（组装）：用 `useStore(snapshotStore)` 读快照，用 `useHostSession()` 取 `generation`、`unavailable`，用 `useNavigationActions().openTask` 打开 Task，再调 `useScheduledTaskCommands()`；页面以 `key={generation}` 挂载。
+- `services/requests/scheduled-tasks.ts`：`ScheduledTaskRequests`，6 个请求从 `BridgeClient` 原样搬来，方法按命令名叫 `create`、`update`、`setEnabled`、`runNow`、`delete`、`recoverStore`。它接收 client 的 `invoke`，所以超时和传输照旧，也不导入 client（没有循环导入，写法同 `FilePreviewLoader`）。client 以 `client.scheduledTasks` 提供它。
+- `hooks.ts`：窄端口 `Pick<BridgeClient, "scheduledTasks">`。一个 `useHostCommand({ refresh: true, refreshOnError: true })` 跑 6 个命令。`settledValue` 按页面回调的约定交回结果：`settled` 给值；`failed` 抛原错误；`unavailable`、`busy` 抛错，表示没发出；`stale` 返回一个永不 settle 的 Promise。
+- App.tsx 里只剩 `<ScheduledTasks />`，没有 props。定时任务原来没有命令栏反馈，也没有 App 里的代次比较（§5.2 列为「没有按代次过滤」），所以 App 的 39 处代次比较、begin/settle 数都不变。
+
+**快照改从 store 读**：核对过和 App 渲染的快照等价。
+- 字段：reducer 只合并 `taskPage` 相关的字段；页面的范围里 `taskId` 为 null，没有 `taskPage`，页面用到的字段两边是同一份。
+- 清空：换代、安全失效时，中枢在同一个回调里既清 store 又 dispatch；安全失效只对当前代次发出，reducer 的代次判断挡不到它。两边都在同一时刻变成「没有定时任务」，显示加载态。
+- 批次：`useStore` 在写入方的批次里渲染（§10.7），和 App 的 dispatch 同一次提交。
+- 下面的提交级对照也覆盖了这一点。
+
+**机制好不好用**（本 PR 的另一个用处）：
+1. `useHostCommand` 本身好用。`refresh`、`refreshOnError` 正好就是原来的 `commitScheduleMutation`；换代和不可用的判断不用自己写。`useStore(snapshotStore)` 直接可用，不用另加 `useSnapshot`。`NavigationActions.openTask` 也没有问题。
+2. **已改（提交 4）**：`run` 的结果类型原来跟着实例走。一个功能的几个命令返回类型不同，又要共用一个实例（`pending`、`exclusive` 都按实例算），就只能逐个 cast，或者每个命令建一个实例。提交 3 用了一处 cast，提交 4 把 `run` 改成每次调用各自的类型 `run<R extends T>`，T 仍是选项看到的上界，cast 随之删掉。只改类型，运行时不变。用一个临时文件让 tsc 核对过：值保留调用的类型，超出上界的调用报错。PR D 的试点不用改。
+3. **12-12 已定（主会话）**：本 PR 维持下面的做法；以后的功能 PR，新视图直接收 outcome 更自然时就那样做，§10.2 已放宽为「行为断言不改，测试接线可以改，逐处列出」。原来的分析：结果模型和「回调 props、页面自管忙闲」的视图不贴。`useHostCommand` 要调用方看 `kind`：`stale` 时不动界面，忙闲随换代清零（`pending`）。而页面和共享组件 `ConfirmationNotice` 都经 Promise 回调测试，自己持有 busy。本 PR 的做法是：`stale` 永不 settle，页面 await 之后的代码不会跑；页面按代次 key 重挂，busy、编辑器、确认框随旧代次一起丢掉。这样页面和这 48 个用例都不用改，但 hook 的 `pending` 没用上，「永不 settle」也是一条要写明的约定。如果不按代次 key，页面的 busy 会一直卡着（变异核对过）。MCP 也是这种视图：`mcp-page.test.mjs` 的用例经 props（`management` 和 `on*` 回调）渲染 `McpPage`；Skill 管理页没有核对。建议 PR 2 之前定一个做法：
+   - a. 照本 PR：组装组件、结果适配、按代次 key。改动最小；代价是换代时页面的局部状态（编辑中的草稿）一起丢，不过真实应用里原来基本也是这样（见代次差异第 2 条）。
+   - b. 视图直接收 outcome，或者直接调 hook，忙闲用 `command.pending`。语义最干净，换代后草稿能留下；代价是视图测试的夹具要改（假回调改成返回 outcome），不符合 §10.2「只改导入路径」，要逐个 PR 放宽这一条。
+   - 当时的建议：靠 props 测试的现有视图用 a；新写或整体重写的视图用 b。
+4. **12-12 已定（主会话），已做（提交 5）**：D13 要求随功能 PR 把 `client.ts` 的请求逐个搬到 `services/requests/<domain>.ts`，写法是 `client.scheduledTasks.create(…)`。这和原来的 §10.2 冲突：3 个测试文件里有 6 处直接调用或打桩平铺的方法名。定下的做法是允许功能 PR 把这些调用名改成新的请求名（机械改名，不算改断言，PR 正文里列出），不单独开 PR；§10.2 已写入。本 PR 就把定时任务的请求拆出来，作为后面的样板：
+   - 每个 Host 命名空间一个类，构造时接收 client 的 `invoke`，方法按命令名起名；client 上挂一个同名只读字段；功能的端口写 `Pick<BridgeClient, "<命名空间>">`。
+   - 改名清单：`scheduled-tasks` 4 处（`createScheduledTask`、`setScheduledTaskEnabled`、`runScheduledTaskNow`、`deleteScheduledTask` → `scheduledTasks.create`、`.setEnabled`、`.runNow`、`.delete`）；`bridge-client` 1 处（`recoverScheduledTaskStore` → `scheduledTasks.recoverStore`）；`model-setup` 1 处（`BridgeClient.prototype` 上的 `createScheduledTask` 打桩 → `ScheduledTaskRequests.prototype` 上的 `create`，另加一行加载新模块）。断言都没动。
+   - 打桩：请求挂在实例字段上，测试要在请求类的原型上打桩，不能再在 `BridgeClient.prototype` 上。后面的命名空间照此办理。
+5. 小处：`NavigationActions.openTask` 调的是最近一次渲染的 `openTask`，App 原来调的是发起那次渲染的。区别只在它里面「是否已归档」的判断看哪份快照。页面自己「快照里有没有这个 Task」的检查仍用发起那次渲染的快照，和原来一样。
+
+**代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/scheduled-tasks-host.test.mjs`）：
+1. 换代后才回来的结果不再进页面：不刷新，不打开 Task，不显示错误。原来会在新代次里再读一次快照；Run now 的结果会打开 Task（如果快照里列着它）；失败会显示错误。测试：「a result that arrives in a newer generation is dropped: no refresh, no Task opened」「a failure that arrives in a newer generation shows nothing」。
+2. 换代后总是换一个新页面：编辑器和草稿关掉，忙闲清零。原来只要两个代次之间渲染过一次清空后的快照，页面就已经卸载、重新挂载。真实 WebView 里新快照要再等一次原生消息，基本都会先渲染这一次。只有换代和新快照挤进同一批时，页面才会留着，而且 busy 一直卡到旧结果回来；jsdom 测试里就是这种情况。测试：「a new generation shows a page of its own: an open editor and its draft close」，以及第 1 条测试里的「新代次那一帧 Run now 就能点」。
+3. 会话不可用时，确认「重置定时任务存储」不再发出，确认框显示恢复失败；原来照样发出。这来自 `useHostCommand` 的 `unavailable` 判断（§5.3）。页面上别的按钮在不可用时本来就禁用，只有 `ConfirmationNotice` 的确认按钮不看 `disabled`。测试：「store recovery confirmed after the session became unavailable is not sent」。
+- 变异核对：`hooks.ts` 换回原来的 `commitScheduleMutation`，第 1、3 条的 3 个用例失败；去掉 `key`，第 1 条「Run now 就能点」和第 2 条失败。第一次做这个核对时测试占满了内存，原因和修法见下面「一次变异核对占满内存」。
+- 行为测试的断言一行没改。现有测试只改了提交 5 里的 6 处请求方法名和一行模块加载（见「机制好不好用」第 4 条），以及边界测试的样例和上限。
+
+**一次变异核对占满内存（12-12 23:26，已查清）**：去掉 `key` 做变异核对时，`node --test scripts/scheduled-tasks-host.test.mjs` 占到 21.6 GB，机器只剩 0.1 GB，另一个会话的 Zig 编译因此 OutOfMemory。
+- 原因不在产品代码，在测试写法。那次运行里，编辑器按预期没有关，`waitFor(() => assert.equal(screen.queryByRole("dialog", …), null))` 每 50 ms 失败一次。`assert.equal` 失败时，Node 生成错误消息会以 `depth: 1000`、`getters: true` 展开实际值，而实际值是 jsdom 元素，展开会经它的 getter 走遍整个文档和 React fiber。
+- 证据：在 1 GB 的 V8 堆上限加 2.5 GB 的外部看门狗下复现：
+  - 原写法 7 秒涨到 4 GB 被杀，单独一次失败的 `assert.equal(element, null)` 也在约 1.5 秒内超过 2.5 GB；
+  - 同一状态改为比较「有没有」，5 秒后按 `waitFor` 超时正常失败，81 次轮询之间 React 提交 0 次（没有渲染循环），峰值 370 MB。
+- 修法：新测试里不把 DOM 元素交给断言，统一用 `assertNotShown(element, what)` 比较是否为 null。已并入提交 3；修好后在 HEAD 上 6/6 通过，两种变异下照样失败，峰值都不到 400 MB。
+- 现有测试里同样的写法很多（单行的 `assert.equal(query…, null)` 约 426 处、16 个文件，`assert.equal(document.activeElement, …)` 67 处、9 个文件）。它们只在断言失败时才会这样，本 PR 不改，建议单独处理。之后的功能 PR 新写测试时不要比较 DOM 元素；跑可能失败的测试（比如变异核对）时设内存上限，并先确认没有别的 `zig`、`node --test` 在跑。
+
+**渲染批次核对**（照 §10.7 的提交级对照）：本地探针不提交，放在共享笔记 `frontend-migration-1-commit-probe.test.mjs.txt`。它在整页 App 上用 React `Profiler` 记录每次提交时页面的状态：页面、加载态还是工作台，编辑器，保存中，Run now 是否禁用，确认框，行数，错误文字，当前 Task；同时记下读快照的次数。main 的树用 `git archive` 取出，和本分支交替跑：提交 3 之后各 3 次，提交 4 之后各 2 次。
+- 9 个普通场景每次提交的序列和读快照次数都和 main 相同：进入页面、新建成功、新建超时、Run now 新建 Task、Run now 返回已列出的 Task、Run now 被拒、暂停、删除、重置存储。
+- 不同的只有 2 个换代场景，就是上面的第 1、2 条。main 上，换代后回来的 Run now 结果打开了 Task 3，多读了 2 次快照；新建的失败在换代后显示错误，多读 1 次，而且换代后编辑器仍开着、显示保存中。本分支上两者都没有提交，读 0 次，换代时页面已经是新的。
+
+**看到但没改的**（已记入 §13）：
+- 「立即运行」不会打开它刚建的 Task。页面在 await 之后调的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有」用的是点击前的快照，刚建的 Task 不在里面，就直接返回了。探针：Run now 返回已列出的 Task 时跳到工作台；返回新建的 Task 时停在原页（main 和本分支一样）。本 PR 保持原样。
+
+**迁移之后要做的**（12-12 用户定，不进本 PR；本 PR 合并后从最新 main 单独开一个小分支）：
+- 在定时任务页点「立即运行」后，自动打开刚建好的 Task（用户原话「自动打开」）。
+- 只在用户亲手点「立即运行」、并且 Host 确认已经建好 Task 之后才打开；到点自动触发的不抢焦点。
+- 用 `NavigationActions.openTask` 打开，不另写跳转。
+- Host 确认之前用户已经离开定时任务页的，不跳过去（不打断用户），在那个 PR 的正文里写明。
+- 测试：点立即运行 → 打开新 Task；自动触发 → 不跳转。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −60 | −62（7,642 → 7,580） | — |
+| R10 | 按实际调低 | `App.tsx` 103 → 97 | 6 个定时任务命令 |
+| 结构 | §4.3：页面自己调 hook，App 只剩几个 props | 组装组件 `ScheduledTasks` 加不变的视图 | 页面的 48 个用例经 props 驱动（见第 3 条，12-12 定本 PR 维持） |
+| 类型化请求 | D13：搬到 `services/requests/` | 搬了，`services/requests/scheduled-tasks.ts`（提交 5） | 原先和 §10.2 第 1 条冲突，12-12 定为允许改调用名（见第 4 条） |
+| `useSnapshot` | §4.2 有 | 没加，直接 `useStore(snapshotStore)` | 用不着别名 |
+| 错误类 | §13：移到单独的模块 | `services/command-timeout.ts`，`client.ts` 转导出 | 调用方的导入路径不变 |
+| R7 登记例外 | §13：PR 1 删 | 删了 | — |
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）：每个提交都通过。`npm run format:check`：通过。
+- 渲染整个 App 的 8 个套件：提交 1–5 各跑一次，每次 501/501。
+- 定时任务的套件：`scheduled-tasks` 52/52（每个提交都跑）；新文件 `scheduled-tasks-host` 6/6（提交 3 起）。
+- 用到被挪动模块的测试：`bridge-client`、`attachment-receive`（超时类），`host-command`、`store-bindings`（提交 4 改了 `host-command.ts` 的类型），都通过。提交 5 上，边界、两个定时任务套件、`bridge-client`、`host-command` 和 8 个整页套件一起跑，627/627。
+- 边界两个套件：真实源码树没有违规；R7 登记例外已清空；R10 的 `App.tsx` 上限等于实测的 97。
+- 完整 `npm run test:node`（提交 5）：1,928 个用例，1,918 通过、10 跳过、0 失败，其中 6 个是新的 `scheduled-tasks-host`。是在看门狗下跑的：每个进程堆上限 2 GB，整个进程树的工作集超过 14 GB 就杀。实际峰值 8.6 GB，用时 102 秒。跑之前确认过没有别的 `zig`、`node --test` 在跑。
+- `git diff --stat e58887f1..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动；DOM 结构不变（组装组件不渲染元素，加载态的 `<p>` 原样搬过去）。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -1158,8 +1246,9 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 ## 13. 看到但不在本方案范围的问题（实施时别顺手改）
 
 - `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。
-- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。
-- `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。
+- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8）。
+- `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。PR 1 已做：`services/command-timeout.ts`（§10.8）。
+- 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。
 
 ## 14. 决定（12-12 用户已批准）
 
