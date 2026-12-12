@@ -3233,14 +3233,15 @@ test "single-instance switch restores a hidden window and Later allows another p
     try std.testing.expectEqual(.interaction_required, host.handleInstanceRequest(request));
 }
 
-test "single-instance secondary file contains only header and legacy result" {
+test "single-instance secondary file contains only header and launch result" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    var report: app_single_instance.LaunchReport = .{ .result = .legacy_unsupported, .stage = .reply, .attempts = 1, .failure = .legacy, .reply_len = 12 };
-    @memcpy(report.reply_storage[0..12], "MWACK001\x01\x00\x03\x00");
+    // A peer speaking another protocol revision: its reply does not decode.
+    var report: app_single_instance.LaunchReport = .{ .result = .failed, .stage = .reply, .attempts = 1, .failure = .incompatible, .reply_len = 12 };
+    @memcpy(report.reply_storage[0..12], "MWACK001\x03\x00\x03\x00");
     logSecondary(io, .{ .directory = path, .session = @splat(1) }, &report, error.ActivationFailed);
     var name_buffer: [32]u8 = undefined;
     const filename = try logging.testing.currentFilename(.launch, &name_buffer);
@@ -3251,7 +3252,7 @@ test "single-instance secondary file contains only header and legacy result" {
     try std.testing.expect(std.mem.indexOf(u8, header, "\"event\":\"log.header\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "\"build_commit\":") != null);
     const result = lines.next().?;
-    for ([_][]const u8{ "\"event\":\"app.launch_result\"", "\"peer_protocol\":1", "\"peer_reply\":\"incompatible\"", "\"peer_version\":null", "\"peer_commit\":null", "\"peer_build_type\":null" }) |field|
+    for ([_][]const u8{ "\"event\":\"app.launch_result\"", "\"reason\":\"incompatible\"", "\"peer_protocol\":null", "\"peer_reply\":null", "\"peer_version\":null", "\"peer_commit\":null", "\"peer_build_type\":null" }) |field|
         try std.testing.expect(std.mem.indexOf(u8, result, field) != null);
     try std.testing.expect(lines.next() == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ui.log", .{}));

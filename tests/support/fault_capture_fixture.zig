@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !void {
         },
     });
 
-    // The lease is taken the way `app_single_instance.openOrCreateLock` takes
+    // The lease is taken the way `single_instance_coordinator.openOrCreateLock` takes
     // it, including `follow_symlinks = false`, because that is the handle
     // shape the marker is written through on every launch after the first.
     const dir = try std.Io.Dir.openDirAbsolute(init.io, root, .{ .follow_symlinks = false });

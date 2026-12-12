@@ -190,11 +190,81 @@ fn waitUntilExit(io: std.Io, dir: std.Io.Dir, previous: AfterExit, timeout_ms: u
 const handoff_attempts = 60;
 const handoff_retry_interval_ms = 50;
 
+/// A launch's whole budget for winning the lease or handing off: one
+/// monotonic deadline shared by competition, connection and reply.
+pub const Deadline = struct {
+    io: std.Io,
+    end: std.Io.Clock.Timestamp,
+
+    pub fn init(io: std.Io) Deadline {
+        return .{ .io = io, .end = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(3000) }) };
+    }
+    pub fn remaining(self: Deadline) u32 {
+        return @intCast(std.math.clamp(self.end.durationFromNow(self.io).raw.toMilliseconds(), 0, 3000));
+    }
+    fn transport(self: Deadline) compat.Until {
+        return .{ .io = self.io, .end = self.end };
+    }
+};
+
+/// Why a launch did not run as the primary, as the person who started it
+/// is told before the Native runtime exists.
+pub const Failure = enum {
+    startup_failed,
+    older_version_running,
+    development_occupied,
+    after_exit_timeout,
+    interaction_required,
+    invalid_target,
+    incompatible,
+    primary_unresponsive,
+    rejected,
+    data_move_failed,
+};
+
+pub const failure_messages = struct {
+    pub const startup_failed =
+        "MetaWork could not start. Try again. If the problem continues, check the application log.";
+    pub const incompatible =
+        "Another MetaWork version is already running. Quit it before opening this version.";
+    pub const primary_unresponsive =
+        "MetaWork is already running but could not be activated. Return to the running app or quit it and try again.";
+    pub const rejected =
+        "MetaWork is already running and rejected this launch request.";
+};
+
+pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
+    if (chinese) return switch (failure) {
+        .invalid_target => "只能切换到已安装的 MetaWork。请先退出正在运行的版本，再打开此版本。",
+        .interaction_required => "切换版本需要在主窗口中确认。",
+        .older_version_running => "另一个较旧版本的 MetaWork 正在运行。请先从托盘退出它，再打开这个版本。",
+        .after_exit_timeout => "旧版本还没有退出。请退出旧版本，再打开 MetaWork。",
+        .development_occupied => "请先退出正在运行的 MetaWork，再启动开发版。",
+        .startup_failed => "MetaWork 启动失败。请重试，或查看应用日志。",
+        .primary_unresponsive => "正在运行的 MetaWork 没有响应。请返回该窗口，或退出后重试。",
+        .rejected => "正在运行的 MetaWork 拒绝了此次启动。请先退出该版本，再重试。",
+        .incompatible => "正在运行的 MetaWork 协议不兼容。请先退出该版本。",
+        .data_move_failed => "MetaWork 没能把旧版本的数据移到新位置，数据仍在原处。请确认 ~/Library/Application Support 下的 MetaWork 文件夹可以访问，然后重新打开 MetaWork。",
+    };
+    return switch (failure) {
+        .invalid_target => "Only an installed MetaWork can be a switch target. Quit the running app before opening this build.",
+        .interaction_required => "Switching versions requires confirmation in the main window.",
+        .older_version_running => "An older version of MetaWork is running. Quit it from the tray before opening this version.",
+        .after_exit_timeout => "The previous version has not exited. Quit it before opening MetaWork again.",
+        .development_occupied => "Quit the running MetaWork before starting the development build.",
+        .startup_failed => failure_messages.startup_failed,
+        .incompatible => failure_messages.incompatible,
+        .primary_unresponsive => failure_messages.primary_unresponsive,
+        .rejected => failure_messages.rejected,
+        .data_move_failed => "MetaWork could not move the earlier version's data to its new location; the data is where it was. Check that the MetaWork folder in ~/Library/Application Support can be opened, then open MetaWork again.",
+    };
+}
+
 pub const LaunchReport = struct {
     stage: enum { startup, startup_migration, lease, encode, connect, reply, after_exit } = .startup,
-    result: enum { activated, switch_prompted, legacy_unsupported, primary_unresponsive, failed } = .failed,
+    result: enum { activated, switch_prompted, primary_unresponsive, failed } = .failed,
     attempts: usize = 0,
-    failure: ?compat.Failure = null,
+    failure: ?Failure = null,
     detail: ?anyerror = null,
     reply_storage: [compat.max_transport_response_bytes]u8 = undefined,
     reply_len: usize = 0,
@@ -203,29 +273,96 @@ pub const LaunchReport = struct {
         return protocol.decodeResponse(self.reply_storage[0..self.reply_len]) catch null;
     }
 
-    fn fail(self: *LaunchReport, reason: compat.Failure) CoordinateError {
+    fn fail(self: *LaunchReport, reason: Failure) CoordinateError {
         self.failure = reason;
-        self.result = switch (reason) {
-            .legacy => .legacy_unsupported,
-            .primary_unresponsive => .primary_unresponsive,
-            else => .failed,
-        };
+        self.result = if (reason == .primary_unresponsive) .primary_unresponsive else .failed;
         return error.ActivationFailed;
     }
 
     pub fn showFailure(self: *const LaunchReport, chinese: bool) void {
-        compat.reportFailure(self.failure orelse .startup_failed, chinese);
+        compat.showLaunchFailure(failureMessage(self.failure orelse .startup_failed, chinese));
     }
 };
 
 pub const Disposition = enum { primary, secondary };
+
+/// The lock file in the canonical data root. Whoever holds it exclusively is
+/// the primary; the OS releases it with the process, so a crash leaves
+/// nothing to clean up. Endpoints, PID files and process names grant nothing.
+pub const lock_file_name = ".metawork-instance.lock";
+
+pub const LeaseResult = union(enum) {
+    acquired: Lease,
+    occupied,
+};
+
+pub const Lease = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+    file: std.Io.File,
+
+    pub fn deinit(self: *Lease) void {
+        self.file.close(self.io);
+        self.dir.close(self.io);
+        self.* = undefined;
+    }
+};
+
+pub fn tryAcquireLease(io: std.Io, canonical_data_root: []const u8) !LeaseResult {
+    if (!std.fs.path.isAbsolute(canonical_data_root)) return error.InvalidDataRoot;
+    const dir = std.Io.Dir.openDirAbsolute(io, canonical_data_root, .{
+        .follow_symlinks = false,
+    }) catch return error.DataRootUnavailable;
+    errdefer dir.close(io);
+    const file = openOrCreateLock(io, dir) catch |err| switch (err) {
+        error.WouldBlock => return .occupied,
+        else => return error.LeaseUnavailable,
+    };
+    return .{ .acquired = .{ .io = io, .dir = dir, .file = file } };
+}
+
+fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
+    const existing = dir.openFile(io, lock_file_name, .{
+        .mode = .read_write,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (existing) |file| return file;
+    return dir.createFile(io, lock_file_name, .{
+        .read = true,
+        .truncate = false,
+        .exclusive = true,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .permissions = privateFilePermissions(),
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => return dir.openFile(io, lock_file_name, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .follow_symlinks = false,
+            .resolve_beneath = true,
+        }),
+        else => return err,
+    };
+}
+
+fn privateFilePermissions() std.Io.File.Permissions {
+    return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+}
 
 /// The data-root lease on a directory that is not the data root yet, for a
 /// startup step that must exclude every other instance while it makes the
 /// directory the data root. The lock file moves with the directory, so the
 /// step releases this lease before the Coordinator takes the data root's.
 pub const DirectoryLease = struct {
-    inner: compat.Lease,
+    inner: Lease,
 
     pub fn release(self: *DirectoryLease) void {
         self.inner.deinit();
@@ -235,7 +372,7 @@ pub const DirectoryLease = struct {
 
 /// Null when another process holds the lease on `canonical_root`.
 pub fn tryLeaseDirectory(io: std.Io, canonical_root: []const u8) !?DirectoryLease {
-    return switch (try compat.tryAcquireLease(io, canonical_root)) {
+    return switch (try tryAcquireLease(io, canonical_root)) {
         .acquired => |lease| .{ .inner = lease },
         .occupied => null,
     };
@@ -249,7 +386,7 @@ pub const EarlyFailure = enum { older_version_running, data_move_failed };
 pub fn stopBeforeArbitration(report: *LaunchReport, failure: EarlyFailure, detail: ?anyerror) void {
     report.stage = .startup_migration;
     report.failure = switch (failure) {
-        .older_version_running => .legacy,
+        .older_version_running => .older_version_running,
         .data_move_failed => .data_move_failed,
     };
     report.detail = detail;
@@ -266,7 +403,7 @@ pub const CoordinateError = error{
 /// pointer to the Application-owned activation queue.
 pub const Coordinator = struct {
     queue: protocol.ActivationQueue,
-    lease: compat.Lease,
+    lease: Lease,
     server: compat.Server,
     started: bool = false,
 
@@ -283,7 +420,7 @@ pub const Coordinator = struct {
     ) CoordinateError!Disposition {
         report.stage = .lease;
         const identity = protocol.Identity.init(artifact_identity, canonical_data_root);
-        var lease = switch (compat.tryAcquireLease(io, canonical_data_root) catch {
+        var lease = switch (tryAcquireLease(io, canonical_data_root) catch {
             return report.fail(.startup_failed);
         }) {
             .acquired => |value| value,
@@ -351,12 +488,12 @@ fn handleActivation(state: *anyopaque, request: []const u8, response: []u8) usiz
     if (response.len < protocol.response_frame_bytes) return 0;
     const output: *[protocol.response_frame_bytes]u8 =
         response[0..protocol.response_frame_bytes];
-    return protocol.encodeResponse(output, queue.accept(request), protocol.isLegacyRequest(request)).len;
+    return protocol.encodeResponse(output, queue.accept(request)).len;
 }
 
 const ExistingResult = union(enum) {
     secondary,
-    acquired: compat.Lease,
+    acquired: Lease,
 };
 
 fn forwardOrFail(
@@ -389,7 +526,7 @@ fn forwardOrFail(
         identity,
         cwd_storage[0..cwd_len],
         argument_storage[0..argument_count],
-        .{ .path = exe_storage[0..exe_len], .interactive = interactive, .expires_at_ns = @intCast(compat.Deadline.init(io).end.raw.nanoseconds) },
+        .{ .path = exe_storage[0..exe_len], .interactive = interactive, .expires_at_ns = @intCast(Deadline.init(io).end.raw.nanoseconds) },
     );
     return competeForOwnership(
         io,
@@ -407,13 +544,13 @@ fn competeForOwnership(
     request: []const u8,
     report: *LaunchReport,
 ) CoordinateError!ExistingResult {
-    const deadline = compat.Deadline.init(io);
+    const deadline = Deadline.init(io);
     competition: for (0..handoff_attempts) |attempt| {
         if (deadline.remaining() == 0) break :competition;
         report.stage = .connect;
         report.reply_len = 0;
         report.attempts += 1;
-        switch (compat.tryAcquireLease(io, canonical_data_root) catch {
+        switch (tryAcquireLease(io, canonical_data_root) catch {
             return report.fail(.startup_failed);
         }) {
             .occupied => {},
@@ -425,7 +562,7 @@ fn competeForOwnership(
             canonical_data_root,
             request,
             &report.reply_storage,
-            deadline,
+            deadline.transport(),
         ) catch |err| {
             report.detail = err;
             switch (err) {
@@ -453,7 +590,6 @@ fn competeForOwnership(
             report.detail = err;
             return report.fail(.incompatible);
         };
-        if (status.revision == 1) return report.fail(.legacy);
         switch (status.status) {
             .accepted, .switch_prompted => {
                 report.result = if (status.status == .accepted) .activated else .switch_prompted;
@@ -476,7 +612,7 @@ fn competeForOwnership(
 
 const DelayedLeaseRelease = struct {
     io: std.Io,
-    lease: *compat.Lease,
+    lease: *Lease,
 
     fn run(self: *@This()) void {
         self.io.sleep(.fromMilliseconds(100), .awake) catch return;
@@ -510,7 +646,7 @@ test "single-instance coordinator reacquires a lease after ingress closes" {
         std.testing.allocator,
     );
     defer std.testing.allocator.free(root);
-    var held = switch (try compat.tryAcquireLease(std.testing.io, root)) {
+    var held = switch (try tryAcquireLease(std.testing.io, root)) {
         .acquired => |lease| lease,
         .occupied => return error.UnexpectedOccupiedLease,
     };
@@ -540,7 +676,7 @@ test "single-instance coordinator development startup rejects an existing owner 
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    var held = switch (try compat.tryAcquireLease(std.testing.io, root)) {
+    var held = switch (try tryAcquireLease(std.testing.io, root)) {
         .acquired => |lease| lease,
         .occupied => return error.UnexpectedOccupiedLease,
     };
@@ -568,7 +704,7 @@ test "single-instance coordinator forwards after a cold-start endpoint appears" 
         std.testing.allocator,
     );
     defer std.testing.allocator.free(root);
-    var held = switch (try compat.tryAcquireLease(std.testing.io, root)) {
+    var held = switch (try tryAcquireLease(std.testing.io, root)) {
         .acquired => |lease| lease,
         .occupied => return error.UnexpectedOccupiedLease,
     };
@@ -612,7 +748,7 @@ test "single-instance coordinator fails closed while an owner stays unreachable"
         std.testing.allocator,
     );
     defer std.testing.allocator.free(root);
-    var held = switch (try compat.tryAcquireLease(std.testing.io, root)) {
+    var held = switch (try tryAcquireLease(std.testing.io, root)) {
         .acquired => |lease| lease,
         .occupied => return error.UnexpectedOccupiedLease,
     };
@@ -651,7 +787,7 @@ const WakeTransportTest = struct {
         // A previous response can arrive before the listener has rearmed its
         // next accept. Connected transport or protocol failures are final.
         for (0..handoff_attempts) |attempt| {
-            const length = compat.forward(std.heap.c_allocator, root, request, &response, .init(std.testing.io)) catch |err| {
+            const length = compat.forward(std.heap.c_allocator, root, request, &response, Deadline.init(std.testing.io).transport()) catch |err| {
                 if (err != error.EndpointUnavailable or attempt + 1 == handoff_attempts) return err;
                 try std.testing.io.sleep(.fromMilliseconds(handoff_retry_interval_ms), .awake);
                 continue;
@@ -760,12 +896,12 @@ test "single-instance coordinator reports SDK wake failure over real transport a
 
 const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";
 
-test "single-instance coordinator recognizes the released v1 reply over local transport" {
-    const Legacy = struct {
+test "single-instance coordinator answers a peer of another protocol revision as incompatible" {
+    const Other = struct {
         fn answer(_: *anyopaque, request: []const u8, output: []u8) usize {
-            // Frozen wire reply from v0.3.2 for an unsupported revision.
             if (!std.mem.startsWith(u8, request, "MWACTV01\x02\x00")) return 0;
-            const bytes = "MWACK001\x01\x00\x03\x00";
+            // A well-formed reply header from a revision this build does not speak.
+            const bytes = "MWACK001\x03\x00\x03\x00";
             @memcpy(output[0..bytes.len], bytes);
             return bytes.len;
         }
@@ -775,20 +911,48 @@ test "single-instance coordinator recognizes the released v1 reply over local tr
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    var lease = (try compat.tryAcquireLease(io, root)).acquired;
+    var lease = (try tryAcquireLease(io, root)).acquired;
     defer lease.deinit();
     var unused: u8 = 0;
-    var server = try compat.Server.init(std.testing.allocator, root, .{ .state = &unused, .handle_fn = Legacy.answer });
+    var server = try compat.Server.init(std.testing.allocator, root, .{ .state = &unused, .handle_fn = Other.answer });
     defer server.deinit();
     var buffer: [protocol.max_frame_bytes]u8 = undefined;
     const request = try protocol.encodeRequest(&buffer, .init("bundle", root), "/", &.{}, .{ .path = test_executable });
     var report: LaunchReport = .{};
     try std.testing.expectError(error.ActivationFailed, competeForOwnership(io, std.testing.allocator, root, request, &report));
-    try std.testing.expectEqual(.legacy_unsupported, report.result);
-    try std.testing.expectEqual(1, report.peer().?.revision);
-    try std.testing.expect(report.peer().?.build == null);
+    try std.testing.expectEqual(.failed, report.result);
+    try std.testing.expectEqual(Failure.incompatible, report.failure.?);
+    try std.testing.expect(report.peer() == null);
     try std.testing.expectEqual(1, report.attempts);
-    try std.testing.expect((try compat.tryAcquireLease(io, root)) == .occupied);
+    try std.testing.expect((try tryAcquireLease(io, root)) == .occupied);
+}
+
+test "single-instance failure text keeps startup apart from an existing primary" {
+    try std.testing.expectEqualStrings(failure_messages.startup_failed, failureMessage(.startup_failed, false));
+    try std.testing.expectEqualStrings(failure_messages.primary_unresponsive, failureMessage(.primary_unresponsive, false));
+    try std.testing.expect(std.mem.indexOf(u8, failureMessage(.startup_failed, false), "already running") == null);
+    var report: LaunchReport = .{};
+    stopBeforeArbitration(&report, .older_version_running, null);
+    try std.testing.expectEqual(Failure.older_version_running, report.failure.?);
+    try std.testing.expectEqual(.failed, report.result);
+}
+
+test "single-instance data-root lease rejects a second writer and recovers after close" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var first = switch (try tryAcquireLease(std.testing.io, root)) {
+        .acquired => |lease| lease,
+        .occupied => return error.UnexpectedOccupiedLease,
+    };
+    try std.testing.expect((try tryAcquireLease(std.testing.io, root)) == .occupied);
+    first.deinit();
+    var second = switch (try tryAcquireLease(std.testing.io, root)) {
+        .acquired => |lease| lease,
+        .occupied => return error.UnexpectedOccupiedLease,
+    };
+    second.deinit();
 }
 
 test "single-instance coordinator binds a relaunch to a committed quit" {

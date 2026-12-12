@@ -237,7 +237,7 @@ pub fn forward(
     canonical_data_root: []const u8,
     request: []const u8,
     response: []u8,
-    deadline: contract.Deadline,
+    until: contract.Until,
 ) !usize {
     var sid = try currentSid(allocator);
     defer sid.deinit();
@@ -277,7 +277,7 @@ pub fn forward(
         written != request.len)
         return error.TransferFailed;
 
-    while (deadline.remaining() > 0) {
+    while (until.remainingMs() > 0) {
         var read: DWORD = 0;
         if (ReadFile(pipe, response.ptr, @intCast(response.len), &read, null) != 0)
             return read;
@@ -288,9 +288,9 @@ pub fn forward(
     return error.ResponseTimeout;
 }
 
-pub fn reportFailure(failure: contract.Failure, chinese: bool) void {
+pub fn showLaunchFailure(message: [:0]const u8) void {
     var buffer: [256]u16 = undefined;
-    const len = std.unicode.utf8ToUtf16Le(&buffer, contract.failureMessage(failure, chinese)) catch return;
+    const len = std.unicode.utf8ToUtf16Le(buffer[0 .. buffer.len - 1], message) catch return;
     buffer[len] = 0;
     _ = MessageBoxW(
         null,

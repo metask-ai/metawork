@@ -416,7 +416,7 @@ E-MACOS-DIALOG-ASYNC-20261104（`git show 6018338e203aa8550473ecea735aedbce4f140
 
 主循环 wake 按[高层架构](architecture.md#35-native-sdk)属于正常 SDK 消费，不再等待缺口确认或独立 compatibility seam。Application 回归由正式 Native graph 与 `zig build test-single-instance` 覆盖：服务缺失、启动绑定与 pending 交接、显式通知失败、已消费与较早需求的结算、停止入口及在途 callback join。架构 guard 约束启动前不发布回调、绑定晚于平台启动、join 早于平台清理；Agent 的有界重试/合并与 required completion 的失败策略保持各自 owner。macOS 真实 SDK 投递与竞态对照见 `E-MACOS-WAKE-20261019`；Windows Named Pipe、原生 wake 投递及 OS enqueue 失败的错误传播仍需独立平台证据，不能用注入错误或 SDK 返回成功代替。
 
-版本切换的系统验收使用两个支持 v2 的构建，目标为安装版，保持同一产品数据根，验证托盘恢复、稍后再开、确认后 PID 变化及新主实例启动头的 SHA；运行任务期间验二次确认。macOS 另以 v0.3.2 验证双语旧版提示和启动日志的未知对端字段。Windows 实机验证开着 v0.3.2 安装新版，分别观察安装器已关闭旧进程和旧进程仍在时的打开结果。
+版本切换的系统验收使用两个支持 v2 的构建，目标为安装版，保持同一产品数据根，验证托盘恢复、稍后再开、确认后 PID 变化及新主实例启动头的 SHA；运行任务期间验二次确认。0.3.2 及更早版本使用 v1 协议，新版不再识别：开着 v0.3.2 打开新版时显示通用的协议不兼容提示，启动日志的对端字段为 null；Windows 实机另分别观察安装器已关闭旧进程和旧进程仍在时的打开结果。
 
 Account 凭据操作的返回与恢复语义由 [Account 架构](account-architecture.md)定义。SDK 维护方负责其公开凭据 API 的合同与行为验证；MetaWork 通过 Account credential store 与 Runtime 的故障注入回归，验证写入失败保留已提交凭据、删除失败保留身份、轮换保存失败阻断后续刷新，以及重启后的收敛。平台安全存储的真实行为由对应平台验收负责，故障注入不替代 SDK 或系统安全存储的行为验证。
 

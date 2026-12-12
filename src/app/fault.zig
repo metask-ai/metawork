@@ -1782,7 +1782,7 @@ test "format 1 markers with zero reserved bytes still mean running" {
 }
 
 test "normal runner teardown clears the completed marker on the asynchronous lease handle" {
-    // `app_single_instance.openOrCreateLock` opens an existing lock file with
+    // `single_instance_coordinator.openOrCreateLock` opens an existing lock file with
     // `follow_symlinks = false`, and on Windows `std.Io.Threaded` turns that
     // into an ASYNCHRONOUS handle whose positional and streaming paths in std
     // answer PENDING with `unreachable`. This is the handle the marker is

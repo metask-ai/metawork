@@ -282,16 +282,11 @@ fn getBuild(bytes: []const u8) DecodeError!Build {
 
 pub const Reply = struct { status: Status, revision: u16, build: ?Build };
 
-pub fn isLegacyRequest(frame: []const u8) bool {
-    return frame.len >= request_header_bytes and std.mem.startsWith(u8, frame, request_magic) and readU16(frame[8..10]) == 1;
-}
-
-pub fn encodeResponse(output: *[response_frame_bytes]u8, status: Status, legacy: bool) []const u8 {
+pub fn encodeResponse(output: *[response_frame_bytes]u8, status: Status) []const u8 {
     @memcpy(output[0..8], response_magic);
-    writeU16(output[8..10], if (legacy) 1 else protocol_revision);
-    output[10] = @intFromEnum(if (legacy) Status.incompatible else status);
+    writeU16(output[8..10], protocol_revision);
+    output[10] = @intFromEnum(status);
     output[11] = 0;
-    if (legacy) return output[0..12];
     const n = putBuild(output[12..], .{});
     return output[0 .. 12 + n];
 }
@@ -300,8 +295,6 @@ pub fn decodeResponse(frame: []const u8) DecodeError!Reply {
     if (frame.len < 12 or !std.mem.startsWith(u8, frame, response_magic) or frame[11] != 0) return error.Malformed;
     const revision = readU16(frame[8..10]);
     const status = std.enums.fromInt(Status, frame[10]) orelse return error.Malformed;
-    if (revision == 1 and status == .incompatible and frame.len == 12)
-        return .{ .revision = 1, .status = status, .build = null };
     if (revision != protocol_revision) return error.UnsupportedRevision;
     const build = try getBuild(frame[12..]);
     if (frame.len != 12 + buildSize(build)) return error.Malformed;
@@ -346,7 +339,7 @@ pub const ActivationQueue = struct {
     /// thread can acknowledge the window effect. User choice comes later.
     pub fn accept(self: *ActivationQueue, frame: []const u8) Status {
         const decoded = decodeRequest(frame, self.identity) catch |err| return switch (err) {
-            error.UnsupportedRevision => if (isLegacyRequest(frame)) .incompatible else .unsupported_revision,
+            error.UnsupportedRevision => .unsupported_revision,
             error.IdentityMismatch => .identity_mismatch,
             else => .invalid_request,
         };
@@ -478,7 +471,7 @@ test "activation request rejects revision identity and malformed payload" {
 test "activation response round trips exact status" {
     inline for (std.meta.tags(Status)) |status| {
         var storage: [response_frame_bytes]u8 = undefined;
-        try std.testing.expectEqual(status, (try decodeResponse(encodeResponse(&storage, status, false))).status);
+        try std.testing.expectEqual(status, (try decodeResponse(encodeResponse(&storage, status))).status);
     }
 }
 
@@ -496,10 +489,8 @@ pub const TestConsumer = if (@import("builtin").is_test) struct {
 
 const test_executable = if (@import("builtin").os.tag == .windows) "C:/MetaWork/metawork.exe" else "/Applications/MetaWork.app/Contents/MacOS/metawork";
 
-test "single-instance wire keeps the legacy incompatibility distinct from corruption" {
-    var output: [response_frame_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("MWACK001\x01\x00\x03\x00", encodeResponse(&output, .accepted, true));
-    try std.testing.expectError(error.Malformed, decodeResponse("MWACK001\x01\x00\x03\x01"));
+test "single-instance wire tells another revision apart from corruption and builds apart exactly" {
+    try std.testing.expectError(error.Malformed, decodeResponse("MWACK001\x02\x00\x03\x01"));
     try std.testing.expectError(error.UnsupportedRevision, decodeResponse("MWACK001\x03\x00\x03\x00"));
     var buffer: [max_frame_bytes]u8 = undefined;
     const identity = Identity.init("bundle", "root");
@@ -508,10 +499,9 @@ test "single-instance wire keeps the legacy incompatibility distinct from corrup
     try std.testing.expect(!decoded.launch.build.eql(.{ .commit = "2" ** 40 }));
     try std.testing.expect(!decoded.launch.build.eql(.{ .kind = .distribution, .commit = "1" ** 40 }));
     try std.testing.expect(!(Build{ .commit = "" }).eql(.{ .commit = "" }));
-    writeU16(buffer[8..10], 1);
-    try std.testing.expect(isLegacyRequest(request));
+    writeU16(buffer[8..10], protocol_revision + 1);
     var queue: ActivationQueue = .init(std.testing.io, identity);
-    try std.testing.expectEqual(Status.incompatible, queue.accept(request));
+    try std.testing.expectEqual(Status.unsupported_revision, queue.accept(request));
 }
 
 test "activation queue never acts on a request whose caller deadline expired" {

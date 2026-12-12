@@ -13,6 +13,8 @@
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。
 - Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
 - Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
+- 删除单实例的 v1 旧协议对端（过渡兼容登记项，服务 0.1.5–0.3.2，删除条件「0.3.3 之后再发出两个对外版本」已满足）。升级路径不变：先从托盘退出旧版本再打开新版本，不需要中间版本。旧版本还开着时，新版本不再显示「较旧版本正在运行」，而是显示通用的「另一个 MetaWork 版本正在运行」提示，启动日志的对端字段为 null；旧版本遇到新主实例时显示它自己的启动失败提示。用户机器上不留任何东西。
+- 单实例兼容 seam 收窄到需要 OS 的部分（本地传输、运行时之前的提示框、安装位置查询、原进程观察）。数据根 lease、启动期限 `Deadline`、失败类别 `Failure` 及其中英文提示挪到 `src/app/single_instance_coordinator.zig`；失败类别 `legacy` 改名为 `older_version_running`，现在只表示身份迁移遇到旧版本占着旧数据根，日志里的 `reason` 值随之改变。
 - Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
 
 ## [0.3.7] - 2026-12-10

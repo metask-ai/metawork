@@ -1198,10 +1198,20 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{ "single-instance", "activation request", "activation response", "activation queue", "main-loop wake" },
     });
-    b.step(
+    // The seam's own transport tests: one bounded frame over the real pipe or
+    // socket, and a listener stop that always wakes its accept.
+    const single_instance_transport_tests = b.addTest(.{
+        .name = "metawork-app-single-instance-transport",
+        .root_module = existingImport(test_modules.app, "metawork_app_single_instance_compat"),
+    });
+    const single_instance_step = b.step(
         "test-single-instance",
         "Run Application single-instance lifecycle race tests",
-    ).dependOn(&b.addRunArtifact(single_instance_tests).step);
+    );
+    single_instance_step.dependOn(&b.addRunArtifact(single_instance_tests).step);
+    const single_instance_transport_run = b.addRunArtifact(single_instance_transport_tests);
+    single_instance_step.dependOn(&single_instance_transport_run.step);
+    artifacts.tests.step.dependOn(&single_instance_transport_run.step);
     if (app_target.os.tag == .windows)
         agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
 }

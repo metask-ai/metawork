@@ -4092,6 +4092,19 @@ test("only the typed logging contract submits fields to the sink", () => {
   );
 });
 
+/**
+ * What the single-instance seam must not hold again: the data-root lease,
+ * the launch deadline, the failure categories and their (localized) text.
+ */
+function instanceSeamOverreach(source) {
+  const found = [];
+  for (const [match] of source.matchAll(
+    /\b(?:Deadline|Failure|failureMessage|failure_messages|tryAcquireLease|LeaseResult|Lease|lock_file_name|openOrCreateLock)\b|\.metawork-instance\.lock|\.lock = \.exclusive|[^\x00-\x7f]/g,
+  ))
+    found.push(match);
+  return found;
+}
+
 test("Native compatibility seams have exact owners and symbol allowlists", () => {
   const compatFiles = zigFiles("src/native_sdk_compat/");
   const compatSource = compatFiles.map(read).join("\n");
@@ -4232,6 +4245,40 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read("build.zig"),
     new RegExp(instancePath.replaceAll("/", "\\/")),
   );
+  // The instance seam keeps only what needs the OS: the transport, the
+  // pre-runtime prompt, the installed-target lookup and the previous-process
+  // observation. The lease, the launch budget and the failure categories and
+  // their text belong to Application's coordinator.
+  for (const file of [instancePath, instanceWindowsPath, instanceMacosPath])
+    assert.deepEqual(instanceSeamOverreach(read(file)), [], file);
+  for (const sample of [
+    "pub const Deadline = struct { io: std.Io };",
+    "pub fn tryAcquireLease(io: std.Io, root: []const u8) !LeaseResult {",
+    'const lock_file_name = ".metawork-instance.lock";',
+    "const file = try dir.openFile(io, name, .{ .lock = .exclusive });",
+    "pub fn reportFailure(failure: Failure, chinese: bool) void {",
+    'const message = "\u6b63\u5728\u8fd0\u884c\u7684 MetaWork";',
+  ])
+    assert.notDeepEqual(instanceSeamOverreach(sample), [], sample);
+  const coordinator = read("src/app/single_instance_coordinator.zig");
+  for (const declaration of [
+    /pub const Deadline = struct \{/,
+    /pub const Failure = enum \{/,
+    /pub fn failureMessage\(failure: Failure, chinese: bool\)/,
+    /pub fn tryAcquireLease\(io: std\.Io, canonical_data_root: \[\]const u8\)/,
+    /compat\.showLaunchFailure\(failureMessage\(/,
+  ])
+    assert.match(coordinator, declaration);
+  // The v1 peer (0.1.5-0.3.2) is gone: another revision is only incompatible.
+  for (const file of [
+    "src/app/single_instance.zig",
+    "src/app/single_instance_coordinator.zig",
+  ])
+    assert.doesNotMatch(
+      read(file),
+      /isLegacyRequest|legacy_unsupported|\.legacy\b|revision == 1/,
+      file,
+    );
   assert.doesNotMatch(
     compatSource,
     /@import\("(?:bridge|workbench|account|agent)(?:\.zig|\/)|\.context\b/,

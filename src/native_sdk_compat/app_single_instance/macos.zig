@@ -12,6 +12,7 @@ const shut_rdwr: c_int = 2;
 const so_nosigpipe = 0x1022;
 const cs_darwin_user_temp_dir: c_int = 65537;
 const endpoint_digest_bytes = 16;
+const connection_budget_ms = 3000;
 
 const SockAddrUn = extern struct {
     len: u8 = @sizeOf(SockAddrUn),
@@ -99,15 +100,17 @@ const State = struct {
             peer_uid != self.owner_uid)
             return;
 
-        const deadline = contract.Deadline.init(std.Io.Threaded.global_single_threaded.io());
+        // A connected launch has this long to send its frame and read the reply.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const until: contract.Until = .{ .io = io, .end = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(connection_budget_ms) }) };
         disableSigpipe(client) catch return;
-        const request_len = readFrame(client, &self.request, deadline) catch return;
+        const request_len = readFrame(client, &self.request, until) catch return;
         const response_len = self.handler.handle(
             self.request[0..request_len],
             &self.response,
         );
         if (response_len == 0 or response_len > self.response.len) return;
-        writeFrame(client, self.response[0..response_len], deadline) catch return;
+        writeFrame(client, self.response[0..response_len], until) catch return;
     }
 };
 
@@ -179,7 +182,7 @@ pub fn forward(
     canonical_data_root: []const u8,
     request: []const u8,
     response: []u8,
-    deadline: contract.Deadline,
+    until: contract.Until,
 ) !usize {
     const endpoint = try endpointPath(allocator, canonical_data_root);
     defer allocator.free(endpoint);
@@ -188,19 +191,18 @@ pub fn forward(
     if (client < 0) return error.EndpointUnavailable;
     defer _ = close(client);
     try disableSigpipe(client);
-    try setTimeout(client, deadline);
+    try setTimeout(client, until);
     if (connect(client, &address, @sizeOf(SockAddrUn)) != 0)
         return error.EndpointUnavailable;
-    writeFrame(client, request, deadline) catch return error.TransferFailed;
-    return readFrame(client, response, deadline) catch |err| return switch (err) {
+    writeFrame(client, request, until) catch return error.TransferFailed;
+    return readFrame(client, response, until) catch |err| return switch (err) {
         error.InvalidFrame => error.InvalidFrame,
         error.ResponseTimeout => error.ResponseTimeout,
         else => error.TransferFailed,
     };
 }
 
-pub fn reportFailure(failure: contract.Failure, chinese: bool) void {
-    const message = contract.failureMessage(failure, chinese);
+pub fn showLaunchFailure(message: [:0]const u8) void {
     const title = CFStringCreateWithCString(null, "MetaWork", utf8_encoding) orelse return;
     defer CFRelease(title);
     const body = CFStringCreateWithCString(null, message.ptr, utf8_encoding) orelse return;
@@ -283,8 +285,8 @@ fn disableSigpipe(socket_fd: fd_t) !void {
     if (setsockopt(socket_fd, sol_socket, so_nosigpipe, &yes, @sizeOf(c_int)) != 0) return error.TransferFailed;
 }
 
-fn setTimeout(socket_fd: fd_t, deadline: contract.Deadline) !void {
-    const response_timeout_ms: c_int = @intCast(deadline.remaining());
+fn setTimeout(socket_fd: fd_t, until: contract.Until) !void {
+    const response_timeout_ms: c_int = until.remainingMs();
     if (response_timeout_ms == 0) return error.ResponseTimeout;
     const timeout = TimeVal{
         .seconds = @divFloor(response_timeout_ms, 1000),
@@ -295,32 +297,32 @@ fn setTimeout(socket_fd: fd_t, deadline: contract.Deadline) !void {
         return error.TransferFailed;
 }
 
-fn readFrame(socket_fd: fd_t, output: []u8, deadline: contract.Deadline) !usize {
+fn readFrame(socket_fd: fd_t, output: []u8, until: contract.Until) !usize {
     var header: [4]u8 = undefined;
-    try readAll(socket_fd, &header, deadline);
+    try readAll(socket_fd, &header, until);
     const length = std.mem.readInt(u32, &header, .little);
     if (length == 0 or length > output.len) return error.InvalidFrame;
-    try readAll(socket_fd, output[0..length], deadline);
+    try readAll(socket_fd, output[0..length], until);
     return length;
 }
 
-fn writeFrame(socket_fd: fd_t, bytes: []const u8, deadline: contract.Deadline) !void {
+fn writeFrame(socket_fd: fd_t, bytes: []const u8, until: contract.Until) !void {
     if (bytes.len == 0 or bytes.len > contract.max_transport_request_bytes)
         return error.InvalidFrame;
     var header: [4]u8 = undefined;
     std.mem.writeInt(u32, &header, @intCast(bytes.len), .little);
-    try writeAll(socket_fd, &header, deadline);
-    try writeAll(socket_fd, bytes, deadline);
+    try writeAll(socket_fd, &header, until);
+    try writeAll(socket_fd, bytes, until);
 }
 
-fn readAll(socket_fd: fd_t, output: []u8, deadline: contract.Deadline) !void {
+fn readAll(socket_fd: fd_t, output: []u8, until: contract.Until) !void {
     var cursor: usize = 0;
     while (cursor < output.len) {
         // The peer may have closed immediately after writing its ACK.
         // Darwin can reject setsockopt on that socket while its buffered
         // response is still readable.
         var fds = [_]std.c.pollfd{.{ .fd = socket_fd, .events = std.c.POLL.IN, .revents = 0 }};
-        const ms = deadline.remaining();
+        const ms = until.remainingMs();
         if (ms == 0) return error.ResponseTimeout;
         const ready = std.c.poll(&fds, 1, @intCast(ms));
         if (ready == 0) return error.ResponseTimeout;
@@ -334,10 +336,10 @@ fn readAll(socket_fd: fd_t, output: []u8, deadline: contract.Deadline) !void {
     }
 }
 
-fn writeAll(socket_fd: fd_t, bytes: []const u8, deadline: contract.Deadline) !void {
+fn writeAll(socket_fd: fd_t, bytes: []const u8, until: contract.Until) !void {
     var cursor: usize = 0;
     while (cursor < bytes.len) {
-        try setTimeout(socket_fd, deadline);
+        try setTimeout(socket_fd, until);
         const count = write(socket_fd, bytes[cursor..].ptr, bytes.len - cursor);
         if (count <= 0) return error.TransferFailed;
         cursor += @intCast(count);

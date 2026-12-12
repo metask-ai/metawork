@@ -193,7 +193,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | `execution.<pid>.log` | 每个执行进程实例一份，文件名带该进程的进程号 |
 | `ui.detail.log`、`execution.<pid>.detail.log` | 详细诊断模式（§6） |
 
-未成为主实例时，`log.header` 后只写一条 `app.launch_result`。结果区分已激活、已提示切换、旧版协议、无响应及失败，记录阶段、尝试次数、双方已知的版本、提交号、构建类型和已收到的回复。合法 v1 拒绝记 `peer_protocol=1`、`peer_reply=incompatible`，对方的版本、提交号和构建类型均为 null。无回复时协议号和回复也为 null。主实例用 `app.instance_handoff` 记录激活，用 `app.instance_switch` 记录切换决定。日志省略可执行路径、argv、cwd 和切换凭据。
+未成为主实例时，`log.header` 后只写一条 `app.launch_result`。结果区分已激活、已提示切换、无响应及失败，记录阶段、尝试次数、失败原因、双方已知的版本、提交号、构建类型和已收到的回复。对方的回复不是 v2（包括 0.3.2 及更早版本的 v1 回复）或没有回复时，协议号、回复以及对方的版本、提交号和构建类型都为 null，失败原因为 `incompatible`（无回复时按实际原因）。主实例用 `app.instance_handoff` 记录激活，用 `app.instance_switch` 记录切换决定。日志省略可执行路径、argv、cwd 和切换凭据。
 
 每个日志文件同一时刻只有一个写入进程。系统复用 PID 时先归档已有的同名启动日志。
 
