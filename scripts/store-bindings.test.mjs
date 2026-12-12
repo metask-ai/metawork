@@ -164,10 +164,14 @@ test("a store write renders in the batch of the code that wrote it", async () =>
     return null;
   }
   const root = createRoot(document.createElement("div"));
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  // Waits for a render, however loaded the machine, up to five seconds.
+  const until = async (done) => {
+    for (let wait = 0; wait < 500 && !done(); wait++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+  };
   try {
     root.render(createElement(View));
-    await settle();
+    await until(() => renders.length > 0);
     renders.length = 0;
     // A store write, then, a microtask later in the same task, state the
     // component keeps itself: the way a security epoch change clears the
@@ -177,7 +181,7 @@ test("a store write renders in the batch of the code that wrote it", async () =>
       store.set(1);
       void Promise.resolve().then(() => setLocal(1));
     }, 0);
-    await settle();
+    await until(() => renders.some(([value, local]) => value && local));
     assert.deepEqual(renders, [[1, 1]]);
   } finally {
     root.unmount();
