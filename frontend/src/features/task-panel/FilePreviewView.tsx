@@ -17,7 +17,7 @@ import type {
   FilePreviewImage,
   FilePreviewVideo,
   FileReferenceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   Markdown,
   type MarkdownWebLink,

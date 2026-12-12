@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FilePreviewVideo, FileTarget } from "../../bridge/contracts.ts";
+import type {
+  FilePreviewVideo,
+  FileTarget,
+} from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,

@@ -1,4 +1,8 @@
-import type { PendingUi, TaskView, UiRecord } from "../../bridge/contracts.ts";
+import type {
+  PendingUi,
+  TaskView,
+  UiRecord,
+} from "../../contracts/contracts.ts";
 
 export type RepeatedPermissionReason =
   | "allowed_once"

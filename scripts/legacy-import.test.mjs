@@ -47,7 +47,7 @@ const vite = await createServer({
 const { LegacyImportNotice, LegacyImportSettingsRow, useLegacyImport } =
   await vite.ssrLoadModule("/src/features/legacy-import/LegacyImport.tsx");
 const { decodeLegacyCredentials } = await vite.ssrLoadModule(
-  "/src/bridge/legacy-credentials.ts",
+  "/src/contracts/legacy-credentials.ts",
 );
 const { I18nProvider } = await vite.ssrLoadModule("/src/i18n/provider.tsx");
 

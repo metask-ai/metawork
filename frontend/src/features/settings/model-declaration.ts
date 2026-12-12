@@ -1,4 +1,4 @@
-import type { ModelMetadata } from "../../bridge/contracts.ts";
+import type { ModelMetadata } from "../../contracts/contracts.ts";
 
 /** A model the user has declared nothing about: every field unknown. */
 export function emptyModelMetadata(): ModelMetadata {

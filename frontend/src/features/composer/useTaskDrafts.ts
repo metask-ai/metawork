@@ -10,7 +10,7 @@ import type {
   DraftSlot,
   WireNewDraft,
   WireOriginalMessage,
-} from "../../bridge/drafts.ts";
+} from "../../contracts/drafts.ts";
 import {
   newTaskDraftMoveDecision,
   newTaskDraftSlot,

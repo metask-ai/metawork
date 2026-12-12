@@ -1,4 +1,4 @@
-import type { FileReferenceView, RunView } from "../bridge/contracts.ts";
+import type { FileReferenceView, RunView } from "../contracts/contracts.ts";
 
 /**
  * A reference the Run's page carries. References only on Tool records are

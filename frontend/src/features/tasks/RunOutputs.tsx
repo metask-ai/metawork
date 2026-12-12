@@ -9,7 +9,7 @@ import {
 import type {
   DeliveredOutputView,
   FileDescription,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,

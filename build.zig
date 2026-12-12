@@ -2527,7 +2527,7 @@ fn wireAgentCore(
     models_runtime.addImport("product_models_providers", models_providers);
     models_runtime.addImport("product_models_metask", models_metask);
     const models_contract_fixture = b.addOptions();
-    models_contract_fixture.addOption([]const u8, "task_model_menu", @embedFile("frontend/src/bridge/__fixtures__/task-model-menu.fixture"));
+    models_contract_fixture.addOption([]const u8, "task_model_menu", @embedFile("frontend/src/contracts/__fixtures__/task-model-menu.fixture"));
     models_runtime.addOptions("product_models_contract_fixture", models_contract_fixture);
     models_runtime.addImport(
         "product_models_builtin_providers",
@@ -3036,10 +3036,10 @@ fn wireAgentCore(
     });
     task_view.addImport("product_task_view_contract", task_view_contract);
     const task_view_fixture = b.addOptions();
-    task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/bridge/__fixtures__/compact-interrupted.fixture"));
-    task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/bridge/__fixtures__/multimodal-skill-input.fixture"));
-    task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/bridge/__fixtures__/permission-sensitive-read.fixture"));
-    task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/bridge/__fixtures__/archived-task-summary.fixture"));
+    task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
+    task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
+    task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
+    task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/contracts/__fixtures__/archived-task-summary.fixture"));
     const task_view_fixture_module = task_view_fixture.createModule();
     task_view.addImport("task_view_fixture", task_view_fixture_module);
     task_runtime.addImport("task_view_fixture", task_view_fixture_module);
@@ -3285,42 +3285,42 @@ fn wireAgentCore(
         ),
     );
     const product_control_contract_fixture = b.addOptions();
-    product_control_contract_fixture.addOption([]const u8, "skill_import_preview", @embedFile("frontend/src/bridge/__fixtures__/skill-import-preview.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "skill_detail", @embedFile("frontend/src/bridge/__fixtures__/skill-detail.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "task_open", @embedFile("frontend/src/bridge/__fixtures__/task-open.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/bridge/__fixtures__/scheduled-occurrences.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/bridge/__fixtures__/output-save.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/bridge/__fixtures__/output-action.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/bridge/__fixtures__/delivered-output.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/bridge/__fixtures__/product-view.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/bridge/__fixtures__/session-pressure.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/bridge/__fixtures__/search-page.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "attachments_unavailable", @embedFile("frontend/src/bridge/__fixtures__/attachments-unavailable.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "model_metadata", @embedFile("frontend/src/bridge/__fixtures__/model-metadata.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "skill_import_preview", @embedFile("frontend/src/contracts/__fixtures__/skill-import-preview.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "skill_detail", @embedFile("frontend/src/contracts/__fixtures__/skill-detail.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "task_open", @embedFile("frontend/src/contracts/__fixtures__/task-open.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/contracts/__fixtures__/delivered-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/contracts/__fixtures__/session-pressure.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/contracts/__fixtures__/search-page.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "attachments_unavailable", @embedFile("frontend/src/contracts/__fixtures__/attachments-unavailable.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "model_metadata", @embedFile("frontend/src/contracts/__fixtures__/model-metadata.fixture"));
     product_control_contract_fixture.addOption(
         []const u8,
         "snapshot",
-        @embedFile("frontend/src/bridge/__fixtures__/app-snapshot.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/app-snapshot.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "models_unavailable",
-        @embedFile("frontend/src/bridge/__fixtures__/models-unavailable.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/models-unavailable.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "permission_file_target",
-        @embedFile("frontend/src/bridge/__fixtures__/permission-file-target.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/permission-file-target.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "skill_recovery_required",
-        @embedFile("frontend/src/bridge/__fixtures__/skill-recovery-required.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/skill-recovery-required.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "skill_catalog_ready",
-        @embedFile("frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/skill-catalog-ready.fixture"),
     );
     const shared_contract_fixture_module = product_control_contract_fixture.createModule();
     product_control_runtime.addImport("product_control_contract_fixture", shared_contract_fixture_module);

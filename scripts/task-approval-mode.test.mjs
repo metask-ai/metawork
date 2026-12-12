@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { TaskApprovalRequests } from "../frontend/src/features/approvals/mode-state.ts";
-import { decodeTaskApprovalModeResult } from "../frontend/src/bridge/decode-contracts.ts";
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { decodeTaskApprovalModeResult } from "../frontend/src/contracts/decode-contracts.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",

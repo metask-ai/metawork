@@ -7,7 +7,7 @@ import type {
   FileTarget,
   TaskView,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import type {
   FileMenuAction,
   FileMenuOutcome,

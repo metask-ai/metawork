@@ -6,7 +6,7 @@ import path from "node:path";
 import { format } from "prettier";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const destination = path.join(root, "frontend/src/bridge/generated-wire.ts");
+const destination = path.join(root, "frontend/src/contracts/generated-wire.ts");
 
 // The generator runs on the host, but configuring the Zig graph also selects
 // the application's AgentCore package. Forward the same target as the app.

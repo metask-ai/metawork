@@ -14,17 +14,17 @@
  * Upgrading from 0.3.x after removal: install <V+2> and open it once first.
  * Remove together: this directory, its two uses in app/App.tsx and the
  * Settings slot they fill, the `legacy_import.*` texts, the Bridge command
- * (bridge/commands.ts, bridge/client.ts, bridge/legacy-credentials.ts) and
- * the Host side listed in src/app/identity_migration/legacy_import.zig.
+ * (contracts/commands.ts, contracts/legacy-credentials.ts, services/client.ts)
+ * and the Host side listed in src/app/identity_migration/legacy_import.zig.
  * Left on users' machines after removal: nothing of this feature's own.
  */
 import { useCallback, useEffect, useState } from "react";
 
-import type { BridgeClient } from "../../bridge/client.ts";
+import type { BridgeClient } from "../../services/client.ts";
 import type {
   LegacyCredentials,
   LegacyCredentialsAction,
-} from "../../bridge/legacy-credentials.ts";
+} from "../../contracts/legacy-credentials.ts";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";

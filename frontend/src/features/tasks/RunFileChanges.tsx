@@ -1,4 +1,4 @@
-import type { FileChangeView } from "../../bridge/contracts.ts";
+import type { FileChangeView } from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";

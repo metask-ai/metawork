@@ -1,4 +1,4 @@
-import { processToolKinds } from "../../frontend/src/bridge/contracts.ts";
+import { processToolKinds } from "../../frontend/src/contracts/contracts.ts";
 // Renderer fixtures still describe a Run's Tool records as `tools`. The task
 // page carries only their summary and file references, and the records arrive
 // in pages. These helpers derive both the way the Host does.

@@ -41,7 +41,7 @@ export async function verifyFrontendBuild(
   const assetsPath = path.join(outDir, "assets");
   const assets = await readdir(assetsPath);
   const { rendererChunkFile } =
-    await import("../frontend/src/bridge/renderer-errors.ts");
+    await import("../frontend/src/services/renderer-errors.ts");
   for (const asset of assets.filter((name) => name.endsWith(".js"))) {
     if (!rendererChunkFile("/assets/" + asset))
       throw new Error("Unregistered Renderer chunk: " + asset);

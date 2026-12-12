@@ -1,10 +1,10 @@
-import { commands } from "./commands.ts";
+import { commands } from "../contracts/commands.ts";
 import {
   assertDisconnected,
   assertWindowChromeHandled,
   decodeWindowChromeEnvironment,
   type WindowChromeEnvironment,
-} from "./decode-contracts.ts";
+} from "../contracts/decode-contracts.ts";
 
 const controlSelector = "[data-metawork-window-control]";
 const controlActions = new Set(["minimize", "toggle_maximize", "close"]);

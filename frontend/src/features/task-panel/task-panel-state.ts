@@ -3,7 +3,7 @@ import type {
   FileTarget,
   TaskView,
   RunManifest,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { findRunFileReference } from "../../app-state/run-file-references.ts";
 
 type RunTarget = { taskId: string; runId: string };

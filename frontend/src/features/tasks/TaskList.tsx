@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 
-import type { TaskSummary, WorkspaceView } from "../../bridge/contracts.ts";
+import type { TaskSummary, WorkspaceView } from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { ProjectSelector } from "./ProjectSelector.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";

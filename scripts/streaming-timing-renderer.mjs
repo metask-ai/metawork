@@ -1,7 +1,7 @@
 // Bundled separately and injected only into the desktop timing fixture.
-import { commands } from "../frontend/src/bridge/commands.ts";
-import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
-import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
+import { commands } from "../frontend/src/contracts/commands.ts";
+import { initialViewScope } from "../frontend/src/contracts/contracts.ts";
+import { fetchAppSnapshot } from "../frontend/src/services/snapshot/snapshot-client.ts";
 
 const viewportSelector = ".ai-conversation-viewport";
 const provisional = '[data-output-disposition="provisional"]';

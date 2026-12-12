@@ -1578,7 +1578,7 @@ desktopVertical: try {
   if (builtinOfficeOnly) {
     const builtinManagementFixture = JSON.parse(
       await readFile(
-        join(root, "frontend/src/bridge/__fixtures__/skill-builtin.fixture"),
+        join(root, "frontend/src/contracts/__fixtures__/skill-builtin.fixture"),
         "utf8",
       ),
     );

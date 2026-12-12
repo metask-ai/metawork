@@ -16,12 +16,12 @@
  *
  * Only this file names the old keys and reads their old shapes.
  */
-import type { BridgeClient } from "../bridge/client.ts";
+import type { BridgeClient } from "../services/client.ts";
 import type {
   WireDraft,
   WireHandoffRecord,
   WireNewDraft,
-} from "../bridge/drafts.ts";
+} from "../contracts/drafts.ts";
 
 const recordPrefix = "metawork.handoff.v1.";
 const slotPrefix = "metawork.new-task-project-draft.v1.handoff.";

@@ -1,4 +1,4 @@
-import type { RunManifest, RunView } from "../../bridge/contracts.ts";
+import type { RunManifest, RunView } from "../../contracts/contracts.ts";
 import { runMessage } from "../../app-state/run-input.ts";
 
 /** One row of the conversation rail: a projected Run in manifest order. */

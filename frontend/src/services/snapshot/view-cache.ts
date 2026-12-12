@@ -6,14 +6,14 @@ import {
   type ViewScope,
   type ViewVersions,
   type AppSnapshot,
-} from "../contracts.ts";
-import { decodeViewVersions } from "../decode-contracts.ts";
+} from "../../contracts/contracts.ts";
+import { decodeViewVersions } from "../../contracts/decode-contracts.ts";
 import {
   object,
   positiveU64WireId,
   arrayValue,
   enumValue,
-} from "../wire-codec.ts";
+} from "../../contracts/wire-codec.ts";
 
 type Entry = {
   key: string;

@@ -1,7 +1,7 @@
 import {
   installRendererErrorCapture,
   reportRendererError,
-} from "./bridge/renderer-errors.ts";
+} from "./services/renderer-errors.ts";
 
 installRendererErrorCapture();
 void import("./main.tsx").catch((error: unknown) =>

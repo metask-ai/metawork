@@ -41,7 +41,7 @@ const { GlobalInstructionsSettings } = await vite.ssrLoadModule(
   "/src/features/settings/GlobalInstructionsSettings.tsx",
 );
 const { decodeGlobalInstructions, decodeGlobalInstructionsSaveResult } =
-  await vite.ssrLoadModule("/src/bridge/decode-contracts.ts");
+  await vite.ssrLoadModule("/src/contracts/decode-contracts.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 

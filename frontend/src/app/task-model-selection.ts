@@ -1,5 +1,5 @@
 import { readyModelOptions } from "../app-state/new-task-model-selection.ts";
-import type { ModelsView, ModelRef, TaskView } from "../bridge/contracts.ts";
+import type { ModelsView, ModelRef, TaskView } from "../contracts/contracts.ts";
 
 export type TaskModelSelectionPolicy = {
   showsSelector: boolean;

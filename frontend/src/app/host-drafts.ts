@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 
-import type { BridgeClient } from "../bridge/client.ts";
+import type { BridgeClient } from "../services/client.ts";
 import { HostDraftStore } from "../features/composer/host-drafts.ts";
 import { importLegacyHandoffDrafts } from "./legacy-handoff-drafts-import.ts";
 

@@ -84,7 +84,7 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
-const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 test.afterEach(cleanup);
@@ -96,7 +96,7 @@ test.after(async () => {
 test("Recovery-required details skip moving files and keep exact Retry and keyboard focus", async (ctx) => {
   const recovery = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+      "frontend/src/contracts/__fixtures__/skill-recovery-required.fixture",
       "utf8",
     ),
   );
@@ -165,7 +165,7 @@ test("Recovery-required details skip moving files and keep exact Retry and keybo
 test("Skill details show the description and safely format the readable body", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+      "frontend/src/contracts/__fixtures__/skill-recovery-required.fixture",
       "utf8",
     ),
   );
@@ -250,7 +250,7 @@ test("Skill details show the description and safely format the readable body", a
 test("Skill details keep removal and chat actions in the footer and management in the menu", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+      "frontend/src/contracts/__fixtures__/skill-recovery-required.fixture",
       "utf8",
     ),
   );
@@ -336,7 +336,7 @@ test("Skill details keep removal and chat actions in the footer and management i
 test("Skill uninstall confirms outside the scrolling body and focuses Cancel", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+      "frontend/src/contracts/__fixtures__/skill-recovery-required.fixture",
       "utf8",
     ),
   );
@@ -432,7 +432,7 @@ test("Personal external Skills can be uninstalled without an install record", as
 test("A late enablement failure stays with the Skill that initiated it", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "frontend/src/contracts/__fixtures__/skill-builtin.fixture",
       "utf8",
     ),
   );
@@ -469,7 +469,7 @@ test("A late enablement failure stays with the Skill that initiated it", async (
 test("Using a skill that the catalog cannot offer explains why and keeps the draft", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "frontend/src/contracts/__fixtures__/skill-builtin.fixture",
       "utf8",
     ),
   );
@@ -502,7 +502,7 @@ test("Using a skill that the catalog cannot offer explains why and keeps the dra
 test("Using a skill opens an unsent new draft with the selected skill", async (ctx) => {
   const asset = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "frontend/src/contracts/__fixtures__/skill-builtin.fixture",
       "utf8",
     ),
   );
@@ -547,7 +547,7 @@ test("Using a skill opens an unsent new draft with the selected skill", async (c
 async function fixture(ctx, configure = () => {}) {
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -674,7 +674,7 @@ test("Catalog issues survive zero assets and search; page refresh uses the perso
 test("Skills management stays personal with an authorized work directory", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "frontend/src/contracts/__fixtures__/skill-builtin.fixture",
       "utf8",
     ),
   );
@@ -713,7 +713,7 @@ test("Skills management stays personal with an authorized work directory", async
 test("Personal imports remain separate from system skills and search follows the selected source", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "frontend/src/contracts/__fixtures__/skill-builtin.fixture",
       "utf8",
     ),
   );
@@ -892,7 +892,7 @@ test("Import uses the personal scope, retains busy confirmation and shows Host v
 test("Personal import warns before taking precedence over a same-name built-in Skill", async (ctx) => {
   const builtin = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+      "frontend/src/contracts/__fixtures__/skill-builtin.fixture",
       "utf8",
     ),
   );
@@ -1071,7 +1071,7 @@ test("A rolled-back operation remains visible even when the new asset was remove
 test("System catalog lists built-in skills together without name-based groups", async (ctx) => {
   const base = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+      "frontend/src/contracts/__fixtures__/skill-recovery-required.fixture",
       "utf8",
     ),
   );

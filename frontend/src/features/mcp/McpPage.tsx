@@ -29,7 +29,7 @@ import type {
   McpRefreshResult,
   McpSecretSlot,
   McpStdioConnectionInput,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Alert } from "../../components/ui/alert.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";

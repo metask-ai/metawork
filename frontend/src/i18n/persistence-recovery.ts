@@ -1,4 +1,4 @@
-import type { PersistenceRecoveryOutcome } from "../bridge/contracts.ts";
+import type { PersistenceRecoveryOutcome } from "../contracts/contracts.ts";
 import type { MessageId } from "./context.ts";
 
 export function persistenceRecoveryErrorMessageId(

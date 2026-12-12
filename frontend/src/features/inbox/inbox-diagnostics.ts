@@ -1,4 +1,4 @@
-import type { InboxView } from "../../bridge/contracts.ts";
+import type { InboxView } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 
 type Diagnostic = NonNullable<InboxView["diagnostic"]>;

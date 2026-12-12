@@ -138,13 +138,13 @@ test("the top-level boundary catches a first-render exception", async () => {
 
 test("rejections disclose only audited constructor text, on a UTF-8 boundary", async () => {
   const { installRendererErrorCapture } =
-    await import("../frontend/src/bridge/renderer-errors.ts");
+    await import("../frontend/src/services/renderer-errors.ts");
   const { AttachmentCleanupError } =
-    await import("../frontend/src/bridge/attachment-receive.ts");
+    await import("../frontend/src/services/attachment-receive.ts");
   const { RendererBridgeContractError } =
-    await import("../frontend/src/bridge/contract-error.ts");
+    await import("../frontend/src/contracts/contract-error.ts");
   const { MetaWorkError } =
-    await import("../frontend/src/bridge/metawork-error.ts");
+    await import("../frontend/src/contracts/metawork-error.ts");
   // A new document has one listener installation and its own queue.
   const page = new JSDOM("", { url: "zero://app/" });
   const previous = globalThis.window;

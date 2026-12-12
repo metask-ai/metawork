@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import type {
   McpInstallationOperation,
   McpMutationResult,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";

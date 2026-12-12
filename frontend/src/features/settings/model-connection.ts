@@ -1,7 +1,7 @@
 import type {
   BuiltinProviderPresetView,
   Protocol,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 const requestPaths: Record<Protocol, string> = {
   openai_responses: "/responses",

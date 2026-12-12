@@ -2,7 +2,7 @@ import { useRef } from "react";
 import type {
   WorkspaceOpenResult,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { useWorkspaceDirectoryOpen } from "./useWorkspaceDirectoryOpen.ts";

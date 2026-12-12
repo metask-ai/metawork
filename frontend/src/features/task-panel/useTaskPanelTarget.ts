@@ -4,7 +4,7 @@ import type {
   TaskView,
   RunManifest,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   activeTaskPanelTab,
   closeTaskPanelTab,

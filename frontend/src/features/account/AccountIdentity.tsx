@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { productVersion } from "./product-identity.ts";
-import type { AccountView, UpdateView } from "../../bridge/contracts.ts";
+import type { AccountView, UpdateView } from "../../contracts/contracts.ts";
 import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";

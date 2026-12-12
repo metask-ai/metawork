@@ -1,4 +1,4 @@
-import type { ToolView } from "../../bridge/contracts.ts";
+import type { ToolView } from "../../contracts/contracts.ts";
 import { CodeBlock } from "../../components/ai/index.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
