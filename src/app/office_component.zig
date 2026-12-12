@@ -110,7 +110,10 @@ pub const Installer = struct {
     /// how long such refusals are retried, and the longest a local step runs.
     rename_faults: u8 = 0,
     rename_budget_ms: u64 = 5000,
-    step_limit_ms: i64 = 30_000,
+    /// Only a stuck child should reach this: assembling and listing took 15 s
+    /// on a fast desktop, and scanners slow it further. Cancellation does not
+    /// wait for it; it is checked every 100 ms.
+    step_limit_ms: i64 = 300_000,
 
     pub const Posted = struct { job: model.Job, event: model.Event };
     const mailbox_capacity = 8;
