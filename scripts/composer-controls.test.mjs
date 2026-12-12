@@ -540,6 +540,12 @@ function settingsElement(account, overrides = {}) {
     },
     createElement(SettingsPage, {
       modelContext: "fixture:1",
+      webLink: {
+        failedLabel: "Could not open",
+        onOpen() {
+          return Promise.resolve(false);
+        },
+      },
       account,
       models: readySettingsModels,
       automaticWorkspaceRoot: readyAutomaticWorkspaceRoot,
@@ -905,7 +911,15 @@ test("Models exposes a model list and Add model action instead of a Provider dir
 test("Add model uses the Host recipe and saves the first model with its official connection", async () => {
   const user = userEvent.setup({ document });
   const submitted = [];
+  const opened = [];
   renderModelSettings({
+    webLink: {
+      failedLabel: "Could not open",
+      async onOpen(href) {
+        opened.push(href);
+        return true;
+      },
+    },
     onCreateBuiltinProvider: async (input) => {
       submitted.push(input);
       return false;
@@ -960,6 +974,25 @@ test("Add model uses the Host recipe and saves the first model with its official
   assert.equal(
     within(dialog).getByRole("link", { name: "Get an API key" }).href,
     "https://console.cloud.tencent.com/tokenhub/apikey",
+  );
+  // The provider pages open in the system browser, never in the WebView.
+  const providerLinks = [
+    within(dialog).getByRole("link", { name: "Get an API key" }),
+    within(dialog).getByRole("link", { name: "Open official documentation" }),
+  ];
+  for (const link of providerLinks) {
+    assert.equal(link.getAttribute("target"), null);
+    assert.equal(
+      fireEvent.click(link, { button: 0 }),
+      false,
+      "the DOM event must be cancelled synchronously",
+    );
+  }
+  await waitFor(() =>
+    assert.deepEqual(
+      opened,
+      providerLinks.map((link) => link.getAttribute("href")),
+    ),
   );
 
   await user.type(within(dialog).getByLabelText("API key"), "official-secret");
