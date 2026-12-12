@@ -11536,7 +11536,7 @@ test "Office component state lives in Control and is logged as it changes" {
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
     const management = control.officeComponentManagement();
-    const description: office_component.Description = .{ .version = "3.13.15+20260901", .python = "3.13.15", .bytes = 100, .installed_bytes = 400 };
+    const description: office_component.Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 };
     const recovery = management.recover_fn(management.context, description).?.recover;
     try std.testing.expectEqual(office_component.Phase.verifying, control.office_python.snapshot().phase);
     management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } });
@@ -11544,7 +11544,7 @@ test "Office component state lives in Control and is logged as it changes" {
         .stage = "repair_required",
         .reason = "checksum",
         .origin = "environment",
-        .version = "3.13.15+20260901",
+        .version = "2026.12.12",
         .component = "office-python",
         .target = office_component.target,
     });
@@ -11558,7 +11558,7 @@ test "Office component state lives in Control and is logged as it changes" {
     try records.expect(2, .@"component.state_changed", .info, .{
         .stage = "ready",
         .elapsed_ms = @as(i64, 500),
-        .version = "3.13.15+20260901",
+        .version = "2026.12.12",
         .component = "office-python",
         .target = office_component.target,
     });

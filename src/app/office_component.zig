@@ -1174,10 +1174,10 @@ test "Office component stays ready after Python writes bytecode beside the modul
     defer gen.close(io);
     // What an interpreter run without -B leaves behind.
     try gen.createDirPath(io, "python/Lib/__pycache__");
-    try gen.writeFile(io, .{ .sub_path = "python/Lib/__pycache__/mod.cpython-313.pyc", .data = "bytecode" });
+    try gen.writeFile(io, .{ .sub_path = "python/Lib/__pycache__/mod.cpython-314.pyc", .data = "bytecode" });
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
     // And the temporary name an interrupted bytecode write leaves.
-    try gen.writeFile(io, .{ .sub_path = "python/Lib/__pycache__/mod.cpython-313.pyc.2512345678", .data = "partial" });
+    try gen.writeFile(io, .{ .sub_path = "python/Lib/__pycache__/mod.cpython-314.pyc.2512345678", .data = "partial" });
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
     // Anything else not in the inventory is still damage.
     for ([_][]const u8{ "python/Lib/__pycache__/notes.txt", "python/Lib/stray.pyc", "python/Lib/__pycache__/nested/mod.pyc", "python/Lib/__pycache__/mod.pyc.tmp" }) |extra| {
