@@ -24,7 +24,7 @@ import {
   readLocalPreference,
   writeLocalPreference,
 } from "../../platform/local-preferences.ts";
-import { orderedProjects, orderedTasks } from "../../app-state/selectors.ts";
+import { orderedProjects, orderedTasks } from "../../stores/selectors.ts";
 
 export type TaskMenuAction = "rename" | "archive" | "delete";
 

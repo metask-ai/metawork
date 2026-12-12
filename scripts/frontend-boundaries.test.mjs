@@ -8,6 +8,7 @@ import {
   checkBoundaries,
   clientMemberCaps,
   clientMemberCounts,
+  hostAccessExceptions,
   layerOf,
   layers,
   nativeSdkImportExceptions,
@@ -68,6 +69,15 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   // An R12 exception names a file that exists.
   for (const path of nativeSdkImportExceptions)
     assert.equal(tree.has(path), true, path);
+  // An R7 exception is still needed: without it, its file breaks R7.
+  assert.deepEqual(
+    checkBoundaries(tree, { hostAccessExceptions: {} })
+      .map(({ rule, file }) => `${rule} ${file}`)
+      .sort(),
+    Object.keys(hostAccessExceptions)
+      .map((path) => `R7 ${path}`)
+      .sort(),
+  );
   // Every registered directory has a row in the layer table.
   for (const directory of registeredDirectories)
     assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
@@ -91,7 +101,9 @@ test("Renderer modules preserve the approved dependency direction", async () => 
 const violationSamples = [
   // R1: only registered top-level entries; no import may leave the table.
   ["R1", { "lib/x.ts": "export const x = 1;" }],
-  ["R1", { "app-state2/store.ts": "export const x = 1;" }],
+  ["R1", { "stores2/store.ts": "export const x = 1;" }],
+  // The old store directory: its files live in stores/.
+  ["R1", { "app-state/store.ts": "export const x = 1;" }],
   // The old transport directory: its files live in contracts/ and services/.
   ["R1", { "bridge/client.ts": "export const x = 1;" }],
   ["R1", { "features/x/a.ts": 'import { c } from "../../bridge/client.ts";' }],
@@ -129,7 +141,7 @@ const violationSamples = [
   ["R3", { "features/mcp/A.tsx": 'import { B } from "../skills/B.ts";' }],
   ["R3", { "features/mcp/a.ts": 'type S = import("../skills/B.ts").Skill;' }],
   // R4: lower layers and side branches never import features or app/.
-  ["R4", { "app-state/s.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "stores/s.ts": 'import { y } from "../features/x/y.ts";' }],
   ["R4", { "i18n/x.ts": 'import App from "../app/App.tsx";' }],
   // was: bridge/ (now services/ and contracts/) imports no product layer.
   ["R4", { "services/client.ts": 'import { y } from "../features/x/y.ts";' }],
@@ -144,7 +156,7 @@ const violationSamples = [
   // R5: the order among lower layers.
   [
     "R5",
-    { "services/client.ts": 'import { store } from "../app-state/store.ts";' },
+    { "services/client.ts": 'import { store } from "../stores/store.ts";' },
   ],
   // contracts/ imports no other layer, only platform/ types.
   [
@@ -168,14 +180,11 @@ const violationSamples = [
         'import { readLocalPreference } from "../platform/x.ts";',
     },
   ],
-  [
-    "R5",
-    { "contracts/x.ts": 'import { store } from "../app-state/store.ts";' },
-  ],
+  ["R5", { "contracts/x.ts": 'import { store } from "../stores/store.ts";' }],
   [
     "R5",
     {
-      "app-state/x.ts":
+      "stores/x.ts":
         'import type { BridgeClient } from "../services/client.ts";',
     },
   ],
@@ -203,9 +212,9 @@ const violationSamples = [
   ],
   [
     "R5",
-    { "app-state/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
+    { "stores/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
   ],
-  ["R5", { "app-state/x.ts": 'export * from "../i18n/context.ts";' }],
+  ["R5", { "stores/x.ts": 'export * from "../i18n/context.ts";' }],
   // was: components import neither bridge/ nor app-state/. They may now take
   // contract types, but no contract value and nothing from services/.
   [
@@ -226,7 +235,7 @@ const violationSamples = [
     "R5",
     {
       "components/ai/x.tsx":
-        'import { selectors } from "../../app-state/selectors.ts";',
+        'import { selectors } from "../../stores/selectors.ts";',
     },
   ],
   // i18n may take contract types only.
@@ -236,6 +245,40 @@ const violationSamples = [
   ],
   ["R5", { "i18n/x.ts": 'import type { C } from "../services/client.ts";' }],
   ["R5", { "platform/x.ts": 'import { t } from "../i18n/runtime.ts";' }],
+  // services/react/ binds the channel to React: it takes services/ and
+  // contracts/ only, and nothing below it takes it.
+  [
+    "R5",
+    { "services/react/x.ts": 'import { store } from "../../stores/store.ts";' },
+  ],
+  [
+    "R5",
+    {
+      "services/react/x.tsx":
+        'import { Button } from "../../components/ui/button.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/connection.ts":
+        'import { useHostSession } from "./react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/x.ts":
+        'import type { HostSession } from "../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/x.tsx":
+        'import { useHostSession } from "../services/react/host.tsx";',
+    },
+  ],
   // R6: the transport and the store stay React-free.
   ["R6", { "services/connection.ts": 'import { useState } from "react";' }],
   [
@@ -255,12 +298,197 @@ const violationSamples = [
   ],
   ["R6", { "contracts/view.tsx": "export const view = <div />;" }],
   // was: app-state/ is React-free and holds no .tsx.
-  ["R6", { "app-state/x.ts": 'import { useMemo } from "react";' }],
-  ["R6", { "app-state/x.tsx": "export const x = 1;" }],
+  ["R6", { "stores/x.ts": 'import { useMemo } from "react";' }],
+  ["R6", { "stores/x.tsx": "export const x = 1;" }],
+  // R7: only a feature's hooks and app/provider.tsx get the Host client.
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { useHostClient as host } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import * as host from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/server-row.ts":
+        'export { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/server-row.ts":
+        'export const load = () => import("../../services/react/host.tsx");',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  ["R7", { "features/mcp/model.ts": 'import "../../services/client.ts";' }],
+  // A hooks file by name only: hooks.ts or a file under hooks/.
+  [
+    "R7",
+    {
+      "features/mcp/hooks.tsx":
+        'import { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  // An app/ file that R10 does not cap; App.tsx, which it does, is left to it.
+  [
+    "R7",
+    {
+      "app/navigation.ts":
+        'import { useHostClient } from "../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    { "main.tsx": 'import { BridgeClient } from "./services/client.ts";' },
+  ],
+  // The connection handle installs the acceptance hub and sets the view
+  // scope: only app/ takes it, not even a feature's hooks.
+  [
+    "R7",
+    {
+      "features/x/y.tsx":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/x/y.ts":
+        'export { useHostConnection as connect } from "../../services/react/host.tsx";',
+    },
+  ],
+  // The registered exception covers its client.ts import only.
+  [
+    "R7",
+    {
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "main.tsx":
+        'import { useHostConnection } from "./services/react/host.tsx";',
+    },
+  ],
+  // R8: only app/ imports a store's write side, types included.
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import { snapshotWriter } from "../../stores/snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import type { W } from "../../stores/navigation-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/selectors.ts":
+        'import { snapshotWriter } from "./snapshot-writer.ts";',
+    },
+  ],
+  // Only a store's own read module takes from its writer.
+  [
+    "R8",
+    {
+      "stores/navigation.ts":
+        'import { snapshotSource } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "main.tsx":
+        'import { snapshotWriter } from "./stores/snapshot-writer.ts";',
+    },
+  ],
+  // The store's own read module takes the read side alone, so it cannot
+  // hand the writes on.
+  [
+    "R8",
+    {
+      "stores/snapshot.ts": [
+        'import { snapshotWriter } from "./snapshot-writer.ts";',
+        "export const accept = snapshotWriter.accept;",
+      ].join("\n"),
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'export { snapshotWriter as accept } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'import { snapshotSource, snapshotWriter } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    { "stores/snapshot.ts": 'import * as writer from "./snapshot-writer.ts";' },
+  ],
+  ["R8", { "stores/snapshot.ts": 'export * from "./snapshot-writer.ts";' }],
+  ["R8", { "stores/snapshot.ts": 'import "./snapshot-writer.ts";' }],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'import type { SnapshotWrite } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'type W = import("./snapshot-writer.ts").SnapshotWrite;\nexport {};',
+    },
+  ],
   // R9, was: window.zero only in bridge/ (now services/).
   ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
   ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
   ["R9", { "contracts/contracts.ts": "export const raw = window.zero;" }],
+  ["R9", { "services/react/host.tsx": "export const raw = window.zero;" }],
   // R11: services/ holds only its registered Host/SDK channel entries.
   ["R11", { "services/theme.ts": "export const theme = {};" }],
   ["R11", { "services/format-date.ts": "export const format = () => '';" }],
@@ -283,6 +511,13 @@ const violationSamples = [
   ],
   ["R12", { "app/App.tsx": 'export { type X } from "@native-sdk/cli/x";' }],
   ["R12", { "main.tsx": 'import "@native-sdk/cli";' }],
+  [
+    "R12",
+    {
+      "services/react/x.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+    },
+  ],
   ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
 ];
 
@@ -307,9 +542,10 @@ test("the boundary check reads real imports, not text", () => {
       "features/mcp/a.ts": [
         'import { b } from "./b.ts";',
         'import { c } from "./nested/c.ts";',
-        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+        'import type { BridgeClient } from "../../services/client.ts";',
+        'import { useHostSession } from "../../services/react/host.tsx";',
         'import { emptyView } from "../../contracts/contracts.ts";',
-        'import { store } from "../../app-state/store.ts";',
+        'import { store } from "../../stores/store.ts";',
         'import { Button } from "../../components/ui/button.tsx";',
         'import { useI18n } from "../../i18n/context.ts";',
         'import { readLocalPreference } from "../../platform/local-preferences.ts";',
@@ -330,9 +566,9 @@ test("the boundary check reads real imports, not text", () => {
       "services/client.ts":
         'import type { P } from "../platform/local-preferences.ts";',
     },
-    // app-state takes contract values; services/ takes contract values.
+    // stores/ takes contract values; services/ takes contract values.
     {
-      "app-state/store.ts":
+      "stores/store.ts":
         'import { emptyView } from "../contracts/contracts.ts";',
       "contracts/contracts.ts": 'import { commands } from "./commands.ts";',
       "services/client.ts":
@@ -342,6 +578,46 @@ test("the boundary check reads real imports, not text", () => {
       "services/requests/mcp.ts":
         'import { BridgeClient } from "../client.ts";',
       "services/react/HostProvider.ts": 'import { c } from "../client.ts";',
+    },
+    // The React binding of the session, and who may take what from it.
+    {
+      "services/react/host.tsx": [
+        'import { useState } from "react";',
+        'import { BridgeClient } from "../client.ts";',
+        'import type { ViewScope } from "../../contracts/contracts.ts";',
+        "export const view = <div />;",
+      ].join("\n"),
+      "features/mcp/hooks.ts": [
+        'import { useHostClient } from "../../services/react/host.tsx";',
+        'import { BridgeClient } from "../../services/client.ts";',
+      ].join("\n"),
+      "features/mcp/hooks/server.ts":
+        'import { useHostClient } from "../../../services/react/host.tsx";',
+      "features/mcp/McpPage.tsx": [
+        'import { useHostSession, type HostSession } from "../../services/react/host.tsx";',
+        'import type { BridgeClient } from "../../services/client.ts";',
+        'type C = import("../../services/client.ts").BridgeClient;',
+      ].join("\n"),
+      "app/provider.tsx": [
+        'import { BridgeClient } from "../services/client.ts";',
+        'import { HostProvider } from "../services/react/host.tsx";',
+        'import { snapshotWriter } from "../stores/snapshot-writer.ts";',
+      ].join("\n"),
+      // Capped by R10 while it migrates.
+      "app/App.tsx":
+        'import { useHostClient } from "../services/react/host.tsx";',
+      // A registered exception, until PR 1 moves the error classes.
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+      "stores/snapshot.ts":
+        'import { snapshotSource } from "./snapshot-writer.ts";',
+      "stores/run-input.ts":
+        'export { runInputSource as runInputStore } from "./run-input-writer.ts";',
+      "features/x/y.ts":
+        'import { snapshotStore } from "../../stores/snapshot.ts";',
+      // app/ holds the Host connection: the acceptance hub and the scope.
+      "app/navigation.ts":
+        'import { useHostConnection } from "../services/react/host.tsx";',
     },
     // services/ and the global declaration entry take the Native SDK types.
     {
@@ -388,7 +664,7 @@ test("R10 caps the distinct client members each app/ file names", () => {
   );
   // An app/ file without a cap may name none.
   assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
-  // Features are not ratcheted; R7 governs them later.
+  // Features are not ratcheted: R7 decides which of their files get the client.
   assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
 });
 
@@ -417,7 +693,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
 
     assert.doesNotMatch(
       source,
-      /from\s+["']\.\.\/(?:features|contracts|services|app-state|app)\//,
+      /from\s+["']\.\.\/(?:features|contracts|services|stores|app)\//,
       `${path} must not import product or transport owners`,
     );
     assert.doesNotMatch(
@@ -510,7 +786,7 @@ test("Account states never replace or reinterpret the App", async () => {
 test("Task persistence failure remains diagnostic without blocking mutations", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const store = await readFile(
-    resolve(sourceRoot, "app-state", "store.ts"),
+    resolve(sourceRoot, "stores", "store.ts"),
     "utf8",
   );
   const taskList = await readFile(
@@ -561,8 +837,8 @@ test("draft Workspace selection stays local until Task creation", async () => {
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
   const [app, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "app-state", "store.ts"), "utf8"),
-    readFile(resolve(sourceRoot, "app-state", "selectors.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "store.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "selectors.ts"), "utf8"),
   ]);
   assert.doesNotMatch(app, /navigationWorkspaceId|activeWorkspaceId/);
   assert.doesNotMatch(store, /activeWorkspaceId/);
