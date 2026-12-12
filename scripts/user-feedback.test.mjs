@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
-import {
-  decodeFeedbackDescription,
-  utf8Parts,
-} from "../frontend/src/bridge/feedback.ts";
+import { BridgeClient, utf8Parts } from "../frontend/src/services/client.ts";
+import { decodeFeedbackDescription } from "../frontend/src/contracts/feedback.ts";
 import { buildTranscript } from "../frontend/src/features/feedback/transcript.ts";
 
 const key = "11111111-2222-4333-8444-555555555555";

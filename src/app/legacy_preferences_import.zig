@@ -8,7 +8,7 @@
 //! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
 //! Remove together: this file; its call in src/app.zig; the
 //! metawork.settings.importLegacy command (src/bridge/commands.zig, app.zon,
-//! frontend/src/bridge/commands.ts, the dispatcher handler and
+//! frontend/src/contracts/commands.ts, the dispatcher handler and
 //! SettingsHost.import_legacy_fn); frontend/src/app/legacy-preferences-import.ts
 //! and its call; their guard entries and tests; the entry in
 //! docs/transition-compatibility.md.

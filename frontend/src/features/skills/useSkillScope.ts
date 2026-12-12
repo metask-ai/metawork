@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { BridgeClient } from "../../bridge/client.ts";
+import type { BridgeClient } from "../../services/client.ts";
 import type {
   SkillCatalogView,
   SkillReader,
   SkillReadScope,
   SkillScopeView,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 
 const unavailableCatalog: SkillCatalogView = {

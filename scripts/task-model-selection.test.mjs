@@ -76,7 +76,7 @@ test("busy Tasks can select the next model but an unknown save waits for Host re
 function modelsWithCustomSource() {
   const { models } = JSON.parse(
     readFileSync(
-      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );
@@ -123,7 +123,7 @@ test("a Task with no model intent lists every ready source without inferring its
 test("Task model candidates agree with the Host availability fixture", () => {
   const cases = JSON.parse(
     readFileSync(
-      "frontend/src/bridge/__fixtures__/task-model-menu.fixture",
+      "frontend/src/contracts/__fixtures__/task-model-menu.fixture",
       "utf8",
     ),
   );

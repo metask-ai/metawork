@@ -4,6 +4,8 @@ const product_control = @import("metawork_product_control");
 const schedule_persistence = @import("product_schedule_persistence");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_platform = @import("metawork_mcp_platform");
+const fs = @import("metawork_fs_contract");
+const fs_engine = @import("metawork_fs_engine");
 const skill_enablement = @import("metawork_product_skill").enablement;
 const skill_management = @import("metawork_product_skill").management;
 const product_task = @import("metawork_product_task");
@@ -38,6 +40,9 @@ pub const Stores = struct {
     skill_enablement_restore_failed: bool = true,
     skill_enablement_restored_bytes: ?[]u8 = null,
     history_relocation: history_store.Store.RelocationOutcome = .none,
+    /// MCP quarantine's Files port. The MCP store points at it, so Stores
+    /// stays where it was initialized.
+    mcp_quarantine_files: fs.Files = undefined,
 
     pub fn init(
         self: *Stores,
@@ -45,8 +50,9 @@ pub const Stores = struct {
         allocator: std.mem.Allocator,
         paths: *const app_paths.Paths,
         sink: ?log.Sink,
+        mcp_quarantine_files: fs.Files,
     ) void {
-        self.initRelocating(io, allocator, paths, sink, null);
+        self.initRelocating(io, allocator, paths, sink, mcp_quarantine_files, null);
     }
 
     /// `relocation` is a move of the whole data root that the paths history
@@ -58,9 +64,10 @@ pub const Stores = struct {
         allocator: std.mem.Allocator,
         paths: *const app_paths.Paths,
         sink: ?log.Sink,
+        mcp_quarantine_files: fs.Files,
         relocation: ?product_control.HistoryRelocation,
     ) void {
-        self.* = .{ .allocator = allocator };
+        self.* = .{ .allocator = allocator, .mcp_quarantine_files = mcp_quarantine_files };
 
         self.automatic_workspace_configuration =
             openedOrNull(sink, .workbench_config, product_control.AutomaticWorkspaceRootConfigurationFileStore.init(
@@ -71,7 +78,7 @@ pub const Stores = struct {
             io,
             paths.mcpDir(),
         ));
-        if (self.mcp_configuration) |*store| store.quarantine_move = mcp_platform.quarantineMove();
+        if (self.mcp_configuration) |*store| store.quarantine_move = mcp_platform.quarantineMove(&self.mcp_quarantine_files);
 
         // Lock order: Task history, checkpoints, attachments, then file changes.
         self.task = openedOrNull(sink, .history, history_store.Store.init(io, allocator, paths.workbenchDir()));
@@ -263,6 +270,16 @@ pub fn recoverTaskStore(
     return store.recover(candidate);
 }
 
+/// One engine for the tests here: it takes no lock and holds nothing to release.
+var test_engine: fs_engine.Engine = undefined;
+var test_engine_ready = false;
+
+fn testFiles() fs.Files {
+    if (!test_engine_ready) test_engine.init(std.testing.io);
+    test_engine_ready = true;
+    return test_engine.files(0);
+}
+
 fn initTestPaths(paths: *app_paths.Paths, root: []const u8) !void {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
@@ -299,7 +316,7 @@ test "SQLite history startup reports incompatible migrations and preserves faile
 
         var records: product_control.TestSupport.RunLog = .{ .only = .@"storage.open_failed" };
         var stores: Stores = undefined;
-        stores.init(io, a, &paths, records.sink());
+        stores.init(io, a, &paths, records.sink(), testFiles());
         defer stores.deinit();
         try std.testing.expect(stores.task_restore_failed);
         try std.testing.expectEqual(case.err == error.VersionUnknown, stores.task.?.incompatible);
@@ -348,7 +365,7 @@ test "SQLite history records applied migrations and attributes a failed commit t
     for ([_]usize{ version, 0 }) |applied| {
         var opened: log.testing.Records = .{ .only = .@"storage.opened" };
         var stores: Stores = undefined;
-        stores.init(std.testing.io, a, &paths, opened.sink());
+        stores.init(std.testing.io, a, &paths, opened.sink(), testFiles());
         defer stores.deinit();
         var history_count: usize = 0;
         for (opened.entries[0..opened.count], 0..) |entry, i| {
@@ -382,6 +399,53 @@ test "SQLite history records applied migrations and attributes a failed commit t
         try changes.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
         try std.testing.expectEqual(2, changes.count);
     }
+}
+
+test "SQLite history refuses a Product candidate holding a known credential as MetaWork's own fault" {
+    const Account = struct {
+        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            try callback(context, "unredacted-history-key");
+        }
+    };
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var paths: app_paths.Paths = undefined;
+    try initTestPaths(&paths, root);
+    defer paths.deinit();
+    var stores: Stores = undefined;
+    stores.init(std.testing.io, a, &paths, null, testFiles());
+    defer stores.deinit();
+    var changes: log.testing.Records = .{ .only = .@"storage.health_changed" };
+    const control = try a.create(product_control.Runtime);
+    defer a.destroy(control);
+    try product_control.TestSupport.initHistoryFixture(a, control, .{}, .{
+        .log_sink = changes.sink(),
+        .task_persistence = .{
+            .enabled = true,
+            .context = &stores,
+            .restore_fn = takeTaskRestore,
+            .generation_commit_fn = commitTaskStoreGeneration,
+            .credentials_fn = taskStoreCredentials,
+        },
+    });
+    defer control.deinit();
+    // A Workspace's own path is never redacted, so once Account reports the
+    // credential, only the store's check keeps it out of the database.
+    try temporary.dir.createDir(std.testing.io, "unredacted-history-key", .default_dir);
+    const leaky = try temporary.dir.realPathFileAlloc(std.testing.io, "unredacted-history-key", a);
+    defer a.free(leaky);
+    _ = try control.openWorkspace(.{ .workspace_root = leaky, .trust = .explicitly_trusted });
+    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    var owner: u8 = 0;
+    control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
+    defer control.clearAccountProjectionCredentials();
+    for (0..8) |_| try std.testing.expectError(error.TaskPersistenceFailed, product_control.TestSupport.commitTaskHistory(control));
+    try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+    try std.testing.expectEqual(1, changes.count);
+    try changes.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "internal" });
 }
 
 /// A data directory launched the way App launches it: real stores, real
@@ -455,7 +519,7 @@ const RecoveryFixture = struct {
     }
 
     fn launch(fixture: *RecoveryFixture, stores: *Stores, control: *product_control.Runtime) !void {
-        stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null);
+        stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null, testFiles());
         errdefer stores.deinit();
         try product_control.TestSupport.initHistoryFixture(std.testing.allocator, control, .{}, .{
             .task_persistence = .{

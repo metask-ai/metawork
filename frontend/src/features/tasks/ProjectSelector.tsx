@@ -1,8 +1,8 @@
-import type { WorkspaceView } from "../../bridge/contracts.ts";
+import type { WorkspaceView } from "../../contracts/contracts.ts";
 import { SelectionMenu } from "../../components/ui/SelectionMenu.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { orderedProjects } from "../../app-state/selectors.ts";
+import { orderedProjects } from "../../stores/selectors.ts";
 
 export function ProjectSelector({
   projectId,

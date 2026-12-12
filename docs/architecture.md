@@ -149,28 +149,23 @@ Windows System WebView 的最大化、还原和用户关闭通过 SDK Runtime AP
 
 Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥有，包括系统边框命中、光标、原生边缘双击、输入层绘制与窗口生命周期。Application 不捕获 startup HWND、不创建缩放输入子窗口或安装宿主 hook/subclass；窗口尺寸限制与系统 resize loop 继续由 SDK/OS 执行。真实鼠标缩放、无损绘制、reload、最大化/还原、hide/reopen 和 shutdown 须按[验证规范](validation.md#native-sdk-兼容能力证据)验收。
 
+HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单或成果列表显式打开 `.html` 或 `.htm` 文件，Product 与 Bridge 复核当前授权、Application 在主线程复核原路径身份后，经 `Runtime.defaultApp("https")` 取系统打开 https 的应用，再用 `Runtime.openPath` 把原路径交给它；`.html` 的文件关联不参与，也不被修改。`Runtime.openPath` 要求运行时 `filesystem` 权限，Application 只为此授予。这个权限同时会放开 SDK 内置 bridge 命令、JavaScript window API 和 Effects 的 `file_access`，所以由 architecture guard 锁定：运行时权限只有这一项，内置 bridge 与 JavaScript window API 保持关闭，全仓不使用 SDK Effects。找不到这样的应用或交接失败时显式返回失败，保留源码与定位入口；成功只表示系统已接收，不表示页面已显示。
+
 当前登记的 compatibility capability 为：
 
 | Capability                      | 层级       | 允许边界                                                                                                                                             | 删除条件                                                                                                                                       |
 | ------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `runtime_log_environment` | 二级 | 界面进程在启动时读取 WKWebView 所在 WebKit bundle 的版本，或经随包 WebView2Loader 查询默认运行时版本。Windows 查询结果及 loader 引用在本次调用内释放，查询失败保留空值 | SDK 提供等价版本字段并通过两平台启动头验收 |
+| `system_ui_language` | 二级 | 读取系统首选界面语言的第一项：Windows 经 `GetUserPreferredUILanguages`，macOS 取 `NSLocale.preferredLanguages`。各进程启动头记录它；运行时启动前的单实例失败提示按它在中英文之间选择。每次调用即时读取，在调用内释放，不缓存、不建状态；读不出或超长时为空值，日志记空，提示用英文 | SDK 提供系统首选界面语言并通过两平台启动头与启动前提示验收 |
 | `native_menu_quit.macos` | 二级 | Application 在主线程订阅 AppKit 菜单动作通知，只标记实际分派的退出菜单项。普通 shutdown 继续由 SDK 处置。运行返回时释放订阅 | SDK 向 Application 传递标准退出菜单命令并通过 ⌘Q、通用 shutdown 验收 |
 | `app_single_instance`           | 二级       | 只补需要 OS 的部分：本地传输（Windows Named Pipe、macOS Unix socket）及其对端校验、运行时之前的固定提示、安装位置查询与原进程观察。数据根 lease、请求与回执、期限、失败类别与提示文字归 Application 的单实例 coordinator | SDK 为经典 App 提供等价数据根 lease、同用户版本转交、有界主线程回执和正常退出切换                                                                   |
 | `external_link_handoff`         | 一级       | Application 在 Native 主线程把下述受领域约束的 intent 经公开 `PlatformServices.openExternalUrl` 交给系统 handler；不放宽 WebView navigation policy   | SDK Runtime API 提供独立于 WebView navigation policy、可逐次接收同等严格目标且覆盖已登记消费者的 external-open 能力，并通过 macOS/Windows 验收 |
-| `output_browser_handoff`        | 二级       | Application 在 Windows、macOS 原生主线程将已验证的 HTML 文件原路径交给系统默认浏览器 | SDK 提供按网页 handler 交接本地文件且通过两平台验收 |
-| `macos_icon_composer_package`   | build-time | 只补 `.icon` 资源编译，不进入 executable 或 Runtime/Bridge API                                                                                       | SDK 原生产生等价资源与 metadata 并通过分发验收                                                                                                 |
-| `office_resource_publish.macos` | 二级       | Application 在自有 Office 资源目录内，通过 `renameatx_np(RENAME_EXCL)` 排他发布本次 stage；仅接受受限兄弟目录名                                      | SDK 提供同卷、排他且原子的目录发布原语并通过竞争与占位对象保留验收                                                                             |
 | `mcp_process.windows`           | 二级       | Application 为 MCP 创建不继承的 kill-on-close Job，将 std.process 挂起创建的 child 纳管后恢复执行；不创建第二套 spawn 或管道实现，不接收任意进程目标 | canonical SDK 提供等价进程树归属、执行前纳管及关闭能力并通过平台验收                                                                           |
-| `mcp_quarantine.macos`          | 二级       | Application 为 Product MCP 的 typed 隔离请求提供同卷、原子且拒绝覆盖目标的文件与目录移动；只借用 MCP FileStore 的目录 handle | canonical SDK 提供等价的 Host 文件能力并通过隔离恢复、竞争与占位对象保留验收 |
 | `attachment_image_orientation.windows` | 一级 | Application 在 Native loop thread 调用公开 `PlatformServices.decodeImage` 后，按原件 Exif 方向用 Foundation image 族的纯函数把附件与 ViewImage 的解码像素转正，再交给 Product；转正用的临时像素清零后释放，读不出方向时保持解码结果 | SDK 在 Windows 上按 Exif 方向输出解码像素、与 macOS 一致，并通过 Windows 验收 |
 
-`office_resource_publish.macos` 补 canonical Native SDK 当前未公开的排他目录发布能力，只由 Application 的 Office 资源 owner 同步调用。调用者拥有父目录 handle、stage 与最终资源核验；seam 不保存 handle、启动线程或创建生命周期状态，返回时没有在途调用，shutdown 无额外工作。目标存在须返回冲突，调用者重新打开并完整核验真实赢家；其他错误沿既有非致命来源失败撤销 Office 来源，不改用普通 rename、硬链接或复制。公开 OS symbol 只允许 `renameatx_np`，不扩展到私有运行时、用户文档或 Product 文件发布。验证覆盖重复发布、空目录/文件/链接占位保留与并发唯一赢家；SDK 等价能力可用并验收后原位替换并删除 seam、allowlist 和专用测试。
+`system_ui_language` 与 `runtime_log_environment` 实现在同一对平台文件里，但分开登记：前者还有日志以外的消费者（启动前提示），所缺的 SDK 能力和删除条件也与引擎版本无关，各自满足时各自删除。
 
-`mcp_quarantine.macos` 独立补齐 MCP 同步隔离所需的排他移动能力，不扩大 Office seam。Product MCP 定义 typed 请求、唯一文件名与完成目录名，并拥有 pending intent、exact bytes 核验、移动顺序和持久化屏障；Application 只将这些请求绑定到已打开的 MCP 目录，通过 `renameatx_np(RENAME_EXCL)` 执行一次原子移动。能力缺失或移动失败必须明确失败，目标存在时保留源与目标；移动成功后的同步失败仍由 Product 报告 outcome unknown。该能力不接受用户路径，不反向导入 Application，不修改既有持久化格式。seam 只借用调用期间的目录 handle，保留调用前取消检查，不保存资源、启动线程或新增 shutdown 工作；只允许公开 OS symbol `renameatx_np`，不使用 SDK 私有实现或普通 rename、硬链接、复制 fallback。验证须覆盖文件及目录目标占位、链接、并发唯一赢家、各移动前后中断与同步失败恢复；SDK 等价正式能力验收后删除该 seam、allowlist 和专用平台验证。
-
-`external_link_handoff` 只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。Update 只使用当前 release、用户显式点击且版本绑定的官方目标包地址，或固定官网地址；预检完成后仍由 Product owner 重新校验，连接撤销与 shutdown 禁止迟到交接。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。WebView 外部导航始终保持拒绝。
-
-`output_browser_handoff` 补齐 SDK 按文件类型选默认应用与按网页协议选浏览器之间的差异。Application 仅在用户从文件菜单或成果列表显式打开 HTML 文件、Product 与 Bridge 复核当前授权、Application 复核原路径身份后调用。该调用只传入以 `.html` 或 `.htm` 结尾的有界、转义 `file:` URL。Windows 从系统 HTTPS 关联解析默认浏览器，并以单个文件 URL 参数启动；macOS 解析同一默认关联，再指定该应用打开文件 URL。默认应用关联由系统管理，WebView 沿用已有导航策略。seam 在当次调用内释放资源。找不到支持的浏览器或交接失败时显式返回失败，保留源码及定位入口。以实际默认浏览器显示原件验证，SDK 提供等价能力后原位替换并删除 seam、allowlist 与专用验证。
+`external_link_handoff` 只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。Update 只使用当前 release、用户显式点击且版本绑定的官方目标包地址，或固定官网地址；预检完成后仍由 Product owner 重新校验，连接撤销与 shutdown 禁止迟到交接。MetaTeam 收件箱打开文件只使用 Host 当次从 MetaTeam 重新读取的文件详情中的下载地址：限 `http` 或 `https` 的有界绝对地址，不含 userinfo、fragment、控制字符和设备 key；地址不经过 Renderer，请求与结果见 [Renderer Bridge 合同](renderer-bridge-contract.md)。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。WebView 外部导航始终保持拒绝。
 
 `app_single_instance` 必须同时满足：
 
@@ -182,8 +177,6 @@ Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥
 - 竞争 lease 和连接共享单调时钟期限。仅在端点未就绪或主实例明确处于 stopping 时重新竞争。已连接后的传输失败或超时终止该次请求。listener 将决定交给主线程，超期的未消费请求撤销；关闭时先唤醒等待者，再 join listener；
 - 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 SDK 卸载项 InstallLocation 内的 `app\bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
 - 确认后先启动带 `--after-exit <pid>` 的指定目标，再请求正常退出。Windows 直接启动程序，macOS 以精确 bundle 路径向 Launch Services 请求新进程。目标有界等待原进程退出，核对本次退出已提交，再竞争同一 lease。原进程拒绝退出时撤销本次切换并保留转交服务。
-
-`macos_icon_composer_package` 是分发期而非 Runtime compatibility。它只能在 Native SDK 生成未签名应用后、唯一 Developer ID 签名前把 canonical `.icon` 编译成等价系统资源，不得建立第二个应用 packager或修改 executable。精确资源、签名、公证和视觉验收见[macOS 分发](macos-distribution.md)。
 
 Compatibility 的 module root 与依赖方向由[工程结构与所有权](project-structure.md)映射，machine allowlist 和 architecture guard 强制实现边界，平台证据与未闭合验收由[验证规范](validation.md)维护。未在本节登记的低层调用不构成兼容能力。
 
@@ -285,10 +278,15 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
   8. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
   请求接住时 Task 若还不能送审核，之后才切到自动审批，送审核前会用同一个判断函数重新判一次：不能送审核的直接交给人；重新判断出错也交给人。
   授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
-- 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，按交互性二选一：
-  - **交互式 Session**：对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
-  - **无人值守的 Session**：碰到任何询问就会结束这次运行，所以不下发路由规则，ViewImage、ReadOffice 保持 allow。定时任务因此没有敏感读取和主机的判断，要等无人值守改为由 Product 代答以后再补。
+- 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，所有 Session 同一套：
+  - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
+  - 定时任务的 Session 也是这一套：Agent 不再区分交互方式，哪个 Run 没人看着是 Product 记在 Run 上的事实（见下一条）。
   - Core 规则的顺序是 deny → ask → allow；数据目录的 deny 只针对 Write/Edit，和这些 ask 规则不重叠。
+- 无人值守的等待由 Product 定界，Agent 只提供「无人应答」这个出口：
+  - 只有定时任务的触发记录开出的 Run 是 `noninteractive`（Run 上的事实）。它的请求和交互式一样先走上面的判断；要人时通知并等待，最长 2 小时（墙钟，Task 计时，Control 的一次性计时器到点唤醒），或到本计划下一次触发，以先到者为准。
+  - 到期时 Task 先写 `unanswered` 记录，再调 Agent 的 `releaseUiUnanswered`（链路方法 47）。回调因此返回 `UI_UNAVAILABLE`，AgentCore 用「没有人可问」的原文拒绝这一步，Run 继续。
+  - 计划再次到期时，Schedule 先问 Task「上一轮的当前 Run 是否无人值守且在等审批」（纯查询）；是的话只把「这个 Task 的下一次触发已到」登记给 Control 并推迟本次，Task 在自己的下一次生命周期协调里结束那次等待，此后该 Run 的请求一到就以无人应答结束。登记、不在 Schedule 的事务里改 Task，是 Product owner 整体方案的规则。
+  - 这个 Run 的提示带 `host:unattended-approval` 段（随 Run 的指令指纹下发），用户在同一 Task 里发起的 Run 不带。
 - 读取和抓取的目标由 Agent 在执行进程里确定，作为请求事实随待答请求交给 Product（`src/agent/session/permission_facts.zig`），Product 只做比较，不做 I/O。
   - **路径**：先照 AgentCore 自己的规则处理——去掉首尾空白，`~` 和 `~/` 展开为 home，相对路径拼到工作区，按字面折叠 `.` 和 `..`；再由 OS 解析出最终路径。Windows 上用 `GetFinalPathNameByHandleW`，只取属性权限，大小写、8.3 短名、junction、符号链接、结尾的点或空格、`::$DATA` 都会还原；不存在的路径取最近一个存在的祖先，接上其余部分。macOS 上用 `realpath`。硬链接认不出来。
   - **主机**：严格按 curl 的读法解析。带用户信息、反斜杠、百分号转义、空白的 URL，以及十进制整数、十六进制、八进制、缩写这类非标准写法的数字 IP，都没有主机；主机名转小写，去掉结尾的点。非 ASCII 主机在 Windows 上用 `IdnToAscii` 转换，与 curl 的 WinIDN 一致；其他平台上没有主机。超出转换缓冲区的主机也没有主机，不截断。

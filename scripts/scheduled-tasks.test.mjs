@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 import { calendarInstant } from "../frontend/src/features/scheduled-tasks/calendar-time.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -65,7 +65,7 @@ test.after(async () => {
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -189,7 +189,7 @@ function scheduleSnapshot(overrides = {}) {
       epoch: "1",
       title: "Review",
       titleRedacted: false,
-      permissionProfile: "approval_required",
+      approvalMode: "manual",
       enabled: true,
       health: "ready",
       failureReason: null,
@@ -466,10 +466,36 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
   });
   const view = renderDom(element([]));
   const user = userEvent.setup({ document });
-  for (const [result, taskOutcome, taskId, status, active, taskCause] of [
+  for (const [
+    result,
+    taskOutcome,
+    taskId,
+    status,
+    active,
+    taskCause,
+    facts,
+  ] of [
     ["claimed", null, null, "正在启动", true, null],
     ["submitted", null, "3", "正在运行", true, null],
     ["submitted", "completed", "3", "已完成", false, null],
+    [
+      "submitted",
+      null,
+      "3",
+      "等待你的确认",
+      true,
+      null,
+      { awaitingApproval: true },
+    ],
+    [
+      "submitted",
+      "completed",
+      "3",
+      "已完成 · 有步骤未获批准",
+      false,
+      null,
+      { unapprovedSteps: true },
+    ],
     ["submitted", "failed", "3", "运行失败", false, null],
     // The Task's own reason follows the outcome.
     [
@@ -489,6 +515,7 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
       taskCause,
       taskId,
       reason: result === "skipped" ? "previous_task_running" : null,
+      ...facts,
     });
     view.rerender(
       element(result === "skipped" ? [previous, occurrence] : [occurrence]),
@@ -794,6 +821,8 @@ test("permission-stopped Schedule explains confirmation and opens the original T
         reason: "permission_required",
         taskOutcome: "stopped",
         taskCause: null,
+        unapprovedSteps: false,
+        awaitingApproval: false,
       },
     ],
   });
@@ -867,6 +896,8 @@ test("unavailable history is distinct from failure and delay retains its planned
         reason: null,
         taskOutcome: "unavailable",
         taskCause: null,
+        unapprovedSteps: false,
+        awaitingApproval: false,
       },
     ],
   });
@@ -891,7 +922,7 @@ test("Scheduled tasks is a truthful independent management page", () => {
       epoch: "1",
       title: "Daily repository summary",
       titleRedacted: false,
-      permissionProfile: "approval_required",
+      approvalMode: "manual",
       enabled: true,
       health: "ready",
       failureReason: null,
@@ -1072,7 +1103,7 @@ test("Text schedules use an Automatic Workspace without requiring a Manual Works
   assert.equal("target" in created, false);
   assert.equal("workspaceId" in created, false);
   assert.equal(created.input.kind, "text");
-  assert.equal(created.permissionProfile, "full_access");
+  assert.equal(created.approvalMode, "full_access");
   assert.equal(created.modelSelection.targetModelRef.modelId, "fixture-model");
   assert.equal("protocol" in created.modelSelection, false);
 });
@@ -1230,20 +1261,27 @@ test("the schedule editor uses repeat and time controls for each new frequency",
   assert.ok(
     composer.contains(screen.getByRole("combobox", { name: "Permissions" })),
   );
+  // A new plan starts in the new-task default mode.
   assert.equal(
     screen.getByRole("combobox", { name: "Permissions" }).textContent,
-    "Request approval",
+    "Automatic approval",
   );
   const user = userEvent.setup({ document: dom.window.document });
   await user.click(screen.getByRole("combobox", { name: "Permissions" }));
+  // The three task modes, each saying what an unattended run does when
+  // approval is needed: nobody is asked to stand by.
   const approval = await screen.findByRole("option", {
-    name: /^Request approval/,
+    name: /^Manual approval/,
   });
   assert.match(
     approval.textContent,
-    /Stops and needs attention when approval is required/,
+    /notifies you and waits up to 2 hours or until the next run\. If nobody answers, that step is skipped and the run continues/,
   );
   assert.ok(approval.querySelector(".selection-menu-item-leading svg"));
+  const review = screen.getByRole("option", { name: /^Automatic approval/ });
+  assert.match(review.textContent, /The model reviews first/);
+  const full = screen.getByRole("option", { name: /^Full access/ });
+  assert.match(full.textContent, /a command that names one still asks you/);
   await user.keyboard("{Escape}");
   assert.ok(screen.getByRole("dialog", { name: "New schedule" }));
   assert.ok(screen.getByRole("heading", { level: 3, name: "When" }));
@@ -1356,7 +1394,7 @@ test("Scheduled task Bridge commands preserve IDs, epochs, and exact payloads", 
       sourceGeneration: "1",
       protocol: "openai_chat_completions",
     },
-    permissionProfile: "full_access",
+    approvalMode: "full_access",
     input: { kind: "text", text: "Summarize" },
     recurrence: { kind: "once", atUnixSeconds: "1800000000" },
   };
@@ -1449,6 +1487,8 @@ function finishedOccurrence(overrides = {}) {
     reason: null,
     taskOutcome: "completed",
     taskCause: null,
+    unapprovedSteps: false,
+    awaitingApproval: false,
     ...overrides,
   };
 }

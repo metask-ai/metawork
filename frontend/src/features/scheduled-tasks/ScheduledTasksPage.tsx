@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 
 import type {
-  PermissionProfile,
+  ApprovalMode,
   ScheduledTaskCalendarFrequency,
   ScheduledTaskMutation,
   ScheduledTaskView,
   AppSnapshot,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   modelOptionId,
   readyModelOptions,
-} from "../../app-state/new-task-model-selection.ts";
-import { metaskAdmission } from "../../app-state/model-setup.ts";
+} from "../../stores/new-task-model-selection.ts";
+import { metaskAdmission } from "../../stores/model-setup.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { BrandIcon } from "../../components/ui/BrandIcon.tsx";
 import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
@@ -27,7 +27,7 @@ import { Switch } from "../../components/ui/switch.tsx";
 import { cn, controlFocus } from "../../components/ui/utils.ts";
 import { type MessageId, useI18n } from "../../i18n/context.ts";
 import { persistenceRecoveryErrorMessageId } from "../../i18n/persistence-recovery.ts";
-import { BridgeCommandTimeoutError } from "../../bridge/client.ts";
+import { BridgeCommandTimeoutError } from "../../services/client.ts";
 
 import {
   ScheduleRecurrencePicker,
@@ -41,7 +41,7 @@ type Draft = {
   modelChanged: boolean;
   title: string;
   text: string;
-  permissionProfile: PermissionProfile;
+  approvalMode: ApprovalMode;
   recurrenceKind: "once" | "interval" | ScheduledTaskCalendarFrequency;
   weekdays: number[];
   monthDays: number[];
@@ -62,14 +62,21 @@ function defaultStartUnixSeconds() {
   return Math.floor(Date.now() / 60_000) * 60 + 3600;
 }
 
-function defaultDraft(permissionProfile: PermissionProfile): Draft {
+/** The same marks the Task approval menus use for each mode. */
+const approvalModeIcons = {
+  manual: "account",
+  auto_review: "shield",
+  full_access: "shield-alert",
+} as const;
+
+function defaultDraft(approvalMode: ApprovalMode): Draft {
   const start = defaultStartUnixSeconds();
   return {
     modelId: "",
     modelChanged: true,
     title: "",
     text: "",
-    permissionProfile,
+    approvalMode,
     recurrenceKind: "once",
     weekdays: [new Date(Date.now()).getDay() || 7],
     monthDays: [new Date(Date.now()).getDate()],
@@ -119,7 +126,7 @@ function draftFromTask(task: ScheduledTaskView): Draft {
       task.admission === "other_account",
     title: task.title,
     text: task.input.text,
-    permissionProfile: task.permissionProfile,
+    approvalMode: task.approvalMode,
     recurrenceKind:
       task.recurrence.kind === "calendar"
         ? task.recurrence.frequency
@@ -183,7 +190,7 @@ function toMutation(
   if (!snapshot.capabilities.automaticWorkspaces) return null;
   if (
     !snapshot.capabilities.permissionProfiles ||
-    !snapshot.permissions.availableProfiles.includes(draft.permissionProfile)
+    !snapshot.permissions.availableModes.includes(draft.approvalMode)
   )
     return null;
   const every = Number(draft.every);
@@ -214,7 +221,7 @@ function toMutation(
             expectedCatalogGeneration: option.catalogGeneration,
           }
         : null,
-    permissionProfile: draft.permissionProfile,
+    approvalMode: draft.approvalMode,
     input: { kind: "text", text: draft.text.trim() },
     recurrence:
       draft.recurrenceKind === "once"
@@ -334,7 +341,7 @@ export function ScheduledTasksPage({
   onRunNow: (id: string, epoch: string) => Promise<{ taskId: string }>;
   onDelete: (id: string, epoch: string) => Promise<void>;
   onRecover: () => Promise<{
-    outcome: import("../../bridge/contracts.ts").PersistenceRecoveryOutcome;
+    outcome: import("../../contracts/contracts.ts").PersistenceRecoveryOutcome;
   }>;
   onOpenTask: (taskId: string) => void;
 }) {
@@ -346,7 +353,7 @@ export function ScheduledTasksPage({
   const [creating, setCreating] = useState(false);
   const [editorView, setEditorView] = useState<"form" | "history">("form");
   const [draft, setDraft] = useState(() =>
-    defaultDraft(snapshot.permissions.defaultProfile),
+    defaultDraft(snapshot.permissions.defaultMode),
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -459,7 +466,7 @@ export function ScheduledTasksPage({
     setSelectedId(null);
     setEditingEpoch(null);
     setDraft({
-      ...defaultDraft(snapshot.permissions.defaultProfile),
+      ...defaultDraft(snapshot.permissions.defaultMode),
       modelId: snapshot.models.defaultSelection
         ? modelOptionId(snapshot.models.defaultSelection)
         : "",
@@ -601,10 +608,16 @@ export function ScheduledTasksPage({
       return t(
         occurrence.result === "claimed"
           ? "scheduled.occurrence.starting"
-          : "scheduled.occurrence.running",
+          : occurrence.awaitingApproval
+            ? "scheduled.occurrence.awaiting_approval"
+            : "scheduled.occurrence.running",
       );
     if (occurrence.taskOutcome === "completed")
-      return t("scheduled.occurrence.completed");
+      return t(
+        occurrence.unapprovedSteps
+          ? "scheduled.occurrence.completed_unapproved"
+          : "scheduled.occurrence.completed",
+      );
     if (occurrence.taskOutcome === "unavailable")
       return t("scheduled.occurrence.unavailable");
     if (
@@ -1137,45 +1150,30 @@ export function ScheduledTasksPage({
                         <SelectionMenu
                           ariaLabel={t("scheduled.permission")}
                           placeholder={t("scheduled.permission")}
-                          value={draft.permissionProfile}
+                          value={draft.approvalMode}
                           disabled={false}
                           leading={
                             <Icon
-                              name={
-                                draft.permissionProfile === "full_access"
-                                  ? "shield-alert"
-                                  : "account"
-                              }
+                              name={approvalModeIcons[draft.approvalMode]}
                             />
                           }
                           triggerClassName="task-approval-trigger w-auto"
                           contentClassName="scheduled-editor-neutral permission-profile-menu task-approval-menu"
-                          options={snapshot.permissions.availableProfiles.map(
-                            (permissionProfile) => ({
-                              value: permissionProfile,
-                              label: t(
-                                `permission.profile.${permissionProfile}`,
-                              ),
-                              leading: (
-                                <Icon
-                                  name={
-                                    permissionProfile === "full_access"
-                                      ? "shield-alert"
-                                      : "account"
-                                  }
-                                />
-                              ),
+                          options={snapshot.permissions.availableModes.map(
+                            (mode) => ({
+                              value: mode,
+                              label: t(`permission.mode.${mode}`),
+                              leading: <Icon name={approvalModeIcons[mode]} />,
                               description: t(
-                                `scheduled.permission.${permissionProfile}.help`,
+                                `scheduled.permission.${mode}.help`,
                               ),
                               descriptionKind: "text",
                             }),
                           )}
-                          onValueChange={(permissionProfile) =>
+                          onValueChange={(mode) =>
                             setDraft((value) => ({
                               ...value,
-                              permissionProfile:
-                                permissionProfile as PermissionProfile,
+                              approvalMode: mode as ApprovalMode,
                             }))
                           }
                         />

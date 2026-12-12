@@ -7,7 +7,6 @@ const automation_api = @import("metawork_automation");
 const logging = @import("app_logging");
 const app_window = @import("window.zig");
 const output_file = @import("app_output_file");
-const output_browser_handoff = @import("metawork_output_browser_handoff");
 
 pub const TrayCommandResult = enum {
     handled,
@@ -15,6 +14,7 @@ pub const TrayCommandResult = enum {
 };
 
 pub const scheduled_task_timer_id: u64 = 0x4d57_5343_4844_544b;
+pub const unattended_wait_timer_id: u64 = 0x4d57_5541_5741_4954;
 pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 
@@ -196,18 +196,30 @@ pub const Adapter = struct {
     /// can hand them to.
     fn fileOpenKind(context: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
         const self: *Adapter = @ptrCast(@alignCast(context));
-        const system_opens = if (self.platform_services) |services_value| services_value.open_external_url_fn != null else false;
-        return openKindOn(builtin.os.tag, system_opens, relative);
+        const services_value = self.platform_services orelse return openKindOn(builtin.os.tag, .{}, relative);
+        return openKindOn(builtin.os.tag, .{
+            .default_app = services_value.open_external_url_fn != null,
+            .browser = services_value.default_app_fn != null and services_value.open_path_fn != null,
+        }, relative);
     }
+
+    /// What the platform can hand an opened file to.
+    const Openers = struct {
+        /// The system's opener, for the file's own association.
+        default_app: bool = false,
+        /// The application the system opens https URLs with, named explicitly.
+        browser: bool = false,
+    };
 
     /// The list holds because the extension alone decides what opens a file.
     /// On macOS an extended attribute or a Finder alias can name another
     /// application, so nothing is handed to the default one there until that
-    /// is verified. HTML names the application it goes to.
-    fn openKindOn(os: std.Target.Os.Tag, system_opens: bool, relative: []const u8) ?control_ports.FileOpenKind {
+    /// is verified. HTML names the application it goes to: the default
+    /// browser, whatever opens `.html` files.
+    fn openKindOn(os: std.Target.Os.Tag, openers: Openers, relative: []const u8) ?control_ports.FileOpenKind {
         return switch (output_file.openKind(relative) orelse return null) {
-            .browser => if (output_browser_handoff.supported) .browser else null,
-            .office, .app => if (os == .windows and system_opens) .default_app else null,
+            .browser => if (openers.browser) .browser else null,
+            .office, .app => if (os == .windows and openers.default_app) .default_app else null,
         };
     }
 
@@ -280,14 +292,22 @@ pub const Adapter = struct {
             try output_file.revalidateName(self.adapter.io, self.request(), proof);
             const absolute = try output_file.absolutePath(allocator, self.root, self.relative);
             defer allocator.free(absolute);
-            var buffer: [native_sdk.platform.max_external_url_bytes]u8 = undefined;
-            const url = try directoryFileUrl(if (builtin.os.tag == .windows) .windows else .posix, absolute, &buffer);
+            const style: PathStyle = if (builtin.os.tag == .windows) .windows else .posix;
             // Whether there is anything to hand it to is settled by the kind, so
             // any error after that says the system did not take it: the system
             // platforms report that as `UnsupportedService`.
             switch (fileOpenKind(self.adapter, self.relative) orelse return error.UnsupportedService) {
-                .browser => output_browser_handoff.openHtml(url) catch return error.FileOpenFailed,
+                .browser => {
+                    const runtime = self.adapter.native_runtime orelse return error.RuntimeUnavailable;
+                    const path = try nativePath(allocator, style, absolute);
+                    defer allocator.free(path);
+                    var browser: [native_sdk.platform.max_app_id_bytes]u8 = undefined;
+                    const app = runtime.defaultApp("https", &browser) catch return error.FileOpenFailed;
+                    runtime.openPath(path, app) catch return error.FileOpenFailed;
+                },
                 .default_app => {
+                    var buffer: [native_sdk.platform.max_external_url_bytes]u8 = undefined;
+                    const url = try directoryFileUrl(style, absolute, &buffer);
                     const services_value = self.adapter.platform_services orelse return error.RuntimeUnavailable;
                     services_value.openExternalUrl(url) catch return error.FileOpenFailed;
                 },
@@ -565,6 +585,34 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context.?));
         if (self.native_runtime) |runtime|
             runtime.cancelTimer(scheduled_task_timer_id) catch {};
+    }
+
+    /// Arms the unattended approval wait timer at a unix time in
+    /// milliseconds. Like the schedule timer it re-observes wall time at
+    /// least once a minute, so sleep or a clock change cannot strand it.
+    pub fn armUnattendedWaitTimer(
+        context: ?*anyopaque,
+        due_unix_ms: u64,
+    ) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context.?));
+        const current = self.nowUnixMilliseconds() orelse return false;
+        const delay_ms = if (due_unix_ms > current)
+            @min(due_unix_ms - current, std.time.ms_per_min)
+        else
+            1;
+        const delay_ns = std.math.mul(u64, delay_ms, std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(
+            unattended_wait_timer_id,
+            delay_ns,
+            false,
+        ) catch return false;
+        return true;
+    }
+
+    pub fn cancelUnattendedWaitTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context.?));
+        if (self.native_runtime) |runtime|
+            runtime.cancelTimer(unattended_wait_timer_id) catch {};
     }
 
     pub fn notifyScheduledTask(
@@ -1230,12 +1278,21 @@ test "SDK consumption timers preserve producer IDs and explicit failures" {
     try std.testing.expectEqual(60 * std.time.ns_per_s, Spy.interval);
     Adapter.cancelScheduledTaskTimer(&adapter);
     try std.testing.expectEqual(scheduled_task_timer_id, Spy.id);
+    try std.testing.expect(Adapter.armUnattendedWaitTimer(&adapter, 0));
+    try std.testing.expectEqual(unattended_wait_timer_id, Spy.id);
+    try std.testing.expectEqual(std.time.ns_per_ms, Spy.interval);
+    try std.testing.expect(!Spy.repeats);
+    try std.testing.expect(Adapter.armUnattendedWaitTimer(&adapter, adapter.nowUnixMilliseconds().? + 2 * std.time.ms_per_hour));
+    try std.testing.expectEqual(60 * std.time.ns_per_s, Spy.interval);
+    Adapter.cancelUnattendedWaitTimer(&adapter);
+    try std.testing.expectEqual(unattended_wait_timer_id, Spy.id);
     Spy.fail = true;
     try std.testing.expectError(error.InjectedTimerFailure, port.start_timer_fn(port.context, 99, 1, false));
     try std.testing.expectError(error.InjectedTimerFailure, port.cancel_timer_fn(port.context, 99));
     try std.testing.expect(!adapter.armMcpOauthTimer(0));
     try std.testing.expect(!Adapter.armMcpCatalogTimer(&adapter, 0));
     try std.testing.expect(!Adapter.armScheduledTaskTimer(&adapter, 0));
+    try std.testing.expect(!Adapter.armUnattendedWaitTimer(&adapter, 0));
     adapter.stop(&harness.runtime);
     try std.testing.expectError(error.RuntimeUnavailable, port.start_timer_fn(port.context, 99, 1, false));
 }
@@ -1343,13 +1400,15 @@ test "SDK consumption file open hands a listed type to the system once and nothi
     const default_app: ?control_ports.FileOpenKind = if (builtin.os.tag == .windows) .default_app else null;
     for ([_][]const u8{ "a.pdf", "a.docx" }) |name| {
         try std.testing.expectEqual(default_app, port.open_kind_fn(port.context, name));
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .default_app), Adapter.openKindOn(.windows, true, name));
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(.macos, true, name));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .default_app), Adapter.openKindOn(.windows, .{ .default_app = true }, name));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(.macos, .{ .default_app = true, .browser = true }, name));
     }
-    const browser: ?control_ports.FileOpenKind = if (output_browser_handoff.supported) .browser else null;
-    try std.testing.expectEqual(browser, port.open_kind_fn(port.context, "a.html"));
-    for ([_]std.Target.Os.Tag{ .windows, .macos }) |os|
-        try std.testing.expectEqual(browser, Adapter.openKindOn(os, false, "a.html"));
+    // HTML goes to the browser, on both platforms, when the system can name it.
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), port.open_kind_fn(port.context, "a.html"));
+    for ([_]std.Target.Os.Tag{ .windows, .macos }) |os| {
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .browser = true }, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .default_app = true }, "a.html"));
+    }
     for ([_][]const u8{ "a.exe", "a.xml", "README" }) |name| {
         try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, name));
         try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, name, .open));
@@ -1384,6 +1443,47 @@ test "SDK consumption file open hands a listed type to the system once and nothi
     try std.testing.expectError(error.RestrictedOutput, document_worker.inspect());
     try std.testing.expectError(error.RestrictedOutput, document.perform_fn(document.context));
     try std.testing.expectEqual(@as(usize, 2), Spy.calls);
+}
+
+test "SDK consumption HTML output opens in the https application through Runtime with the filesystem grant" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "report.html", .data = "<p>report</p>" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const absolute = try output_file.absolutePath(allocator, root, "report.html");
+    defer allocator.free(absolute);
+    const expected = try nativePath(allocator, if (builtin.os.tag == .windows) .windows else .posix, absolute);
+    defer allocator.free(expected);
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    var adapter = Adapter.init(io, std.Thread.getCurrentId());
+    adapter.native_runtime = &harness.runtime;
+    adapter.platform_services = harness.runtime.options.platform.services;
+    const port = adapter.fileEffects();
+    var effect = try port.prepare_fn(port.context, root, "report.html", .open);
+    defer effect.deinit();
+    var worker: TestFileEffect = .{ .effect = &effect };
+    try worker.inspect();
+    const granted = [_][]const u8{native_sdk.security.permission_filesystem};
+
+    // No application takes https URLs: nothing opens.
+    harness.runtime.options.security.permissions = &granted;
+    harness.null_platform.default_app_id = "";
+    try std.testing.expectError(error.FileOpenFailed, effect.perform_fn(effect.context));
+    // Without the grant the Runtime refuses before the platform sees the path.
+    harness.null_platform.default_app_id = "browser.app";
+    harness.runtime.options.security.permissions = &.{};
+    try std.testing.expectError(error.FileOpenFailed, effect.perform_fn(effect.context));
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.open_path_count);
+    // With it, the file's own path goes to that application, whatever opens `.html`.
+    harness.runtime.options.security.permissions = &granted;
+    try effect.perform_fn(effect.context);
+    try std.testing.expectEqual(@as(usize, 1), harness.null_platform.open_path_count);
+    try std.testing.expectEqualStrings(expected, harness.null_platform.lastOpenedPath());
+    try std.testing.expectEqualStrings("browser.app", harness.null_platform.lastOpenedApp().?);
 }
 
 test "SDK consumption Output Save picker freezes selected path for worker publication" {

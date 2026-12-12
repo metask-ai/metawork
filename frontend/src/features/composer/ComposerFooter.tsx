@@ -16,8 +16,8 @@ import type {
   ReasoningEffortChoice,
   SkillCatalogView,
   TaskView,
-} from "../../bridge/contracts.ts";
-import { maxPreviewImageBytes } from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
+import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";

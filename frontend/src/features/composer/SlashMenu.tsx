@@ -7,7 +7,7 @@ import {
   type PointerEvent,
 } from "react";
 
-import type { SkillCatalogView } from "../../bridge/contracts.ts";
+import type { SkillCatalogView } from "../../contracts/contracts.ts";
 import { SkillOptionContent } from "./SkillOptionContent.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";

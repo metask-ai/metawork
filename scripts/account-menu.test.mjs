@@ -64,7 +64,7 @@ const { AboutSettingsContent } = await vite.ssrLoadModule(
 );
 const {
   initialAppState: { snapshot },
-} = await vite.ssrLoadModule("/src/app-state/store.ts");
+} = await vite.ssrLoadModule("/src/stores/store.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 

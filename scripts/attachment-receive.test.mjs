@@ -4,15 +4,15 @@ import { readFileSync } from "node:fs";
 import {
   decodeAttachmentReceiveResult,
   decodeAttachmentReceiveAcceptance,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 import {
   AttachmentAddOperation,
   AttachmentCleanupError,
-} from "../frontend/src/bridge/attachment-receive.ts";
+} from "../frontend/src/services/attachment-receive.ts";
 import {
   BridgeClient,
   BridgeCommandTimeoutError,
-} from "../frontend/src/bridge/client.ts";
+} from "../frontend/src/services/client.ts";
 const oldWire = JSON.parse(
   readFileSync(
     new URL("../src/bridge/attachment_receive.fixture", import.meta.url),

@@ -121,11 +121,6 @@ pub const RewindOutcome = union(enum) {
     },
 };
 
-pub const PermissionInteraction = enum {
-    interactive,
-    noninteractive,
-};
-
 /// The most text one user instruction document contributes, in UTF-8 bytes.
 /// The caller reads and truncates at a code point boundary; the Agent only
 /// checks the result.
@@ -152,6 +147,10 @@ pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
 pub const Instructions = struct {
     global: ?InstructionDocument = null,
     project: ?InstructionDocument = null,
+    /// The next Run may meet approval requests nobody answers: it is a
+    /// scheduled occurrence's Run. The profile then says so (Host text, not
+    /// a document), so the model reports what it could not do.
+    unattended: bool = false,
 };
 
 /// Which supplied documents Core accepted. Core refuses a profile as a whole;
@@ -297,7 +296,6 @@ pub const SessionOpenOptions = struct {
     model_binding: ModelBinding,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
-    permission_interaction: PermissionInteraction = .interactive,
     workspace: WorkspaceInput,
     canonical_user_home: []const u8 = "",
     workspace_epoch: []const u8 = "",

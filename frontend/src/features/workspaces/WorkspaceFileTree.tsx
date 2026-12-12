@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type {
   FilePreviewLoadOptions,
   WorkspaceDirectory,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useOpenFileMenu,

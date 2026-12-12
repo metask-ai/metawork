@@ -1,5 +1,5 @@
 import { useEventCallback } from "../../components/ui/useEventCallback.ts";
-import type { FeedbackRequest } from "../../bridge/feedback.ts";
+import type { FeedbackRequest } from "../../contracts/feedback.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
 import { RunFiles } from "./RunFiles.tsx";
@@ -21,9 +21,9 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { runFileReferenceLinks } from "../../app-state/run-file-references.ts";
-import { runMessage } from "../../app-state/run-input.ts";
-import { resolveWorkspaceFileLink } from "../../app-state/workspace-file-links.ts";
+import { runFileReferenceLinks } from "../../stores/run-file-references.ts";
+import { runMessage } from "../../stores/run-input.ts";
+import { resolveWorkspaceFileLink } from "../../stores/workspace-file-links.ts";
 import {
   Fragment,
   memo,
@@ -36,7 +36,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { maxPreviewImageBytes } from "../../bridge/contracts.ts";
+import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
 import {
   createRailPosition,
@@ -59,7 +59,7 @@ import type {
   RunView,
   TaskView,
   UiResponsePayload,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   Activity,
   Composer,
@@ -2075,9 +2075,13 @@ const RunExchange = memo(function RunExchange({
           data-reading-id={entry.identity}
           role="note"
         >
-          {entry.toolName
-            ? t("approval.tool_not_run", { tool: entry.toolName })
-            : t("approval.operation_not_run")}
+          {entry.unanswered
+            ? entry.toolName
+              ? t("approval.tool_unanswered", { tool: entry.toolName })
+              : t("approval.operation_unanswered")
+            : entry.toolName
+              ? t("approval.tool_not_run", { tool: entry.toolName })
+              : t("approval.operation_not_run")}
         </p>
       );
     if (entry.kind === "pending")

@@ -80,7 +80,7 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
-const { BridgeClient } = await vite.ssrLoadModule("/src/bridge/client.ts");
+const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 test.afterEach(() => {
@@ -400,7 +400,7 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
   window.sessionStorage.clear();
   const snapshot = JSON.parse(
     await readFile(
-      "frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       "utf8",
     ),
   );

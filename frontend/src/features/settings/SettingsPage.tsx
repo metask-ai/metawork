@@ -3,7 +3,7 @@ import type {
   AccountView,
   ModelsView,
   AppSnapshot,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
@@ -21,7 +21,7 @@ import { useI18n, type Locale, type MessageId } from "../../i18n/context.ts";
 import {
   accountIdentityLabel,
   accountUnconfirmed,
-} from "../../app-state/account-identity.ts";
+} from "../../stores/account-identity.ts";
 import {
   AccountRecharge,
   AccountUsageSummary,
@@ -31,7 +31,7 @@ import {
   CustomModelsSettings,
   type CustomModelActions,
 } from "./CustomModelsSettings.tsx";
-import { supportsCustomProviders } from "../../app-state/model-setup.ts";
+import { supportsCustomProviders } from "../../stores/model-setup.ts";
 import {
   GlobalInstructionsSettings,
   type GlobalInstructionsActions,

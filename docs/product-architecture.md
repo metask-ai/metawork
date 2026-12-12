@@ -202,7 +202,7 @@ Product Task 还拥有绑定 Run identity 的 completion receipt。durable `comp
 
 Product Control 拥有全局的新 Task 默认 `ApprovalMode`，在 create admission 时复制；成功提交交互式 Task 时，同一 canonical mutation 记住其模式，并随 Task 历史进行同一次 best-effort projection commit，admission 拒绝、回滚和 noninteractive Scheduled occurrence 均不得改变。历史写入失败不回滚已发布的交互式 Task 或进程内默认值，后续完整 snapshot 按现有恢复规则重试持久化。旧合法历史缺少模式默认值时，从原默认 profile 恢复人工审批或完全访问；不得把新默认值覆盖到已有 Task。
 
-Product Task 持有当前 effective profile、是否采用自动评审、interaction fact 与单调 approval revision；每个 Run 保留创建时的 profile 与 interaction provenance。`ApprovalMode` 从 Task 的唯一 profile 和评审事实派生，不建立平行的模式或委托真源；自动评审选择随 Task 持久化恢复。显式切换在同一 interactive Task、Workspace、Session 和 Conversation 中完成，Manual 与 Automatic Workspace 都适用；noninteractive Scheduled occurrence 不开放切换。新 Task 默认模式仍由 create transaction 独立拥有，已有 Task 切换不改变默认值。模式的产品语义及 Core profile 映射见[产品需求](requirements.md#55-审批与输入)。
+Product Task 持有当前 effective profile、是否采用自动评审、interaction fact 与单调 approval revision；每个 Run 保留创建时的 profile 与 interaction provenance。两处 interaction 的含义不同：Task 上的 `permission_interaction = noninteractive` 只表示这个 Task 是定时任务建的，管它不能切换审批模式、不能接收消息接力这类限制，不表示有没有人在；有没有人在看 Run 上的值——只有触发记录开出的 Run 是 `noninteractive`，用户在同一 Task 里发起的 Run 都是 `interactive`。字段名沿用旧名，读的时候不要照字面理解成「这个 Task 有没有人在」。`ApprovalMode` 从 Task 的唯一 profile 和评审事实派生，不建立平行的模式或委托真源；自动评审选择随 Task 持久化恢复。显式切换在同一 interactive Task、Workspace、Session 和 Conversation 中完成，Manual 与 Automatic Workspace 都适用；noninteractive Scheduled occurrence 不开放切换。新 Task 默认模式仍由 create transaction 独立拥有，已有 Task 切换不改变默认值。模式的产品语义及 Core profile 映射见[产品需求](requirements.md#55-审批与输入)。
 
 审批切换 admission 同时校验 Task identity、binding epoch 与 approval revision，拒绝 stale、并发 mutation、归档、删除和 shutdown。每个 Task 最多持有一个待处理切换意图；共享后台作业容量独立约束实际入队的作业。相同模式无副作用；真正提交推进 approval revision，防止 A→B→A 使旧意图重新有效。人工与自动评审共享同一 Core profile：切到自动评审可以为当前未回答 request 启动一次评审，切回人工立即使旧 review identity 失效并请求取消，保留当前 request，不能等待审核线程退出或接纳已排队的旧结果。离开自动评审同样撤销旧评审资格。跨 profile 调用绑定当前 Run 的控制 lease；保留当前工具、旧请求与输入队列。新 Run 等待已提交模式的终态核对。
 
@@ -220,7 +220,7 @@ Schedule aggregate 拥有 Scheduled Task definition、触发游标、occurrence 
 
 到期 callback 只唤醒 Schedule reconciliation，不能直接调用 Agent。一个已接纳 occurrence 必须通过 Product Control 的既有 Task 创建、命名和 Run admission 形成真实 Task，并复用同一 Workspace、ExecutionConfig、Executor、Session、event pump、permission、persistence 与 snapshot 路径；不得建立绕过这些 Gate 的 schedule queue、worker 或 AgentCore 调用路径。
 
-Schedule definition 固定自己的 PermissionProfile；每个 occurrence 在 launch 时复制当时的 definition profile，并以 `noninteractive` interaction 创建 Task/Run。后续 definition update 只影响未来 occurrence，不改写历史 Task。Agent 遇到第一个未覆盖 permission request 时不得发布 pending UI 或等待 Renderer，而要提交 stop fact 并唤醒 canonical Product event consumer 请求中止；只有真实 Run 收口后才能发布 `permission_required`。Schedule 从初始 Run 读取随 Run 历史持久化的权限配置，按[定时任务产品规则](requirements.md#511-定时任务)结算。
+Schedule definition 固定自己的审批模式；每个 occurrence 在 launch 时复制当时的模式，建一个 `noninteractive` 的 Task（自动审批模式同时委托审核），开它的第一个 Run，也是唯一的 `noninteractive` Run。后续 definition update 只影响未来 occurrence，不改写历史 Task。这个 Run 的审批等待归 Task：要人的请求在可通知时开始按墙钟计时（审核期间不计），到 2 小时由 Task 写 `unanswered` 记录并调 Agent 的无人应答出口，Run 继续；Control 按 Task 给出的最早到期时间设一次性计时器（每次最多睡 60 秒），每轮生命周期（以及计划被编辑、暂停、删除时）把每个运行中的定时任务 Task 的计划下一次到期时间按值交给 Task，只给 Schedule 真会触发的计划（后台可用、存储就绪、有执行绑定、没被账号挂起），卡片的截止时间取两者较早的一个。放行失败时保留计时，一分钟后再试。计划再次到期而上一轮的当前 Run 还在等审批时，Schedule 只做纯查询和登记：登记交给 Control，Control 在下一轮生命周期开始时按值交给 Task，Task 在自己的协调里结束那次等待；Schedule 推迟本次、60 秒重试，不跳过；重试时只要还是那次触发自己的 Run 在跑就继续推迟，换成用户在这个 Task 里发起的 Run 挡着时照旧跳过。Schedule 从初始 Run 读取终态和「有步骤未获批准」（是否有 `unanswered` 记录），按[定时任务产品规则](requirements.md#511-定时任务)结算，不再因为权限进入 `needs_attention`；旧版本留下的 `permission_required` 记录照旧可读。
 
 Schedule 只持久化已提交的 occurrence 与 Task identity，不持有 Product Control capability、可变 Task 指针、API credential 或 live Session。Task launch 的明确失败按 occurrence transaction 收口；结果不确定时不得重放可能已经创建 Task 的 launch。 已确认持久化的启动拒绝只影响该定义，其他到期计划继续由共享 timer 调度。真实 Task 一旦已经创建，其 identity 必须先保留在 Schedule 的 live candidate；后续 Schedule commit 失败时保留该 candidate 并关闭 timer，显式 recovery 可提交当前真相，进程重启则由 durable `claimed` fact 收口为 `host_interrupted`，两条路径都不得重复 launch。Task 仍存在但未 terminal 时跳过，Task 已永久不可用时把该 occurrence 收口为 `unavailable`；单条不可用记录不得阻塞后续 occurrence reconciliation，也不得伪装成 Task 执行失败并发送失败通知。系统通知只消费已提交的 occurrence/Task terminal fact，通知失败不能回滚产品事实或伪造 Run cause。
 
@@ -306,7 +306,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 普通 Office 读取由 Product 冻结本轮授权的附件原件和 Workspace 文件范围，Application 在 worker 上有界读取 OOXML 部件。创作依赖和 Skill 状态不影响读取。
 
-Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本；发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
+Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本：先在同目录的临时 stage 里写好并核验，再经 Foundation fs 的排他移动（客户端 `office_resources`）一次改名为版本目录；名字已被别的进程占用时打开赢家完整核验，丢弃自己的 stage。发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
 
 XLSX 检查脚本经所属 Skill 的固定私有 Python 入口执行，只读取受控工作副本，不编辑候选或安装依赖。检查说明是有界、不可执行的声明；检查器区分断言不满足、说明错误、必要检查未支持与执行异常，选择器缺失、歧义或空跑不能形成通过。报告绑定实际受检候选的大小与 SHA-256，声明已执行的方法、范围及未执行项；无业务说明只报告基础检查，公式字符串和存储样式不等于重算或视觉验收。报告独占创建于新路径，属于可能含文档内容的普通 Workspace 文件，不写入日志、Snapshot，也不默认交付；它不是 Host authority。候选修改后必须复验；XLSX 工作流将检查身份与真实 DeliverFile 回执比较，不匹配时保留实际交付事实并明确检查不覆盖交付字节，不自动删除或重复交付。DOCX/PPTX 使用各自格式的检查流程，不由共有执行说明追加 XLSX 检查门槛。
 
@@ -392,7 +392,7 @@ MCP 启动遇到可读取但无法按已支持格式解码的配置时，保留�
 
 credential journal 的恢复资格必须同时来自可信 canonical registry 和 journal：generation 必须对应 base 或 target，candidate 与 retired locator 的当前引用关系也必须分别符合该阶段。任何 credential 删除前先完成整组关联检查；不从无法解码、未知格式或读取失败的 registry 推导删除资格，OOM 也不得被重分类为损坏。
 
-损坏记录的隔离必须由持久 pending intent 绑定待处理文件的 exact bytes，先核验 registry 与 journal 的整组物理状态，再移动文件。registry 不可信时先隔离关联 journal，再保存原 registry，确认这些步骤后才建立当前空 registry；只损坏或不匹配的 journal 可以独立隔离并保留可信 registry。重启只完成 pending intent，不读取已完成隔离记录来重建 Desired 或产生凭据 effect；文件内容已变、状态冲突或持久化未确认时保持 recovery required/outcome unknown。每次恢复必须重新确认已移动文件的持久化屏障。
+损坏记录的隔离必须由持久 pending intent 绑定待处理文件的 exact bytes，先核验 registry 与 journal 的整组物理状态，再移动文件。每次移动由 Application 经 Foundation fs 的排他移动（客户端 `mcp_quarantine`）执行：同卷原子、不覆盖已有目标，调用前检查取消；任何失败都按写失败交回 Product，移动后同步失败同样如此，由 Product 的 pending intent 在重启时收敛。registry 不可信时先隔离关联 journal，再保存原 registry，确认这些步骤后才建立当前空 registry；只损坏或不匹配的 journal 可以独立隔离并保留可信 registry。重启只完成 pending intent，不读取已完成隔离记录来重建 Desired 或产生凭据 effect；文件内容已变、状态冲突或持久化未确认时保持 recovery required/outcome unknown。每次恢复必须重新确认已移动文件的持久化屏障。
 
 Application 启动时只创建一次 canonical empty Agent Runtime；恢复出的 Desired 必须在 Product Control 与 coordinator 就绪后沿与后续 mutation 相同的 apply 路径安装。empty create 后 apply 是正常启动协议，不是失败 fallback 或第二条 Runtime path。Agent Runtime create 失败终止启动；外部 MCP child、network、handshake 或 catalog failure 只能使相关 MCP authority unavailable，不能关闭普通 Text Task admission。
 
@@ -791,6 +791,11 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 - 审核审计的 cause 增加 `sensitive_location` 和 `unverifiable_target`。
 
 0024 写下的 `answered_by=policy` 记录只有两种：带 `grant_id` 的授权答复和不带 `grant_id` 的硬限制拒绝。0025 按这一点给它们补上 `policy_basis`（`grant` 或 `hard_limit`），严格解码才能继续接受这些 Task；不补的话，整个历史库会读失败，所有 Task 都打不开。此后旧版本会在解码前拒绝这个库。
+
+迁移 0027（`unattended_approval`）做三件事：
+- 把 `tasks_delegated_permission` 换成只要求 `permission_profile='approval_required'`：定时任务的自动审批模式也委托审核，委托不再要求 Task 是 interactive；
+- 作为 ui_history 状态 `unanswered` 的 migration identity（`answered_by` 为 null，所属 Run 必须是 `noninteractive`）；
+- 作为 `runs.permission_interaction` 含义变化的 migration identity：它改为每个 Run 自己的事实，只有定时任务触发记录开出的 Run 是 `noninteractive`。取值域不变；交互式 Task 的 Run 必须是 `interactive`，定时任务 Task 的 Run 两种都可以，所以以前写下的定时任务 Task（每个 Run 都是 `noninteractive`）照常读取。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

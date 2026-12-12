@@ -6654,7 +6654,7 @@ pub const Dispatcher = struct {
         const definition = try scheduledTaskDefinition(
             parsed.value.title,
             parsed.value.modelSelection,
-            parsed.value.permissionProfile,
+            parsed.value.approvalMode,
             instruction,
             parsed.value.recurrence,
         );
@@ -6693,7 +6693,7 @@ pub const Dispatcher = struct {
         const definition = try scheduledTaskDefinition(
             parsed.value.title,
             parsed.value.modelSelection,
-            parsed.value.permissionProfile,
+            parsed.value.approvalMode,
             instruction,
             parsed.value.recurrence,
         );
@@ -7374,7 +7374,7 @@ fn encodeTaskCreateResult(
 fn scheduledTaskDefinition(
     title: []const u8,
     selection: ?handlers.NewTaskModelSelection,
-    permission_profile_wire: []const u8,
+    approval_mode_wire: []const u8,
     instruction: []const u8,
     recurrence_value: std.json.Value,
 ) !product_control.ScheduledTaskDefinitionInput {
@@ -7386,7 +7386,7 @@ fn scheduledTaskDefinition(
             .expected_source_generation = try handlers.parseWireId(value.expectedSourceGeneration),
             .expected_catalog_generation = try handlers.parseWireId(value.expectedCatalogGeneration),
         } else null,
-        .permission_profile = handlers.permissionProfile(permission_profile_wire) orelse
+        .approval_mode = handlers.approvalMode(approval_mode_wire) orelse
             return error.InvalidBridgePayload,
         .input = instruction,
         .recurrence = if (timing == .absolute) timing.absolute else null,
@@ -9567,10 +9567,10 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // now holds.
     defer harness.reported_locales.deinit(std.testing.allocator);
     const registration_prefix = "{\"id\":\"notification-text\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"locale\":\"";
-    const registration_slots = "\",\"scheduleCompleted\":\"已完成\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\"}}";
+    const registration_slots = "\",\"scheduleCompleted\":\"已完成\",\"scheduleCompletedUnapproved\":\"已完成，有步骤未获批准\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\"}}";
     const registered = native_dispatcher.dispatch(registration_prefix ++ "zh-CN" ++ registration_slots, source, &response);
     try std.testing.expectEqual(0, harness.reported_locales.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, registered, "\"registered\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, registered, "\"registered\":9") != null);
     try std.testing.expectEqual(@as(usize, 1), harness.notification_text_calls);
     try std.testing.expectEqualStrings("任务已完成", harness.notification_text.?.get(.run_completed));
     try std.testing.expectEqualStrings("等待确认", harness.notification_text.?.get(.run_needs_approval));
@@ -9578,8 +9578,8 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // table it already had rather than losing one banner's words.
     for ([_][]const u8{
         "{\"id\":\"missing-slot\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"a\"}}",
-        "{\"id\":\"empty-slot\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"\"}}",
-        "{\"id\":\"unknown-slot\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\",\"runPaused\":\"x\"}}",
+        "{\"id\":\"empty-slot\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleCompletedUnapproved\":\"已完成，有步骤未获批准\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"\"}}",
+        "{\"id\":\"unknown-slot\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleCompletedUnapproved\":\"已完成，有步骤未获批准\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\",\"runPaused\":\"x\"}}",
     }) |request| {
         const refused = native_dispatcher.dispatch(request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, refused, "\"handler_failed\"") != null);
@@ -9587,7 +9587,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     try std.testing.expectEqual(@as(usize, 1), harness.notification_text_calls);
     // A window that is not the bootstrap window cannot relabel its banners.
     const foreign_notification_text = native_dispatcher.dispatch(
-        "{\"id\":\"foreign-notification-text\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\"}}",
+        "{\"id\":\"foreign-notification-text\",\"command\":\"metawork.host.notifications.registerText\",\"payload\":{\"scheduleCompleted\":\"已完成\",\"scheduleCompletedUnapproved\":\"已完成，有步骤未获批准\",\"scheduleFailed\":\"失败\",\"scheduleSkipped\":\"已跳过\",\"scheduleModelUnavailable\":\"模型不可用\",\"scheduleNeedsAttention\":\"需要处理\",\"runCompleted\":\"任务已完成\",\"runFailed\":\"任务失败\",\"runNeedsApproval\":\"等待确认\"}}",
         native_sdk.bridge.Source{ .origin = source.origin, .window_id = source.window_id + 1 },
         &response,
     );
@@ -10406,7 +10406,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
-        "\"permissionProfile\":\"approval_required\"",
+        "\"approvalMode\":\"manual\"",
     ) != null);
 
     const wake_calls_before_receipt = harness.wake_calls;
@@ -11280,7 +11280,7 @@ test "Scheduled Task Bridge admits calendars and preserves epoch protection" {
         commands.delete_scheduled_task,
     }) |command| {
         const fields = if (std.mem.eql(u8, command, commands.update_scheduled_task))
-            ",\"title\":\"Overwrite\",\"modelSelection\":null,\"permissionProfile\":\"approval_required\",\"input\":{\"kind\":\"text\",\"text\":\"Inspect\"},\"recurrence\":{\"kind\":\"interval\",\"startAtUnixSeconds\":\"2000\",\"everySeconds\":\"3600\"}"
+            ",\"title\":\"Overwrite\",\"modelSelection\":null,\"approvalMode\":\"manual\",\"input\":{\"kind\":\"text\",\"text\":\"Inspect\"},\"recurrence\":{\"kind\":\"interval\",\"startAtUnixSeconds\":\"2000\",\"everySeconds\":\"3600\"}"
         else if (std.mem.eql(u8, command, commands.set_scheduled_task_enabled))
             ",\"enabled\":false"
         else

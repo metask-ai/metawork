@@ -104,6 +104,32 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
 
 /// One Product Control over canonical Core, a framed history, a checkpoint
 /// store, and the fixture provider, all under one temporary directory.
+/// Schedule's store, kept in memory: the plans these tests run never need
+/// to outlive the process.
+const SchedulePersistence = struct {
+    fn commit(_: ?*anyopaque, _: []const u8) control_api.SchedulePersistenceCommit {
+        return .committed;
+    }
+
+    fn capability() control_api.SchedulePersistence {
+        return .{ .enabled = true, .commit_fn = commit, .recover_fn = commit };
+    }
+
+    fn now(_: ?*anyopaque) ?u64 {
+        return 2_000_000_000;
+    }
+
+    fn arm(_: ?*anyopaque, _: u64) bool {
+        return true;
+    }
+
+    fn cancel(_: ?*anyopaque) void {}
+
+    fn timer() control_api.ScheduleTimer {
+        return .{ .enabled = true, .now_unix_seconds = now, .arm = arm, .cancel = cancel };
+    }
+};
+
 const Rig = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
@@ -161,10 +187,13 @@ const Rig = struct {
         configuration.completion_factory = .{ .create_fn = FixtureReviewer.create };
         configuration.task_persistence = self.typed_history.capability();
         configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        configuration.schedule_persistence = SchedulePersistence.capability();
+        configuration.schedule_timer = SchedulePersistence.timer();
         self.control = try control_api.Runtime.init(allocator, io, self.runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 2,
+            .max_scheduled_tasks = 1,
             .max_runs_per_task = 5,
         }, configuration);
         errdefer self.control.deinit();
@@ -213,6 +242,28 @@ const Rig = struct {
         const record = state.findRun(task.durable.runs, run_id).?;
         try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(record).?.outcome);
         return self.request(text);
+    }
+
+    /// Runs a scheduled plan now and returns its occurrence's Task once that
+    /// Run has ended.
+    fn runScheduled(self: *Rig, text: []const u8) !u64 {
+        const id = try self.control.createScheduledTask(.{
+            .title = "Scheduled instruction turn",
+            .model_selection = try control_api.TestSupport.fixtureModelSelection(&self.control),
+            .approval_mode = .manual,
+            .input = text,
+            .recurrence = .{ .once = .{ .at_unix_seconds = 4_000_000_000 } },
+        });
+        const task_id = try self.control.runScheduledTaskNow(id, 1);
+        const task = self.control.testTask(task_id).?;
+        for (0..20_000) |_| {
+            try self.turn();
+            if (task.durable.runs.len != 0) if (task.durable.runs[0]) |*record|
+                if (state.productTerminalFacts(record) != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        } else return error.RunDidNotSettle;
+        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(&task.durable.runs[0].?).?.outcome);
+        return task_id;
     }
 
     fn probeMutation(self: *Rig, task_id: u64, text: []const u8, deny_manually: bool) !bool {
@@ -441,6 +492,26 @@ test "an Automatic Workspace sends only the global file, even with an AGENTS.md 
     try std.testing.expect(!request.has("# User instructions: project"));
     try std.testing.expect(!request.has("PROJECT-AUTOMATIC"));
     try std.testing.expect(rig.control.testTask(task_id).?.durable.runs[0].?.instructions.?.project == null);
+}
+
+test "a scheduled occurrence's Run tells the Provider approvals may go unanswered; the user's next Run in that Task does not" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.write(global_file, "GLOBAL-SCHEDULED Keep replies short.");
+    const unattended = "Approval requests in this task may go unanswered: it runs on a schedule, and nobody may be there to approve them.";
+    const task_id = try rig.runScheduled("Scheduled instruction turn.");
+    var scheduled = try rig.request("Scheduled instruction turn.");
+    defer scheduled.deinit();
+    try std.testing.expect(scheduled.has(unattended));
+    try std.testing.expect(scheduled.has("in your final reply list each step that was not done and why."));
+    // Still ahead of the user's own instructions, which stay last.
+    try std.testing.expect(scheduled.endsWith("GLOBAL-SCHEDULED Keep replies short."));
+    try std.testing.expectEqual(state.PermissionInteraction.noninteractive, rig.control.testTask(task_id).?.durable.runs[0].?.permission_interaction);
+    var followed = try rig.run(task_id, "The user goes on in the scheduled Task.");
+    defer followed.deinit();
+    try std.testing.expect(!followed.has(unattended));
+    try std.testing.expect(followed.endsWith("GLOBAL-SCHEDULED Keep replies short."));
 }
 
 test "ordinary tools on the global instructions path use the existing Core permission modes" {

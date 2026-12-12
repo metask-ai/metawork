@@ -7,7 +7,7 @@ import {
   assertTaskFlag,
   assertTaskArchived,
   assertUiResponseAccepted,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 
 function textContrast(foreground, background) {
   const rgb = foreground

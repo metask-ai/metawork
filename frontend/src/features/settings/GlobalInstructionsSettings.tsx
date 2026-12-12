@@ -3,7 +3,7 @@ import type {
   GlobalInstructionsSaveOutcome,
   GlobalInstructionsSaveResult,
   GlobalInstructionsView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
 

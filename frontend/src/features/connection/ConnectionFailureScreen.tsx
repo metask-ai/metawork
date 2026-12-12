@@ -4,7 +4,7 @@ import { Icon } from "../../components/ui/Icon.tsx";
 import { SelectionMenu } from "../../components/ui/SelectionMenu.tsx";
 import { WindowControls } from "../../components/ui/WindowControls.tsx";
 import { WindowTitlebar } from "../../components/ui/WindowTitlebar.tsx";
-import { bindWindowTitlebar } from "../../bridge/window-chrome.ts";
+import { bindWindowTitlebar } from "../../services/window-chrome.ts";
 import { useI18n, type Locale, type MessageId } from "../../i18n/context.ts";
 
 export function ConnectionFailureScreen({

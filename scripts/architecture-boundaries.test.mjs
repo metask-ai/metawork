@@ -1038,8 +1038,8 @@ test("Product Models contract has one protocol axis and no ProviderKind", () => 
     "src/product/schedule.zig",
     "src/automation/enabled.zig",
     "src/automation/disabled.zig",
-    "frontend/src/bridge/contracts.ts",
-    "frontend/src/bridge/decode-contracts.ts",
+    "frontend/src/contracts/contracts.ts",
+    "frontend/src/contracts/decode-contracts.ts",
   ];
   const retiredIdentifiers =
     /\bProviderKind\b|\bCustomProviderProtocol\b|\bprovider_kind\b|\bproviderKindForProtocol\b|\bprotocolForProviderKind\b/u;
@@ -1159,7 +1159,7 @@ test("Product Models owns custom providers independently of Account", () => {
   const control = read("src/product/control/runtime.zig");
   const app = read("src/app.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  const bridgeClient = read("frontend/src/bridge/client.ts");
+  const bridgeClient = read("frontend/src/services/client.ts");
   const modelSettings = read(
     "frontend/src/features/settings/CustomModelsSettings.tsx",
   );
@@ -3997,7 +3997,7 @@ test("all active test roots are connected without test-count assertions", () => 
 
 test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   const zigCommands = read("src/bridge/commands.zig");
-  const rendererCommands = read("frontend/src/bridge/commands.ts");
+  const rendererCommands = read("frontend/src/contracts/commands.ts");
   const appManifest = read("app.zon");
   const commandPattern =
     /"(metawork\.[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+)"/g;
@@ -4129,30 +4129,27 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     "src/native_sdk_compat/app_single_instance/windows.zig";
   const instanceMacosPath =
     "src/native_sdk_compat/app_single_instance/macos.zig";
-  const browserHandoff = "src/native_sdk_compat/output_browser_handoff.zig";
-  assert.deepEqual(
-    externSymbols(read(browserHandoff), [
-      "shlwapi",
-      "shell32",
-      "CoreFoundation",
-      "CoreServices",
-    ]),
-    [
-      "AssocQueryStringW",
-      "CFArrayCreate",
-      "CFRelease",
-      "CFURLCreateWithBytes",
-      "LSCopyDefaultApplicationURLForURL",
-      "LSOpenFromURLSpec",
-      "ShellExecuteW",
-    ],
-  );
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_output_browser_handoff")'),
+  // HTML outputs go to the default browser through Runtime.defaultApp and
+  // Runtime.openPath; the platform code that did it is gone.
+  assert.ok(
+    !existsSync(
+      new URL("src/native_sdk_compat/output_browser_handoff.zig", root),
     ),
-    ["src/app/platform.zig"],
   );
+  const platformAdapter = read("src/app/platform.zig");
+  assert.doesNotMatch(
+    platformAdapter,
+    /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
+  );
+  const browserOpen = platformAdapter.match(
+    /\.browser => \{[\s\S]*?\n {16}\},/,
+  )?.[0];
+  assert.ok(browserOpen);
+  assert.match(
+    browserOpen,
+    /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
+  );
+  assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
   const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
   assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
     "CoTaskMemFree",
@@ -4167,9 +4164,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     ),
     ["src/app/logging.zig"],
   );
-  const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
-  const mcpQuarantine = "src/native_sdk_compat/mcp_quarantine.zig";
   assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
     "AssignProcessToJobObject",
     "CreateJobObjectW",
@@ -4186,31 +4181,34 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  assert.deepEqual(externSymbols(read(officePublish), ["c"]), ["renameatx_np"]);
-  assert.deepEqual(externSymbols(read(mcpQuarantine), ["c"]), ["renameatx_np"]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_mcp_quarantine_compat")'),
-    ),
-    ["src/app/mcp_platform.zig"],
-  );
+  // Office resource publication and MCP quarantine are exclusive renames
+  // through Application's Foundation fs engine, not compatibility seams.
+  for (const path of [
+    "src/native_sdk_compat/office_resource_publish.zig",
+    "src/native_sdk_compat/mcp_quarantine.zig",
+  ])
+    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
+    assert.doesNotMatch(
+      read(file),
+      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+      file,
+    );
   assert.doesNotMatch(
-    read(mcpQuarantine),
-    /@import\("(?:native_sdk|metawork_product_mcp)"\)|\.rename\(|\.hardLink\(|\.copyFile\(/,
+    read("src/product/mcp/configuration.zig"),
+    /renameatx_np|renamePreserve\(/,
+  );
+  assert.match(
+    read("src/app/office_skills.zig"),
+    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
+  );
+  assert.match(
+    read("src/app/mcp_platform.zig"),
+    /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
   );
   assert.match(
     read("src/app/stores.zig"),
-    /store\.quarantine_move = mcp_platform\.quarantineMove\(\)/,
-  );
-  assert.doesNotMatch(
-    read("src/product/mcp/configuration.zig"),
-    /renameatx_np|renamePreserve\(|metawork_mcp_quarantine_compat/,
-  );
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_office_resource_publish_compat")'),
-    ),
-    ["src/app/office_skills.zig"],
+    /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
   );
 
   assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);
@@ -4603,6 +4601,88 @@ test("Application SDK bindings retain Runtime dependencies for migrated effects"
   assert.match(window, /runtime\.windowChrome\(/u);
 });
 
+/**
+ * Uses of Native SDK Effects in a Zig source: the generic Effects type and
+ * the types and calls that only exist to drive it, through whatever name
+ * the file imports the SDK as, plus a runner `file_access` binding. The
+ * platform's `effects_wake` loop event is not Effects and is not counted.
+ */
+function sdkEffectsUses(source) {
+  const aliases = [
+    ...source.matchAll(/const (\w+)\s*=\s*@import\("native_sdk"\)/g),
+  ].map(([, alias]) => alias);
+  const uses = [];
+  for (const alias of aliases)
+    for (const [use] of source.matchAll(
+      new RegExp(
+        `\\b${alias}\\.(?:runtime\\.)?(?:Effects|Effect[A-Z]\\w*|UiApp\\w*|ChannelHandle|FileAccessBinding)\\b`,
+        "g",
+      ),
+    ))
+      uses.push(use);
+  for (const [use] of source.matchAll(
+    /\.(?:startChannelSource|hostRequest|bindFileAccess)\s*\(|\.file_access\s*=/g,
+  ))
+    uses.push(use);
+  return uses;
+}
+
+/** The runtime permissions Application passes to the runner, or null. */
+function runnerPermissions(source) {
+  const match = source
+    .replace(/\/\/[^\n]*/g, "")
+    .match(/\.security\s*=\s*\.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/);
+  return match
+    ? match[1]
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    : null;
+}
+
+test("the Runtime filesystem grant reaches only openPath", () => {
+  // Runtime.openPath needs the filesystem permission. It also unlocks the
+  // SDK's built-in bridge commands, the JavaScript window API and the
+  // Effects file_access binding; none of them may be in use.
+  assert.deepEqual(runnerPermissions(read("src/app.zig")), [
+    "native_sdk.security.permission_filesystem",
+  ]);
+  assert.match(read("src/app.zig"), /\.js_window_api = false,/);
+  assert.match(
+    read("src/bridge/policy.zig"),
+    /pub fn builtin\(_: Mode\) native_sdk\.BridgePolicy \{\s*return \.\{\s*\.enabled = false,\s*\};\s*\}/,
+  );
+  // Automation builds widen the built-in commands' origins, never `enabled`.
+  assert.match(
+    read("src/automation/enabled.zig"),
+    /\.enabled = base\.enabled,/,
+  );
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(sdkEffectsUses(read(file)), [], file);
+  // The checks bite.
+  for (const sample of [
+    'const sdk = @import("native_sdk");\nconst Effects = sdk.Effects(Msg);',
+    'const native_sdk = @import("native_sdk");\nvar event: native_sdk.EffectChannelEvent = undefined;',
+    'const n = @import("native_sdk");\nconst Handle = n.runtime.ChannelHandle;',
+    'fx.startChannelSource(1, launches, "native-sdk.app.launches", "confirm");',
+    'fx.hostRequest(.{ .key = 3, .name = "native-sdk.app.launchReply" });',
+    "options.file_access = .{ .roots = &.{}, .permitted = true };",
+  ])
+    assert.notDeepEqual(sdkEffectsUses(sample), [], sample);
+  assert.deepEqual(
+    sdkEffectsUses(
+      'const native_sdk = @import("native_sdk");\nswitch (event) { .effects_wake => {}, else => {} }',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    runnerPermissions(
+      '.security = .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
+    ),
+    ["native_sdk.security.permission_filesystem", '"window"'],
+  );
+});
+
 test("Host URL handoff preserves denied WebView navigation", () => {
   assert.match(
     read("app.zon"),
@@ -4623,7 +4703,7 @@ test("Host URL handoff preserves denied WebView navigation", () => {
 
 test("system notification text is one closed vocabulary across Host and Renderer", () => {
   const contract = read("src/bridge/notification_text.zig");
-  const wire = read("frontend/src/bridge/contracts.ts");
+  const wire = read("frontend/src/contracts/contracts.ts");
   const binding = read("frontend/src/features/tasks/notification-text.ts");
   const window = read("src/app/window.zig");
 
@@ -4834,7 +4914,7 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
   assert.equal(
     existsSync(
       new URL(
-        "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+        "frontend/src/contracts/__fixtures__/workbench-snapshot.fixture",
         root,
       ),
     ),

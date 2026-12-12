@@ -1,4 +1,4 @@
-import type { TaskView, AppSnapshot } from "../bridge/contracts.ts";
+import type { TaskView, AppSnapshot } from "../contracts/contracts.ts";
 
 export type TaskStopFeedback = {
   scope: string;

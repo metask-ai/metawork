@@ -2,8 +2,8 @@ import type {
   RunView,
   ViewScope,
   AppSnapshot,
-} from "../../bridge/contracts.ts";
-import { transferredRunIds } from "../../app-state/run-input.ts";
+} from "../../contracts/contracts.ts";
+import { transferredRunIds } from "../../stores/run-input.ts";
 
 type HistoryRun = Pick<
   RunView,

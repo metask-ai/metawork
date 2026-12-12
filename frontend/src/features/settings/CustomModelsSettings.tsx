@@ -5,7 +5,7 @@ import type {
   ModelMetadata,
   ModelsView,
   Protocol,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import {
   WebLink,
   type MarkdownWebLink,

@@ -1399,6 +1399,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.unattended_wait_timer_id) {
+                    if (self.control) |control| {
+                        control.onUnattendedWaitTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.mcp_catalog_timer_id) {
                     if (self.control) |control| {
                         control.onMcpRefreshTimer();
@@ -1893,7 +1901,7 @@ pub fn run(init: std.process.Init) !void {
     app.execution = execution_owner;
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
-        office_skills.prepare(std.heap.c_allocator, init.io, paths_state.dataDir()) catch |failure| failed: {
+        office_skills.prepare(std.heap.c_allocator, init.io, fs_engine_state.files(@intFromEnum(fs_clients.Client.office_resources)), paths_state.dataDir()) catch |failure| failed: {
             logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = officeSkillFailureOrigin(failure) });
             break :failed null;
         }
@@ -1924,7 +1932,7 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
-    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, history_relocation);
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, fs_engine_state.files(@intFromEnum(fs_clients.Client.mcp_quarantine)), history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
         .io = init.io,
@@ -1989,6 +1997,12 @@ pub fn run(init: std.process.Init) !void {
             .now_unix_seconds = app_platform.Adapter.scheduledTaskNow,
             .arm = app_platform.Adapter.armScheduledTaskTimer,
             .cancel = app_platform.Adapter.cancelScheduledTaskTimer,
+        },
+        .unattended_wait_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_at = app_platform.Adapter.armUnattendedWaitTimer,
+            .cancel = app_platform.Adapter.cancelUnattendedWaitTimer,
         },
         .run_clock = .{
             .context = &app.platform,
@@ -2157,7 +2171,11 @@ pub fn run(init: std.process.Init) !void {
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
         .security = .{
-            .permissions = &.{},
+            // Only for Runtime.openPath, which hands an HTML output to the
+            // default browser. The grant reaches nothing else here: the
+            // built-in bridge and the JavaScript window API stay off, and
+            // MetaWork uses no SDK Effects (architecture guard).
+            .permissions = &.{native_sdk.security.permission_filesystem},
             .navigation = .{
                 .allowed_origins = app.automation.allowedOrigins(bridge_api.policy.origins(mode)),
             },
@@ -2424,6 +2442,7 @@ test "notification activation follows SDK command routing into the real Task Bri
     // and, below, the command a wordless banner still carries.
     composition.platform.window.setNotificationText(bridge_api.notification_text.decode(.{
         .scheduleCompleted = "completed",
+        .scheduleCompletedUnapproved = "completed with unapproved steps",
         .scheduleFailed = "failed",
         .scheduleSkipped = "skipped",
         .scheduleModelUnavailable = "model unavailable",

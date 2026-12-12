@@ -223,18 +223,12 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
-    const office_publish_tests = b.addTest(.{
-        .name = "metawork-office-resource-publish",
-        .root_module = existingImport(test_modules.app, "metawork_office_resource_publish_compat"),
-    });
-    artifacts.tests.step.dependOn(&b.addRunArtifact(office_publish_tests).step);
     const office_app_tests = b.addTest(.{
         .name = "metawork-office-resources",
         .root_module = test_modules.app,
         .filters = &.{"full Office resources"},
     });
     const office_resources_step = b.step("test-office-resources", "Verify Office resource publication and complete Skill entries");
-    office_resources_step.dependOn(&b.addRunArtifact(office_publish_tests).step);
     office_resources_step.dependOn(&b.addRunArtifact(office_app_tests).step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
@@ -1595,6 +1589,8 @@ fn addMcpConfigurationTests(
     quarantine_cases.addImport("no_follow_file", existingImport(modules.product_mcp_configuration, "no_follow_file"));
     quarantine_cases.addImport("mcp_configuration", modules.product_mcp_configuration);
     quarantine_cases.addImport("mcp_platform", modules.mcp_platform);
+    quarantine_cases.addImport("metawork_fs_contract", existingImport(modules.app, "metawork_fs_contract"));
+    quarantine_cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     const quarantine_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-quarantine", .root_module = quarantine_cases }));
     step.dependOn(&quarantine_run.step);
     return &quarantine_run.step;
@@ -1930,22 +1926,6 @@ fn wireAgentCore(
     });
     if (target.result.os.tag == .macos)
         app_single_instance_compat.linkFramework("CoreFoundation", .{});
-    const output_browser_handoff = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/output_browser_handoff.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    if (target.result.os.tag == .macos) {
-        output_browser_handoff.linkFramework("CoreFoundation", .{});
-        output_browser_handoff.linkFramework("CoreServices", .{});
-    }
-    const office_resource_publish_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/office_resource_publish.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -2545,7 +2525,7 @@ fn wireAgentCore(
     models_runtime.addImport("product_models_providers", models_providers);
     models_runtime.addImport("product_models_metask", models_metask);
     const models_contract_fixture = b.addOptions();
-    models_contract_fixture.addOption([]const u8, "task_model_menu", @embedFile("frontend/src/bridge/__fixtures__/task-model-menu.fixture"));
+    models_contract_fixture.addOption([]const u8, "task_model_menu", @embedFile("frontend/src/contracts/__fixtures__/task-model-menu.fixture"));
     models_runtime.addOptions("product_models_contract_fixture", models_contract_fixture);
     models_runtime.addImport(
         "product_models_builtin_providers",
@@ -3054,10 +3034,10 @@ fn wireAgentCore(
     });
     task_view.addImport("product_task_view_contract", task_view_contract);
     const task_view_fixture = b.addOptions();
-    task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/bridge/__fixtures__/compact-interrupted.fixture"));
-    task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/bridge/__fixtures__/multimodal-skill-input.fixture"));
-    task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/bridge/__fixtures__/permission-sensitive-read.fixture"));
-    task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/bridge/__fixtures__/archived-task-summary.fixture"));
+    task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
+    task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
+    task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
+    task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/contracts/__fixtures__/archived-task-summary.fixture"));
     const task_view_fixture_module = task_view_fixture.createModule();
     task_view.addImport("task_view_fixture", task_view_fixture_module);
     task_runtime.addImport("task_view_fixture", task_view_fixture_module);
@@ -3303,42 +3283,42 @@ fn wireAgentCore(
         ),
     );
     const product_control_contract_fixture = b.addOptions();
-    product_control_contract_fixture.addOption([]const u8, "skill_import_preview", @embedFile("frontend/src/bridge/__fixtures__/skill-import-preview.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "skill_detail", @embedFile("frontend/src/bridge/__fixtures__/skill-detail.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "task_open", @embedFile("frontend/src/bridge/__fixtures__/task-open.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/bridge/__fixtures__/scheduled-occurrences.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/bridge/__fixtures__/output-save.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/bridge/__fixtures__/output-action.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/bridge/__fixtures__/delivered-output.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/bridge/__fixtures__/product-view.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/bridge/__fixtures__/session-pressure.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/bridge/__fixtures__/search-page.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "attachments_unavailable", @embedFile("frontend/src/bridge/__fixtures__/attachments-unavailable.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "model_metadata", @embedFile("frontend/src/bridge/__fixtures__/model-metadata.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "skill_import_preview", @embedFile("frontend/src/contracts/__fixtures__/skill-import-preview.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "skill_detail", @embedFile("frontend/src/contracts/__fixtures__/skill-detail.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "task_open", @embedFile("frontend/src/contracts/__fixtures__/task-open.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/contracts/__fixtures__/delivered-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/contracts/__fixtures__/session-pressure.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/contracts/__fixtures__/search-page.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "attachments_unavailable", @embedFile("frontend/src/contracts/__fixtures__/attachments-unavailable.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "model_metadata", @embedFile("frontend/src/contracts/__fixtures__/model-metadata.fixture"));
     product_control_contract_fixture.addOption(
         []const u8,
         "snapshot",
-        @embedFile("frontend/src/bridge/__fixtures__/app-snapshot.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/app-snapshot.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "models_unavailable",
-        @embedFile("frontend/src/bridge/__fixtures__/models-unavailable.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/models-unavailable.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "permission_file_target",
-        @embedFile("frontend/src/bridge/__fixtures__/permission-file-target.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/permission-file-target.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "skill_recovery_required",
-        @embedFile("frontend/src/bridge/__fixtures__/skill-recovery-required.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/skill-recovery-required.fixture"),
     );
     product_control_contract_fixture.addOption(
         []const u8,
         "skill_catalog_ready",
-        @embedFile("frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture"),
+        @embedFile("frontend/src/contracts/__fixtures__/skill-catalog-ready.fixture"),
     );
     const shared_contract_fixture_module = product_control_contract_fixture.createModule();
     product_control_runtime.addImport("product_control_contract_fixture", shared_contract_fixture_module);
@@ -3411,13 +3391,6 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     mcp_platform.addImport("metawork_mcp_process_compat", mcp_process_compat);
-    const mcp_quarantine_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/mcp_quarantine.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    mcp_platform.addImport("metawork_mcp_quarantine_compat", mcp_quarantine_compat);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
@@ -3499,6 +3472,8 @@ fn wireAgentCore(
     app_fs_engine.addOptions("metawork_fs_options", app_fs_options);
     app.addImport("metawork_fs_contract", app_fs_contract);
     app.addImport("metawork_fs_engine", app_fs_engine);
+    // MCP quarantine moves go through the Files port Application injects.
+    mcp_platform.addImport("metawork_fs_contract", app_fs_contract);
     // Product Control's drafts store (docs/product-architecture.md). It
     // reaches the disk only through the Files port Application injects.
     const product_drafts = b.createModule(.{
@@ -3576,8 +3551,6 @@ fn wireAgentCore(
     app.addImport("account_credential_store", account_credential_store);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
-    app.addImport("metawork_office_resource_publish_compat", office_resource_publish_compat);
-    app.addImport("metawork_output_browser_handoff", output_browser_handoff);
     app.addImport(
         "metawork_app_single_instance_compat",
         app_single_instance_compat,

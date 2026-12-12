@@ -29,8 +29,8 @@
 //! root.zig and the Bridge host in src/app.zig; the record's `waiting` and
 //! import fields; the command `metawork.identity.legacyCredentials`
 //! (src/bridge/commands.zig, app.zon, src/bridge/dispatcher.zig,
-//! frontend/src/bridge/); the Renderer feature
-//! frontend/src/features/legacy-import/ with its two uses in
+//! frontend/src/contracts/ and frontend/src/services/client.ts); the Renderer
+//! feature frontend/src/features/legacy-import/ with its two uses in
 //! frontend/src/app/App.tsx and its texts; the guard entries.
 //! Left on users' machines after removal: the old entries still waiting,
 //! under the retired services.

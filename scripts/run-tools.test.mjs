@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { JSDOM } from "jsdom";
 
-import { decodeRunProcessPage } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeRunProcessPage } from "../frontend/src/contracts/decode-contracts.ts";
 import {
   RunToolsCache,
   runToolsKey,

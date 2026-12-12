@@ -30,7 +30,7 @@ import {
   taskDisplayState,
   pendingInputContinuation,
   orderedTasks,
-} from "../frontend/src/app-state/selectors.ts";
+} from "../frontend/src/stores/selectors.ts";
 
 function run(id, text, assistant, outcome, toolContent = "", cause = null) {
   return {

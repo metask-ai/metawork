@@ -4,7 +4,7 @@ import type {
   ToolView,
   ViewScope,
   AppSnapshot,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 type Block =
   | { type: "text"; text: string }

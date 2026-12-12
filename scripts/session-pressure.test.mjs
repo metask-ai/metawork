@@ -5,13 +5,13 @@ import {
   decodeTaskCreateResult,
   decodeTaskRestoreResult,
   decodeAppSnapshot,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 import { TaskSubmissionSession } from "../frontend/src/features/composer/submitTaskInstruction.ts";
 
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/session-pressure.fixture",
+      "../frontend/src/contracts/__fixtures__/session-pressure.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -178,7 +178,7 @@ test("Queued recovery failure preserves the blocking Task with strict conditiona
   const snapshot = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/product-view.fixture",
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
         import.meta.url,
       ),
       "utf8",

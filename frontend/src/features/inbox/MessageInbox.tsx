@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 
-import type { BridgeClient } from "../../bridge/client.ts";
+import type { BridgeClient } from "../../services/client.ts";
 import type {
   InboxConversation,
   InboxFileView,
@@ -19,7 +19,7 @@ import type {
   InboxTaskDetail,
   InboxTaskView,
   InboxView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Button } from "../../components/ui/button.tsx";

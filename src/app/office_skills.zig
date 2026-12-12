@@ -1,7 +1,8 @@
 //! Small immutable built-in Skill resources. No runtime or catalog version owner.
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
-const builtin = @import("builtin");
+const fs = @import("metawork_fs_contract");
+const fs_engine = @import("metawork_fs_engine");
 const archive = @embedFile("office-skills.tar.gz");
 fn versionName() [64]u8 {
     var digest: [32]u8 = undefined;
@@ -9,13 +10,13 @@ fn versionName() [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-pub fn prepare(allocator: std.mem.Allocator, io: std.Io, data_root: []const u8) ![:0]u8 {
+pub fn prepare(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, data_root: []const u8) ![:0]u8 {
     const version = versionName();
     const base = try std.fs.path.join(allocator, &.{ data_root, "builtin-office" });
     defer allocator.free(base);
     const parent = try std.Io.Dir.cwd().createDirPathOpen(io, base, .{ .open_options = .{ .follow_symlinks = false } });
     defer parent.close(io);
-    try publish(allocator, io, parent);
+    try publish(allocator, io, files, parent);
     const path = try std.fs.path.join(allocator, &.{ base, &version });
     defer allocator.free(path);
     return std.Io.Dir.realPathFileAbsoluteAlloc(io, path, allocator);
@@ -83,7 +84,10 @@ fn visit(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, write:
     }
 }
 
-fn publish(allocator: std.mem.Allocator, io: std.Io, parent: std.Io.Dir) !void {
+/// Builds this archive's resources in a fresh stage beside the version, then
+/// moves the stage there in one exclusive rename. Another process that
+/// published first wins: its version is checked instead, and the stage goes.
+fn publish(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, parent: std.Io.Dir) !void {
     const version = versionName();
     if (parent.openDir(io, &version, .{ .follow_symlinks = false, .iterate = true })) |directory| {
         defer directory.close(io);
@@ -103,16 +107,12 @@ fn publish(allocator: std.mem.Allocator, io: std.Io, parent: std.Io.Dir) !void {
         try visit(allocator, io, directory, true);
         try visit(allocator, io, directory, false);
     }
-    if (builtin.os.tag == .macos) {
-        @import("metawork_office_resource_publish_compat").publish(parent, name, &version) catch |failure| {
-            if (failure != error.PathAlreadyExists) return failure;
-            const winner = try parent.openDir(io, &version, .{ .follow_symlinks = false, .iterate = true });
-            defer winner.close(io);
-            return visit(allocator, io, winner, false);
-        };
-    } else {
-        try parent.renamePreserve(name, parent, &version, io);
-    }
+    files.move(io, parent, name, parent, &version, .exclusive, null) catch |failure| {
+        if (failure != error.AlreadyExists) return failure;
+        const winner = try parent.openDir(io, &version, .{ .follow_symlinks = false, .iterate = true });
+        defer winner.close(io);
+        return visit(allocator, io, winner, false);
+    };
     pending = false;
 }
 
@@ -120,8 +120,12 @@ test "full Office resources publish without preparing interpreters and reject ch
     const version = versionName();
     var temporary = std.testing.tmpDir(.{ .iterate = true });
     defer temporary.cleanup();
-    try publish(std.testing.allocator, std.testing.io, temporary.dir);
-    try publish(std.testing.allocator, std.testing.io, temporary.dir);
+    var engine: fs_engine.Engine = undefined;
+    engine.init(std.testing.io);
+    defer engine.deinit();
+    const files = engine.files(0);
+    try publish(std.testing.allocator, std.testing.io, files, temporary.dir);
+    try publish(std.testing.allocator, std.testing.io, files, temporary.dir);
     for ([_][]const u8{ "docx", "xlsx", "pptx" }) |skill| {
         for ([_][]const u8{ "SKILL.md", "environment/run.py", "scripts/office/validate.py" }) |entry| {
             const path = try std.fs.path.join(std.testing.allocator, &.{ &version, skill, entry });
@@ -139,5 +143,5 @@ test "full Office resources publish without preparing interpreters and reject ch
     const definition = try std.fs.path.join(std.testing.allocator, &.{ &version, "docx/SKILL.md" });
     defer std.testing.allocator.free(definition);
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = definition, .data = "changed" });
-    try std.testing.expectError(error.SkillSourceChanged, publish(std.testing.allocator, std.testing.io, temporary.dir));
+    try std.testing.expectError(error.SkillSourceChanged, publish(std.testing.allocator, std.testing.io, files, temporary.dir));
 }

@@ -1,5 +1,5 @@
-import type { FileTarget } from "../../bridge/contracts.ts";
-import type { ReferenceSource } from "../../bridge/attachment-receive.ts";
+import type { FileTarget } from "../../contracts/contracts.ts";
+import type { ReferenceSource } from "../../services/attachment-receive.ts";
 
 export type ConversationFile = {
   key: string;

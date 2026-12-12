@@ -54,7 +54,7 @@ const inboxModule = await vite.ssrLoadModule(
   "/src/features/inbox/MessageInbox.tsx",
 );
 const { decodeInboxView } = await vite.ssrLoadModule(
-  "/src/bridge/decode-contracts.ts",
+  "/src/contracts/decode-contracts.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");

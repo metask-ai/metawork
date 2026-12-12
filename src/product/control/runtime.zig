@@ -36,6 +36,7 @@ const product_task = @import("metawork_product_task");
 const task_persistence = product_task.history;
 const TaskPersistenceCommit = task_persistence.Commit;
 const TaskPersistence = task_persistence.Capability;
+
 const TaskPersistenceHealth = task_persistence.Health;
 const checkpoint_store = product_task.checkpoint_store;
 const file_change_store = product_task.file_change_store;
@@ -321,7 +322,8 @@ pub const TaskCreateInput = struct {
 
 pub const TaskPermissionRequest = union(enum) {
     interactive: ?ApprovalMode,
-    noninteractive: PermissionProfile,
+    /// A Task a schedule creates, in the plan's approval mode.
+    noninteractive: ApprovalMode,
 };
 
 pub const TaskWorkspaceRequest = union(enum) {
@@ -433,7 +435,7 @@ pub const ScheduledTaskDefinitionInput = struct {
     input: []const u8,
     recurrence: ?ScheduledTaskRecurrence = null,
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
-    permission_profile: PermissionProfile,
+    approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
 };
 
@@ -512,6 +514,7 @@ pub const Configuration = struct {
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
+    unattended_wait_timer: UnattendedWaitTimer = .{},
     mcp_refresh_timer: McpRefreshTimer = .{},
     mcp_catalog: ?product_mcp.Catalog = null,
     schedule_persistence: SchedulePersistence = .{},
@@ -1058,6 +1061,22 @@ fn productSkillPorts(
 
 pub const ScheduleTimer = product_schedule.Timer;
 
+/// A one-shot wall-clock timer for unattended approval waits, armed at a
+/// unix time in milliseconds. Not the schedule's timer: a wait still ends
+/// after its plan is paused or deleted.
+pub const UnattendedWaitTimer = struct {
+    context: ?*anyopaque = null,
+    enabled: bool = false,
+    arm_at: *const fn (?*anyopaque, u64) bool = noUnattendedArm,
+    cancel: *const fn (?*anyopaque) void = noUnattendedCancel,
+};
+
+fn noUnattendedArm(_: ?*anyopaque, _: u64) bool {
+    return false;
+}
+
+fn noUnattendedCancel(_: ?*anyopaque) void {}
+
 pub const TransportFailureStage = enum {
     ingress_validation,
     command_dispatch,
@@ -1498,6 +1517,16 @@ pub const DraftsLive = struct {
     }
 };
 
+/// When the next `task.history_commit_slow` may be recorded, and how many
+/// slow commits went unrecorded since the last one.
+const SlowHistoryCommits = struct {
+    /// Longer than one 60 Hz frame on the main thread.
+    const threshold_ms: u64 = 16;
+    const interval_ms: u64 = std.time.ms_per_hour;
+    next_record_ms: ?u64 = null,
+    suppressed: u64 = 0,
+};
+
 pub const Runtime = struct {
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
@@ -1530,6 +1559,11 @@ pub const Runtime = struct {
     approval_history_dirty: bool = false,
     approval_history_unknown: ?task_persistence.CommitToken = null,
     ordinary_history_unknown: ?task_persistence.CommitToken = null,
+    /// A durable Agent event boundary the current drain pass applied that no
+    /// whole-history commit has covered yet. The pass commits once before it
+    /// returns, however many boundaries it crossed.
+    event_history_pending: bool = false,
+    slow_history_commits: SlowHistoryCommits = .{},
     pending_handoff: ?HandoffTransaction = null,
     /// Bounded diagnostic count of canonical Agent events that arrived after
     /// their Run's terminal drain was finalized. Runtime-only evidence for
@@ -1542,6 +1576,17 @@ pub const Runtime = struct {
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
+    unattended_wait_timer: UnattendedWaitTimer = .{},
+    /// What the timer is armed at, so a pass that changes nothing re-arms
+    /// nothing. Cleared when it fires.
+    unattended_wait_armed_at: ?u64 = null,
+    /// Tasks Schedule registered as due again while their occurrence's Run
+    /// waited on an approval. Only registered during Schedule's transaction;
+    /// the next lifecycle pass hands them to Task, which ends the waits.
+    successor_due_tasks: std.ArrayList(u64) = .empty,
+    /// Scratch for the plan due times each lifecycle pass hands to Task.
+    schedule_dues: std.ArrayList(product_schedule.Runtime.TaskDue) = .empty,
+    plan_dues: std.ArrayList(task_runtime.PlanDue) = .empty,
     executor: *executor_impl.Executor,
     approval_executor: *executor_impl.Executor,
     mcp_executor: ?*executor_impl.Executor = null,
@@ -1859,6 +1904,7 @@ pub const Runtime = struct {
             .skill = skill,
             .change_notifier = configuration.change_notifier,
             .run_notifier = configuration.run_notifier,
+            .unattended_wait_timer = configuration.unattended_wait_timer,
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .updates = update.Runtime.init(configuration.product_version, .{
@@ -4433,6 +4479,8 @@ pub const Runtime = struct {
         self: *Runtime,
         task_id: u64,
         workspace: product_workspace.TaskAuthority,
+        /// A scheduled occurrence's Run, which nobody may be watching.
+        unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
         const project_root: ?[]const u8 = if (workspace.kind == .manual and workspace.trust == .explicitly_trusted)
             workspace.canonical_root
@@ -4441,7 +4489,7 @@ pub const Runtime = struct {
         var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, project_root);
         defer paths.deinit(self.allocator);
         const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
-        return product_instructions.prepare(self.io, self.allocator, paths, installed);
+        return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
     }
 
     /// The global instructions file for the Settings editor. `path` is null
@@ -4941,7 +4989,7 @@ pub const Runtime = struct {
         try self.prepareTaskCredential(execution_input.projectedKey());
         const permission_profile: PermissionProfile = switch (permission) {
             .interactive => |mode| (mode orelse self.default_approval_mode).profile(),
-            .noninteractive => |profile| profile,
+            .noninteractive => |mode| mode.profile(),
         };
         const permission_interaction: PermissionInteraction = switch (permission) {
             .interactive => .interactive,
@@ -4972,7 +5020,7 @@ pub const Runtime = struct {
             .permission_profile = permission_profile,
             .permission_review_delegated = switch (permission) {
                 .interactive => |mode| (mode orelse self.default_approval_mode) == .auto_review,
-                .noninteractive => false,
+                .noninteractive => |mode| mode == .auto_review,
             },
             .permission_interaction = permission_interaction,
             .workspace_id = workspace_id,
@@ -5083,7 +5131,7 @@ pub const Runtime = struct {
         // The catalog generation the due-time judgment admitted, under the
         // Task's own admission.
         const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskProfileFromSchedule(input.permission_profile) }, true);
+        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true);
         var task_live = true;
         errdefer if (task_live) task.rollback(self);
         self.workspace.setAutomaticOwner(workspace.id, task.id());
@@ -5109,11 +5157,11 @@ pub const Runtime = struct {
         run_effects.model_target = binding.modelTarget();
         run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
         // A scheduled Task always runs in its own Automatic Workspace, so only
-        // the global file applies.
-        var instructions = try self.prepareRunInstructions(task.id(), image_workspace);
+        // the global file applies. The occurrence's Run is unattended.
+        var instructions = try self.prepareRunInstructions(task.id(), image_workspace, true);
         defer instructions.deinit();
         run_effects.instructions = &instructions;
-        var run = try self.task_runtime.startRun(
+        var run = try self.task_runtime.startOccurrenceRun(
             task.id(),
             binding_epoch,
             .{ .text = input.input },
@@ -6162,7 +6210,7 @@ pub const Runtime = struct {
         operation_effects.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
         operation_effects.reasoning_effort = self.taskReasoningEffort(task_id);
-        var instructions = try self.prepareRunInstructions(task_id, workspace);
+        var instructions = try self.prepareRunInstructions(task_id, workspace, false);
         defer instructions.deinit();
         operation_effects.instructions = &instructions;
         if (staged.borrow != null) {
@@ -6542,6 +6590,43 @@ pub const Runtime = struct {
         self.syncLifecycleWithScheduleTimer(true);
     }
 
+    /// The unattended wait timer fired: a pass ends every wait past its
+    /// limit and arms the timer again for the next one.
+    pub fn onUnattendedWaitTimer(self: *Runtime) void {
+        self.unattended_wait_armed_at = null;
+        if (self.shutting_down) return;
+        self.syncLifecycle();
+    }
+
+    /// When each running scheduled Task's plan is due again, read from
+    /// Schedule and handed to Task by value: an unattended wait ends then at
+    /// the latest, which its card shows. Display only, so memory pressure
+    /// leaves the cards with the two-hour limit alone.
+    fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
+        self.plan_dues.clearRetainingCapacity();
+        const capacity = self.limits.max_scheduled_tasks;
+        self.schedule_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
+        self.plan_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
+        for (self.schedule.taskDues(binding, self.schedule_dues.allocatedSlice()[0..capacity])) |due|
+            self.plan_dues.appendAssumeCapacity(.{ .task_id = due.task_id, .due_unix_ms = due.due_unix_seconds *| std.time.ms_per_s });
+        return self.plan_dues.items;
+    }
+
+    fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+        const timer = self.unattended_wait_timer;
+        if (!timer.enabled) return;
+        const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
+        if (due == self.unattended_wait_armed_at) return;
+        if (due) |at| {
+            // A timer the platform refused is tried again on every pass: the
+            // wait itself also ends on the first pass past its limit.
+            self.unattended_wait_armed_at = if (timer.arm_at(timer.context, at)) at else null;
+        } else {
+            timer.cancel(timer.context);
+            self.unattended_wait_armed_at = null;
+        }
+    }
+
     pub fn setTaskArchived(self: *Runtime, task_id: u64, archived: bool) Error!void {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
@@ -6888,6 +6973,10 @@ pub const Runtime = struct {
         self.advanceTaskInputs();
         self.flushApprovalProjectionNoFail();
         self.syncPermissionReviews();
+        // A request the reviewer just handed to a person waits on one from
+        // now: its clock starts here, not on whatever wakes the next pass.
+        if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
+        self.rearmUnattendedWaitTimerNoFail();
         self.retireQuiescentCredentials();
         if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
     }
@@ -6908,8 +6997,14 @@ pub const Runtime = struct {
         // it before Task reconciliation so this wake also installs/rejects the
         // candidate; snapshot reads never supply another lifecycle turn.
         changed = self.syncApprovalChanges() or changed;
+        // One Account sample serves this pass's plan due times, reconcile
+        // and timer alike.
+        const schedule_authority = self.scheduleAuthority();
         const task_sync = self.task_runtime.reconcileLifecycle(.{
             .now_ms = self.run_clock.now(),
+            .now_unix_ms = self.run_clock.nowUnixMs(),
+            .successor_due = self.successor_due_tasks.items,
+            .plan_dues = self.collectPlanDues(schedule_authority.binding()),
             .events = self.eventDrainStatus(),
             .join_rebind_closes = self.shutting_down and self.executor_shutdown,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -6923,6 +7018,7 @@ pub const Runtime = struct {
             },
         });
         changed = task_sync.changed or changed;
+        self.successor_due_tasks.clearRetainingCapacity();
         // A member only an ended Run kept can now be released.
         changed = self.syncMcpTaskRunsNoFail() or changed;
         changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
@@ -6934,8 +7030,6 @@ pub const Runtime = struct {
             durable_changed = true;
         }
         self.task_runtime.gateScheduledContinuations(&self.schedule, scheduleHasPendingContinuation);
-        // One Account sample serves this settle's reconcile and timer alike.
-        const schedule_authority = self.scheduleAuthority();
         if (self.schedule.reconcileNoFail(
             schedule_authority.binding(),
             self.scheduleRedaction(),
@@ -6965,6 +7059,7 @@ pub const Runtime = struct {
             &self.schedule,
             scheduleOwnsTerminalNotification,
         );
+        self.rearmUnattendedWaitTimerNoFail();
         // Required history commits get this wake before an opportunistic projection.
         // A confirmed full snapshot already includes the ordinary lifecycle facts.
         if (durable_changed and self.approval_history_dirty) self.commitTaskStateNoFail();
@@ -7193,6 +7288,10 @@ pub const Runtime = struct {
         remaining: *usize,
         started: std.Io.Timestamp,
     ) void {
+        // One whole-history commit covers every durable boundary of the pass.
+        // It is made before the pass returns, so terminal finalization and the
+        // next main-loop turn observe committed history.
+        defer self.commitDrainedEventHistory();
         while (remaining.* != 0) {
             if (started.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds >=
                 self.limits.max_event_drain_ns) return;
@@ -7200,7 +7299,7 @@ pub const Runtime = struct {
             remaining.* -= 1;
             var envelope = value;
             defer envelope.deinit();
-            self.applyEvent(&envelope) catch |err| {
+            const durable = self.applyEventUncommitted(&envelope) catch |err| {
                 switch (err) {
                     error.ProjectionCapacity, error.ToolCapacity => {
                         self.recordEventProjectionFailure(envelope.session_id, envelope.run_id);
@@ -7209,13 +7308,23 @@ pub const Runtime = struct {
                     else => self.recordEventPipelineFailure(envelope.session_id, envelope.run_id),
                 }
                 if (first_projection_error.* == null) first_projection_error.* = err;
+                // Events applied before the failure are durable before the Run stops.
+                self.commitDrainedEventHistory();
                 self.agent_runtime.requestRunTermination(
                     envelope.session_id,
                     envelope.run_id,
                     .{ .event_pump_failure = .consumer_rejected },
                 ) catch {};
+                continue;
             };
+            if (durable) self.event_history_pending = true;
         }
+    }
+
+    fn commitDrainedEventHistory(self: *Runtime) void {
+        if (!self.event_history_pending) return;
+        self.event_history_pending = false;
+        self.commitTaskStateNoFail();
     }
 
     fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
@@ -7238,7 +7347,15 @@ pub const Runtime = struct {
         };
     }
 
+    /// Applies one event and commits history at its durable boundary. The
+    /// event drain uses `applyEventUncommitted` and commits once per pass.
     pub fn applyEvent(self: *Runtime, envelope: *const lifecycle.OwnedCoreEvent) Error!void {
+        if (try self.applyEventUncommitted(envelope)) self.commitTaskStateNoFail();
+    }
+
+    /// Applies and publishes one event. True when it crossed a durable
+    /// boundary that the caller still has to commit.
+    fn applyEventUncommitted(self: *Runtime, envelope: *const lifecycle.OwnedCoreEvent) Error!bool {
         const outcome = self.task_runtime.applyEvent(
             envelope,
             self.taskEventEffects(),
@@ -7264,7 +7381,7 @@ pub const Runtime = struct {
             return @errorCast(err);
         };
         switch (outcome) {
-            .unknown, .unchanged => {},
+            .unknown, .unchanged => return false,
             .late_terminal => |late| {
                 // A late event cannot change a published product terminal, and
                 // is not by itself proof of an AgentCore contract violation.
@@ -7273,12 +7390,13 @@ pub const Runtime = struct {
                     .run_id = envelope.run_id,
                     .count = late.count,
                 });
+                return false;
             },
             .applied => |application| {
-                if (application.durable_boundary) self.commitTaskStateNoFail();
                 self.encoded_views.invalidateEvent(application.task_id, envelope.run_id);
                 self.snapshot.markEvent(application.task_id, envelope.run_id);
                 if (self.revision != std.math.maxInt(u64)) self.revision += 1;
+                return application.durable_boundary;
             },
         }
     }
@@ -8578,6 +8696,10 @@ pub const Runtime = struct {
         self.shutdownExecutor();
         self.cancelSnapshot();
         self.encoded_views.clear(self.allocator);
+        self.successor_due_tasks.deinit(self.allocator);
+        self.schedule_dues.deinit(self.allocator);
+        self.plan_dues.deinit(self.allocator);
+        if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.inbox.deinit();
         if (self.pending_handoff) |*tx| {
             // The database witness decides on the next launch. Release the
@@ -9091,7 +9213,37 @@ pub const Runtime = struct {
             .preflight_fn = scheduleTaskPreflight,
             .launch_fn = scheduleTaskLaunch,
             .observe_fn = scheduleTaskObservation,
+            .unattended_run_fn = scheduleTaskUnattendedRun,
+            .awaiting_approval_fn = scheduleTaskAwaitingApproval,
+            .waiting_on_user_fn = scheduleTaskWaitingOnUser,
+            .successor_due_fn = scheduleTaskSuccessorDue,
         };
+    }
+
+    fn scheduleTaskUnattendedRun(context: *anyopaque, task_id: u64) bool {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.unattendedRunActive(task_id);
+    }
+
+    fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.awaitingUnattendedApproval(task_id);
+    }
+
+    fn scheduleTaskWaitingOnUser(context: *anyopaque, task_id: u64) bool {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.unattendedWaitingOnUser(task_id);
+    }
+
+    /// Called inside Schedule's trigger transaction: it registers the fact
+    /// and wakes the composition, and never changes the Task here. Task
+    /// takes it in the next lifecycle pass. A registration lost to memory
+    /// pressure comes again with Schedule's next retry.
+    fn scheduleTaskSuccessorDue(context: *anyopaque, task_id: u64) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (std.mem.indexOfScalar(u64, self.successor_due_tasks.items, task_id) == null)
+            self.successor_due_tasks.append(self.allocator, task_id) catch return;
+        _ = self.change_notifier.notify();
     }
 
     fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
@@ -9169,7 +9321,7 @@ pub const Runtime = struct {
         return .{ .terminal = .{
             .outcome = scheduledTaskOutcome(terminal.outcome),
             .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
-            .permission_failure_profile = if (terminal.permission_required) scheduledPermissionProfile(terminal.permission_profile) else null,
+            .unapproved_steps = terminal.unapproved_steps,
         } };
     }
 
@@ -9244,7 +9396,7 @@ pub const Runtime = struct {
         } else input.recurrence orelse return error.InvalidSchedule;
         try recurrence.validate();
         const instruction = try product_schedule.Definition.normalizedInstruction(input.input, self.limits.max_user_message_bytes);
-        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.permission_profile), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
+        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.approval_mode), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
     }
 
     fn taskPersistenceLimits(self: *const Runtime) task_persistence.Limits {
@@ -9998,6 +10150,28 @@ pub const Runtime = struct {
         return self.commitTaskHistory(checkpoint_override, purpose, null);
     }
 
+    /// A whole-history commit holds the main thread. One that takes longer
+    /// than a frame is recorded, at most once an hour; the others in between
+    /// are counted, so the log shows when real histories reach that size.
+    fn noteHistoryCommitDuration(self: *Runtime, started_ms: ?u64, rows: usize) void {
+        const sink = self.log_sink orelse return;
+        const now_ms = self.run_clock.now() orelse return;
+        const duration_ms = now_ms -| (started_ms orelse return);
+        if (duration_ms <= SlowHistoryCommits.threshold_ms) return;
+        const slow = &self.slow_history_commits;
+        if (slow.next_record_ms) |next| if (now_ms < next) {
+            slow.suppressed +|= 1;
+            return;
+        };
+        sink.record(.info, .@"task.history_commit_slow", .{
+            .duration_ms = duration_ms,
+            .history_rows = rows,
+            .history_bytes = self.projection_bytes,
+            .suppressed = slow.suppressed,
+        });
+        slow.* = .{ .next_record_ms = now_ms +| SlowHistoryCommits.interval_ms };
+    }
+
     fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
         if (self.log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
             .scope = failure.scope,
@@ -10007,6 +10181,7 @@ pub const Runtime = struct {
     }
 
     fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
+        const started_ms = self.run_clock.now();
         if (purpose == .required and self.requiredHistoryBlocked()) return error.TaskBusy;
         const resolved_pending = self.ordinary_history_unknown != null;
         if (!self.resolveOrdinaryHistoryCommit()) return error.TaskPersistenceOutcomeUnknown;
@@ -10036,20 +10211,20 @@ pub const Runtime = struct {
             self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
-        if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) {
-            self.markTaskPersistenceWriteFailed(.internal);
-            return error.TaskStoreEncodeFailed;
-        }
+        // The store refuses a candidate holding a known credential. It holds
+        // every credential synchronized above, and retired ones besides.
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         if (transaction) |tx| candidate.header_scope = .{ .task_ids = tx.plan.ids.items, .created_workspace = tx.workspace };
         const outcome = if (transaction != null) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.commit(&candidate);
         switch (outcome) {
             .committed => {
                 self.approval_history_dirty = false;
+                self.event_history_pending = false;
                 if (self.task_persistence_health != .ready) {
                     self.setTaskPersistenceHealth(.ready, .unknown);
                     self.bumpRevision();
                 }
+                self.noteHistoryCommitDuration(started_ms, candidate.rows);
             },
             .failed => {
                 if (candidate.failure) |failure| self.recordHistoryInvariantRejected(failure);
@@ -11334,7 +11509,12 @@ pub const Runtime = struct {
     }
 
     fn publishScheduleChangesNoFail(self: *Runtime) void {
-        if (self.schedule.takeChanged()) self.bumpRevision();
+        if (self.schedule.takeChanged()) {
+            // An edited, paused or deleted plan moves its waiting cards'
+            // deadlines now, not on the next pass.
+            _ = self.task_runtime.notePlanDues(self.collectPlanDues(self.scheduleAuthority().binding()));
+            self.bumpRevision();
+        }
     }
 
     pub fn updateManagement(self: *Runtime) update.Management {
@@ -12272,19 +12452,21 @@ fn noChangeNotification(_: ?*anyopaque) bool {
 }
 
 fn scheduledPermissionProfile(
-    profile: PermissionProfile,
+    mode: ApprovalMode,
 ) product_schedule.PermissionProfile {
-    return switch (profile) {
-        .approval_required => .approval_required,
+    return switch (mode) {
+        .manual => .approval_required,
+        .auto_review => .auto_review,
         .full_access => .full_access,
     };
 }
 
-fn taskProfileFromSchedule(
+fn taskModeFromSchedule(
     profile: product_schedule.PermissionProfile,
-) PermissionProfile {
+) ApprovalMode {
     return switch (profile) {
-        .approval_required => .approval_required,
+        .approval_required => .manual,
+        .auto_review => .auto_review,
         .full_access => .full_access,
     };
 }
@@ -13681,6 +13863,302 @@ fn finalizeTestTerminalDrain(control: *Runtime) void {
             }
         }.count,
     });
+}
+
+/// An Agent Runtime holding a queue of events for Task 3, Run 7, so a test
+/// drives the real `drainAgentEvents` the way the main loop does.
+const TestEventQueue = struct {
+    events: std.ArrayList(lifecycle.OwnedCoreEvent) = .empty,
+    head: usize = 0,
+    history: ?*const TestDrainHistory = null,
+    /// Completed Tools the history held when each termination was requested.
+    terminations: [4]usize = undefined,
+    termination_count: usize = 0,
+
+    const Notification = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "notify_event_consumer")).pointer.child).@"fn".return_type.?;
+    const vtable: lifecycle.RuntimePort.VTable = vtable: {
+        var copy = lifecycle.RuntimePort.quiet.vtable.*;
+        copy.take_event = take;
+        copy.has_pending_events = hasPending;
+        copy.pending_event_count = pendingCount;
+        copy.notify_event_consumer = notify;
+        copy.request_run_termination = terminate;
+        break :vtable copy;
+    };
+
+    fn install(self: *TestEventQueue, control: *Runtime) void {
+        control.agent_runtime.* = .{ .context = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *TestEventQueue) void {
+        for (self.events.items[self.head..]) |*event| event.deinit();
+        self.events.deinit(std.testing.allocator);
+    }
+
+    fn push(self: *TestEventQueue, encoded: []const u8) !void {
+        var event = try testEnvelope(3, 7, encoded);
+        errdefer event.deinit();
+        try self.events.append(std.testing.allocator, event);
+    }
+
+    fn pushResult(self: *TestEventQueue, index: usize) !void {
+        var json: [256]u8 = undefined;
+        try self.push(try std.fmt.bufPrint(&json, "{{\"tool_result\":{{\"id\":\"call-{d}\",\"name\":\"Read\",\"input\":\"{{}}\",\"content\":\"result {d}\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{ index, index }));
+    }
+
+    /// Rejected by Task as a pipeline failure, not a capacity loss.
+    fn pushRejected(self: *TestEventQueue) !void {
+        try self.push("{\"text_chunk\":\"x\"}");
+        self.events.items[self.events.items.len - 1].delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "out.docx", 1, @splat(2));
+    }
+
+    fn take(context: ?*anyopaque) ?lifecycle.OwnedCoreEvent {
+        const self: *TestEventQueue = @ptrCast(@alignCast(context.?));
+        if (self.head == self.events.items.len) return null;
+        self.head += 1;
+        return self.events.items[self.head - 1];
+    }
+
+    fn hasPending(context: ?*anyopaque) bool {
+        return pendingCount(context, 0, null) != 0;
+    }
+
+    fn pendingCount(context: ?*anyopaque, _: u64, _: ?u64) usize {
+        const self: *TestEventQueue = @ptrCast(@alignCast(context.?));
+        return self.events.items.len - self.head;
+    }
+
+    fn notify(_: ?*anyopaque) Notification {
+        return .scheduled;
+    }
+
+    fn terminate(context: ?*anyopaque, _: u64, _: u64, _: lifecycle.TerminationSignal) lifecycle.Error!void {
+        const self: *TestEventQueue = @ptrCast(@alignCast(context.?));
+        self.terminations[self.termination_count] = self.history.?.completed;
+        self.termination_count += 1;
+    }
+};
+
+/// Counts whole-history commits and keeps what the last committed candidate
+/// held of Task 3, Run 7.
+const TestDrainHistory = struct {
+    commits: usize = 0,
+    resolves: usize = 0,
+    outcome: TaskPersistenceCommit = .committed,
+    completed: usize = 0,
+    phase: [16]u8 = @splat(0),
+    revision: u64 = 0,
+    rows: usize = 0,
+    control: ?*const Runtime = null,
+    clock: ?*TestMillisecondClock = null,
+    commit_ms: u64 = 0,
+
+    fn commit(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *TestDrainHistory = @ptrCast(@alignCast(context.?));
+        self.commits += 1;
+        if (self.clock) |clock| clock.now_ms += self.commit_ms;
+        if (self.outcome != .committed) {
+            candidate.token = @splat(7);
+            return self.outcome;
+        }
+        candidate.rows = self.rows;
+        if (self.control) |control| self.revision = control.revision;
+        for (candidate.value.tasks) |task| if (task.id == 3) for (task.runs) |run| if (run.id == 7) {
+            self.completed = 0;
+            for (run.tools) |tool| {
+                if (std.mem.eql(u8, tool.state, "completed")) self.completed += 1;
+            }
+            self.phase = @splat(0);
+            @memcpy(self.phase[0..run.phase.len], run.phase);
+        };
+        return .committed;
+    }
+
+    fn resolve(context: ?*anyopaque, _: task_persistence.CommitToken) TaskPersistenceCommit {
+        const self: *TestDrainHistory = @ptrCast(@alignCast(context.?));
+        self.resolves += 1;
+        return .outcome_unknown;
+    }
+
+    fn capability(self: *TestDrainHistory) TaskPersistence {
+        return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve };
+    }
+
+    fn committedPhase(self: *const TestDrainHistory) []const u8 {
+        return std.mem.sliceTo(&self.phase, 0);
+    }
+};
+
+const TestMillisecondClock = struct {
+    now_ms: u64 = 1_000,
+    fn now(context: ?*anyopaque) ?u64 {
+        return @as(*TestMillisecondClock, @ptrCast(@alignCast(context.?))).now_ms;
+    }
+};
+
+/// Tool calls start before their results, as when one response issues them.
+fn startTestTools(control: *Runtime, count: usize) !void {
+    for (0..count) |index| {
+        var json: [128]u8 = undefined;
+        var start = try testEnvelope(3, 7, try std.fmt.bufPrint(&json, "{{\"tool_start\":{{\"id\":\"call-{d}\",\"name\":\"Read\",\"input\":\"{{}}\"}}}}", .{index}));
+        defer start.deinit();
+        try control.applyEvent(&start);
+    }
+    // Only the event count bounds these passes, never the host's speed.
+    control.limits.max_event_drain_ns = std.math.maxInt(u64);
+}
+
+test "an Agent event drain pass commits its durable events once" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 16);
+    for (0..16) |index| try queue.pushResult(index);
+    const commits = history.commits;
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(commits + 1, history.commits);
+    try std.testing.expectEqual(16, history.completed);
+    try std.testing.expectEqual(0, TestEventQueue.pendingCount(&queue, 0, null));
+}
+
+test "an Agent event drain that stops at its event limit commits what it applied" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 10);
+    control.limits.max_events_per_drain = 4;
+    for (0..10) |index| try queue.pushResult(index);
+    const commits = history.commits;
+    for ([_]usize{ 4, 8, 10 }, 1..) |completed, drains| {
+        try control.drainAgentEvents();
+        try std.testing.expectEqual(commits + drains, history.commits);
+        try std.testing.expectEqual(completed, history.completed);
+    }
+}
+
+test "an Agent event pipeline failure commits the events before it, then stops the Run" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{ .history = &history };
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 4);
+    // The first failure records a new fact and commits with it. The second
+    // records nothing new, so the pass itself commits before stopping the Run.
+    try queue.pushResult(0);
+    try queue.pushRejected();
+    try queue.pushResult(1);
+    try queue.pushResult(2);
+    try queue.pushRejected();
+    try queue.pushResult(3);
+    try std.testing.expectError(error.InvalidDeliveryReceipt, control.drainAgentEvents());
+    try std.testing.expectEqualSlices(usize, &.{ 1, 3 }, queue.terminations[0..queue.termination_count]);
+    try std.testing.expectEqual(4, history.completed);
+    try std.testing.expectEqual(.consumer_rejected, control.testTask(3).?.durable.runs[0].?.event_projection_failure.?);
+}
+
+test "a Run terminal in the same Agent event drain is finalized over committed results" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 4);
+    for (0..4) |index| try queue.pushResult(index);
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    try control.drainAgentEvents();
+    try std.testing.expect(run.event_stream_finalized);
+    try std.testing.expectEqual(4, history.completed);
+    try std.testing.expectEqualStrings("completed", history.committedPhase());
+}
+
+test "an Agent event drain resolves an unknown history outcome once per pass" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 5);
+    history.outcome = .outcome_unknown;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    const commits = history.commits;
+    for (0..5) |index| try queue.pushResult(index);
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(1, history.resolves);
+    try std.testing.expectEqual(commits, history.commits);
+}
+
+test "the revision an Agent event drain publishes is already committed" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    history.control = &control;
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 3);
+    for (0..3) |index| try queue.pushResult(index);
+    const before = control.revision;
+    try control.drainAgentEvents();
+    // Every event revision of the pass precedes its commit; the Renderer
+    // reads only after the drain returns.
+    try std.testing.expectEqual(before + 3, history.revision);
+    var storage: [16 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    var expected: [32]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, view, try std.fmt.bufPrint(&expected, "\"revision\":\"{d}\"", .{control.revision})) != null);
+    try std.testing.expect(control.revision >= history.revision);
+    try std.testing.expectEqual(3, history.completed);
+}
+
+test "task.history_commit_slow records a slow commit at most once an hour" {
+    var records: TestRunLog = .{ .only = .@"task.history_commit_slow" };
+    var clock: TestMillisecondClock = .{};
+    var history: TestDrainHistory = .{ .clock = &clock, .rows = 123 };
+    var control = try testRuntimeWith(.{
+        .task_persistence = history.capability(),
+        .log_sink = records.sink(),
+        .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now },
+    });
+    defer control.deinit();
+    // A commit of exactly one frame is not slow.
+    history.commit_ms = 16;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(0, records.count);
+    history.commit_ms = 40;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.history_commit_slow", .info, .{ .duration_ms = 40, .history_rows = 123, .history_bytes = control.projection_bytes, .suppressed = 0 });
+    control.commitTaskStateNoFail();
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(1, records.count);
+    clock.now_ms += std.time.ms_per_hour;
+    history.commit_ms = 25;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"task.history_commit_slow", .info, .{ .duration_ms = 25, .suppressed = 2 });
+    // A failed commit is the health owner's to report.
+    history.outcome = .failed;
+    clock.now_ms += std.time.ms_per_hour;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(2, records.count);
 }
 
 test "terminal Run waits for its Session queue before publishing completion" {
@@ -15757,7 +16235,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     const id = try control.createScheduledTask(.{
         .title = "Replacement",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2000 } },
     });
@@ -15789,7 +16267,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     const readback_id = try control.createScheduledTask(.{
         .title = "Wait for history readback",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2500 } },
     });
@@ -15823,7 +16301,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     const waiting_id = try control.createScheduledTask(.{
         .title = "Wait for history",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 3000 } },
     });
@@ -15898,7 +16376,7 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
         control.createScheduledTask(.{
             .title = "Independent review",
             .model_selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control)),
-            .permission_profile = .approval_required,
+            .approval_mode = .manual,
             .input = "Review current work",
             .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
         }),
@@ -15911,7 +16389,7 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
     const id = try control.createScheduledTask(.{
         .title = "Review SECRET-KEY",
         .model_selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control)),
-        .permission_profile = .full_access,
+        .approval_mode = .full_access,
         .input = "Inspect SECRET-KEY usage",
         .recurrence = .{ .interval = .{
             .start_at_unix_seconds = 2_000,
@@ -16011,7 +16489,7 @@ test "Scheduled Task ignores Product binding generation drift for stable source 
     const id = try control.createScheduledTask(.{
         .title = "Review current work",
         .model_selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control)),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Review current work",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
@@ -16086,7 +16564,7 @@ const MetaskScheduleFixture = struct {
         return self.control.createScheduledTask(.{
             .title = "Review current work",
             .model_selection = try TestSupport.fixtureModelSelection(&self.control),
-            .permission_profile = .approval_required,
+            .approval_mode = .manual,
             .input = "Review current work",
             .recurrence = recurrence,
         });
@@ -17566,7 +18044,7 @@ test "a configured key joining scrubs the durable Schedule store" {
     const id = try fixture.control.createScheduledTask(.{
         .title = "Review current work",
         .model_selection = try TestSupport.fixtureModelSelection(&fixture.control),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Use first-configured-key-0001 then second-configured-key-02",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
@@ -26670,24 +27148,6 @@ test "history import degradation survives normalized startup metadata" {
     var control = try testRuntimeWith(.{ .task_persistence = capability });
     defer control.deinit();
     try std.testing.expectEqual(TaskPersistenceHealth.degraded, control.task_persistence_health);
-}
-
-test "rejected credential-bearing history frees the encoded candidate on every attempt" {
-    const Account = struct {
-        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
-            try callback(context, "unredacted-history-key");
-        }
-    };
-    var owner: u8 = 0;
-    var storage: [96 * 1024]u8 = undefined;
-    var history: TestTaskPersistence = .{ .storage = &storage };
-    var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
-    defer control.deinit();
-    control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
-    try control.replaceTracked(&control.testTask(3).?.durable.title, "unredacted-history-key", control.limits.max_task_title_bytes);
-    const before = history.commits;
-    for (0..8) |_| try std.testing.expectError(error.TaskStoreEncodeFailed, control.commitTaskState());
-    try std.testing.expectEqual(before, history.commits);
 }
 
 test "learned short credentials scrub Runtime retained and readonly originals without changing tags" {

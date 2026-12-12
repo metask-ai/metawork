@@ -1,7 +1,7 @@
 // Synthetic aggregate builders for domain/interaction tests. Production only
 // accepts the scoped wire; these builders are never imported by the Renderer.
 import { readFileSync } from "node:fs";
-import { runInputDisplay } from "../../frontend/src/app-state/run-input.ts";
+import { runInputDisplay } from "../../frontend/src/stores/run-input.ts";
 import { wireRunWithToolSummary } from "./run-tools-fixture.mjs";
 // Mirrors Product's manifest excerpt for synthetic Runs: the readable input,
 // whitespace folded, cut to 180 UTF-8 bytes on a code point boundary, and
@@ -27,7 +27,7 @@ const initialViewScope = {
   ...JSON.parse(
     readFileSync(
       new URL(
-        "../../frontend/src/bridge/__fixtures__/product-view.fixture",
+        "../../frontend/src/contracts/__fixtures__/product-view.fixture",
         import.meta.url,
       ),
       "utf8",

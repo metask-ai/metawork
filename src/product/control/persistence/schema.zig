@@ -29,6 +29,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 24, .name = "task_permission_grants", .sql = @embedFile("migrations/0024_task_permission_grants.sql") },
     .{ .version = 25, .name = "permission_reads_and_fetches", .sql = @embedFile("migrations/0025_permission_reads_and_fetches.sql") },
     .{ .version = 26, .name = "data_root_relocations", .sql = @embedFile("migrations/0026_data_root_relocations.sql") },
+    .{ .version = 27, .name = "unattended_approval", .sql = @embedFile("migrations/0027_unattended_approval.sql") },
 };
 
 pub const codec = @import("codec.zig");

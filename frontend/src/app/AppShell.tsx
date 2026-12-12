@@ -14,7 +14,7 @@ import { BrandLogo } from "../components/ui/BrandLogo.tsx";
 import { ResizableSeparator } from "../components/ui/ResizableSeparator.tsx";
 import { WindowControls } from "../components/ui/WindowControls.tsx";
 import { WindowTitlebar } from "../components/ui/WindowTitlebar.tsx";
-import { bindWindowTitlebar } from "../bridge/window-chrome.ts";
+import { bindWindowTitlebar } from "../services/window-chrome.ts";
 import { shouldDismissSidePanelForEscape } from "./side-panel-interaction.ts";
 import { useI18n } from "../i18n/context.ts";
 import { desktopPlatform, isInputMethodKey } from "../platform/keyboard.ts";

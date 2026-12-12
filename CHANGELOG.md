@@ -13,6 +13,9 @@
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。
 - Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
 - Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
+- macOS 图标预检移到 `scripts/macos-icon-preflight.mjs`，不再登记为 Native SDK 兼容能力：从 0.3.5 起图标就由 Native SDK 编译，剩下的源结构和 actool build 检查是 MetaWork 自己的打包检查。高层架构补登记 `system_ui_language`（系统首选界面语言的读取），并把收件箱打开文件列为 `external_link_handoff` 的消费者。
+- 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的 `office_resource_publish.macos` 和 `mcp_quarantine.macos`：排他改名缺的是 std 的能力，不是 Native SDK 的。两个平台现在走同一条路径，Windows 由 `renamePreserve` 换成不替换、写穿的改名，macOS 改名前后都按 `F_FULLFSYNC` 落盘。MCP 隔离的 Product 端口 `QuarantineMove` 增加 `context`。
+- 打开 HTML 成果改用 Native SDK 的 `Runtime.defaultApp("https")` 和 `Runtime.openPath`，删除兼容能力 `output_browser_handoff`。Windows 不再自己解析可执行文件，而是按 ProgId 交给系统，打包版浏览器也能打开。为此运行时授予 `filesystem` 权限；architecture guard 锁定运行时权限只有这一项、SDK 内置 bridge 和 JavaScript window API 关闭、全仓不使用 SDK Effects。
 - 删除单实例的 v1 旧协议对端（过渡兼容登记项，服务 0.1.5–0.3.2，删除条件「0.3.3 之后再发出两个对外版本」已满足）。升级路径不变：先从托盘退出旧版本再打开新版本，不需要中间版本。旧版本还开着时，新版本不再显示「较旧版本正在运行」，而是显示通用的「另一个 MetaWork 版本正在运行」提示，启动日志的对端字段为 null；旧版本遇到新主实例时显示它自己的启动失败提示。用户机器上不留任何东西。
 - 单实例兼容 seam 收窄到需要 OS 的部分（本地传输、运行时之前的提示框、安装位置查询、原进程观察）。数据根 lease、启动期限 `Deadline`、失败类别 `Failure` 及其中英文提示挪到 `src/app/single_instance_coordinator.zig`；失败类别 `legacy` 改名为 `older_version_running`，现在只表示身份迁移遇到旧版本占着旧数据根，日志里的 `reason` 值随之改变。
 - Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。

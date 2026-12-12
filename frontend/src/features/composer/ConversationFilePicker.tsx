@@ -6,7 +6,7 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import type { MediaTarget } from "../../bridge/contracts.ts";
+import type { MediaTarget } from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 import type { ConversationFile } from "./conversation-files.ts";
 
