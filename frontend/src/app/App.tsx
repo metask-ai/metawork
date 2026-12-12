@@ -7150,7 +7150,7 @@ function AppContent() {
           <PluginLoadingPage active="mcp" onChange={openAppPage} />
         )
       ) : route === "scheduled-tasks" ? (
-        <ScheduledTasks snapshot={snapshot} openTask={openTask} />
+        <ScheduledTasks />
       ) : (
         <div
           className="workbench-view"
