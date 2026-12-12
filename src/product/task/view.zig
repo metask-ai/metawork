@@ -854,6 +854,9 @@ pub const PendingUiChoices = struct {
     scope_target: ?[]const u8 = null,
     /// Why MetaWork left the request to a person, when it knows.
     reason: ?permission_decision.Reason = null,
+    /// An unattended Run's request: when it ends unanswered if nobody
+    /// answers, by the wall clock. Null for a Run the user started.
+    unattended_deadline_unix_ms: ?u64 = null,
 };
 
 pub fn writePendingUi(
@@ -957,6 +960,11 @@ pub fn writePendingUi(
         .unverifiable_path => writer.writeAll("{\"kind\":\"unverifiable_path\"}") catch return error.SnapshotTooLarge,
         .unverifiable_url => writer.writeAll("{\"kind\":\"unverifiable_url\"}") catch return error.SnapshotTooLarge,
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"unattendedDeadlineUnixMs\":") catch return error.SnapshotTooLarge;
+    if (choices.unattended_deadline_unix_ms) |deadline|
+        writer.print("\"{d}\"", .{deadline}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 

@@ -38,6 +38,7 @@ export type InboxCommandOutcome = "accepted" | "rejected" | "unavailable";
  */
 export type NotificationTextRegistration = {
   scheduleCompleted: string;
+  scheduleCompletedUnapproved: string;
   scheduleFailed: string;
   scheduleSkipped: string;
   scheduleModelUnavailable: string;
@@ -843,7 +844,8 @@ export type ScheduledTaskView = {
   epoch: string;
   title: string;
   titleRedacted: boolean;
-  permissionProfile: PermissionProfile;
+  /** The plan's approval mode, applied to each run's Task. */
+  approvalMode: ApprovalMode;
   enabled: boolean;
   health: "ready" | "paused" | "needs_attention" | "completed";
   failureReason:
@@ -885,12 +887,16 @@ export type ScheduledTaskView = {
       | null;
     /** Why the Task Run ended, by the Task's own cause names. */
     taskCause: RunCause | null;
+    /** A step of the run was denied because nobody approved it in time. */
+    unapprovedSteps: boolean;
+    /** The run is going, and an approval request of it waits on the user. */
+    awaitingApproval: boolean;
   }>;
 };
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
-  permissionProfile: PermissionProfile;
+  approvalMode: ApprovalMode;
   input: Extract<
     TaskRunInput,
     {
@@ -1327,6 +1333,12 @@ export type PendingUi = {
   remember: PermissionRemember | null;
   /** Why MetaWork leaves the request to a person, when it knows. */
   reason: PermissionReason | null;
+  /**
+   * A scheduled run's request, which nobody may be watching: when it ends
+   * unanswered (Unix milliseconds) if nobody answers, and the step is skipped.
+   * Null for a run the user started.
+   */
+  unattendedDeadlineUnixMs: string | null;
 };
 /** A place whose reading MetaWork leaves to a person. */
 export type SensitivePlace =
@@ -1392,7 +1404,9 @@ export type UiRecord = {
     | "allowed_always"
     | "denied"
     | "denied_session"
-    | "cancelled";
+    | "cancelled"
+    /** Nobody answered a scheduled run's request in time: the step was skipped. */
+    | "unanswered";
   agentRequestId: string;
   permission: PermissionHistory | null;
   detail: string;

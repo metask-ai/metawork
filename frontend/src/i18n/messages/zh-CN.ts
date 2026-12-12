@@ -1677,6 +1677,10 @@ export const zhCN: Record<MessageId, string> = {
   "approval.confirm_request": "请确认是否继续执行本次操作。",
   "approval.tool_not_run": "你拒绝了授权，本次 {tool} 未执行。",
   "approval.operation_not_run": "你拒绝了授权，本次操作未执行。",
+  "approval.tool_unanswered": "没人确认，本次 {tool} 已跳过。",
+  "approval.operation_unanswered": "没人确认，这一步已跳过。",
+  "approval.unattended_deadline":
+    "这是无人值守的定时任务：{time} 前没人确认，这一步会被跳过，任务继续。",
   "approval.reviewer_note": "审核意见：",
   "approval.agent_purpose": "Agent 说明：",
   "approval.command": "将执行的命令",
@@ -1912,7 +1916,6 @@ export const zhCN: Record<MessageId, string> = {
   "settings.models_reset_confirm": "恢复并继续",
   "settings.models_reset_pending": "正在恢复…",
   "settings.models_reset_failed": "模型配置恢复结果尚未确认",
-  "permission.profile.approval_required": "请求批准",
   "permission.mode.manual": "人工审批",
   "permission.mode.manual.help": "常规编辑自动执行，其他操作按需确认",
   "permission.mode.auto_review": "自动审批",
@@ -1921,11 +1924,6 @@ export const zhCN: Record<MessageId, string> = {
   "permission.mode.full_access.help": "常规操作无需审批，系统保护仍生效",
   "permission.auto_review.boundary":
     "自动评审使用任务模型，产生额外调用费用；不是安全保证，仅决定本次操作。按任务自动审核内置、Host 和连接器工具；需要你决定或评审失败时转人工。",
-  "permission.profile.approval_required.help":
-    "常规工作区编辑自动执行；当前策略之外的其他操作需要批准。",
-  "permission.profile.full_access": "完全访问",
-  "permission.profile.full_access.help":
-    "MetaWork 跳过常规工具操作的批准；AgentCore 核心保护及系统或服务权限仍可阻止操作。",
   "permission.new_task.label": "审批模式",
   "permission.new_task.help":
     "记住本次选择，重启后用于新任务。已有会话可单独切换。",
@@ -2177,8 +2175,12 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.instruction_placeholder": "描述希望 MetaWork 完成什么…",
   "scheduled.instruction": "任务指令",
   "scheduled.permission": "权限",
-  "scheduled.permission.approval_required.help": "需要审批时停止，转为待处理。",
-  "scheduled.permission.full_access.help": "无需常规审批，系统保护仍生效。",
+  "scheduled.permission.manual.help":
+    "需要审批时通知你并等待，最长 2 小时或到下一次运行；没人确认就跳过这一步，任务继续。",
+  "scheduled.permission.auto_review.help":
+    "先由模型自动评审；评审拒绝或拿不准时通知你并等待，最长 2 小时或到下一次运行，没人确认就跳过这一步。",
+  "scheduled.permission.full_access.help":
+    "无需常规审批，系统保护仍生效。读取敏感位置（如 SSH 密钥）或命令写到敏感位置时仍会通知你，最长等 2 小时或到下一次运行，没人确认就跳过这一步。",
   "scheduled.when": "运行时间",
   "scheduled.weekday.1": "周一",
   "scheduled.weekday.2": "周二",
@@ -2239,6 +2241,8 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.open_task": "查看结果",
   "scheduled.open_run": "查看运行",
   "scheduled.occurrence.completed": "已完成",
+  "scheduled.occurrence.completed_unapproved": "已完成 · 有步骤未获批准",
+  "scheduled.occurrence.awaiting_approval": "等待你的确认",
   "scheduled.occurrence.failed": "运行失败",
   "scheduled.occurrence.failed_with_cause": "运行失败 · {cause}",
   "scheduled.occurrence.running": "正在运行",
@@ -2404,6 +2408,8 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.notification_unavailable":
     "通知中的任务当前不可用，请刷新并查看任务列表。",
   "notification.schedule.completed": "定时任务已完成",
+  "notification.schedule.completed_unapproved":
+    "定时任务已完成，有步骤未获批准",
   "notification.schedule.failed": "定时任务失败",
   "notification.schedule.skipped": "上一次运行仍在进行，本次运行已跳过",
   "notification.schedule.model_unavailable": "所选模型已不可用，本次运行已跳过",

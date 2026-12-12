@@ -58,8 +58,10 @@ function ApprovalPanelContent({
   responsePhase,
   respond,
 }: ApprovalPanelProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [expandedRequest, setExpandedRequest] = useState<string | null>(null);
+  // Older test objects may lack it; the Host always sends it.
+  const unattendedDeadline = pending.unattendedDeadlineUnixMs ?? null;
 
   const responseInFlight =
     responsePhase === "sending" || responsePhase === "awaiting_snapshot";
@@ -279,6 +281,18 @@ function ApprovalPanelContent({
       >
         {pending.previousPolicy && (
           <p role="status">{t("approval.previous_policy")}</p>
+        )}
+        {unattendedDeadline !== null && (
+          <p className="approval-unavailable" role="note">
+            {t("approval.unattended_deadline", {
+              time: new Intl.DateTimeFormat(locale, {
+                month: "short",
+                day: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+              }).format(new Date(Number(unattendedDeadline))),
+            })}
+          </p>
         )}
         {shownTarget !== null && (
           <p className="approval-target">{shownTarget}</p>

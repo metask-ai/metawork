@@ -26,8 +26,12 @@ pub const Error = std.mem.Allocator.Error || error{
 
 pub const Protocol = models_contract.Protocol;
 
+/// The plan's approval mode, stored under the `permission_profile` key.
+/// `approval_required` asks a person; `auto_review` lets the reviewer decide
+/// first and asks a person only when it declines or is unsure.
 pub const PermissionProfile = enum {
     approval_required,
+    auto_review,
     full_access,
 };
 
@@ -327,6 +331,10 @@ pub const Item = struct {
     // Diagnostic state is process-local. An attention transition belongs to
     // the candidate until Runtime publishes it (or discards the candidate).
     deferral: ?Deferral = null,
+    /// The Task whose unattended approval wait this plan's due point ended:
+    /// the point waits for that Task's Run to end instead of being skipped.
+    /// Process-local like `deferral`.
+    successor_of_task_id: u64 = 0,
     pending_attention: ?log.Origin = null,
 
     pub fn occurrences(self: *const Item) []const Occurrence {
@@ -712,15 +720,15 @@ pub const Store = struct {
     }
 
     pub fn finalizeOccurrenceTask(
-        self: *Store,
+        _: *Store,
         item: *Item,
         planned_at_unix_seconds: u64,
         source: OccurrenceSource,
         task_id: u64,
         outcome: OccurrenceTaskOutcome,
-        permission_failure_profile: ?PermissionProfile,
-    ) error{InvalidSchedule}!bool {
-        const reason: ?FailureReason = if (permission_failure_profile != null) .permission_required else null;
+    ) error{InvalidSchedule}!void {
+        // An occurrence's outcome never pauses its plan: a step nobody
+        // approved is denied and the Run goes on (see the Task's record).
         var index = item.occurrence_count;
         while (index != 0) {
             index -= 1;
@@ -732,7 +740,6 @@ pub const Store = struct {
             if (occurrence.task_outcome != null or occurrence.notification_sent)
                 return error.InvalidSchedule;
             occurrence.task_outcome = outcome;
-            occurrence.reason = reason;
             occurrence.notification_sent = true;
             if (item.last_occurrence != null and
                 item.last_occurrence.?.planned_at_unix_seconds ==
@@ -741,14 +748,9 @@ pub const Store = struct {
                 item.last_occurrence.?.task_id == task_id)
             {
                 item.last_occurrence.?.task_outcome = outcome;
-                item.last_occurrence.?.reason = reason;
                 item.last_occurrence.?.notification_sent = true;
             }
-            if (permission_failure_profile == item.permission_profile) {
-                self.markNeedsAttention(item, .permission_required, .user);
-                return true;
-            }
-            return false;
+            return;
         }
         return error.InvalidSchedule;
     }

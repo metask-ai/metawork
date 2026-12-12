@@ -176,7 +176,9 @@ fn noCancel(_: ?*anyopaque) void {}
 
 /// `skipped`: the previous run is still active. `model_unavailable`: the
 /// bound model is gone, so this run was skipped and the plan stays enabled.
-pub const NotificationKind = enum { completed, failed, skipped, model_unavailable, needs_attention };
+/// `completed_unapproved`: the run finished, and a step of it was denied
+/// because nobody approved it in time.
+pub const NotificationKind = enum { completed, completed_unapproved, failed, skipped, model_unavailable, needs_attention };
 pub const Notification = struct {
     scheduled_task_id: u64,
     task_id: u64 = 0,
@@ -355,7 +357,7 @@ const PendingCompletion = struct {
 const CompletionResolution = struct {
     pending: PendingCompletion,
     outcome: OccurrenceTaskOutcome,
-    permission_failure_profile: ?PermissionProfile = null,
+    unapproved_steps: bool = false,
 };
 
 /// Callback-scoped access to the Task aggregate. Schedule owns occurrence
@@ -377,7 +379,8 @@ pub const TaskLaunch = struct {
 pub const TaskTerminal = struct {
     outcome: TaskOutcome,
     cause: ?TaskCause = null,
-    permission_failure_profile: ?PermissionProfile = null,
+    /// A step of the Run was denied because nobody approved it in time.
+    unapproved_steps: bool = false,
 };
 
 pub const TaskObservation = union(enum) {
@@ -407,9 +410,30 @@ pub const TaskEffects = struct {
     preflight_fn: *const fn (*anyopaque, TaskLaunch) TaskPreflight,
     launch_fn: *const fn (*anyopaque, TaskLaunch) TaskLaunchOutcome,
     observe_fn: *const fn (*anyopaque, u64) TaskObservation,
+    /// Query: the Task's active Run is an occurrence's Run with an approval
+    /// request pending, which nobody may answer.
+    awaiting_approval_fn: *const fn (*anyopaque, u64) bool,
+    /// Query: that request waits on a person now.
+    waiting_on_user_fn: *const fn (*anyopaque, u64) bool,
+    /// Registers, and only registers, that the Task's plan is due again:
+    /// the Task ends the waiting request unanswered in its own next pass.
+    /// Never changes the Task while Schedule's transaction is open.
+    successor_due_fn: *const fn (*anyopaque, u64) void,
 
     fn hasActive(self: TaskEffects, task_id: u64) bool {
         return self.has_active_fn(self.context, task_id);
+    }
+
+    fn awaitingApproval(self: TaskEffects, task_id: u64) bool {
+        return self.awaiting_approval_fn(self.context, task_id);
+    }
+
+    fn waitingOnUser(self: TaskEffects, task_id: u64) bool {
+        return self.waiting_on_user_fn(self.context, task_id);
+    }
+
+    fn successorDue(self: TaskEffects, task_id: u64) void {
+        self.successor_due_fn(self.context, task_id);
     }
 
     fn launch(self: TaskEffects, input: TaskLaunch) TaskLaunchOutcome {
@@ -1034,7 +1058,7 @@ pub const Runtime = struct {
                     .terminal => |terminal| return .{
                         .pending = pending,
                         .outcome = terminal.outcome,
-                        .permission_failure_profile = terminal.permission_failure_profile,
+                        .unapproved_steps = terminal.unapproved_steps,
                     },
                 }
             }
@@ -1051,13 +1075,12 @@ pub const Runtime = struct {
         var candidate = self.store.clone(self.allocator) catch return false;
         var owned = true;
         defer if (owned) candidate.deinit();
-        const needs_attention = candidate.finalizeOccurrenceTask(
+        candidate.finalizeOccurrenceTask(
             candidate.find(pending.scheduled_task_id) orelse return false,
             pending.planned_at_unix_seconds,
             pending.source,
             pending.task_id,
             resolution.outcome,
-            resolution.permission_failure_profile,
         ) catch return false;
         self.commitCandidate(&candidate, redaction) catch return false;
         self.replace(&candidate);
@@ -1068,12 +1091,12 @@ pub const Runtime = struct {
             .scheduled_task_id = committed.id,
             .task_id = pending.task_id,
             .title = committed.title,
-            .kind = if (needs_attention)
-                .needs_attention
-            else if (resolution.outcome == .completed)
-                .completed
+            .kind = if (resolution.outcome != .completed)
+                .failed
+            else if (resolution.unapproved_steps)
+                .completed_unapproved
             else
-                .failed,
+                .completed,
         });
         return true;
     }
@@ -1158,6 +1181,20 @@ pub const Runtime = struct {
                 trigger.record(self.log_sink, .rejected, .previous_task_running, blocking_task_id, .user);
                 return error.PreviousTaskActive;
             }
+            // The previous occurrence's Run waits on an approval nobody may
+            // answer: that step is denied, and this point waits for the Run
+            // to end instead of being skipped. Schedule only registers the
+            // fact; the Task ends the wait in its own next pass. A later
+            // retry still blocked by the same Task keeps waiting.
+            if (item.successor_of_task_id == blocking_task_id or tasks.awaitingApproval(blocking_task_id)) {
+                // Registered on every retry: the Task treats it as one fact,
+                // and a registration that was lost is made again.
+                tasks.successorDue(blocking_task_id);
+                item.successor_of_task_id = blocking_task_id;
+                self.recordDeferral(item, .previous_task_running, triggered_at_unix_seconds);
+                item.preflight_retry_at_unix_seconds = triggered_at_unix_seconds +| preflight_retry_seconds;
+                return error.PreviousTaskActive;
+            }
             // A skip may never end a plan: a one-time plan's only run waits
             // for the one still going instead.
             if ((try item.recurrence.firstStrictlyAfter(triggered_at_unix_seconds)) == null) {
@@ -1168,6 +1205,7 @@ pub const Runtime = struct {
         }
         item.deferral = null;
         item.preflight_retry_at_unix_seconds = null;
+        item.successor_of_task_id = 0;
         // No run of a plan overlaps another: this due point is skipped.
         if (blocking_task_id != 0)
             return self.skipOccurrence(trigger, blocking_task_id, redaction);
@@ -1511,16 +1549,41 @@ pub const Runtime = struct {
         binding: ExecutionBinding,
         tasks: TaskEffects,
     ) ViewError!void {
-        return view.writeProjection(writer, &self.store, text, .{ .context = &binding, .admission_fn = projectedAdmission }, .{ .context = &tasks, .cause_fn = projectedCause });
+        return view.writeProjection(writer, &self.store, text, .{ .context = &binding, .admission_fn = projectedAdmission }, .{ .context = &tasks, .facts_fn = projectedTaskFacts });
     }
 
-    /// The cause of the Task's first Run, while that Run still ended the way
-    /// the occurrence recorded. A Task that is gone has none.
-    fn projectedCause(context: ?*const anyopaque, task_id: u64, outcome: TaskOutcome) ?TaskCause {
+    /// When each plan whose latest occurrence's Task may still be running is
+    /// due again: the latest an unattended wait of that Task can last.
+    pub const TaskDue = struct { task_id: u64, due_unix_seconds: u64 };
+
+    pub fn taskDues(self: *const Runtime, out: []TaskDue) []TaskDue {
+        var count: usize = 0;
+        for (self.store.items) |*entry| {
+            const item = &(entry.* orelse continue);
+            if (!item.enabled or item.health != .ready) continue;
+            const due = item.next_run_at_unix_seconds orelse continue;
+            const latest = item.last_occurrence orelse continue;
+            if (latest.result != .submitted or latest.task_id == 0 or latest.task_outcome != null) continue;
+            if (count == out.len) break;
+            out[count] = .{ .task_id = latest.task_id, .due_unix_seconds = due };
+            count += 1;
+        }
+        return out[0..count];
+    }
+
+    /// The Task's first Run: why it ended and whether a step went
+    /// unapproved, while it still ended the way the occurrence recorded, or
+    /// whether it waits on a person while it runs. A Task that is gone has
+    /// nothing to say.
+    fn projectedTaskFacts(context: ?*const anyopaque, task_id: u64, outcome: ?TaskOutcome) view.OccurrenceTaskFacts {
         const tasks: *const TaskEffects = @ptrCast(@alignCast(context.?));
         return switch (tasks.observe(task_id)) {
-            .terminal => |terminal| if (terminal.outcome == outcome) terminal.cause else null,
-            .unavailable, .pending => null,
+            .terminal => |terminal| if (outcome == terminal.outcome)
+                .{ .cause = terminal.cause, .unapproved_steps = terminal.unapproved_steps }
+            else
+                .{},
+            .pending => .{ .awaiting_approval = outcome == null and tasks.waitingOnUser(task_id) },
+            .unavailable => .{},
         };
     }
 
@@ -1783,6 +1846,11 @@ const TestEffects = struct {
 
 const TestTasks = struct {
     launched_profile: ?PermissionProfile = null,
+    /// The active Task's occurrence Run waits on an approval.
+    awaiting_task_id: u64 = 0,
+    waiting_on_user_task_id: u64 = 0,
+    successor_due_ids: [8]u64 = undefined,
+    successor_due_len: usize = 0,
     terminal: ?TaskTerminal = null,
     next_task_id: u64 = 42,
     unavailable_task_id: u64 = 0,
@@ -1829,6 +1897,26 @@ const TestTasks = struct {
         return .pending;
     }
 
+    fn successorDueIds(self: *const TestTasks) []const u64 {
+        return self.successor_due_ids[0..self.successor_due_len];
+    }
+
+    fn awaitingApproval(context: *anyopaque, task_id: u64) bool {
+        const self: *TestTasks = @ptrCast(@alignCast(context));
+        return self.awaiting_task_id != 0 and self.awaiting_task_id == task_id;
+    }
+
+    fn waitingOnUser(context: *anyopaque, task_id: u64) bool {
+        const self: *TestTasks = @ptrCast(@alignCast(context));
+        return self.waiting_on_user_task_id != 0 and self.waiting_on_user_task_id == task_id;
+    }
+
+    fn successorDue(context: *anyopaque, task_id: u64) void {
+        const self: *TestTasks = @ptrCast(@alignCast(context));
+        self.successor_due_ids[self.successor_due_len] = task_id;
+        self.successor_due_len += 1;
+    }
+
     fn effects(self: *TestTasks) TaskEffects {
         return .{
             .context = self,
@@ -1836,6 +1924,9 @@ const TestTasks = struct {
             .preflight_fn = preflight,
             .launch_fn = launch,
             .observe_fn = observe,
+            .awaiting_approval_fn = awaitingApproval,
+            .waiting_on_user_fn = waitingOnUser,
+            .successor_due_fn = successorDue,
         };
     }
 };
@@ -2916,113 +3007,165 @@ test "an occurrence's Task cause is read from its Task when projected, and none 
     try expectProjectedTaskCause(&runtime, &tasks, null);
 }
 
-test "permission-required scheduled occurrence stops without waiting for UI" {
-    var effects: TestEffects = .{};
-    var tasks: TestTasks = .{};
-    var runtime = try Runtime.init(std.testing.allocator, .{
-        .max_items = 1,
-        .max_projection_bytes = 4096,
-    }, .{
-        .timer = effects.timer(),
-        .persistence = effects.persistence(),
-        .notifier = effects.notifier(),
-    });
-    defer runtime.deinit();
-    const redaction = testRedaction(&effects);
-    var definition = testDefinition("unattended", "inspect");
-    definition.permission_profile = .full_access;
-    const id = try runtime.create(definition, testBinding(), redaction);
-
-    try std.testing.expectEqual(
-        @as(u64, 42),
-        try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()),
-    );
-    try std.testing.expectEqual(
-        PermissionProfile.full_access,
-        tasks.launched_profile.?,
-    );
-    tasks.terminal = .{
-        .outcome = .stopped,
-        .permission_failure_profile = .full_access,
-    };
-    try std.testing.expect(runtime.reconcileNoFail(
-        testBinding(),
-        redaction,
-        tasks.effects(),
-    ));
-    const item = testing.item(&runtime, id).?;
-    try std.testing.expectEqual(Health.needs_attention, item.health);
-    try std.testing.expectEqual(
-        FailureReason.permission_required,
-        item.failure_reason.?,
-    );
-    try std.testing.expectEqual(
-        NotificationKind.needs_attention,
-        effects.notification_kind.?,
-    );
-    try std.testing.expectEqual(@as(u64, 42), effects.notification_task_id);
-}
-
-test "permission failure still needs attention after an unrelated edit, pause and resume, or restore" {
-    for ([_]enum { title_edit, pause_and_resume, restore }{ .title_edit, .pause_and_resume, .restore }) |change| {
-        var bytes: [8192]u8 = undefined;
-        var effects: TestEffects = .{ .durable_storage = &bytes };
-        var tasks: TestTasks = .{};
-        const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 8192 };
-        var runtime = try Runtime.init(std.testing.allocator, limits, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
-        defer runtime.deinit();
-        const redaction = testRedaction(&effects);
-        var definition = testDefinition("scheduled", "inspect");
-        const id = try runtime.create(definition, testBinding(), redaction);
-        const original_task = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
-        switch (change) {
-            .title_edit => {
-                definition.title = "renamed";
-                try runtime.update(id, 1, definition, testBinding(), redaction);
-            },
-            .pause_and_resume => {
-                _ = try runtime.setEnabled(id, 1, false, testBinding(), redaction);
-                _ = try runtime.setEnabled(id, 2, true, testBinding(), redaction);
-            },
-            .restore => {
-                effects.restored_bytes = bytes[0..effects.durable_len];
-                const restored = try Runtime.init(std.testing.allocator, limits, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
-                runtime.deinit();
-                runtime = restored;
-            },
-        }
-        tasks.terminal = .{ .outcome = .stopped, .permission_failure_profile = .approval_required };
-        tasks.terminal_task_id = original_task;
-        try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
-        const item = runtime.store.find(id).?;
-        try std.testing.expect(!item.enabled);
-        try std.testing.expectEqual(Health.needs_attention, item.health);
-        try std.testing.expectEqual(FailureReason.permission_required, item.occurrences()[0].reason.?);
-        try std.testing.expectEqual(NotificationKind.needs_attention, effects.notification_kind.?);
-    }
-}
-
-test "permission failure from a different profile stays in history without disabling the update" {
+test "a run with a step nobody approved completes, says so, and leaves its plan running" {
     var effects: TestEffects = .{};
     var tasks: TestTasks = .{};
     var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
-    var definition = testDefinition("scheduled", "inspect");
+    var definition = testDefinition("unattended", "inspect");
+    definition.permission_profile = .auto_review;
     const id = try runtime.create(definition, testBinding(), redaction);
-    const original_task = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
-    definition.permission_profile = .full_access;
-    try runtime.update(id, 1, definition, testBinding(), redaction);
-    tasks.terminal = .{ .outcome = .stopped, .permission_failure_profile = .approval_required };
-    tasks.terminal_task_id = original_task;
+    try std.testing.expectEqual(@as(u64, 42), try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectEqual(PermissionProfile.auto_review, tasks.launched_profile.?);
+    tasks.terminal = .{ .outcome = .completed, .unapproved_steps = true };
     try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
-    const updated = runtime.store.find(id).?;
-    try std.testing.expect(updated.enabled);
-    try std.testing.expectEqual(Health.ready, updated.health);
-    try std.testing.expectEqual(PermissionProfile.full_access, updated.permission_profile);
-    try std.testing.expectEqual(FailureReason.permission_required, updated.occurrences()[0].reason.?);
-    try std.testing.expectEqual(TaskOutcome.stopped, updated.occurrences()[0].task_outcome.?);
+    const item = testing.item(&runtime, id).?;
+    try std.testing.expectEqual(Health.ready, item.health);
+    try std.testing.expect(item.enabled);
+    try std.testing.expectEqual(OccurrenceTaskOutcome.completed, item.last_occurrence.?.task_outcome.?);
+    try std.testing.expect(item.last_occurrence.?.reason == null);
+    try std.testing.expectEqual(NotificationKind.completed_unapproved, effects.notification_kind.?);
+    try std.testing.expectEqual(@as(u64, 42), effects.notification_task_id);
+}
+
+test "a failed run with a step nobody approved is announced as failed" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("unattended", "inspect"), testBinding(), redaction);
+    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    tasks.terminal = .{ .outcome = .failed, .unapproved_steps = true };
+    try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(NotificationKind.failed, effects.notification_kind.?);
+    try std.testing.expectEqual(Health.ready, testing.item(&runtime, id).?.health);
+}
+
+test "an older run stopped for permission still reads back and keeps its plan needing attention" {
+    var bytes: [8192]u8 = undefined;
+    var effects: TestEffects = .{ .durable_storage = &bytes };
+    var tasks: TestTasks = .{};
+    const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 8192 };
+    var runtime = try Runtime.init(std.testing.allocator, limits, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("scheduled", "inspect"), testBinding(), redaction);
+    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    tasks.terminal = .{ .outcome = .stopped };
+    try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
+    // What a run that stopped for permission left before this version.
+    var candidate = try runtime.store.clone(std.testing.allocator);
+    var owned = true;
+    defer if (owned) candidate.deinit();
+    const old = candidate.find(id).?;
+    old.occurrence_history[0].reason = .permission_required;
+    old.last_occurrence.?.reason = .permission_required;
+    candidate.markNeedsAttention(old, .permission_required, .user);
+    try runtime.commitCandidate(&candidate, redaction);
+    runtime.replace(&candidate);
+    owned = false;
+    effects.restored_bytes = bytes[0..effects.durable_len];
+    var restored = try Runtime.init(std.testing.allocator, limits, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer restored.deinit();
+    const item = restored.store.find(id).?;
+    try std.testing.expectEqual(Health.needs_attention, item.health);
+    try std.testing.expectEqual(FailureReason.permission_required, item.failure_reason.?);
+    try std.testing.expectEqual(FailureReason.permission_required, item.occurrences()[0].reason.?);
+}
+
+test "a due point whose previous run waits on an approval waits for that run instead of being skipped" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("hourly", "inspect");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 3600 } };
+    const id = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
+    tasks.active_task_id = 42;
+    tasks.awaiting_task_id = 42;
+    // Due again while the first run's step waits on a person: that wait is
+    // registered as over, nothing is skipped, and a retry is armed.
+    effects.now = 3800;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqualSlices(u64, &.{42}, tasks.successorDueIds());
+    try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
+    try std.testing.expectEqual(@as(usize, 0), effects.notifications);
+    try std.testing.expectEqual(@as(?u64, 3860), effects.armed_at);
+    try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
+    // The step was denied and the run goes on, no longer waiting: the
+    // retry still waits for it rather than skipping, and registers again.
+    tasks.awaiting_task_id = 0;
+    effects.now = 3860;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqualSlices(u64, &.{ 42, 42 }, tasks.successorDueIds());
+    try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
+    try std.testing.expectEqual(@as(usize, 0), effects.notifications);
+    // Once it ends, the point runs, late, at the time it was planned for.
+    tasks.active_task_id = 0;
+    effects.now = 3920;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(u64, 44), tasks.next_task_id);
+    const item = runtime.store.find(id).?;
+    try std.testing.expectEqual(@as(u64, 3800), item.last_occurrence.?.planned_at_unix_seconds);
+    try std.testing.expectEqual(@as(u64, 3920), item.last_occurrence.?.triggered_at_unix_seconds);
+    try std.testing.expectEqual(@as(u64, 0), item.successor_of_task_id);
+}
+
+test "a due point skips as before when the previous run is busy, not waiting on an approval" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    var definition = testDefinition("hourly", "inspect");
+    definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 200, .every_seconds = 3600 } };
+    const id = try runtime.create(definition, testBinding(), redaction);
+    _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
+    effects.now = 200;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    // Still running, or running a Run the user started (an attended Run
+    // never answers that it awaits an approval nobody may give).
+    tasks.active_task_id = 42;
+    effects.now = 3800;
+    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    try std.testing.expectEqual(@as(usize, 0), tasks.successor_due_len);
+    const item = runtime.store.find(id).?;
+    try std.testing.expectEqual(state.OccurrenceResult.skipped, item.last_occurrence.?.result);
+    try std.testing.expectEqual(FailureReason.previous_task_running, item.last_occurrence.?.reason.?);
+    try std.testing.expectEqual(NotificationKind.skipped, effects.notification_kind.?);
+    // A manual run while the first is busy is refused as before, even when
+    // that run waits on an approval: the user is right there to answer it.
+    tasks.awaiting_task_id = 42;
+    try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectEqual(@as(usize, 0), tasks.successor_due_len);
+}
+
+test "a running occurrence projects whether its run waits on a person" {
+    var effects: TestEffects = .{};
+    var tasks: TestTasks = .{};
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence(), .notifier = effects.notifier() });
+    defer runtime.deinit();
+    const redaction = testRedaction(&effects);
+    const id = try runtime.create(testDefinition("waiting", "inspect"), testBinding(), redaction);
+    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    tasks.waiting_on_user_task_id = 42;
+    const Text = struct {
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) ViewError!void {
+            std.json.Stringify.value(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+    };
+    var context: u8 = 0;
+    var buffer: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try runtime.writeProjection(&writer, .{ .context = &context, .write_json_fn = Text.write }, testBinding(), tasks.effects());
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"taskOutcome\":null,\"taskCause\":null,\"unapprovedSteps\":false,\"awaitingApproval\":true") != null);
 }
 
 test "input continuation gate includes submitted occurrences skipped after earlier write failure" {

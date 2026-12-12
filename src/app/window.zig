@@ -118,6 +118,7 @@ pub const State = struct {
             // reach the banner without a catalog slot of its own.
             .slot = switch (notification.kind) {
                 .completed => .schedule_completed,
+                .completed_unapproved => .schedule_completed_unapproved,
                 .failed => .schedule_failed,
                 .skipped => .schedule_skipped,
                 .model_unavailable => .schedule_model_unavailable,
@@ -634,6 +635,7 @@ test "SDK consumption chrome queries enter Runtime recording and replay divergen
 fn testNotificationText() notification_text.Table {
     return notification_text.decode(.{
         .scheduleCompleted = "定时任务已完成",
+        .scheduleCompletedUnapproved = "定时任务已完成，有步骤未获批准",
         .scheduleFailed = "定时任务失败",
         .scheduleSkipped = "本次运行已跳过",
         .scheduleModelUnavailable = "所选模型已不可用",
@@ -770,6 +772,7 @@ test "re-registering the table changes the next banner's language" {
 
     window.setNotificationText(notification_text.decode(.{
         .scheduleCompleted = "Scheduled task completed",
+        .scheduleCompletedUnapproved = "Scheduled task finished; some steps were not approved",
         .scheduleFailed = "Scheduled task failed",
         .scheduleSkipped = "A run was skipped",
         .scheduleModelUnavailable = "The model is no longer available",

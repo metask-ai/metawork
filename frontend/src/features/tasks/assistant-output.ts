@@ -47,11 +47,20 @@ export type ProcessSegment = RunProcess["segments"][number];
 type DeniedOperation = Pick<
   UiRecord,
   "runId" | "requestId" | "order" | "afterOutputCount"
-> & { toolName: string | null };
+> & {
+  toolName: string | null;
+  /** Nobody answered a scheduled run's request in time; else the user denied it. */
+  unanswered: boolean;
+};
 
 export type RunReadingEntry =
   | { kind: "group"; identity: string; segment: ProcessSegment }
-  | { kind: "permission-denied"; identity: string; toolName: string | null }
+  | {
+      kind: "permission-denied";
+      identity: string;
+      toolName: string | null;
+      unanswered: boolean;
+    }
   | { kind: "pending"; identity: string }
   | {
       kind: "assistant";
@@ -423,9 +432,11 @@ export function deriveTaskReadingPlan(
   );
   const denialsByRun = groupAtRun(
     (task.uiHistory ?? []).flatMap((record): DeniedOperation[] => {
+      const unanswered = record.state === "unanswered";
       if (
-        record.answeredBy !== "user" ||
-        (record.state !== "denied" && record.state !== "denied_session")
+        !unanswered &&
+        (record.answeredBy !== "user" ||
+          (record.state !== "denied" && record.state !== "denied_session"))
       )
         return [];
       const { runId, requestId, order, afterOutputCount } = record;
@@ -436,6 +447,7 @@ export function deriveTaskReadingPlan(
           order,
           afterOutputCount,
           toolName: record.permission?.toolName || null,
+          unanswered,
         },
       ];
     }),
@@ -575,6 +587,7 @@ export function deriveRunReadingFlow(
         kind: "permission-denied" as const,
         identity: runId + ":permission-denied:" + denial.requestId,
         toolName: denial.toolName,
+        unanswered: denial.unanswered,
       },
     })),
     ...(pendingOrder === null

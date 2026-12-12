@@ -877,6 +877,7 @@ test("Task only renders a permission card when the current request needs a user"
     canonicalArgumentsDigest: "digest-card",
     candidate: null,
     availableChoices: ["deny_once", "allow_once"],
+    unattendedDeadlineUnixMs: null,
   };
   for (const [approvalMode, permissionReviewState, visible] of [
     ["auto_review", "reviewing", false],
@@ -940,6 +941,75 @@ test("Task only renders a permission card when the current request needs a user"
   }
 });
 
+test("an unattended scheduled run's card says when its step is skipped; an attended one says nothing", () => {
+  const waiting = run({
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+    terminal: null,
+  });
+  const deadline = Date.UTC(2026, 11, 12, 15, 30);
+  const pendingUi = {
+    requestId: "request-card",
+    runId: waiting.id,
+    order: "1",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    presentation: null,
+    args: "{}",
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest-card",
+    candidate: null,
+    availableChoices: ["deny_once", "allow_once"],
+    unattendedDeadlineUnixMs: String(deadline),
+  };
+  for (const [locale, pattern] of [
+    [
+      "en-US",
+      /^This scheduled run is unattended: if nobody answers by .+, this step is skipped and the run continues\.$/,
+    ],
+    [
+      "zh-CN",
+      /^这是无人值守的定时任务：.+ 前没人确认，这一步会被跳过，任务继续。$/,
+    ],
+  ]) {
+    for (const unattended of [true, false]) {
+      render(
+        taskContentElement(
+          task({
+            approvalMode: "manual",
+            currentRunId: waiting.id,
+            currentRunPhase: "waiting_ui",
+            runs: [waiting],
+            pendingUi: {
+              ...pendingUi,
+              unattendedDeadlineUnixMs: unattended ? String(deadline) : null,
+            },
+          }),
+          "1",
+          {
+            renderPendingUi(props) {
+              return createElement(ApprovalPanel, {
+                ...props,
+                responsePhase: "idle",
+              });
+            },
+          },
+          locale,
+        ),
+      );
+      const notes = screen
+        .queryAllByRole("note")
+        .map((item) => item.textContent)
+        .filter((text) => pattern.test(text));
+      assert.equal(notes.length, unattended ? 1 : 0);
+      cleanup();
+    }
+  }
+});
+
 test("resolved approval history is hidden and only manual denial effects are displayed", () => {
   const waiting = run({ phase: "running", terminal: null });
   const records = [
@@ -971,6 +1041,9 @@ test("resolved approval history is hidden and only manual denial effects are dis
     { state: "denied", answeredBy: "user", permission: { toolName: "Write" } },
     { state: "denied_session", answeredBy: "user", permission: null },
     { state: "cancelled", answeredBy: null },
+    // A scheduled run's step nobody answered in time: not the user's denial.
+    { state: "unanswered", answeredBy: null, permission: { toolName: "Bash" } },
+    { state: "unanswered", answeredBy: null, permission: null },
   ].map((record, index) => ({
     requestId: `request-history-${index}`,
     runId: waiting.id,
@@ -1006,10 +1079,14 @@ test("resolved approval history is hidden and only manual denial effects are dis
         ? [
             "你拒绝了授权，本次 Write 未执行。",
             "你拒绝了授权，本次操作未执行。",
+            "没人确认，本次 Bash 已跳过。",
+            "没人确认，这一步已跳过。",
           ]
         : [
             "Write did not run because you denied permission.",
             "The operation did not run because you denied permission.",
+            "Nobody answered, so Bash was skipped.",
+            "Nobody answered, so this step was skipped.",
           ],
     );
     assert.doesNotMatch(
@@ -6519,6 +6596,7 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
             canonicalArgumentsDigest: "digest",
             candidate: null,
             availableChoices: ["deny_once", "allow_once"],
+            unattendedDeadlineUnixMs: null,
           },
           task: {
             uiHistory: [],
@@ -6851,6 +6929,7 @@ test("permission intervention never exposes internal Run identity", () => {
           canonicalArgumentsDigest: "digest-1",
           candidate: null,
           availableChoices: ["deny_once", "allow_once"],
+          unattendedDeadlineUnixMs: null,
         },
         task: {
           uiHistory: [],
@@ -6897,6 +6976,7 @@ test("permission intervention exposes Session scope before deciding and explains
       "allow_once",
       "allow_session",
     ],
+    unattendedDeadlineUnixMs: null,
   };
   const previous = {
     requestId: "request-1",
@@ -8932,6 +9012,7 @@ function setRepeatedPermissionSource(source) {
     canonicalArgumentsDigest: "digest-repeat",
     candidate: { ruleId: "rule-repeat", scope: "exact_arguments" },
     availableChoices: ["deny_once", "allow_once", "allow_session"],
+    unattendedDeadlineUnixMs: null,
   };
   source.uiHistory = [
     {
@@ -10266,6 +10347,7 @@ test("App attention only locates the original approval in docked and overlay lay
       canonicalArgumentsDigest: "digest-attention",
       candidate: null,
       availableChoices: ["deny_once", "allow_once"],
+      unattendedDeadlineUnixMs: null,
     };
     snapshot.tasks[0].currentRunPhase = "waiting_ui";
     snapshot.tasks[0].runs[0].phase = "waiting_ui";

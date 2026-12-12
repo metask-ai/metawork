@@ -890,7 +890,7 @@ pub const PersistenceRecovery = struct { expectedRevision: []const u8 };
 pub const ScheduledTaskMutation = struct {
     title: []const u8,
     modelSelection: NewTaskModelSelection,
-    permissionProfile: []const u8,
+    approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
 };
@@ -899,7 +899,7 @@ pub const ScheduledTaskUpdate = struct {
     expectedEpoch: []const u8,
     title: []const u8,
     modelSelection: ?NewTaskModelSelection,
-    permissionProfile: []const u8,
+    approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
 };
@@ -935,12 +935,6 @@ pub fn parseWireId(value: []const u8) !u64 {
     if (value.len == 0 or (value.len > 1 and value[0] == '0')) return error.InvalidBridgeId;
     for (value) |byte| if (byte < '0' or byte > '9') return error.InvalidBridgeId;
     return std.fmt.parseInt(u64, value, 10) catch error.InvalidBridgeId;
-}
-
-pub fn permissionProfile(value: []const u8) ?product_control.PermissionProfile {
-    if (std.mem.eql(u8, value, "approval_required")) return .approval_required;
-    if (std.mem.eql(u8, value, "full_access")) return .full_access;
-    return null;
 }
 
 pub fn approvalMode(value: []const u8) ?product_control.ApprovalMode {
@@ -1358,8 +1352,10 @@ test "Task creation requires explicit nullable model and skill selections" {
         product_control.ApprovalMode.manual,
         approvalMode(text.value.approvalMode).?,
     );
-    try std.testing.expect(permissionProfile("full_access") != null);
-    try std.testing.expect(permissionProfile("accept_edits") == null);
+    try std.testing.expect(approvalMode("full_access") != null);
+    // The stored profile names are not modes: a schedule sends its mode too.
+    try std.testing.expect(approvalMode("approval_required") == null);
+    try std.testing.expect(approvalMode("accept_edits") == null);
     var selected = try parsePayload(TaskCreate,
         \\{"projectId":null,"workspace":{"kind":"automatic"},"modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-2"},"expectedSourceGeneration":"5","expectedCatalogGeneration":"6"},"expectedSkillCatalogRevision":null,"expectedSkillSelectionRevision":null,"approvalMode":"full_access"}
     );
@@ -1702,7 +1698,7 @@ test "Scheduled Task recurrence is exact and uses wire integers" {
 
 test "Scheduled Task payload rejects Workspace and Skill configuration" {
     var current = try parsePayload(ScheduledTaskMutation,
-        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"permissionProfile":"approval_required","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
+        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
     );
     defer current.deinit();
     try std.testing.expectEqualStrings(

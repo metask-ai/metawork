@@ -12,6 +12,7 @@ import type { MessageId } from "../../i18n/context.ts";
  */
 const slots: Record<keyof NotificationTextRegistration, MessageId> = {
   scheduleCompleted: "notification.schedule.completed",
+  scheduleCompletedUnapproved: "notification.schedule.completed_unapproved",
   scheduleFailed: "notification.schedule.failed",
   scheduleSkipped: "notification.schedule.skipped",
   scheduleModelUnavailable: "notification.schedule.model_unavailable",

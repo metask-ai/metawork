@@ -4298,9 +4298,9 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
     }
+    // A schedule's auto-review mode delegates its Task too.
     if (task.permission_review_delegated and
-        (!std.mem.eql(u8, task.permission_profile, "approval_required") or
-            !std.mem.eql(u8, task.permission_interaction, "interactive")))
+        !std.mem.eql(u8, task.permission_profile, "approval_required"))
         return error.Invalid;
     var max_generation: u64 = 0;
     var active_count: usize = 0;
@@ -4319,7 +4319,11 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             !validText(run.execution_model, limits.max_execution_model_bytes, false) or
             !validPermissionProfile(run.permission_profile) or
             !validPermissionInteraction(run.permission_interaction) or
-            !std.mem.eql(u8, run.permission_interaction, task.permission_interaction) or
+            // Only a Task a schedule created has an unattended Run: its
+            // occurrence's. A Run the user started in it is attended, and so
+            // was every Run of history written before Runs said so.
+            (std.mem.eql(u8, task.permission_interaction, "interactive") and
+                !std.mem.eql(u8, run.permission_interaction, "interactive")) or
             ((!terminalRunPhase(run.phase) or run.execution_generation == task.binding.execution_generation) and !std.mem.eql(u8, run.execution_protocol, task.binding.protocol)) or
             !validText(run.assistant, limits.max_assistant_message_bytes, true) or
             !validText(run.diagnostic, limits.max_terminal_diagnostic_bytes, true) or
@@ -4573,7 +4577,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         if (record.request_id == 0 or record.run_id == 0 or record.order == 0 or
             (record.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
             !oneOf(record.kind, &.{"permission"}) or
-            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled" }) or
+            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled", "unanswered" }) or
             !validText(record.detail, 512, true) or findRun(task.runs, record.run_id) == null)
             return error.Invalid;
         if (!validText(record.agent_request_id, 128, true)) return error.Invalid;
@@ -4646,8 +4650,14 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
     if ((basis != null) != std.mem.eql(u8, record.answered_by orelse "", "policy")) return error.Invalid;
     const source = record.answered_by orelse {
         if (record.review_reason != null or record.grant_id != null) return error.Invalid;
+        // Nobody answered: only an unattended Run's wait ends that way.
+        if (std.mem.eql(u8, record.state, "unanswered")) {
+            const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
+            if (!std.mem.eql(u8, run.permission_interaction, "noninteractive")) return error.Invalid;
+        }
         return;
     };
+    if (std.mem.eql(u8, record.state, "unanswered")) return error.Invalid;
     if (std.mem.eql(u8, source, "user")) {
         if (record.state.len == 0 or std.mem.eql(u8, record.state, "cancelled") or
             record.review_reason != null) return error.Invalid;
@@ -4671,8 +4681,7 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
     if (!std.mem.eql(u8, source, "reviewer") or
         !oneOf(record.state, &.{ "allowed_once", "denied" })) return error.Invalid;
     const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
-    if ((record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) or
-        !std.mem.eql(u8, run.permission_interaction, "interactive")) return error.Invalid;
+    if (record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) return error.Invalid;
     const reason = record.review_reason orelse return error.Invalid;
     if (!validText(reason, task_state.ui_record_detail_capacity, false) or
         std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.Invalid;
@@ -6369,7 +6378,7 @@ fn reviewTestTask() TaskWire {
     };
 }
 
-test "permission review delegation persists only for interactive approval-required Tasks" {
+test "permission review delegation persists only for approval-required Tasks, scheduled ones included" {
     var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
     var tasks = [_]TaskWire{reviewTestTask()};
     tasks[0].permission_review_delegated = true;
@@ -6387,9 +6396,57 @@ test "permission review delegation persists only for interactive approval-requir
     try std.testing.expect(parsed.value.tasks[0].permission_review_delegated);
     tasks[0].permission_profile = "full_access";
     try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    // A schedule's auto-review mode.
     tasks[0].permission_profile = "approval_required";
     tasks[0].permission_interaction = "noninteractive";
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try validateTask(tasks[0], testLimits());
+}
+
+test "only a scheduled Task holds an unattended Run, and only an unattended Run holds an unanswered request" {
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun() };
+    runs[1].id = 2;
+    runs[1].generation = 2;
+    var task = reviewTestTask();
+    task.next_run_generation = 2;
+    task.runs = &runs;
+    // An attended Task's Runs are all attended.
+    runs[0].permission_interaction = "noninteractive";
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    // A scheduled Task: its occurrence's Run is unattended, a Run the user
+    // started is not, and history written before Runs said so has every
+    // Run unattended.
+    task.permission_interaction = "noninteractive";
+    try validateTask(task, testLimits());
+    runs[1].permission_interaction = "noninteractive";
+    try validateTask(task, testLimits());
+    runs[1].permission_interaction = "interactive";
+
+    var records = [_]UiRecordWire{.{
+        .request_id = 1,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "unanswered",
+        .detail = "{}",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+    }};
+    task.ui_history = &records;
+    try validateTask(task, testLimits());
+    // The reviewer handed it to a person, who did not answer.
+    records[0].review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Sends data out." };
+    try validateTask(task, testLimits());
+    records[0].review = null;
+    // Nobody answers in an attended Run: it waits until somebody does.
+    records[0].run_id = 2;
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    records[0].run_id = 1;
+    // Nobody answered, so nobody is named as the answer's source.
+    for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
+        records[0].answered_by = source;
+        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    }
 }
 
 test "permission review audit restores bounded reviewer reasons and rejects invalid attribution" {

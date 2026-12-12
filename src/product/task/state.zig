@@ -49,8 +49,19 @@ pub const ApprovalMode = enum {
     }
 };
 
-/// Whether an uncovered permission may suspend this Task for a local user
-/// decision. The fact is immutable for the Task lifetime.
+/// Whether somebody is expected to be there to answer an approval request.
+///
+/// It means two different things on the two records that carry it:
+/// - On a Run (`RunRecord.permission_interaction`): `noninteractive` is a
+///   scheduled occurrence's Run, which nobody may be watching. Its approval
+///   waits are bounded (two hours, or until its plan is due again) and end
+///   unanswered; its prompt says so. Every Run the user starts is
+///   `interactive`, also in a Task a schedule created.
+/// - On a Task (`DurableTaskRecord.permission_interaction`): `noninteractive`
+///   only says that a schedule created the Task. It no longer says whether
+///   anyone is there: read the active Run's value for that. It still keeps
+///   what a scheduled Task cannot do (change approval mode, take a
+///   message hand-off). Immutable for the Task's lifetime.
 pub const PermissionInteraction = enum {
     interactive,
     noninteractive,
@@ -1264,6 +1275,8 @@ pub const RunRecord = struct {
     execution_model: []const u8,
     execution_model_owned: bool = false,
     permission_profile: PermissionProfile,
+    /// `noninteractive`: this is a scheduled occurrence's Run, which nobody
+    /// may be watching. See `PermissionInteraction`.
     permission_interaction: PermissionInteraction,
     input: RunInputRecord,
     submission: ?Submission = null,
@@ -1460,6 +1473,11 @@ pub const UiRecordState = enum {
     denied,
     denied_session,
     cancelled,
+    /// Nobody answered: an unattended Run's wait reached its limit, or its
+    /// plan was due again. AgentCore denied the step as one nobody could be
+    /// asked about, and the Run went on. Never a person's decision, so
+    /// `answered_by` is null.
+    unanswered,
 };
 
 pub const UiRecord = struct {
@@ -1709,6 +1727,8 @@ pub const DurableTaskRecord = struct {
     execution_model: []u8,
     model_intent: ?ModelIntent = null,
     permission_profile: PermissionProfile,
+    /// `noninteractive`: a schedule created this Task. Not whether anyone is
+    /// there to answer; see `PermissionInteraction`.
     permission_interaction: PermissionInteraction,
     binding_epoch: u64 = initial_binding_epoch,
     approval_revision: u64 = 1,
@@ -1827,6 +1847,17 @@ pub const Task = struct {
     /// replay a banner. Deliberately runtime-only for the same reason — a
     /// completion is worth announcing when it happens or not at all.
     notification_marks: ?NotificationMarks = null,
+    /// The approval request an unattended Run has been waiting on a person
+    /// for, since when by the wall clock. Runtime-only: a restart interrupts
+    /// the Run, so there is no wait to resume.
+    unattended_wait: ?UnattendedWait = null,
+    /// The unattended Run whose plan is due again: its waiting request, and
+    /// any it raises later, end unanswered at once. Runtime-only.
+    successor_due_run_id: u64 = 0,
+    /// When the plan that created this Task is due again, as Control read
+    /// it from Schedule on the last pass: an unattended wait ends then at
+    /// the latest. Runtime-only, and only for display.
+    plan_due_unix_ms: ?u64 = null,
     /// Original history frame of a Task restored by ignoring unknown fields.
     /// Such a Task is read-only and commits write this frame back unchanged.
     read_only_history: ?ReadOnlyHistory = null,
@@ -1841,6 +1872,12 @@ pub const Task = struct {
     pub const ReadOnlyHistory = struct {
         recent_order: u64,
         payload: []u8,
+    };
+
+    pub const UnattendedWait = struct {
+        run_id: u64,
+        request_id: u64,
+        since_unix_ms: u64,
     };
 
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {

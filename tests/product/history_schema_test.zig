@@ -619,6 +619,31 @@ test "history schema preserves permission review delegation and reviewer audit" 
     try expectSame(allocator, database.capability(), state);
 }
 
+test "history schema keeps a scheduled Task's delegation, its unattended Run and the request nobody answered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var state = try history.fixture(allocator);
+    const task = &state.tasks[0];
+    task.permission_profile = "approval_required";
+    task.permission_interaction = "noninteractive";
+    task.permission_review_delegated = true;
+    for (task.runs) |*run| {
+        run.permission_profile = "approval_required";
+        run.permission_interaction = "noninteractive";
+    }
+    task.ui_history[0].state = "unanswered";
+    task.ui_history[0].answered_by = null;
+    task.ui_history[0].review_reason = null;
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer database.destroy() catch unreachable;
+    _ = try save(allocator, database.capability(), state);
+    try expectSame(allocator, database.capability(), state);
+    // Delegation still needs a mode that asks.
+    try std.testing.expectEqual(sql.MutationOutcome.constraint, database.capability().mutate(&.{.{ .statement = .{ .sql = "UPDATE tasks SET permission_profile='full_access'" } }}));
+    try expectSame(allocator, database.capability(), state);
+}
+
 test "history schema keeps Task grants and policy answers with their Task and deletes them with it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1611,6 +1636,11 @@ test "history typed JSON accepts owner enums without losing their Product semant
                 task.ui_history[0].state = value;
                 task.ui_history[0].answered_by = null;
                 task.ui_history[0].review_reason = null;
+                // Only a scheduled occurrence's Run ends a wait unanswered.
+                if (tag == .unanswered) {
+                    task.permission_interaction = "noninteractive";
+                    run.permission_interaction = "noninteractive";
+                }
             } else if (comptime std.mem.eql(u8, binding[0], "submission_state")) {
                 task.input_submissions[0].state = value;
             } else if (comptime std.mem.eql(u8, binding[0], "permission_decision")) {

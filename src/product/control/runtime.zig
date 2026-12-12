@@ -321,7 +321,8 @@ pub const TaskCreateInput = struct {
 
 pub const TaskPermissionRequest = union(enum) {
     interactive: ?ApprovalMode,
-    noninteractive: PermissionProfile,
+    /// A Task a schedule creates, in the plan's approval mode.
+    noninteractive: ApprovalMode,
 };
 
 pub const TaskWorkspaceRequest = union(enum) {
@@ -433,7 +434,7 @@ pub const ScheduledTaskDefinitionInput = struct {
     input: []const u8,
     recurrence: ?ScheduledTaskRecurrence = null,
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
-    permission_profile: PermissionProfile,
+    approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
 };
 
@@ -512,6 +513,7 @@ pub const Configuration = struct {
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
+    unattended_wait_timer: UnattendedWaitTimer = .{},
     mcp_refresh_timer: McpRefreshTimer = .{},
     mcp_catalog: ?product_mcp.Catalog = null,
     schedule_persistence: SchedulePersistence = .{},
@@ -1058,6 +1060,22 @@ fn productSkillPorts(
 
 pub const ScheduleTimer = product_schedule.Timer;
 
+/// A one-shot wall-clock timer for unattended approval waits, armed at a
+/// unix time in milliseconds. Not the schedule's timer: a wait still ends
+/// after its plan is paused or deleted.
+pub const UnattendedWaitTimer = struct {
+    context: ?*anyopaque = null,
+    enabled: bool = false,
+    arm_at: *const fn (?*anyopaque, u64) bool = noUnattendedArm,
+    cancel: *const fn (?*anyopaque) void = noUnattendedCancel,
+};
+
+fn noUnattendedArm(_: ?*anyopaque, _: u64) bool {
+    return false;
+}
+
+fn noUnattendedCancel(_: ?*anyopaque) void {}
+
 pub const TransportFailureStage = enum {
     ingress_validation,
     command_dispatch,
@@ -1542,6 +1560,17 @@ pub const Runtime = struct {
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
+    unattended_wait_timer: UnattendedWaitTimer = .{},
+    /// What the timer is armed at, so a pass that changes nothing re-arms
+    /// nothing. Cleared when it fires.
+    unattended_wait_armed_at: ?u64 = null,
+    /// Tasks Schedule registered as due again while their occurrence's Run
+    /// waited on an approval. Only registered during Schedule's transaction;
+    /// the next lifecycle pass hands them to Task, which ends the waits.
+    successor_due_tasks: std.ArrayList(u64) = .empty,
+    /// Scratch for the plan due times each lifecycle pass hands to Task.
+    schedule_dues: std.ArrayList(product_schedule.Runtime.TaskDue) = .empty,
+    plan_dues: std.ArrayList(task_runtime.PlanDue) = .empty,
     executor: *executor_impl.Executor,
     approval_executor: *executor_impl.Executor,
     mcp_executor: ?*executor_impl.Executor = null,
@@ -1859,6 +1888,7 @@ pub const Runtime = struct {
             .skill = skill,
             .change_notifier = configuration.change_notifier,
             .run_notifier = configuration.run_notifier,
+            .unattended_wait_timer = configuration.unattended_wait_timer,
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .updates = update.Runtime.init(configuration.product_version, .{
@@ -4433,6 +4463,8 @@ pub const Runtime = struct {
         self: *Runtime,
         task_id: u64,
         workspace: product_workspace.TaskAuthority,
+        /// A scheduled occurrence's Run, which nobody may be watching.
+        unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
         const project_root: ?[]const u8 = if (workspace.kind == .manual and workspace.trust == .explicitly_trusted)
             workspace.canonical_root
@@ -4441,7 +4473,7 @@ pub const Runtime = struct {
         var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, project_root);
         defer paths.deinit(self.allocator);
         const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
-        return product_instructions.prepare(self.io, self.allocator, paths, installed);
+        return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
     }
 
     /// The global instructions file for the Settings editor. `path` is null
@@ -4941,7 +4973,7 @@ pub const Runtime = struct {
         try self.prepareTaskCredential(execution_input.projectedKey());
         const permission_profile: PermissionProfile = switch (permission) {
             .interactive => |mode| (mode orelse self.default_approval_mode).profile(),
-            .noninteractive => |profile| profile,
+            .noninteractive => |mode| mode.profile(),
         };
         const permission_interaction: PermissionInteraction = switch (permission) {
             .interactive => .interactive,
@@ -4972,7 +5004,7 @@ pub const Runtime = struct {
             .permission_profile = permission_profile,
             .permission_review_delegated = switch (permission) {
                 .interactive => |mode| (mode orelse self.default_approval_mode) == .auto_review,
-                .noninteractive => false,
+                .noninteractive => |mode| mode == .auto_review,
             },
             .permission_interaction = permission_interaction,
             .workspace_id = workspace_id,
@@ -5083,7 +5115,7 @@ pub const Runtime = struct {
         // The catalog generation the due-time judgment admitted, under the
         // Task's own admission.
         const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskProfileFromSchedule(input.permission_profile) }, true);
+        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true);
         var task_live = true;
         errdefer if (task_live) task.rollback(self);
         self.workspace.setAutomaticOwner(workspace.id, task.id());
@@ -5109,11 +5141,11 @@ pub const Runtime = struct {
         run_effects.model_target = binding.modelTarget();
         run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
         // A scheduled Task always runs in its own Automatic Workspace, so only
-        // the global file applies.
-        var instructions = try self.prepareRunInstructions(task.id(), image_workspace);
+        // the global file applies. The occurrence's Run is unattended.
+        var instructions = try self.prepareRunInstructions(task.id(), image_workspace, true);
         defer instructions.deinit();
         run_effects.instructions = &instructions;
-        var run = try self.task_runtime.startRun(
+        var run = try self.task_runtime.startOccurrenceRun(
             task.id(),
             binding_epoch,
             .{ .text = input.input },
@@ -6162,7 +6194,7 @@ pub const Runtime = struct {
         operation_effects.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
         operation_effects.model_target = binding.modelTarget();
         operation_effects.reasoning_effort = self.taskReasoningEffort(task_id);
-        var instructions = try self.prepareRunInstructions(task_id, workspace);
+        var instructions = try self.prepareRunInstructions(task_id, workspace, false);
         defer instructions.deinit();
         operation_effects.instructions = &instructions;
         if (staged.borrow != null) {
@@ -6542,6 +6574,41 @@ pub const Runtime = struct {
         self.syncLifecycleWithScheduleTimer(true);
     }
 
+    /// The unattended wait timer fired: a pass ends every wait past its
+    /// limit and arms the timer again for the next one.
+    pub fn onUnattendedWaitTimer(self: *Runtime) void {
+        self.unattended_wait_armed_at = null;
+        if (self.shutting_down) return;
+        self.syncLifecycle();
+    }
+
+    /// When each running scheduled Task's plan is due again, read from
+    /// Schedule and handed to Task by value: an unattended wait ends then at
+    /// the latest, which its card shows. Display only, so memory pressure
+    /// leaves the cards with the two-hour limit alone.
+    fn collectPlanDues(self: *Runtime) []const task_runtime.PlanDue {
+        self.plan_dues.clearRetainingCapacity();
+        const capacity = self.limits.max_scheduled_tasks;
+        self.schedule_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
+        self.plan_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
+        for (self.schedule.taskDues(self.schedule_dues.allocatedSlice()[0..capacity])) |due|
+            self.plan_dues.appendAssumeCapacity(.{ .task_id = due.task_id, .due_unix_ms = due.due_unix_seconds *| std.time.ms_per_s });
+        return self.plan_dues.items;
+    }
+
+    fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+        const timer = self.unattended_wait_timer;
+        if (!timer.enabled) return;
+        const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
+        if (due == self.unattended_wait_armed_at) return;
+        if (due) |at| {
+            if (timer.arm_at(timer.context, at)) self.unattended_wait_armed_at = at;
+        } else {
+            timer.cancel(timer.context);
+            self.unattended_wait_armed_at = null;
+        }
+    }
+
     pub fn setTaskArchived(self: *Runtime, task_id: u64, archived: bool) Error!void {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
@@ -6910,6 +6977,9 @@ pub const Runtime = struct {
         changed = self.syncApprovalChanges() or changed;
         const task_sync = self.task_runtime.reconcileLifecycle(.{
             .now_ms = self.run_clock.now(),
+            .now_unix_ms = self.run_clock.nowUnixMs(),
+            .successor_due = self.successor_due_tasks.items,
+            .plan_dues = self.collectPlanDues(),
             .events = self.eventDrainStatus(),
             .join_rebind_closes = self.shutting_down and self.executor_shutdown,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -6923,6 +6993,7 @@ pub const Runtime = struct {
             },
         });
         changed = task_sync.changed or changed;
+        self.successor_due_tasks.clearRetainingCapacity();
         // A member only an ended Run kept can now be released.
         changed = self.syncMcpTaskRunsNoFail() or changed;
         changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
@@ -6965,6 +7036,7 @@ pub const Runtime = struct {
             &self.schedule,
             scheduleOwnsTerminalNotification,
         );
+        self.rearmUnattendedWaitTimerNoFail();
         // Required history commits get this wake before an opportunistic projection.
         // A confirmed full snapshot already includes the ordinary lifecycle facts.
         if (durable_changed and self.approval_history_dirty) self.commitTaskStateNoFail();
@@ -8578,6 +8650,10 @@ pub const Runtime = struct {
         self.shutdownExecutor();
         self.cancelSnapshot();
         self.encoded_views.clear(self.allocator);
+        self.successor_due_tasks.deinit(self.allocator);
+        self.schedule_dues.deinit(self.allocator);
+        self.plan_dues.deinit(self.allocator);
+        if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.inbox.deinit();
         if (self.pending_handoff) |*tx| {
             // The database witness decides on the next launch. Release the
@@ -9091,7 +9167,31 @@ pub const Runtime = struct {
             .preflight_fn = scheduleTaskPreflight,
             .launch_fn = scheduleTaskLaunch,
             .observe_fn = scheduleTaskObservation,
+            .awaiting_approval_fn = scheduleTaskAwaitingApproval,
+            .waiting_on_user_fn = scheduleTaskWaitingOnUser,
+            .successor_due_fn = scheduleTaskSuccessorDue,
         };
+    }
+
+    fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.awaitingUnattendedApproval(task_id);
+    }
+
+    fn scheduleTaskWaitingOnUser(context: *anyopaque, task_id: u64) bool {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        return self.task_runtime.unattendedWaitingOnUser(task_id);
+    }
+
+    /// Called inside Schedule's trigger transaction: it registers the fact
+    /// and wakes the composition, and never changes the Task here. Task
+    /// takes it in the next lifecycle pass. A registration lost to memory
+    /// pressure comes again with Schedule's next retry.
+    fn scheduleTaskSuccessorDue(context: *anyopaque, task_id: u64) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (std.mem.indexOfScalar(u64, self.successor_due_tasks.items, task_id) == null)
+            self.successor_due_tasks.append(self.allocator, task_id) catch return;
+        _ = self.change_notifier.notify();
     }
 
     fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
@@ -9169,7 +9269,7 @@ pub const Runtime = struct {
         return .{ .terminal = .{
             .outcome = scheduledTaskOutcome(terminal.outcome),
             .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
-            .permission_failure_profile = if (terminal.permission_required) scheduledPermissionProfile(terminal.permission_profile) else null,
+            .unapproved_steps = terminal.unapproved_steps,
         } };
     }
 
@@ -9244,7 +9344,7 @@ pub const Runtime = struct {
         } else input.recurrence orelse return error.InvalidSchedule;
         try recurrence.validate();
         const instruction = try product_schedule.Definition.normalizedInstruction(input.input, self.limits.max_user_message_bytes);
-        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.permission_profile), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
+        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.approval_mode), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
     }
 
     fn taskPersistenceLimits(self: *const Runtime) task_persistence.Limits {
@@ -12272,19 +12372,21 @@ fn noChangeNotification(_: ?*anyopaque) bool {
 }
 
 fn scheduledPermissionProfile(
-    profile: PermissionProfile,
+    mode: ApprovalMode,
 ) product_schedule.PermissionProfile {
-    return switch (profile) {
-        .approval_required => .approval_required,
+    return switch (mode) {
+        .manual => .approval_required,
+        .auto_review => .auto_review,
         .full_access => .full_access,
     };
 }
 
-fn taskProfileFromSchedule(
+fn taskModeFromSchedule(
     profile: product_schedule.PermissionProfile,
-) PermissionProfile {
+) ApprovalMode {
     return switch (profile) {
-        .approval_required => .approval_required,
+        .approval_required => .manual,
+        .auto_review => .auto_review,
         .full_access => .full_access,
     };
 }
@@ -15757,7 +15859,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     const id = try control.createScheduledTask(.{
         .title = "Replacement",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2000 } },
     });
@@ -15789,7 +15891,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     const readback_id = try control.createScheduledTask(.{
         .title = "Wait for history readback",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2500 } },
     });
@@ -15823,7 +15925,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     const waiting_id = try control.createScheduledTask(.{
         .title = "Wait for history",
         .model_selection = try TestSupport.scheduledSelection(&control, binding),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Inspect",
         .recurrence = .{ .once = .{ .at_unix_seconds = 3000 } },
     });
@@ -15898,7 +16000,7 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
         control.createScheduledTask(.{
             .title = "Independent review",
             .model_selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control)),
-            .permission_profile = .approval_required,
+            .approval_mode = .manual,
             .input = "Review current work",
             .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
         }),
@@ -15911,7 +16013,7 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
     const id = try control.createScheduledTask(.{
         .title = "Review SECRET-KEY",
         .model_selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control)),
-        .permission_profile = .full_access,
+        .approval_mode = .full_access,
         .input = "Inspect SECRET-KEY usage",
         .recurrence = .{ .interval = .{
             .start_at_unix_seconds = 2_000,
@@ -16011,7 +16113,7 @@ test "Scheduled Task ignores Product binding generation drift for stable source 
     const id = try control.createScheduledTask(.{
         .title = "Review current work",
         .model_selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control)),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Review current work",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
@@ -16086,7 +16188,7 @@ const MetaskScheduleFixture = struct {
         return self.control.createScheduledTask(.{
             .title = "Review current work",
             .model_selection = try TestSupport.fixtureModelSelection(&self.control),
-            .permission_profile = .approval_required,
+            .approval_mode = .manual,
             .input = "Review current work",
             .recurrence = recurrence,
         });
@@ -17566,7 +17668,7 @@ test "a configured key joining scrubs the durable Schedule store" {
     const id = try fixture.control.createScheduledTask(.{
         .title = "Review current work",
         .model_selection = try TestSupport.fixtureModelSelection(&fixture.control),
-        .permission_profile = .approval_required,
+        .approval_mode = .manual,
         .input = "Use first-configured-key-0001 then second-configured-key-02",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
