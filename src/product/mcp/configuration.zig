@@ -5942,11 +5942,12 @@ pub const QuarantineMove = struct {
         }
     };
 
-    move_fn: ?*const fn (std.Io, std.Io.Dir, std.Io.Dir, Request) FileStoreError!void = null,
+    context: ?*anyopaque = null,
+    move_fn: ?*const fn (?*anyopaque, std.Io, std.Io.Dir, std.Io.Dir, Request) FileStoreError!void = null,
 
     pub fn move(self: QuarantineMove, io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: Request) FileStoreError!void {
         const effect = self.move_fn orelse return error.WriteFailed;
-        try effect(io, source, target, request);
+        try effect(self.context, io, source, target, request);
     }
 };
 

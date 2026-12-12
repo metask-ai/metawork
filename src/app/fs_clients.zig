@@ -9,6 +9,8 @@ pub const Client = enum(fs_engine.Client) {
     settings = 0,
     drafts = 1,
     identity_migration = 2,
+    office_resources = 3,
+    mcp_quarantine = 4,
 };
 
 comptime {

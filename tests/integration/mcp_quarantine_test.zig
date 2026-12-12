@@ -4,6 +4,8 @@ const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const configuration = @import("mcp_configuration");
 const platform = @import("mcp_platform");
+const fs = @import("metawork_fs_contract");
+const fs_engine = @import("metawork_fs_engine");
 const FileStore = configuration.FileStore;
 const file_name = configuration.file_name;
 const transaction_file_name = configuration.transaction_file_name;
@@ -12,6 +14,19 @@ const encode = configuration.encode;
 const quarantine_directory = configuration.testing.quarantine_directory_name;
 const test_limits = configuration.testing.limits;
 const lock_file_name = "fixture.lock";
+
+/// Application's quarantine move over one engine shared by these tests; it
+/// takes no lock and holds nothing to release.
+var test_engine: fs_engine.Engine = undefined;
+var test_files: ?fs.Files = null;
+
+fn quarantineMove() configuration.QuarantineMove {
+    if (test_files == null) {
+        test_engine.init(std.testing.io);
+        test_files = test_engine.files(0);
+    }
+    return platform.quarantineMove(&test_files.?);
+}
 
 test "quarantine resumes before and after each rename and preserves exact companion bytes" {
     const Probe = struct {
@@ -25,10 +40,10 @@ test "quarantine resumes before and after each rename and preserves exact compan
             try base.vtable.dirRename(raw, old, old_name, new, new_name);
             if (count == fail_at and after) return error.AccessDenied;
         }
-        fn move(io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
+        fn move(_: ?*anyopaque, io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
             count += 1;
             if (count == fail_at and !after) return error.WriteFailed;
-            try platform.quarantineMove().move(io, old, new, request);
+            try quarantineMove().move(io, old, new, request);
             if (count == fail_at and after) return error.WriteFailed;
         }
         fn expectBytes(dir: std.Io.Dir, name: []const u8, expected: []const u8) !void {
@@ -50,7 +65,7 @@ test "quarantine resumes before and after each rename and preserves exact compan
             defer tmp.cleanup();
             const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{ .read = true, .truncate = false });
             defer lock.close(std.testing.io);
-            var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = platform.quarantineMove() };
+            var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = quarantineMove() };
             try store.commit(broken);
             try store.commitTransaction(journal);
             Probe.base = std.testing.io;
@@ -63,7 +78,7 @@ test "quarantine resumes before and after each rename and preserves exact compan
             store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
             try std.testing.expectError(error.WriteFailed, store.quarantine(std.testing.allocator, .registry, empty));
             store.io = std.testing.io;
-            store.quarantine_move = platform.quarantineMove();
+            store.quarantine_move = quarantineMove();
             // Recreate all recovery decisions from disk, with no in-memory phase.
             if (!(try store.resumeQuarantine(std.testing.allocator, empty))) {
                 const canonical = (try store.loadAlloc(std.testing.allocator)).?;
@@ -101,8 +116,8 @@ test "quarantine retries a moved journal durability barrier before touching regi
             if (options.mode == .read_write) journal_sync = std.mem.eql(u8, name, transaction_file_name);
             return file;
         }
-        fn move(io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
-            try platform.quarantineMove().move(io, old, new, request);
+        fn move(_: ?*anyopaque, io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
+            try quarantineMove().move(io, old, new, request);
             if (request == .journal) fail_sync = true;
         }
         fn sync(raw: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
@@ -117,7 +132,7 @@ test "quarantine retries a moved journal durability barrier before touching regi
     defer tmp.cleanup();
     const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = platform.quarantineMove() };
+    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = quarantineMove() };
     try store.commit("broken");
     try store.commitTransaction("journal");
     var empty_storage: [256]u8 = undefined;
@@ -135,7 +150,7 @@ test "quarantine retries a moved journal durability barrier before touching regi
     defer std.testing.allocator.free(unchanged);
     try std.testing.expectEqualStrings("broken", unchanged);
     store.io = std.testing.io;
-    store.quarantine_move = platform.quarantineMove();
+    store.quarantine_move = quarantineMove();
     try std.testing.expect(try store.resumeQuarantine(std.testing.allocator, empty));
 }
 
@@ -154,7 +169,7 @@ test "pending quarantine cannot take over replacement canonical files" {
         defer tmp.cleanup();
         const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{ .read = true, .truncate = false });
         defer lock.close(std.testing.io);
-        var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = platform.quarantineMove() };
+        var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = quarantineMove() };
         try store.commit("original registry");
         try store.commitTransaction("original journal");
         Probe.base = std.testing.io;
@@ -163,7 +178,7 @@ test "pending quarantine cannot take over replacement canonical files" {
         store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
         try std.testing.expectError(error.WriteFailed, store.quarantine(std.testing.allocator, .registry, empty));
         store.io = std.testing.io;
-        store.quarantine_move = platform.quarantineMove();
+        store.quarantine_move = quarantineMove();
         if (replace_journal) try store.commitTransaction("replacement journal") else try store.commit(empty);
         try std.testing.expectError(error.WriteFailed, store.resumeQuarantine(std.testing.allocator, empty));
         const registry = (try store.loadAlloc(std.testing.allocator)).?;
@@ -178,8 +193,8 @@ test "pending quarantine cannot take over replacement canonical files" {
 test "quarantine resumes a registry move when no companion journal existed" {
     const Probe = struct {
         var base: std.Io = undefined;
-        fn move(io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
-            try platform.quarantineMove().move(io, old, new, request);
+        fn move(_: ?*anyopaque, io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
+            try quarantineMove().move(io, old, new, request);
             if (request == .registry) return error.WriteFailed;
         }
     };
@@ -187,7 +202,7 @@ test "quarantine resumes a registry move when no companion journal existed" {
     defer tmp.cleanup();
     const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = platform.quarantineMove() };
+    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = quarantineMove() };
     try store.commit("broken registry without journal");
     var empty_storage: [256]u8 = undefined;
     const empty = try encode(&empty_storage, .{ .schema_version = schema_version, .generation = 1, .oauth_operation = null, .servers = &.{} }, test_limits);
@@ -197,7 +212,7 @@ test "quarantine resumes a registry move when no companion journal existed" {
     store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
     try std.testing.expectError(error.WriteFailed, store.quarantine(std.testing.allocator, .registry, empty));
     store.io = std.testing.io;
-    store.quarantine_move = platform.quarantineMove();
+    store.quarantine_move = quarantineMove();
     try std.testing.expect(try store.resumeQuarantine(std.testing.allocator, empty));
     const canonical = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(canonical);
@@ -241,7 +256,7 @@ test "MCP quarantine macOS moves preserve occupied files directories and links" 
                 .sym_link => try target.symLink(io, "unrelated", to, .{}),
                 else => unreachable,
             }
-            try std.testing.expectError(error.WriteFailed, platform.quarantineMove().move(io, source, target, request));
+            try std.testing.expectError(error.WriteFailed, quarantineMove().move(io, source, target, request));
             try std.testing.expectEqual(kind, (try target.statFile(io, to, .{ .follow_symlinks = false })).kind);
             switch (kind) {
                 .file => try expectFile(target, to, "occupied"),
@@ -258,7 +273,7 @@ test "MCP quarantine macOS moves preserve occupied files directories and links" 
                 else => unreachable,
             }
             if (kind == .directory) try target.deleteDir(io, to) else try target.deleteFile(io, to);
-            try platform.quarantineMove().move(io, source, target, request);
+            try quarantineMove().move(io, source, target, request);
             try std.testing.expectError(error.FileNotFound, source.statFile(io, from, .{ .follow_symlinks = false }));
             if (request == .finish) {
                 const record = try target.openDir(io, to, .{ .follow_symlinks = false });
@@ -278,7 +293,7 @@ test "MCP quarantine macOS completion has one concurrent winner" {
         succeeded: bool = false,
         fn run(self: *@This()) void {
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
-            platform.quarantineMove().move(std.testing.io, self.parent, self.parent, self.request) catch return;
+            quarantineMove().move(std.testing.io, self.parent, self.parent, self.request) catch return;
             self.succeeded = true;
         }
     };
@@ -330,8 +345,8 @@ test "MCP quarantine completion sync failure retains evidence and reports unknow
     const Probe = struct {
         var base: std.Io = undefined;
         var fail_sync: bool = false;
-        fn move(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
-            try platform.quarantineMove().move(io, source, target, request);
+        fn move(_: ?*anyopaque, io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: configuration.QuarantineMove.Request) configuration.FileStoreError!void {
+            try quarantineMove().move(io, source, target, request);
             if (request == .finish) fail_sync = true;
         }
         fn sync(raw: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
@@ -355,7 +370,7 @@ test "MCP quarantine completion sync failure retains evidence and reports unknow
     store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
     try std.testing.expectError(error.PersistenceOutcomeUnknown, store.quarantine(std.testing.allocator, .registry, empty));
     store.io = std.testing.io;
-    store.quarantine_move = platform.quarantineMove();
+    store.quarantine_move = quarantineMove();
     try std.testing.expect(!(try store.resumeQuarantine(std.testing.allocator, empty)));
     try expectFile(tmp.dir, file_name, empty);
     const root = try tmp.dir.openDir(std.testing.io, quarantine_directory, .{ .iterate = true });
