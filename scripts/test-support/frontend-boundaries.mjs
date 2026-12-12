@@ -149,12 +149,18 @@ export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
  * app/provider.tsx. services/ itself is the implementation. While app/ files
  * still name client members, R10 caps them and R7 lets them be.
  * The connection handle, `useHostConnection`, installs the snapshot
- * acceptance hub and sets the view scope: only app/ takes it.
+ * acceptance hub and sets the view scope, and `HostProvider` makes the
+ * connection and takes the command bar port: only app/ takes them.
+ * services/react/runtime.ts holds what useHostCommand and useHostRead need
+ * beyond the session (the generation now, the pending registry, the port):
+ * nothing outside services/react takes it, types included, so those are
+ * reached only through the hooks that pair them (plan §5.2).
  */
 const hostClientModule = "services/client.ts";
 const hostBindingModule = "services/react/host.tsx";
+const hostRuntimeModule = "services/react/runtime.ts";
 const hostClientHook = "useHostClient";
-const hostConnectionHook = "useHostConnection";
+const hostConnectionNames = ["useHostConnection", "HostProvider"];
 function isHostAccessPoint(path) {
   return (
     path === "app/provider.tsx" ||
@@ -183,6 +189,14 @@ const storeWriter = /^stores\/([^/]+)-writer\.ts$/;
 function storeSource(name) {
   return `${name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())}Source`;
 }
+/**
+ * R8, the providers of what the app layer implements for features: a
+ * feature that rendered one could reroute the features below it, so only
+ * app/ takes them.
+ */
+export const storeProviders = {
+  "stores/react/navigation.ts": "NavigationProvider",
+};
 
 /**
  * R10, the migration ratchet: the most distinct `client.<member>` an app/
@@ -395,8 +409,17 @@ function isNativeSdk(specifier) {
 function reachesHostConnection(target, values) {
   if (!target.startsWith("services/react/")) return false;
   return (
-    values.includes(hostConnectionHook) ||
+    hostConnectionNames.some((name) => values.includes(name)) ||
     (target === hostBindingModule && values.includes("*"))
+  );
+}
+
+/** Whether a reference to `target` reaches a store provider (R8). */
+function reachesStoreProvider(target, values) {
+  const provider = storeProviders[target];
+  return (
+    provider !== undefined &&
+    (values.includes(provider) || values.includes("*"))
   );
 }
 
@@ -551,7 +574,10 @@ export function checkBoundaries(files, options = {}) {
         composition.has(from.layer) &&
         from.layer !== "app" &&
         reachesHostConnection(target, values);
+      const takesRuntime =
+        composition.has(from.layer) && target === hostRuntimeModule;
       if (
+        takesRuntime ||
         takesConnection ||
         (hostAccessChecked && reachesHostClient(target, typeOnly, values))
       )
@@ -559,9 +585,11 @@ export function checkBoundaries(files, options = {}) {
           "R7",
           path,
           target,
-          takesConnection
-            ? "only app/ holds the Host connection"
-            : "only a feature's hooks and app/provider.tsx get the Host client",
+          takesRuntime
+            ? "the Host runtime stays inside services/react"
+            : takesConnection
+              ? "only app/ holds the Host connection"
+              : "only a feature's hooks and app/provider.tsx get the Host client",
         );
       const writer = storeWriter.exec(target);
       if (
@@ -573,6 +601,13 @@ export function checkBoundaries(files, options = {}) {
         )
       )
         report("R8", path, target, "only app/ writes a store");
+      if (from.layer !== "app" && reachesStoreProvider(target, values))
+        report(
+          "R8",
+          path,
+          target,
+          "only app/ provides what it implements for features",
+        );
     }
 
     if (from.layer === "app") {

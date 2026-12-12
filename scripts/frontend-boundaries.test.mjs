@@ -449,6 +449,64 @@ const violationSamples = [
         'import { useHostConnection } from "./services/react/host.tsx";',
     },
   ],
+  // HostProvider makes a connection and takes the command bar port: only
+  // app/ renders it.
+  [
+    "R7",
+    {
+      "features/x/y.tsx":
+        'import { HostProvider } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { HostProvider as Host } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    { "main.tsx": 'import { HostProvider } from "./services/react/host.tsx";' },
+  ],
+  // The runtime of the shared hooks stays inside services/react, types
+  // included, even for a feature's hooks and app/.
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { useHostRuntime } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import type { HostRuntime } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'export { HostPendingContext } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "app/provider.tsx":
+        'import { HostRuntimeContext } from "../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "app/App.tsx":
+        'const runtime = import("../services/react/runtime.ts");\nexport {};',
+    },
+  ],
+  ["R7", { "main.tsx": 'import "./services/react/runtime.ts";' }],
   // R8: only app/ imports a store's write side, types included.
   [
     "R8",
@@ -529,6 +587,35 @@ const violationSamples = [
     {
       "stores/snapshot.ts":
         'type W = import("./snapshot-writer.ts").SnapshotWrite;\nexport {};',
+    },
+  ],
+  // Only app/ provides what it implements for features.
+  [
+    "R8",
+    {
+      "features/x/y.tsx":
+        'import { NavigationProvider } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import * as navigation from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'export { NavigationProvider as Provider } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "main.tsx":
+        'import { NavigationProvider } from "./stores/react/navigation.ts";',
     },
   ],
   // R9, was: window.zero only in bridge/ (now services/).
@@ -668,6 +755,22 @@ test("the boundary check reads real imports, not text", () => {
       // app/ holds the Host connection: the acceptance hub and the scope.
       "app/navigation.ts":
         'import { useHostConnection } from "../services/react/host.tsx";',
+    },
+    // The shared Host hooks: public to features and app/; their runtime
+    // only to services/react.
+    {
+      "features/mcp/hooks.ts": [
+        'import { useHostCommand } from "../../services/react/host-command.ts";',
+        'import { useHostRead } from "../../services/react/host-read.ts";',
+      ].join("\n"),
+      "features/mcp/McpPage.tsx":
+        'import { useHostCommandPending, type HostCommandOutcome } from "../../services/react/host-command.ts";',
+      "app/App.tsx":
+        'import { useHostCommand } from "../services/react/host-command.ts";',
+      "services/react/host-command.ts":
+        'import { useHostRuntime } from "./runtime.ts";',
+      "services/react/host.tsx":
+        'import { HostRuntimeContext } from "./runtime.ts";',
     },
     // The React binding of the stores, and who takes it.
     {
