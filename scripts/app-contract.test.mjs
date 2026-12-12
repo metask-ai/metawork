@@ -2225,7 +2225,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
       epoch: "2",
       title: "Daily summary",
       titleRedacted: false,
-      permissionProfile: "approval_required",
+      approvalMode: "manual",
       enabled: true,
       health: "ready",
       failureReason: null,
@@ -2257,6 +2257,8 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
           reason: null,
           taskOutcome: null,
           taskCause: null,
+          unapprovedSteps: false,
+          awaitingApproval: false,
         },
       ],
     },
@@ -2301,12 +2303,35 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     /expected keys|unexpected enum value/,
   );
 
-  const updatedDefinitionProfile = clone(scheduled);
-  updatedDefinitionProfile.scheduledTasks[0].permissionProfile = "full_access";
-  assert.deepEqual(
-    decodeAppSnapshot(updatedDefinitionProfile),
-    updatedDefinitionProfile,
-  );
+  for (const mode of ["auto_review", "full_access"]) {
+    const updatedDefinitionMode = clone(scheduled);
+    updatedDefinitionMode.scheduledTasks[0].approvalMode = mode;
+    assert.deepEqual(
+      decodeAppSnapshot(updatedDefinitionMode),
+      updatedDefinitionMode,
+    );
+  }
+  // The stored profile names are not modes, and the old field is gone.
+  const storedProfileName = clone(scheduled);
+  storedProfileName.scheduledTasks[0].approvalMode = "approval_required";
+  assert.throws(() => decodeAppSnapshot(storedProfileName));
+  const retiredProfileField = clone(scheduled);
+  delete retiredProfileField.scheduledTasks[0].approvalMode;
+  retiredProfileField.scheduledTasks[0].permissionProfile = "approval_required";
+  assert.throws(() => decodeAppSnapshot(retiredProfileField), /expected keys/);
+
+  // A run waiting on the user, and one that finished with a step nobody
+  // approved; neither fact without the state it belongs to.
+  const awaiting = clone(scheduled);
+  awaiting.scheduledTasks[0].occurrences[0].awaitingApproval = true;
+  assert.deepEqual(decodeAppSnapshot(awaiting), awaiting);
+  awaiting.scheduledTasks[0].occurrences[0].taskOutcome = "completed";
+  assert.throws(() => decodeAppSnapshot(awaiting), /running Task/);
+  const unapproved = clone(scheduled);
+  unapproved.scheduledTasks[0].occurrences[0].unapprovedSteps = true;
+  assert.throws(() => decodeAppSnapshot(unapproved), /unapproved steps/);
+  unapproved.scheduledTasks[0].occurrences[0].taskOutcome = "completed";
+  assert.deepEqual(decodeAppSnapshot(unapproved), unapproved);
 
   const permissionRequired = clone(scheduled);
   permissionRequired.scheduledTasks[0].enabled = false;
@@ -3809,6 +3834,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     candidate: null,
     remember: null,
     reason: null,
+    unattendedDeadlineUnixMs: null,
   };
   assert.throws(
     () => decodeAppSnapshot(closingWithRequest),
@@ -3881,6 +3907,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     candidate: null,
     remember: null,
     reason: null,
+    unattendedDeadlineUnixMs: null,
   };
   assert.doesNotThrow(() => decodeAppSnapshot(pendingPermission));
 

@@ -50,9 +50,14 @@ pub const Observation = union(enum) {
 
 /// Both sources together. `null` is a source with no path: no home for the
 /// global file, or a working directory that admits no project file.
+/// `unattended` is the Run kind the profile was built for: a scheduled
+/// occurrence's Run carries a Host section saying approvals may go
+/// unanswered, and a Run the user starts does not, so a change of kind is a
+/// change of profile like a changed file.
 pub const Fingerprint = struct {
     global: ?Observation,
     project: ?Observation,
+    unattended: bool = false,
 
     pub fn eql(self: Fingerprint, other: Fingerprint) bool {
         return std.meta.eql(self, other);
@@ -97,7 +102,8 @@ pub const InstructionsUse = struct {
 pub const Installed = struct {
     fingerprint: Fingerprint,
     use: InstructionsUse,
-    /// Whether the profile carries any instruction section. A Session without
+    /// Whether the profile carries any section beyond the base one: an
+    /// instruction document or the unattended section. A Session without
     /// one needs no call to stay without one.
     sections: bool,
 };
@@ -138,7 +144,7 @@ pub const Candidate = struct {
 
     /// Borrowed views, valid while the Candidate lives.
     pub fn instructions(self: *const Candidate) agent.Instructions {
-        return .{ .global = view(self.global), .project = view(self.project) };
+        return .{ .global = view(self.global), .project = view(self.project), .unattended = self.fingerprint.unattended };
     }
 
     pub fn hasDocuments(self: *const Candidate) bool {
@@ -305,11 +311,12 @@ fn within(root: []const u8, path: []const u8) bool {
     return std.fs.path.isSep(path[root.len]);
 }
 
-/// What a turn's start does. Opens both files and compares what it finds
-/// with `installed`, what the Session already carries; only a difference
-/// reads them, through the handles just checked. Every handle is closed
-/// before this returns, and nothing here fails for a file the user wrote.
-pub fn prepare(io: std.Io, allocator: std.mem.Allocator, paths: Paths, installed: ?Fingerprint) std.mem.Allocator.Error!Preparation {
+/// What a turn's start does. Opens both files and compares what it finds,
+/// and the kind of Run it starts (`unattended`), with `installed`, what the
+/// Session already carries; only a difference reads them, through the
+/// handles just checked. Every handle is closed before this returns, and
+/// nothing here fails for a file the user wrote.
+pub fn prepare(io: std.Io, allocator: std.mem.Allocator, paths: Paths, installed: ?Fingerprint, unattended: bool) std.mem.Allocator.Error!Preparation {
     const project_path = if (paths.project) |entry| try allocator.dupe(u8, entry.path) else null;
     errdefer if (project_path) |path| allocator.free(path);
     var global: ?Opened = if (paths.global) |path| try open(io, allocator, path, null) else null;
@@ -319,6 +326,7 @@ pub fn prepare(io: std.Io, allocator: std.mem.Allocator, paths: Paths, installed
     const found: Fingerprint = .{
         .global = if (global) |opened| opened.observation else null,
         .project = if (project) |opened| opened.observation else null,
+        .unattended = unattended,
     };
     if (installed) |carried| if (carried.eql(found))
         return .{ .allocator = allocator, .project_path = project_path, .found = .unchanged };
@@ -534,19 +542,19 @@ test "a turn reports absence, a directory and a file, and reads only when that c
     defer paths.deinit(testing.allocator);
 
     // Nothing there yet: no `.metawork`, no project file, and nothing created.
-    var nothing = try prepare(testing.io, testing.allocator, paths, null);
+    var nothing = try prepare(testing.io, testing.allocator, paths, null, false);
     defer nothing.deinit();
     try testing.expectEqual(Observation.absent, nothing.found.changed.fingerprint.global.?);
     try testing.expectEqual(Observation.absent, nothing.found.changed.fingerprint.project.?);
     try testing.expect(!nothing.found.changed.hasDocuments());
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, ".metawork", .{}));
-    var still = try prepare(testing.io, testing.allocator, paths, nothing.found.changed.fingerprint);
+    var still = try prepare(testing.io, testing.allocator, paths, nothing.found.changed.fingerprint, false);
     defer still.deinit();
     try testing.expect(still.found == .unchanged);
 
     try tmp.dir.createDirPath(testing.io, ".metawork" ++ std.fs.path.sep_str ++ "AGENTS.md");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Project rules." });
-    var first = try prepare(testing.io, testing.allocator, paths, nothing.found.changed.fingerprint);
+    var first = try prepare(testing.io, testing.allocator, paths, nothing.found.changed.fingerprint, false);
     defer first.deinit();
     const candidate = &first.found.changed;
     try testing.expectEqual(Observation{ .failed = .not_regular_file }, candidate.fingerprint.global.?);
@@ -568,14 +576,40 @@ test "a turn reports absence, a directory and a file, and reads only when that c
     try testing.expectEqualStrings(paths.project.?.path, nothing.project_path.?);
 
     // Finding the same files again reads nothing; a change of size is read.
-    var again = try prepare(testing.io, testing.allocator, paths, candidate.fingerprint);
+    var again = try prepare(testing.io, testing.allocator, paths, candidate.fingerprint, false);
     defer again.deinit();
     try testing.expect(again.found == .unchanged);
     try testing.expectEqualStrings(paths.project.?.path, again.project_path.?);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Project rules, revised." });
-    var revised = try prepare(testing.io, testing.allocator, paths, candidate.fingerprint);
+    var revised = try prepare(testing.io, testing.allocator, paths, candidate.fingerprint, false);
     defer revised.deinit();
     try testing.expectEqualStrings("Project rules, revised.", revised.found.changed.project.?.document.text);
+}
+
+test "a change between an unattended Run and an attended one changes the profile, whatever the files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var paths = try resolvePaths(testing.allocator, root, root);
+    defer paths.deinit(testing.allocator);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Project rules." });
+
+    var occurrence = try prepare(testing.io, testing.allocator, paths, null, true);
+    defer occurrence.deinit();
+    const unattended = &occurrence.found.changed;
+    try testing.expect(unattended.fingerprint.unattended);
+    try testing.expect(unattended.instructions().unattended);
+    try testing.expectEqualStrings("Project rules.", unattended.instructions().project.?.text);
+    // The next occurrence Run on the same files needs no update.
+    var same = try prepare(testing.io, testing.allocator, paths, unattended.fingerprint, true);
+    defer same.deinit();
+    try testing.expect(same.found == .unchanged);
+    // A Run the user starts reads the files again to drop the section.
+    var attended = try prepare(testing.io, testing.allocator, paths, unattended.fingerprint, false);
+    defer attended.deinit();
+    try testing.expect(!attended.found.changed.instructions().unattended);
+    try testing.expectEqualStrings("Project rules.", attended.found.changed.instructions().project.?.text);
 }
 
 test "a Session that could not be updated reports, per file, whether it still carries an earlier version" {
@@ -663,12 +697,12 @@ test "a file that could not be read is read again once it can be, at the same si
             // the failure comes after the size and time were found.
             const lock = try tmp.dir.openFile(testing.io, sub_path, .{ .lock = .exclusive });
             defer lock.close(testing.io);
-            break :refused try prepare(testing.io, testing.allocator, paths, null);
+            break :refused try prepare(testing.io, testing.allocator, paths, null, false);
         }
         // Without read permission the open itself is refused.
         try tmp.dir.setFilePermissions(testing.io, sub_path, .fromMode(0), .{});
         defer tmp.dir.setFilePermissions(testing.io, sub_path, .fromMode(0o600), .{}) catch {};
-        break :refused try prepare(testing.io, testing.allocator, paths, null);
+        break :refused try prepare(testing.io, testing.allocator, paths, null, false);
     };
     defer refused.deinit();
     // A process that may read anything proves nothing here.
@@ -680,7 +714,7 @@ test "a file that could not be read is read again once it can be, at the same si
     const after = try tmp.dir.statFile(testing.io, sub_path, .{});
     try testing.expectEqual(before.size, after.size);
     try testing.expectEqual(before.mtime.nanoseconds, after.mtime.nanoseconds);
-    var recovered = try prepare(testing.io, testing.allocator, paths, refused.found.changed.fingerprint);
+    var recovered = try prepare(testing.io, testing.allocator, paths, refused.found.changed.fingerprint, false);
     defer recovered.deinit();
     try testing.expectEqualStrings("Be brief.", recovered.found.changed.global.?.document.text);
     try testing.expectEqual(
@@ -700,7 +734,7 @@ test "a path the Agent would refuse is reported and costs only its own source" {
     defer testing.allocator.free(home);
     var paths = try resolvePaths(testing.allocator, home, root);
     defer paths.deinit(testing.allocator);
-    var prepared = try prepare(testing.io, testing.allocator, paths, null);
+    var prepared = try prepare(testing.io, testing.allocator, paths, null, false);
     defer prepared.deinit();
     try testing.expectEqual(Observation{ .failed = .invalid_path }, prepared.found.changed.fingerprint.global.?);
     try testing.expectEqual(Unreadable.invalid_path, prepared.found.changed.global.?.unreadable);
@@ -735,7 +769,7 @@ test "a project file linked outside its working directory is not read" {
     // A link that stays inside, the common AGENTS.md -> CLAUDE.md, is read.
     try workspace_dir.deleteFile(testing.io, "AGENTS.md");
     try workspace_dir.symLink(testing.io, "CLAUDE.md", "AGENTS.md", .{});
-    var prepared = try prepare(testing.io, testing.allocator, paths, null);
+    var prepared = try prepare(testing.io, testing.allocator, paths, null, false);
     defer prepared.deinit();
     try testing.expectEqual(@as(u64, "inside".len), prepared.found.changed.fingerprint.project.?.file.size);
     try testing.expectEqualStrings("inside", prepared.found.changed.project.?.document.text);

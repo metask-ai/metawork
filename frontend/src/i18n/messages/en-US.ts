@@ -1897,6 +1897,10 @@ export const enUS = {
   "approval.tool_not_run": "{tool} did not run because you denied permission.",
   "approval.operation_not_run":
     "The operation did not run because you denied permission.",
+  "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
+  "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.unattended_deadline":
+    "This scheduled run is unattended: if nobody answers by {time}, this step is skipped and the run continues.",
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
@@ -2164,7 +2168,6 @@ export const enUS = {
   "settings.models_reset_pending": "Recovering…",
   "settings.models_reset_failed":
     "Model configuration recovery result not yet confirmed",
-  "permission.profile.approval_required": "Request approval",
   "permission.mode.manual": "Manual approval",
   "permission.mode.manual.help":
     "Routine edits run automatically and other actions may need approval",
@@ -2176,11 +2179,6 @@ export const enUS = {
     "Routine actions skip approval while system protections still apply",
   "permission.auto_review.boundary":
     "Automatic review uses the task model and incurs additional usage charges. It is not a safety guarantee and decides only this operation. Built-in, Host and connector tools are reviewed against your task. Decisions requiring your input or review failures return to manual approval.",
-  "permission.profile.approval_required.help":
-    "Routine workspace edits run automatically. Other operations outside this policy require approval.",
-  "permission.profile.full_access": "Full access",
-  "permission.profile.full_access.help":
-    "MetaWork skips approval for routine tool operations. AgentCore protections and system or service permissions can still block them.",
   "permission.new_task.label": "Approval mode",
   "permission.new_task.help":
     "Remembered across restarts for new Tasks. Existing conversations can change their own mode.",
@@ -2480,10 +2478,12 @@ export const enUS = {
   "scheduled.instruction_placeholder": "Describe what MetaWork should do…",
   "scheduled.instruction": "Instruction",
   "scheduled.permission": "Permissions",
-  "scheduled.permission.approval_required.help":
-    "Stops and needs attention when approval is required.",
+  "scheduled.permission.manual.help":
+    "When approval is needed, MetaWork notifies you and waits up to 2 hours or until the next run. If nobody answers, that step is skipped and the run continues.",
+  "scheduled.permission.auto_review.help":
+    "The model reviews first. If it declines or is unsure, MetaWork notifies you and waits up to 2 hours or until the next run, then skips that step if nobody answers.",
   "scheduled.permission.full_access.help":
-    "Skips routine approval; system protections still apply.",
+    "Skips routine approval; system protections still apply. Reading a sensitive location, such as SSH keys, or a command that names one still asks you: MetaWork waits up to 2 hours or until the next run, then skips that step if nobody answers.",
   "scheduled.when": "When",
   "scheduled.weekday.1": "Mon",
   "scheduled.weekday.2": "Tue",
@@ -2546,6 +2546,9 @@ export const enUS = {
   "scheduled.open_task": "View result",
   "scheduled.open_run": "View run",
   "scheduled.occurrence.completed": "Completed",
+  "scheduled.occurrence.completed_unapproved":
+    "Completed · some steps were not approved",
+  "scheduled.occurrence.awaiting_approval": "Waiting for your approval",
   "scheduled.occurrence.failed": "Run failed",
   "scheduled.occurrence.failed_with_cause": "Run failed · {cause}",
   "scheduled.occurrence.running": "Running",
@@ -2736,6 +2739,8 @@ export const enUS = {
   "scheduled.notification_unavailable":
     "The task from this notification is unavailable. Refresh and check your tasks.",
   "notification.schedule.completed": "Scheduled task completed",
+  "notification.schedule.completed_unapproved":
+    "Scheduled task finished; some steps were not approved",
   "notification.schedule.failed": "Scheduled task failed",
   "notification.schedule.skipped":
     "A run was skipped because the previous run is still active",

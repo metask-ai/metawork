@@ -523,7 +523,6 @@ pub const SessionOpenOptions = struct {
     model_binding: model_binding_type,
     permission_mode: control.PermissionMode,
     shell_policy: control.ShellPolicy,
-    permission_interaction: surface.PermissionInteraction,
     workspace: surface.WorkspaceInput,
     canonical_user_home: []const u8,
     workspace_epoch: []const u8,

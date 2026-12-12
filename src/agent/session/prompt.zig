@@ -1,5 +1,6 @@
 //! The Session prompt profile: MetaWork replaces kernel identity and progress, adds host
-//! guidance, and appends the user's own instructions when supplied.
+//! guidance, says when a Run is unattended, and appends the user's own
+//! instructions when supplied.
 //! The ABI applies a profile edit by edit, so composition is concatenation.
 //!
 //! The base profile is a comptime constant: create and restore use it, so
@@ -67,12 +68,12 @@ comptime {
     if (max_instruction_section_bytes > wire.MAX_PROMPT_SECTION_TEXT_BYTES_V1)
         @compileError("an instruction section can exceed the ABI section limit");
     for ([_]std.Target.Os.Tag{ .windows, .macos, .linux }) |os| {
-        var total: usize = 2 * max_instruction_section_bytes;
+        var total: usize = 2 * max_instruction_section_bytes + guidance.unattended_approval_text.len;
         const base = baseSectionsFor(os);
         for (base) |section| total += section.text.len;
         if (total > wire.MAX_PROMPT_PROFILE_TEXT_BYTES_V1)
             @compileError("a profile with both instruction sections can exceed the ABI profile limit");
-        if (base.len + 2 > wire.MAX_PROMPT_PROFILE_SECTIONS_V1)
+        if (base.len + 3 > wire.MAX_PROMPT_PROFILE_SECTIONS_V1)
             @compileError("a profile with both instruction sections exceeds the ABI section count");
     }
 }
@@ -83,17 +84,20 @@ pub const Keep = struct {
     project: bool = false,
 };
 
-/// The base sections plus the rendered instruction sections. The rendered
-/// texts are owned; `profile` composes one selection of them at a time.
+/// The base sections, the unattended section when the Run is unattended,
+/// and the rendered instruction sections. The rendered texts are owned;
+/// `profile` composes one selection of them at a time. Every selection keeps
+/// the unattended section: it is the Host's, and small.
 pub const Assembly = struct {
     allocator: std.mem.Allocator,
+    unattended: bool = false,
     global: ?[]u8 = null,
     project: ?[]u8 = null,
-    sections: [base_sections.len + 2]wire.PromptSectionV1 = undefined,
+    sections: [base_sections.len + 3]wire.PromptSectionV1 = undefined,
 
     /// The documents must already be valid (`surface.validateInstructions`).
     pub fn init(allocator: std.mem.Allocator, instructions: surface.Instructions) std.mem.Allocator.Error!Assembly {
-        var value: Assembly = .{ .allocator = allocator };
+        var value: Assembly = .{ .allocator = allocator, .unattended = instructions.unattended };
         errdefer value.deinit();
         if (instructions.global) |document| value.global = try render(allocator, .global, document);
         if (instructions.project) |document| value.project = try render(allocator, .project, document);
@@ -118,6 +122,10 @@ pub const Assembly = struct {
         std.debug.assert(!keep.project or self.project != null);
         @memcpy(self.sections[0..base_sections.len], base_sections);
         var count: usize = base_sections.len;
+        if (self.unattended) {
+            self.sections[count] = guidance.unattended_approval_section;
+            count += 1;
+        }
         if (keep.global) {
             self.sections[count] = addition(global_instructions_id, global_instructions_order, self.global.?);
             count += 1;
@@ -286,6 +294,28 @@ test "every selection of the instruction sections is a well-formed profile" {
     const base_only = assembly.profile(.{});
     for (base_sections, base_only.sections.?[0..@intCast(base_only.section_count)]) |expected, actual|
         try std.testing.expectEqualStrings(try sectionText(expected), try sectionText(actual));
+}
+
+test "an unattended Run's profile adds the unattended section to every selection, and an attended one never does" {
+    const document: surface.InstructionDocument = .{ .path = "/home/user/.metawork/AGENTS.md", .text = "global", .truncated = false };
+    var unattended = try Assembly.init(std.testing.allocator, .{ .global = document, .unattended = true });
+    defer unattended.deinit();
+    try std.testing.expectEqual(Keep{ .global = true }, unattended.offered());
+    for ([_]Keep{ .{ .global = true }, .{} }) |keep| {
+        const profile = unattended.profile(keep);
+        try std.testing.expectEqual(base_sections.len + 1 + @intFromBool(keep.global), profile.section_count);
+        const section = profile.sections.?[base_sections.len];
+        try std.testing.expectEqualStrings(guidance.unattended_approval_id, try sdk.borrowedBytes(section.id));
+        try std.testing.expectEqualStrings(guidance.unattended_approval_text, try sectionText(section));
+        try std.testing.expectEqual(guidance.unattended_approval_order, section.order);
+    }
+
+    var attended = try Assembly.init(std.testing.allocator, .{ .global = document });
+    defer attended.deinit();
+    const profile = attended.profile(.{ .global = true });
+    try std.testing.expectEqual(base_sections.len + 1, profile.section_count);
+    for (profile.sections.?[0..@intCast(profile.section_count)]) |section|
+        try std.testing.expect(!std.mem.eql(u8, try sdk.borrowedBytes(section.id), guidance.unattended_approval_id));
 }
 
 test "a truncated document says so after its text, with the bytes it kept" {

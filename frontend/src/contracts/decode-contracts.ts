@@ -272,6 +272,7 @@ const uiRecordStates = [
   "denied",
   "denied_session",
   "cancelled",
+  "unanswered",
 ] as const;
 const permissionDecisionSources = [
   "core_safety",
@@ -4277,6 +4278,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "candidate",
       "remember",
       "reason",
+      "unattendedDeadlineUnixMs",
     ]);
     const availableChoices = arrayValue(
       item.availableChoices,
@@ -4396,6 +4398,13 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       candidate,
       remember,
       reason,
+      unattendedDeadlineUnixMs:
+        item.unattendedDeadlineUnixMs === null
+          ? null
+          : positiveWireId(
+              item.unattendedDeadlineUnixMs,
+              `${path}.unattendedDeadlineUnixMs`,
+            ),
     };
   }
   return fail(`${path}.kind`, "unexpected request kind");
@@ -5325,7 +5334,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     "epoch",
     "title",
     "titleRedacted",
-    "permissionProfile",
+    "approvalMode",
     "enabled",
     "health",
     "failureReason",
@@ -5515,6 +5524,8 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         "reason",
         "taskOutcome",
         "taskCause",
+        "unapprovedSteps",
+        "awaitingApproval",
       ]);
       const result = enumValue(last.result, `${occurrencePath}.result`, [
         "claimed",
@@ -5584,6 +5595,21 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         (taskOutcome === null || taskOutcome === "unavailable")
       )
         fail(occurrencePath, "a Task cause requires the Task's outcome");
+      const unapprovedSteps = booleanValue(
+        last.unapprovedSteps,
+        `${occurrencePath}.unapprovedSteps`,
+      );
+      const awaitingApproval = booleanValue(
+        last.awaitingApproval,
+        `${occurrencePath}.awaitingApproval`,
+      );
+      if (
+        unapprovedSteps &&
+        (taskOutcome === null || taskOutcome === "unavailable")
+      )
+        fail(occurrencePath, "unapproved steps require the Task's outcome");
+      if (awaitingApproval && (result !== "submitted" || taskOutcome !== null))
+        fail(occurrencePath, "only a running Task can await an approval");
       return {
         plannedAtUnixSeconds: positiveWireId(
           last.plannedAtUnixSeconds,
@@ -5602,6 +5628,8 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
         reason,
         taskOutcome,
         taskCause,
+        unapprovedSteps,
+        awaitingApproval,
       };
     },
   );
@@ -5628,10 +5656,10 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     epoch: positiveWireId(item.epoch, `${path}.epoch`),
     title: stringValue(item.title, `${path}.title`),
     titleRedacted: booleanValue(item.titleRedacted, `${path}.titleRedacted`),
-    permissionProfile: enumValue(
-      item.permissionProfile,
-      `${path}.permissionProfile`,
-      permissionProfiles,
+    approvalMode: enumValue(
+      item.approvalMode,
+      `${path}.approvalMode`,
+      approvalModes,
     ),
     enabled,
     health,

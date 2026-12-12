@@ -15,6 +15,7 @@ pub const TrayCommandResult = enum {
 };
 
 pub const scheduled_task_timer_id: u64 = 0x4d57_5343_4844_544b;
+pub const unattended_wait_timer_id: u64 = 0x4d57_5541_5741_4954;
 pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 
@@ -565,6 +566,34 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context.?));
         if (self.native_runtime) |runtime|
             runtime.cancelTimer(scheduled_task_timer_id) catch {};
+    }
+
+    /// Arms the unattended approval wait timer at a unix time in
+    /// milliseconds. Like the schedule timer it re-observes wall time at
+    /// least once a minute, so sleep or a clock change cannot strand it.
+    pub fn armUnattendedWaitTimer(
+        context: ?*anyopaque,
+        due_unix_ms: u64,
+    ) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context.?));
+        const current = self.nowUnixMilliseconds() orelse return false;
+        const delay_ms = if (due_unix_ms > current)
+            @min(due_unix_ms - current, std.time.ms_per_min)
+        else
+            1;
+        const delay_ns = std.math.mul(u64, delay_ms, std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(
+            unattended_wait_timer_id,
+            delay_ns,
+            false,
+        ) catch return false;
+        return true;
+    }
+
+    pub fn cancelUnattendedWaitTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context.?));
+        if (self.native_runtime) |runtime|
+            runtime.cancelTimer(unattended_wait_timer_id) catch {};
     }
 
     pub fn notifyScheduledTask(
@@ -1230,12 +1259,21 @@ test "SDK consumption timers preserve producer IDs and explicit failures" {
     try std.testing.expectEqual(60 * std.time.ns_per_s, Spy.interval);
     Adapter.cancelScheduledTaskTimer(&adapter);
     try std.testing.expectEqual(scheduled_task_timer_id, Spy.id);
+    try std.testing.expect(Adapter.armUnattendedWaitTimer(&adapter, 0));
+    try std.testing.expectEqual(unattended_wait_timer_id, Spy.id);
+    try std.testing.expectEqual(std.time.ns_per_ms, Spy.interval);
+    try std.testing.expect(!Spy.repeats);
+    try std.testing.expect(Adapter.armUnattendedWaitTimer(&adapter, adapter.nowUnixMilliseconds().? + 2 * std.time.ms_per_hour));
+    try std.testing.expectEqual(60 * std.time.ns_per_s, Spy.interval);
+    Adapter.cancelUnattendedWaitTimer(&adapter);
+    try std.testing.expectEqual(unattended_wait_timer_id, Spy.id);
     Spy.fail = true;
     try std.testing.expectError(error.InjectedTimerFailure, port.start_timer_fn(port.context, 99, 1, false));
     try std.testing.expectError(error.InjectedTimerFailure, port.cancel_timer_fn(port.context, 99));
     try std.testing.expect(!adapter.armMcpOauthTimer(0));
     try std.testing.expect(!Adapter.armMcpCatalogTimer(&adapter, 0));
     try std.testing.expect(!Adapter.armScheduledTaskTimer(&adapter, 0));
+    try std.testing.expect(!Adapter.armUnattendedWaitTimer(&adapter, 0));
     adapter.stop(&harness.runtime);
     try std.testing.expectError(error.RuntimeUnavailable, port.start_timer_fn(port.context, 99, 1, false));
 }

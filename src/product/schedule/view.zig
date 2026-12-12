@@ -34,27 +34,46 @@ pub const AdmissionProjection = struct {
     admission_fn: *const fn (?*const anyopaque, state.Binding) Admission,
 };
 
-/// Why an occurrence's Task Run ended. Schedule stores no copy of it: the
-/// projection asks the Task by the occurrence's Task id and outcome, and gets
-/// nothing once the Task is gone or its first Run no longer ended that way.
-pub const TaskCauseProjection = struct {
-    context: ?*const anyopaque,
-    cause_fn: *const fn (?*const anyopaque, u64, state.OccurrenceTaskOutcome) ?state.OccurrenceTaskCause,
+/// What the occurrence's Task says about its Run. Schedule stores no copy:
+/// the projection asks the Task by the occurrence's Task id, and gets
+/// nothing once the Task is gone.
+pub const OccurrenceTaskFacts = struct {
+    /// Why the Run ended, while it still ended the way the occurrence
+    /// recorded.
+    cause: ?state.OccurrenceTaskCause = null,
+    /// A step was denied because nobody approved it in time.
+    unapproved_steps: bool = false,
+    /// The Run is going, and an approval request of it waits on a person.
+    awaiting_approval: bool = false,
+};
 
-    fn cause(self: TaskCauseProjection, occurrence: state.Occurrence) ?state.OccurrenceTaskCause {
-        if (occurrence.task_id == 0) return null;
-        const outcome = occurrence.task_outcome orelse return null;
-        if (outcome == .unavailable) return null;
-        return self.cause_fn(self.context, occurrence.task_id, outcome);
+pub const TaskFactsProjection = struct {
+    context: ?*const anyopaque,
+    facts_fn: *const fn (?*const anyopaque, u64, ?state.OccurrenceTaskOutcome) OccurrenceTaskFacts,
+
+    fn facts(self: TaskFactsProjection, occurrence: state.Occurrence) OccurrenceTaskFacts {
+        if (occurrence.task_id == 0 or occurrence.result != .submitted) return .{};
+        const outcome = occurrence.task_outcome;
+        if (outcome == .unavailable) return .{};
+        return self.facts_fn(self.context, occurrence.task_id, outcome);
     }
 };
+
+/// The Renderer's name for a plan's stored mode.
+fn approvalMode(profile: state.PermissionProfile) []const u8 {
+    return switch (profile) {
+        .approval_required => "manual",
+        .auto_review => "auto_review",
+        .full_access => "full_access",
+    };
+}
 
 pub fn writeProjection(
     writer: *std.Io.Writer,
     store: *const state.Store,
     text: TextProjection,
     admission: AdmissionProjection,
-    causes: TaskCauseProjection,
+    tasks: TaskFactsProjection,
 ) Error!void {
     writer.writeByte('[') catch return error.SnapshotTooLarge;
     var count: usize = 0;
@@ -63,7 +82,7 @@ pub fn writeProjection(
         if (count != 0) writer.writeByte(',') catch
             return error.SnapshotTooLarge;
         count += 1;
-        try writeItem(writer, item, text, admission.admission_fn(admission.context, item.bindingView()), causes);
+        try writeItem(writer, item, text, admission.admission_fn(admission.context, item.bindingView()), tasks);
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
@@ -73,7 +92,7 @@ fn writeItem(
     item: *const state.Item,
     text: TextProjection,
     admission: Admission,
-    causes: TaskCauseProjection,
+    tasks: TaskFactsProjection,
 ) Error!void {
     writer.print(
         "{{\"id\":\"{d}\",\"epoch\":\"{d}\",\"title\":",
@@ -101,8 +120,8 @@ fn writeItem(
         binding.source_generation,
         @tagName(binding.protocol),
     }) catch return error.SnapshotTooLarge;
-    writer.print(",\"permissionProfile\":\"{s}\",\"input\":{{\"kind\":\"text\",\"text\":", .{
-        @tagName(item.permission_profile),
+    writer.print(",\"approvalMode\":\"{s}\",\"input\":{{\"kind\":\"text\",\"text\":", .{
+        approvalMode(item.permission_profile),
     }) catch
         return error.SnapshotTooLarge;
     try text.writeJson(writer, item.input.borrowed());
@@ -175,12 +194,14 @@ fn writeItem(
             writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"taskCause\":") catch
             return error.SnapshotTooLarge;
-        if (causes.cause(occurrence)) |cause|
+        const facts = tasks.facts(occurrence);
+        if (facts.cause) |cause|
             writer.print("\"{s}\"", .{@tagName(cause)}) catch
                 return error.SnapshotTooLarge
         else
             writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        writer.print(",\"unapprovedSteps\":{},\"awaitingApproval\":{}}}", .{ facts.unapproved_steps, facts.awaiting_approval }) catch
+            return error.SnapshotTooLarge;
     }
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
 }
@@ -218,12 +239,12 @@ test "Renderer projection includes calendar and legacy recurrence definitions" {
         }
     };
     const admission: AdmissionProjection = .{ .context = null, .admission_fn = Judged.admission };
-    const NoCause = struct {
-        fn cause(_: ?*const anyopaque, _: u64, _: state.OccurrenceTaskOutcome) ?state.OccurrenceTaskCause {
-            return null;
+    const NoFacts = struct {
+        fn facts(_: ?*const anyopaque, _: u64, _: ?state.OccurrenceTaskOutcome) OccurrenceTaskFacts {
+            return .{};
         }
     };
-    const causes: TaskCauseProjection = .{ .context = null, .cause_fn = NoCause.cause };
+    const causes: TaskFactsProjection = .{ .context = null, .facts_fn = NoFacts.facts };
     var context: u8 = 0;
     const text: TextProjection = .{ .context = &context, .write_json_fn = Text.write };
     var buffer: [8192]u8 = undefined;
@@ -239,4 +260,51 @@ test "Renderer projection includes calendar and legacy recurrence definitions" {
     writer = std.Io.Writer.fixed(&buffer);
     try writeProjection(&writer, &store, text, admission, causes);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"kind\":\"calendar\"") != null);
+}
+
+test "an occurrence says what its Task says: a step nobody approved once done, a wait on a person while running" {
+    var store = try state.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
+    defer store.deinit();
+    const id = try store.create(.{
+        .title = "Report",
+        .binding = .{ .model_ref = .{ .source_id = "metask", .model_id = "fixture-model" }, .source_generation = 1, .protocol = .openai_chat_completions },
+        .permission_profile = .auto_review,
+        .input = "Inspect",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2000, .every_seconds = 3600 } },
+    }, 1000);
+    const item = store.find(id).?;
+    try store.claim(item, 2000, 2001, .timer);
+    try store.finalizeClaimSubmitted(item, 2000, .timer, 7);
+    try store.finalizeOccurrenceTask(item, 2000, .timer, 7, .completed);
+    try store.claim(item, 5600, 5601, .timer);
+    try store.finalizeClaimSubmitted(item, 5600, .timer, 8);
+    const Tasks = struct {
+        fn facts(_: ?*const anyopaque, task_id: u64, outcome: ?state.OccurrenceTaskOutcome) OccurrenceTaskFacts {
+            return switch (task_id) {
+                7 => .{ .unapproved_steps = outcome == .completed },
+                8 => .{ .awaiting_approval = outcome == null },
+                else => unreachable,
+            };
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
+            std.json.Stringify.value(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn admission(_: ?*const anyopaque, _: state.Binding) Admission {
+            return .runnable;
+        }
+    };
+    var context: u8 = 0;
+    var buffer: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeProjection(
+        &writer,
+        &store,
+        .{ .context = &context, .write_json_fn = Tasks.write },
+        .{ .context = null, .admission_fn = Tasks.admission },
+        .{ .context = null, .facts_fn = Tasks.facts },
+    );
+    const json = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"approvalMode\":\"auto_review\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"taskId\":\"7\",\"reason\":null,\"taskOutcome\":\"completed\",\"taskCause\":null,\"unapprovedSteps\":true,\"awaitingApproval\":false}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"taskId\":\"8\",\"reason\":null,\"taskOutcome\":null,\"taskCause\":null,\"unapprovedSteps\":false,\"awaitingApproval\":true}") != null);
 }

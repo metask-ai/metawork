@@ -52,7 +52,6 @@ pub const InstructionsApplied = surface.InstructionsApplied;
 pub const ReasoningEffort = surface.ReasoningEffort;
 pub const max_instruction_text_bytes = surface.max_instruction_text_bytes;
 pub const max_instruction_path_bytes = surface.max_instruction_path_bytes;
-pub const PermissionInteraction = surface.PermissionInteraction;
 pub const McpActivationUnavailableReason = surface.McpActivationUnavailableReason;
 pub const McpActivationOutcome = surface.McpActivationOutcome;
 pub const WorkspaceTrust = surface.WorkspaceTrust;
@@ -462,7 +461,6 @@ pub const SessionRestoreInputs = struct {
     skill: ?*SkillRestoreInputs,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
-    permission_interaction: PermissionInteraction,
 
     pub fn deinit(self: *SessionRestoreInputs) Error!void {
         defer self.* = undefined;
@@ -620,9 +618,7 @@ pub const Session = struct {
     file_changes_lost: std.atomic.Value(bool) = .init(false),
     event_delivery_stopped: std.atomic.Value(bool) = .init(false),
     event_delivery_lost: std.atomic.Value(bool) = .init(false),
-    permission_interaction: PermissionInteraction = .interactive,
     shell_policy: ShellPolicy = .disabled,
-    permission_stop_requested: bool = false,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
@@ -809,7 +805,6 @@ pub const Session = struct {
         self.file_changes_lost.store(false, .release);
         self.event_delivery_stopped.store(false, .release);
         self.event_delivery_lost.store(false, .release);
-        self.permission_stop_requested = false;
         self.cancel_requested = false;
         self.state = .queued;
         self.unlock();
@@ -1707,7 +1702,6 @@ pub const Session = struct {
             .skill = skill,
             .permission_mode = permission.mode,
             .shell_policy = self.shell_policy,
-            .permission_interaction = self.permission_interaction,
         };
     }
 
@@ -1958,6 +1952,19 @@ pub const Session = struct {
         } });
     }
 
+    /// Ends the named request's wait with no answer, as if this Session had
+    /// no way to ask: the callback returns `UI_UNAVAILABLE`, AgentCore denies
+    /// the step with its own "nobody could be asked" text, and the Run goes
+    /// on. Nothing is encoded and no termination is requested. The caller
+    /// (Product) decides when nobody is going to answer.
+    pub fn releaseUiUnanswered(self: *Session, run_id: u64, request_id: u64) Error!void {
+        self.lock();
+        defer self.unlock();
+        _ = try self.pendingUiRequestLocked(run_id, request_id);
+        self.ui_active = false;
+        self.broadcast();
+    }
+
     fn pendingUiRequestLocked(
         self: *Session,
         run_id: u64,
@@ -2000,13 +2007,6 @@ pub const Session = struct {
         self.lock();
         defer self.unlock();
         return if (self.ui_active) self.ui_request_id else null;
-    }
-
-    pub fn permissionStopRequest(self: *Session) ?u64 {
-        self.lock();
-        defer self.unlock();
-        if (!self.permission_stop_requested or self.run_done) return null;
-        return self.active_run_id;
     }
 
     pub const PendingUiObservation = SessionPort.PendingUiObservation;
@@ -3921,18 +3921,15 @@ pub const Session = struct {
             self.recordTerminationSignal(.{ .callback_failure = .ui });
             return wire.UI_FATAL;
         }
-        const owned_request = if (self.permission_interaction == .interactive)
-            self.agent_runtime.allocator.dupe(u8, encoded_request) catch {
-                self.recordCallbackRejection(.{ .boundary = .ui_admission, .reason = .allocation, .encoded_bytes = encoded_request.len });
-                self.recordTerminationSignal(.{ .event_pump_failure = .allocation });
-                return wire.UI_FATAL;
-            }
-        else
-            null;
+        const owned_request = self.agent_runtime.allocator.dupe(u8, encoded_request) catch {
+            self.recordCallbackRejection(.{ .boundary = .ui_admission, .reason = .allocation, .encoded_bytes = encoded_request.len });
+            self.recordTerminationSignal(.{ .event_pump_failure = .allocation });
+            return wire.UI_FATAL;
+        };
         // Established before the lock: resolving a path may touch the disk.
         // A request whose facts cannot be established carries none, and
         // Product then leaves a read or a fetch to a person.
-        var facts: surface.PermissionFacts = if (owned_request != null) self.permissionFacts(parsed.value) else .{};
+        var facts: surface.PermissionFacts = self.permissionFacts(parsed.value);
         var facts_owned = true;
         defer if (facts_owned) facts.deinit(self.agent_runtime.allocator);
         const raised_boot_ms = bootMilliseconds(self.agent_runtime.io);
@@ -3944,37 +3941,27 @@ pub const Session = struct {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .identity_mismatch, .encoded_bytes = encoded_request.len });
             self.failCoreIdentityLocked();
             self.unlock();
-            if (owned_request) |bytes| self.agent_runtime.allocator.free(bytes);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
         if (self.state == .closing) {
             self.controlled_callback_close = self.close_interruption;
             self.unlock();
-            if (owned_request) |bytes| self.agent_runtime.allocator.free(bytes);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
         if (self.state != .running or self.ui_active) {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .invalid_state, .encoded_bytes = encoded_request.len });
             setTerminationSignalLocked(self, .{ .callback_failure = .ui });
             self.unlock();
-            if (owned_request) |bytes| self.agent_runtime.allocator.free(bytes);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
-        }
-        if (self.permission_interaction == .noninteractive) {
-            setTerminationSignalLocked(self, .permission_required);
-            self.permission_stop_requested = true;
-            self.broadcast();
-            self.unlock();
-            const unavailable = self.agent_runtime.notifyEventConsumer() == .unavailable;
-            if (unavailable)
-                self.recordCallbackRejection(.{ .boundary = .notifier, .reason = .consumer_unavailable, .encoded_bytes = encoded_request.len });
-            return if (unavailable) wire.UI_FATAL else wire.UI_UNAVAILABLE;
         }
         if (self.ui_request_id == std.math.maxInt(u64)) {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .counter_exhausted, .encoded_bytes = encoded_request.len });
             self.dependency_contract_failure = true;
             self.unlock();
-            self.agent_runtime.allocator.free(owned_request.?);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
         self.ui_request_id += 1;
@@ -3985,7 +3972,7 @@ pub const Session = struct {
         std.debug.assert(self.ui_request_json == null);
         std.debug.assert(self.ui_request_value == null);
         std.debug.assert(self.ui_response_json == null);
-        self.ui_request_json = owned_request.?;
+        self.ui_request_json = owned_request;
         self.ui_request_facts = facts;
         facts_owned = false;
         self.ui_raised_boot_ms = raised_boot_ms;
@@ -4007,10 +3994,12 @@ pub const Session = struct {
             self.unlock();
         }
 
-        // The wait is indefinite by contract: a UI request ends only through
-        // an answer, cancellation, close, or Runtime shutdown — every one of
-        // those paths wakes this loop (wakeUiLocked / respond paths). A
-        // human decision must never be expired by the Host.
+        // The wait has no timeout here: a UI request ends only through an
+        // answer, an unanswered release, cancellation, close, or Runtime
+        // shutdown — every one of those paths wakes this loop (wakeUiLocked /
+        // respond paths). The Agent never expires a human decision on its
+        // own; only Product, which knows whether anyone is there, releases
+        // one unanswered (`releaseUiUnanswered`).
         self.lock();
         while (self.ui_active and self.state == .waiting_ui)
             self.wait();
@@ -4584,7 +4573,6 @@ fn abortReason(signal: TerminationSignal) u32 {
             wire.ABORT_TIMEOUT
         else
             wire.ABORT_USER_REQUEST,
-        .permission_required,
         .callback_failure,
         .event_pump_failure,
         .event_consumer_notification_failure,

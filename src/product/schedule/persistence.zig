@@ -894,6 +894,32 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
+test "scheduled task store keeps every approval mode under its stored name" {
+    for ([_]scheduled.PermissionProfile{ .approval_required, .auto_review, .full_access }) |profile| {
+        var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 16 * 1024 });
+        defer store.deinit();
+        const id = try store.create(.{
+            .title = "Review",
+            .binding = .{
+                .model_ref = .{ .source_id = "metask:test", .model_id = "gpt-test" },
+                .source_generation = 9,
+                .protocol = .openai_chat_completions,
+            },
+            .permission_profile = profile,
+            .input = "Review",
+            .recurrence = .{ .once = .{ .at_unix_seconds = 3_000 } },
+        }, 1_000);
+        var output: [max_store_bytes]u8 = undefined;
+        const bytes = try encode(&output, &store);
+        const stored = try std.fmt.allocPrint(std.testing.allocator, "\"permission_profile\":\"{s}\"", .{@tagName(profile)});
+        defer std.testing.allocator.free(stored);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, stored) != null);
+        var restored = try decode(std.testing.allocator, bytes, .{ .max_items = 1, .max_projection_bytes = 16 * 1024 });
+        defer restored.deinit();
+        try std.testing.expectEqual(profile, restored.find(id).?.permission_profile);
+    }
+}
+
 test "scheduled task store round trips bounded occurrence history" {
     var store = try scheduled.Store.init(std.testing.allocator, .{
         .max_items = 4,
@@ -917,7 +943,7 @@ test "scheduled task store round trips bounded occurrence history" {
     const item = store.find(id).?;
     try store.claim(item, 2_000, 2_001, .timer);
     try store.finalizeClaimSubmitted(item, 2_000, .timer, 42);
-    _ = try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .completed, null);
+    try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .completed);
     try store.markSkipped(item, 5_600, 5_601, 42);
     try store.markSkipped(item, 9_200, 9_201, 0);
     const default_id = try store.create(.{
@@ -1002,7 +1028,7 @@ test "an occurrence whose Task failed is saved as main saves it, with no Task ca
     const item = store.find(id).?;
     try store.claim(item, 2_000, 2_001, .timer);
     try store.finalizeClaimSubmitted(item, 2_000, .timer, 42);
-    _ = try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .failed, null);
+    try store.finalizeOccurrenceTask(item, 2_000, .timer, 42, .failed);
     var output: [max_store_bytes]u8 = undefined;
     const bytes = try encode(&output, &store);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "cause") == null);
@@ -1387,13 +1413,13 @@ test "timer consumption survives history eviction and a paused-store restart" {
         const item = store.find(id).?;
         try store.claim(item, 200, 200, .timer);
         try store.finalizeClaimSubmitted(item, 200, .timer, 42);
-        _ = try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed, null);
+        try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed);
         for (0..scheduled.max_occurrence_history) |index| {
             const planned = 201 + index;
             const task_id = 100 + index;
             try store.claim(item, planned, planned, .manual);
             try store.finalizeClaimSubmitted(item, planned, .manual, task_id);
-            _ = try store.finalizeOccurrenceTask(item, planned, .manual, task_id, .completed, null);
+            try store.finalizeOccurrenceTask(item, planned, .manual, task_id, .completed);
         }
         for (item.occurrences()) |occurrence| try std.testing.expectEqual(scheduled.OccurrenceSource.manual, occurrence.source);
         try store.setEnabled(id, 1, false, 300);
@@ -1423,7 +1449,7 @@ test "legacy timer facts repair a rewound cursor without discarding definitions"
         const item = store.find(id).?;
         try store.claim(item, 200, 200, .timer);
         try store.finalizeClaimSubmitted(item, 200, .timer, 42);
-        _ = try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed, null);
+        try store.finalizeOccurrenceTask(item, 200, .timer, 42, .completed);
         // A schema-1 record written by the previous edit/resume path.
         item.last_timer_planned_at_unix_seconds = null;
         item.enabled = true;

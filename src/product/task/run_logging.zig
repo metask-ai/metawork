@@ -83,6 +83,7 @@ pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRe
         .provider_retries = if (source == .live) @as(?u32, run.provider_retries) else null,
         .permission_asks = if (source == .live) @as(?u32, run.permission_asks) else null,
         .permission_auto_allowed = if (source == .live) @as(?u32, run.permission_auto_allowed) else null,
+        .permission_unanswered = if (source == .live) @as(?u32, run.permission_unanswered) else null,
         .process_number = if (reason == .execution_lost and process_for_session != null) process_for_session.?(task.runtime.routeId()) else null,
         .input_tokens = run.usage.input_tokens,
         .output_tokens = run.usage.output_tokens,

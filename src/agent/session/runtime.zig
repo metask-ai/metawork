@@ -72,21 +72,12 @@ const McpRefreshLease = struct {
     registry_generation: ?u64,
 };
 
-const read_allow = [_]wire.BytesViewV1{ sdk.bytesView(vision_tool.name), sdk.bytesView(contract.read_office.name) };
-const host_rules = blk: {
-    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
-    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
-    rules.allow = &read_allow;
-    rules.allow_count = read_allow.len;
-    break :blk rules;
-};
-
 /// The Host rules every Session of one Runtime opens with, fixed for the
 /// Runtime's life so they never change mid-Session (a rule update would clear
-/// Core's Session grants and its policy). Both sets deny built-in Write and
-/// Edit on the protected paths.
+/// Core's Session grants and its policy). They deny built-in Write and Edit
+/// on the protected paths.
 ///
-/// An interactive Session also routes every read, search, fetch and Host
+/// They also route every read, search, fetch and Host
 /// read into the permission callback with whole-tool ask rules, plus every
 /// command that names a sensitive location in its text, so MetaWork decides
 /// them (Core alone would allow them in `accept_edits` and `full_access`).
@@ -94,14 +85,14 @@ const host_rules = blk: {
 /// beat anyway. A command rule matches only the spelling it names; it routes
 /// calls, it is not a boundary.
 ///
-/// A noninteractive Session cannot wait for an answer (any ask ends its Run),
-/// so it keeps the read-only Host tools allowed and routes nothing.
+/// Every Session carries the same set, a scheduled Task's too: every Session
+/// waits for an answer, and Product decides how long an unattended Run's
+/// request waits (`releaseUiUnanswered`).
 const PermissionRules = struct {
     text: []u8 = &.{},
     deny: []wire.BytesViewV1 = &.{},
     ask: []wire.BytesViewV1 = &.{},
-    interactive: wire.PermissionRuleSetV1 = routed_rules,
-    noninteractive: wire.PermissionRuleSetV1 = host_rules,
+    rules: wire.PermissionRuleSetV1 = routed_rules,
 
     const write_tools = [_][]const u8{ "Write", "Edit" };
     /// Every tool whose target MetaWork establishes and decides.
@@ -162,15 +153,12 @@ const PermissionRules = struct {
             used += rule.len;
         }
         std.debug.assert(used == text.len);
-        var interactive = routed_rules;
-        interactive.deny = if (deny.len == 0) null else deny.ptr;
-        interactive.deny_count = deny.len;
-        interactive.ask = ask.ptr;
-        interactive.ask_count = ask.len;
-        var noninteractive = host_rules;
-        noninteractive.deny = if (deny.len == 0) null else deny.ptr;
-        noninteractive.deny_count = deny.len;
-        return .{ .text = text, .deny = deny, .ask = ask, .interactive = interactive, .noninteractive = noninteractive };
+        var rules = routed_rules;
+        rules.deny = if (deny.len == 0) null else deny.ptr;
+        rules.deny_count = deny.len;
+        rules.ask = ask.ptr;
+        rules.ask_count = ask.len;
+        return .{ .text = text, .deny = deny, .ask = ask, .rules = rules };
     }
 
     fn deinit(self: *PermissionRules, allocator: std.mem.Allocator) void {
@@ -178,13 +166,6 @@ const PermissionRules = struct {
         allocator.free(self.deny);
         allocator.free(self.text);
         self.* = .{};
-    }
-
-    fn forInteraction(self: *const PermissionRules, interaction: contract.surface.PermissionInteraction) *const wire.PermissionRuleSetV1 {
-        return switch (interaction) {
-            .interactive => &self.interactive,
-            .noninteractive => &self.noninteractive,
-        };
     }
 
     /// A word the command rule syntax carries as written: a parenthesis
@@ -1148,7 +1129,6 @@ pub const Runtime = struct {
             .workspace_root = workspace_root,
             .workspace_home = workspace_home,
             .workspace_epoch = workspace_epoch,
-            .permission_interaction = options.permission_interaction,
             .shell_policy = options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
             .control_block = control_block,
@@ -1190,7 +1170,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = self.permission_rules.forInteraction(options.permission_interaction);
+        host_config.permission_rules = &self.permission_rules.rules;
         const raw_mcp_selection = if (options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(options.mcp_selection)
         else
@@ -1401,7 +1381,6 @@ pub const Runtime = struct {
             .workspace_root = workspace_root,
             .workspace_home = workspace_home,
             .workspace_epoch = workspace_epoch,
-            .permission_interaction = session_options.permission_interaction,
             .shell_policy = session_options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
             .control_block = control_block,
@@ -1439,7 +1418,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = self.permission_rules.forInteraction(session_options.permission_interaction);
+        host_config.permission_rules = &self.permission_rules.rules;
         const raw_mcp_selection = if (session_options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(session_options.mcp_selection)
         else
@@ -2002,28 +1981,22 @@ test "protected write patterns anchor at the filesystem root, drive letter dropp
 
     var rules = try PermissionRules.init(std.testing.allocator, &.{ "C:\\D/*", "relative", "/e/**" }, &.{});
     defer rules.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 4), rules.interactive.deny_count);
-    try std.testing.expectEqual(@as(u64, 4), rules.noninteractive.deny_count);
+    try std.testing.expectEqual(@as(u64, 4), rules.rules.deny_count);
     const expected = [_][]const u8{ "Write(//D/*)", "Edit(//D/*)", "Write(//e/**)", "Edit(//e/**)" };
     for (expected, rules.deny) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
 
     var none = try PermissionRules.init(std.testing.allocator, &.{}, &.{});
     defer none.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 0), none.interactive.deny_count);
+    try std.testing.expectEqual(@as(u64, 0), none.rules.deny_count);
 }
 
-test "an interactive Session routes reads, fetches and named locations; a noninteractive one routes nothing" {
+test "every Session routes reads, fetches and named locations, a scheduled Task's too" {
     var rules = try PermissionRules.init(std.testing.allocator, &.{"C:\\D/*"}, &.{ ".ssh", "User Data", "bad(word", "", "wide*" });
     defer rules.deinit(std.testing.allocator);
-    const interactive = rules.forInteraction(.interactive);
-    try std.testing.expectEqual(@as(u64, 0), interactive.allow_count);
-    try std.testing.expectEqual(@as(u64, 2), interactive.deny_count);
+    const routed = &rules.rules;
+    try std.testing.expectEqual(@as(u64, 0), routed.allow_count);
+    try std.testing.expectEqual(@as(u64, 2), routed.deny_count);
     const expected_ask = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice", "Bash(*.ssh*)", "Bash(*User Data*)" };
-    try std.testing.expectEqual(@as(u64, expected_ask.len), interactive.ask_count);
-    for (expected_ask, interactive.ask.?[0..interactive.ask_count]) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
-
-    const noninteractive = rules.forInteraction(.noninteractive);
-    try std.testing.expectEqual(@as(u64, 0), noninteractive.ask_count);
-    try std.testing.expectEqual(host_rules.allow_count, noninteractive.allow_count);
-    try std.testing.expectEqual(@as(u64, 2), noninteractive.deny_count);
+    try std.testing.expectEqual(@as(u64, expected_ask.len), routed.ask_count);
+    for (expected_ask, routed.ask.?[0..routed.ask_count]) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
 }

@@ -42,9 +42,17 @@ pub const RunOutcome = task_state.RunOutcome;
 pub const TerminalSummary = struct {
     outcome: RunOutcome,
     cause: ?task_state.RunCause,
-    permission_required: bool,
-    permission_profile: task_state.PermissionProfile,
+    /// An approval request of this Run ended unanswered: a step was denied
+    /// because nobody approved it in time, and the Run went on.
+    unapproved_steps: bool,
 };
+
+pub const PlanDue = struct { task_id: u64, due_unix_ms: u64 };
+
+/// How long an unattended Run's approval request waits on a person before
+/// it ends unanswered, by the wall clock. The plan being due again ends it
+/// sooner.
+pub const unattended_wait_limit_ms: u64 = 2 * std.time.ms_per_hour;
 pub const ContinuationCapability = task_state.ContinuationCapability;
 pub const ExecutionIdentity = struct {
     generation: u64,
@@ -1308,6 +1316,14 @@ pub const RecoverySync = struct {
 
 pub const LifecycleEffects = struct {
     now_ms: ?u64 = null,
+    /// The wall clock that times unattended approval waits. Null leaves a
+    /// new wait untimed until a pass that has it.
+    now_unix_ms: ?u64 = null,
+    /// Tasks whose plan came due again while their unattended Run waited
+    /// on an approval, as Schedule registered them since the last pass.
+    successor_due: []const u64 = &.{},
+    /// When the plan that created each running scheduled Task is due again.
+    plan_dues: []const PlanDue = &.{},
     events: EventDrainStatus,
     /// Only after admission is closed and both executors have joined. The
     /// existing close owner joins and consumes each rebind close exactly once.
@@ -1741,8 +1757,8 @@ pub const Runtime = struct {
                 .approval_revision = if (mutate) change.revision else task.durable.approval_revision,
                 .last_run_id = task_policy.lastConversationRunId(task) orelse 0,
                 .last_compact_id = task_policy.lastConversationCompactId(task),
-                .expected_mode = agentSessionPermission(task.durable.permission_profile, task.durable.permission_interaction).mode,
-                .target_mode = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode,
+                .expected_mode = agentSessionPermission(task.durable.permission_profile).mode,
+                .target_mode = agentSessionPermission(change.target.profile()).mode,
                 .mutate = mutate,
             } },
         };
@@ -2019,7 +2035,7 @@ pub const Runtime = struct {
             if (run.agent_handoff.load(.acquire) != .running or task.runtime.cancel_requested) return .wait;
             var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
             defer lease.deinit();
-            const target = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode;
+            const target = agentSessionPermission(change.target.profile()).mode;
             switch (lease.updatePermissionMode(target)) {
                 .accepted => |pending_id| {
                     if (pending_id) |id| run.prior_policy_request_id = id;
@@ -2648,10 +2664,7 @@ pub const Runtime = struct {
             "{d}",
             .{input.workspace_epoch},
         ) catch unreachable;
-        const permission = agentSessionPermission(
-            input.permission_profile,
-            input.permission_interaction,
-        );
+        const permission = agentSessionPermission(input.permission_profile);
         // Read, not taken. A Session now carries the Task it belongs to, so
         // the identity has to exist before the Session does -- but *taking*
         // it here would burn an id whenever opening the Session fails, and
@@ -2682,7 +2695,6 @@ pub const Runtime = struct {
             },
             .permission_mode = permission.mode,
             .shell_policy = permission.shell,
-            .permission_interaction = permission.interaction,
             .workspace = .{
                 .canonical_root = input.workspace_root,
                 .trust = switch (input.workspace_trust) {
@@ -4021,6 +4033,24 @@ pub const Runtime = struct {
         return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .{ .direct = trigger });
     }
 
+    /// The first Run of a Task a schedule created: the occurrence's Run,
+    /// which nobody may be watching (`noninteractive`). Its approval waits
+    /// are bounded and end unanswered, and its prompt says so.
+    pub fn startOccurrenceRun(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        input: RunInput,
+        trigger: RunTrigger,
+        workspace: WorkspaceOrderEffect,
+        effects: OperationEffects,
+    ) RunError!PreparedRun {
+        const task = self.find(task_id) orelse return error.UnknownTask;
+        if (task.durable.permission_interaction != .noninteractive or task_policy.runHistoryHighWater(task) != 0)
+            return error.InvalidInput;
+        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .{ .occurrence = trigger });
+    }
+
     pub fn startWaitingRun(self: *Runtime, task_id: u64, index: usize, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const record = self.pendingInput(task_id, index) orelse return error.InvalidInput;
@@ -4036,7 +4066,20 @@ pub const Runtime = struct {
     }
 
     const RunTrigger = enum { user, timer };
-    const RunInputOrigin = union(enum) { direct: RunTrigger, queued: usize, continuation };
+    const RunInputOrigin = union(enum) {
+        direct: RunTrigger,
+        /// A scheduled occurrence's Run (`startOccurrenceRun`).
+        occurrence: RunTrigger,
+        queued: usize,
+        continuation,
+
+        fn trigger(self: RunInputOrigin) ?RunTrigger {
+            return switch (self) {
+                .direct, .occurrence => |value| value,
+                .queued, .continuation => null,
+            };
+        }
+    };
 
     fn prepareRun(
         self: *Runtime,
@@ -4052,7 +4095,8 @@ pub const Runtime = struct {
             expected_binding_epoch != task.durable.binding_epoch)
             return error.BindingEpochMismatch;
         _ = try taskExecutionInput(task);
-        if (origin == .direct and hasWaitingInputs(task)) return error.TaskBusy;
+        if (origin.trigger() != null and hasWaitingInputs(task)) return error.TaskBusy;
+        const interaction: task_state.PermissionInteraction = if (origin == .occurrence) .noninteractive else .interactive;
         if (self.inputContinuation(task_id) != null) return error.TaskBusy;
         if (task_policy.hasActiveOperation(task) or
             checkpointMutationPending(task, effects.worker.checkpoint.store_health))
@@ -4064,7 +4108,7 @@ pub const Runtime = struct {
         try applyReasoningEffort(self.log_sink, task, &access, effects.reasoning_effort);
         // The Session is idle and stays so until the Run is prepared: the one
         // place a changed instruction file reaches this Run and not a later one.
-        const instructions_used = try applyInstructions(self.log_sink, task, &access, effects);
+        const instructions_used = try applyInstructions(self.log_sink, task, &access, effects, interaction);
         const execution = try taskExecutionInput(task);
         var input_parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
         var input_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -4145,6 +4189,7 @@ pub const Runtime = struct {
         var record_owned = true;
         errdefer if (record_owned) discardRun(self, task, slot, effects.release);
         const run_record = &task.durable.runs[slot].?;
+        run_record.permission_interaction = interaction;
         run_record.file_readers = readers;
         readers = null;
         run_record.id = run_id;
@@ -4240,7 +4285,7 @@ pub const Runtime = struct {
         task.runtime.active_operation = .{ .run = run_id };
         task.runtime.cancel_requested = false;
         // Queued input moved at submission. A timer launch moved at Task creation.
-        if (origin == .direct and origin.direct == .user) task.durable.recent_order = self.takeRecentOrder();
+        if (origin.trigger() == .user) task.durable.recent_order = self.takeRecentOrder();
         workspace.apply();
         job.access = access.take();
         access_live = false;
@@ -4437,7 +4482,7 @@ pub const Runtime = struct {
 
     fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
         const sink = self.log_sink orelse return;
-        const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled };
+        const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled, unanswered };
         sink.record(.info, .@"permission.answered", .{
             .task_id = task_id,
             .run_id = record.run_id,
@@ -4448,6 +4493,7 @@ pub const Runtime = struct {
                 .denied => .deny_once,
                 .denied_session => .deny_session,
                 .cancelled => .cancelled,
+                .unanswered => .unanswered,
             }),
             .tool_namespace = record.log_namespace,
             .grant_id = record.grant_id,
@@ -4612,7 +4658,7 @@ pub const Runtime = struct {
             task.runtime.cancel_requested = identity_collision;
             return true;
         }
-        const stopping = dispatchStops(dispatch, .pending_stops);
+        const stopping = dispatchStops(dispatch);
         if (!stopping) return continuation_cancelled;
         task.runtime.permission_review.invalidate();
         if (record) |value| switch (pushUiRecord(task, value)) {
@@ -4993,9 +5039,13 @@ pub const Runtime = struct {
             sub_reason = .invalid_reason;
             return false;
         }
-        const rejection_limit = suggestion.decision == .deny and
+        // In an unattended Run the reviewer never denies on its own: a step
+        // it would refuse goes to a person, with its reason, who may still
+        // be there. Nobody answering ends it as unanswered, not as denied.
+        const unattended = run.permission_interaction == .noninteractive;
+        const rejection_limit = !unattended and suggestion.decision == .deny and
             task.runtime.permission_review.consecutive_denials >= task_attachment.PermissionReviewState.rejection_limit - 1;
-        if (choice == null or rejection_limit) {
+        if (choice == null or rejection_limit or (unattended and suggestion.decision == .deny)) {
             _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value });
             return false;
         }
@@ -6192,8 +6242,7 @@ pub const Runtime = struct {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (delegated) {
             if (self.permission_reviews_closed) return error.TaskBusy;
-            if (task.durable.permission_profile != .approval_required or
-                task.durable.permission_interaction != .interactive)
+            if (task.durable.permission_profile != .approval_required)
                 return error.UnsupportedPermissionProfile;
             if (task.durable.archived or task.deletion != .idle or
                 task.runtime.close_requested or !task.runtime.hasAttachedSession())
@@ -6499,9 +6548,214 @@ pub const Runtime = struct {
         return .{
             .outcome = terminal.outcome,
             .cause = terminal.cause,
-            .permission_required = terminal.cause == .permission_required,
-            .permission_profile = run.permission_profile,
+            .unapproved_steps = hasUnansweredRecord(task, run.id),
         };
+    }
+
+    /// Whether this Task's active Run is a scheduled occurrence's Run with an
+    /// approval request pending, with the reviewer or with a person. What
+    /// Schedule asks when the plan is due again: it then registers that
+    /// fact rather than skip the due point.
+    pub fn awaitingUnattendedApproval(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        _ = activeUnattendedRunConst(task) orelse return false;
+        return task.runtime.pending_ui_request_id != 0;
+    }
+
+    /// Whether this Task's active Run is a scheduled occurrence's Run whose
+    /// approval request waits on a person now (not on the reviewer).
+    pub fn unattendedWaitingOnUser(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        _ = activeUnattendedRunConst(task) orelse return false;
+        return announceableApprovalRequestId(task) != null;
+    }
+
+    /// Whether this Task's active Run is still its occurrence's own Run, the
+    /// one nobody may be watching. False once the user's own Run is the
+    /// active one, and for every Task a schedule did not create.
+    pub fn unattendedRunActive(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return activeUnattendedRunConst(task) != null;
+    }
+
+    /// When this Task's unattended wait on a person reaches its limit, by
+    /// the wall clock. Null when no such wait is being timed.
+    pub fn unattendedWaitExpiry(self: *const Runtime, task_id: u64) ?u64 {
+        const task = self.findConst(task_id) orelse return null;
+        const wait = task.unattended_wait orelse return null;
+        return wait.since_unix_ms +| unattended_wait_limit_ms;
+    }
+
+    /// The earliest moment a lifecycle pass must run for an unattended
+    /// wait: a wait's limit, or the retry of a release that failed. Null
+    /// when none waits.
+    pub fn earliestUnattendedExpiry(self: *const Runtime) ?u64 {
+        var earliest: ?u64 = null;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const wait = task.unattended_wait orelse continue;
+            const at = unattendedWaitDue(wait);
+            earliest = if (earliest) |value| @min(value, at) else at;
+        }
+        return earliest;
+    }
+
+    /// Starts the clock on each unattended request that waits on a person
+    /// now and has none yet: one adopted this pass, or one the reviewer
+    /// just handed over. Time with the reviewer never counts. Whether any
+    /// clock started (a card now shows its deadline).
+    pub fn startUnattendedWaits(self: *Runtime, now_unix_ms: ?u64) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const run = activeUnattendedRun(task) orelse continue;
+            if (task.successor_due_run_id == run.id) continue;
+            const request_id = announceableApprovalRequestId(task) orelse continue;
+            if (task.unattended_wait) |wait|
+                if (wait.run_id == run.id and wait.request_id == request_id) continue;
+            // Without the wall clock nothing can be timed; the next pass
+            // that has it starts the clock.
+            const now = now_unix_ms orelse continue;
+            task.unattended_wait = .{ .run_id = run.id, .request_id = request_id, .since_unix_ms = now };
+            run.noteProjectionChange();
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Takes, by value, when each running scheduled Task's plan is due
+    /// again (Control reads it from Schedule, and only while Schedule would
+    /// really fire it). Whether a waiting card's deadline changed.
+    pub fn notePlanDues(self: *Runtime, dues: []const PlanDue) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            var next: ?u64 = null;
+            for (dues) |due| if (due.task_id == task.durable.id) {
+                next = due.due_unix_ms;
+                break;
+            };
+            if (next == task.plan_due_unix_ms) continue;
+            task.plan_due_unix_ms = next;
+            const wait = task.unattended_wait orelse continue;
+            const run = task_state.findRun(task.durable.runs, wait.run_id) orelse continue;
+            run.noteProjectionChange();
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Settles unattended Runs' approval waits after this pass adopted its
+    /// requests. A Run whose plan Schedule found due again is marked; a
+    /// request that now waits on a person starts its clock; a request whose
+    /// wait reached the limit, or whose Run is marked, ends unanswered.
+    /// A release that fails keeps the clock and is tried again a minute
+    /// later; a request that went away meanwhile clears the wait on the
+    /// next pass.
+    fn settleUnattendedWaits(self: *Runtime, now_unix_ms: ?u64, successor_due: []const u64) LifecycleSync {
+        var result: LifecycleSync = .{};
+        for (successor_due) |task_id| {
+            const task = self.find(task_id) orelse continue;
+            const run = activeUnattendedRun(task) orelse continue;
+            task.successor_due_run_id = run.id;
+        }
+        result.changed = self.startUnattendedWaits(now_unix_ms);
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const run = activeUnattendedRun(task) orelse {
+                task.unattended_wait = null;
+                task.successor_due_run_id = 0;
+                continue;
+            };
+            if (task.successor_due_run_id != run.id) task.successor_due_run_id = 0;
+            const request_id = task.runtime.pending_ui_request_id;
+            if (request_id == 0) {
+                task.unattended_wait = null;
+                continue;
+            }
+            if (task.successor_due_run_id == 0) {
+                if (announceableApprovalRequestId(task) == null) {
+                    task.unattended_wait = null;
+                    continue;
+                }
+                const wait = task.unattended_wait orelse continue;
+                if (wait.run_id != run.id or wait.request_id != request_id) continue;
+                const now = now_unix_ms orelse continue;
+                if (now < unattendedWaitDue(wait)) continue;
+            }
+            var access = task.runtime.acquireAccess() catch {
+                retryUnattendedRelease(task, now_unix_ms);
+                continue;
+            };
+            defer access.deinit();
+            if (self.releaseUnanswered(task, &access, run, request_id)) {
+                task.unattended_wait = null;
+                result.changed = true;
+                result.durable_changed = true;
+            } else retryUnattendedRelease(task, now_unix_ms);
+        }
+        return result;
+    }
+
+    /// Ends the pending request of an unattended Run unanswered: records
+    /// `unanswered`, then releases the Agent's wait, so AgentCore denies the
+    /// step with its own "nobody could be asked" text and the Run goes on.
+    /// The record and the release stand or fall together.
+    ///
+    /// Like a policy answer, it is delivered before this pass's history
+    /// commit, not after it as a person's answer is. Nothing is lost by it:
+    /// a failed commit keeps the record in memory, where the occurrence's
+    /// result reads it, and the next commit writes it (history commits are
+    /// best-effort for answers too); a crash before any commit ends the Run
+    /// as interrupted, so no result claims the step was skipped.
+    fn releaseUnanswered(
+        self: *Runtime,
+        task: *task_state.Task,
+        access: *task_agent_session.Access,
+        run: *task_state.RunRecord,
+        request_id: u64,
+    ) bool {
+        std.debug.assert(run.permission_interaction == .noninteractive);
+        var pending = access.copyPendingUiRequest(self.allocator) catch return false;
+        defer {
+            std.crypto.secureZero(u8, pending.json);
+            pending.deinit();
+        }
+        if (pending.run_id != run.id or pending.request_id != request_id) return false;
+        var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch return false;
+        defer {
+            std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
+            parsed.deinit();
+        }
+        if (classifyUiRecordIdentity(task.durable.ui_history, run.id, request_id) != .inserted) return false;
+        ensureUiHistory(self.allocator, task) catch return false;
+        var record = task_state.UiRecord{
+            .request_id = request_id,
+            .run_id = run.id,
+            .kind = .permission,
+            .state = .unanswered,
+            .review = task.runtime.permission_review.auditFor(run.id, request_id),
+        };
+        fillUiRecord(&record, parsed.value(), run.redactionSecrets());
+        const history_slot = task.durable.ui_history_next;
+        const previous_record = task.durable.ui_history[history_slot];
+        const previous_next = task.durable.ui_history_next;
+        const previous_count = task.durable.ui_history_count;
+        const previous_request_id = task.runtime.pending_ui_request_id;
+        const previous_order = task.runtime.pending_ui_order;
+        const previous_activity_order = run.next_activity_order;
+        const previous_review = task.runtime.permission_review;
+        const inserted = pushUiRecord(task, record);
+        std.debug.assert(inserted == .inserted);
+        task.runtime.permission_review.settle(request_id, .{});
+        access.releaseUiUnanswered(run.id, request_id) catch {
+            rollbackUiRecord(task, run, history_slot, previous_record, previous_next, previous_count, previous_request_id, previous_order, previous_activity_order);
+            task.runtime.permission_review = previous_review;
+            return false;
+        };
+        run.permission_unanswered +|= 1;
+        self.recordPermissionAnswer(task.durable.id, &task.durable.ui_history[history_slot].?);
+        return true;
     }
 
     pub fn workspaceRemovalState(
@@ -8527,10 +8781,7 @@ pub const Runtime = struct {
                 self.allocator.destroy(job);
             }
         };
-        const permission = agentSessionPermission(
-            task.durable.permission_profile,
-            task.durable.permission_interaction,
-        );
+        const permission = agentSessionPermission(task.durable.permission_profile);
         job.* = .{
             .allocator = self.allocator,
             .runtime = input.agent_runtime,
@@ -8562,7 +8813,6 @@ pub const Runtime = struct {
                 .protocol = restored_execution.target.protocol,
                 .permission_mode = permission.mode,
                 .shell_policy = permission.shell,
-                .permission_interaction = permission.interaction,
             },
         };
         job.continuation_source_id = input.continuation_source_id;
@@ -8617,7 +8867,6 @@ pub const Runtime = struct {
             if (capabilities) |value| {
                 job.attempt.permission_mode = value.original.permission_mode;
                 job.attempt.shell_policy = value.original.shell_policy;
-                job.attempt.permission_interaction = value.original.permission_interaction;
             }
         }
         task.runtime.active_operation = .{ .restore = .{ .id = attempt_id } };
@@ -8862,7 +9111,15 @@ pub const Runtime = struct {
             // notified or projected: an answer here never shows a card.
             if (pending) |observation| {
                 if (task.runtime.pending_ui_request_id != observation.request_id) switch (self.answerFromPolicy(task, &observation_access.?, observation)) {
-                    .unanswered => {},
+                    .unanswered => if (successorDueRun(task, observation.run_id)) |run| {
+                        // Its plan is due again: nobody is waited for, so
+                        // the request never shows a card.
+                        if (self.releaseUnanswered(task, &observation_access.?, run, observation.request_id)) {
+                            pending = null;
+                            result.changed = true;
+                            result.durable_changed = true;
+                        }
+                    },
                     .answered => {
                         pending = null;
                         result.changed = true;
@@ -9025,40 +9282,6 @@ pub const Runtime = struct {
         // The token the Run held last; one renewed meanwhile is the newer.
         const execution = task.runtime.executionConst() orelse return;
         sink.report_fn(sink.context, execution.credential_generation, detail.detail.view().code);
-    }
-
-    /// Turns the Agent-owned noninteractive permission stop observation into
-    /// a bounded Run-control effect. Terminal publication remains worker-owned
-    /// and is reconciled separately by `syncOperationRecords`.
-    pub fn requestPermissionStops(self: *Runtime) bool {
-        var changed = false;
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (!task.runtime.worker_leases.hasLive() or
-                task.runtime.active_run_id == 0 or
-                task.runtime.cancel_requested)
-                continue;
-            const active_run_id = switch (task.runtime.active_operation) {
-                .run => |run_id| run_id,
-                .none, .compact, .restore => continue,
-            };
-            if (active_run_id != task.runtime.active_run_id) continue;
-            const run = task_state.findRun(
-                task.durable.runs,
-                active_run_id,
-            ) orelse continue;
-            if (task_state.terminalPayload(run) != null) continue;
-            var access = task.runtime.acquireAccess() catch continue;
-            defer access.deinit();
-            if (access.permissionStopRequest() != active_run_id) continue;
-            const dispatch = requestPermissionTermination(run);
-            const stopping = dispatchStops(dispatch, .pending_waits);
-            if (!stopping) continue;
-            task.runtime.cancel_requested = true;
-            changed = true;
-            if (task_state.setActivePhase(run, .stopping)) changed = true;
-        }
-        return changed;
     }
 
     pub fn syncCloseCompletions(
@@ -9886,10 +10109,13 @@ pub const Runtime = struct {
         result.durable_changed = recovery.durable_changed or result.durable_changed;
         result.mcp_refresh_needed = recovery.mcp_refresh_needed;
 
-        result.changed = self.requestPermissionStops() or result.changed;
         const operations = self.syncOperationRecords(effects.events);
         result.changed = operations.changed or result.changed;
         result.durable_changed = operations.durable_changed or result.durable_changed;
+        if (self.notePlanDues(effects.plan_dues)) result.changed = true;
+        const unattended = self.settleUnattendedWaits(effects.now_unix_ms, effects.successor_due);
+        result.changed = unattended.changed or result.changed;
+        result.durable_changed = unattended.durable_changed or result.durable_changed;
         result.changed = self.syncCheckpointPostprocesses(effects.checkpoint) or result.changed;
         result.changed = self.requestPoisonedSessionCloses() or result.changed;
         result.changed = self.syncRequestedCloses(effects.notifier) or result.changed;
@@ -10350,8 +10576,18 @@ fn writePendingUiProjection(
                 .ask => |ask| ask.reason,
                 else => null,
             },
+            .unattended_deadline_unix_ms = unattendedDeadline(task, pending.run_id, pending.request_id),
         },
     ) catch |err| return err;
+}
+
+/// When the unattended Run's waiting request ends unanswered if nobody
+/// answers: its wait's limit, or its plan being due again if sooner.
+fn unattendedDeadline(task: *const task_state.Task, run_id: u64, request_id: u64) ?u64 {
+    const wait = task.unattended_wait orelse return null;
+    if (wait.run_id != run_id or wait.request_id != request_id) return null;
+    const expiry = wait.since_unix_ms +| unattended_wait_limit_ms;
+    return if (task.plan_due_unix_ms) |due| @min(expiry, due) else expiry;
 }
 
 // Inline media and submitted messages have a Task-wide presentation identity.
@@ -11417,26 +11653,20 @@ fn taskExecutionInput(
 const AgentSessionPermission = struct {
     mode: agent.PermissionMode,
     shell: agent.ShellPolicy,
-    interaction: agent.PermissionInteraction,
 };
 
 /// The sole Product compiler from an admitted MetaWork profile to AgentCore
 /// execution configuration. Fresh create and checkpoint restore both consume
 /// this function; callers must not reconstruct the mapping independently.
-fn agentSessionPermission(
-    profile: task_state.PermissionProfile,
-    interaction: task_state.PermissionInteraction,
-) AgentSessionPermission {
+/// A scheduled Task's Session is no different: which Run nobody may be
+/// watching is a Run's fact, and Product bounds that Run's waits itself.
+fn agentSessionPermission(profile: task_state.PermissionProfile) AgentSessionPermission {
     return .{
         .mode = switch (profile) {
             .approval_required => .accept_edits,
             .full_access => .full_access,
         },
         .shell = .unrestricted,
-        .interaction = switch (interaction) {
-            .interactive => .interactive,
-            .noninteractive => .noninteractive,
-        },
     };
 }
 
@@ -11907,7 +12137,9 @@ fn reserveRun(
         .execution_model = execution_model,
         .execution_model_owned = true,
         .permission_profile = task.durable.permission_profile,
-        .permission_interaction = task.durable.permission_interaction,
+        // Every Run is attended unless `prepareRun` starts a scheduled
+        // occurrence's, also in a Task a schedule created.
+        .permission_interaction = .interactive,
         .input = input_record,
         .additional_inputs = additional,
         .commentary_ends = commentary_ends,
@@ -12013,16 +12245,25 @@ fn applyInstructions(
     task: *task_state.Task,
     access: *task_agent_session.Access,
     effects: OperationEffects,
+    interaction: task_state.PermissionInteraction,
 ) RunError!?product_instructions.InstructionsUse {
     const preparation = effects.instructions orelse return null;
     const attached = task.runtime.attached() orelse return null;
+    const unattended = interaction == .noninteractive;
     const candidate = switch (preparation.found) {
-        .unchanged => return if (attached.instructions) |installed| installed.use else null,
+        .unchanged => {
+            // Prepared for another kind of Run than this one: a Composition
+            // bug, which must not carry the wrong section into the Run.
+            if (attached.instructions) |installed| if (installed.fingerprint.unattended != unattended)
+                return error.InvalidInput;
+            return if (attached.instructions) |installed| installed.use else null;
+        },
         .changed => |*value| value,
     };
+    if (candidate.fingerprint.unattended != unattended) return error.InvalidInput;
     const carries = if (attached.instructions) |installed| installed.sections else false;
-    // A Session without instruction sections needs no call to stay so.
-    if (!candidate.hasDocuments() and !carries) {
+    // A Session without added sections needs no call to stay so.
+    if (!candidate.hasDocuments() and !unattended and !carries) {
         const use = candidate.use(.{});
         attached.instructions = .{ .fingerprint = candidate.fingerprint, .use = use, .sections = false };
         return use;
@@ -12052,7 +12293,7 @@ fn applyInstructions(
     attached.instructions = .{
         .fingerprint = candidate.fingerprint,
         .use = use,
-        .sections = applied.global or applied.project,
+        .sections = applied.global or applied.project or unattended,
     };
     return use;
 }
@@ -12155,8 +12396,6 @@ fn acknowledgeLatestCompletion(task: *task_state.Task) void {
 /// The two callers differ on this one value and agree on every other: a user
 /// cancel of a Run still being handed over is a stop in progress, while the
 /// permission path acts only on a Run already running.
-const PendingReading = enum { pending_stops, pending_waits };
-
 /// Whether a termination dispatch means the Run is now winding down.
 ///
 /// Named once rather than switched twice, so that the group meaning "the
@@ -12164,13 +12403,10 @@ const PendingReading = enum { pending_stops, pending_waits };
 /// belongs in it: a request that never arrived cannot have started a stop,
 /// and claiming otherwise would show the Task as stopping over a Run nobody
 /// asked anything of.
-fn dispatchStops(
-    dispatch: task_state.RunTerminationDispatch,
-    pending: PendingReading,
-) bool {
+fn dispatchStops(dispatch: task_state.RunTerminationDispatch) bool {
     return switch (dispatch) {
-        .pending => pending == .pending_stops,
-        .requested, .already_requested => true,
+        // A Run not yet running stops when it starts.
+        .pending, .requested, .already_requested => true,
         .already_finishing,
         .already_terminal,
         .stale_run,
@@ -12207,28 +12443,6 @@ fn requestRunTermination(
     var lease = lease_value;
     defer lease.deinit();
     return switch (lease.requestTermination(task_policy.pendingTerminationSignal(run))) {
-        .requested => .requested,
-        .already_requested => .already_requested,
-        .already_terminal => .already_terminal,
-        .stale_run => .stale_run,
-        .session_closing => .session_closing,
-        .dependency_contract => .dependency_contract,
-    };
-}
-
-fn requestPermissionTermination(
-    run: *task_state.RunRecord,
-) task_state.RunTerminationDispatch {
-    switch (run.agent_handoff.load(.acquire)) {
-        .queued, .starting => return .pending,
-        .finishing => return .already_finishing,
-        .running => {},
-    }
-    const lease_value = run.execution.?.run_control.tryAcquireLease() orelse
-        return .already_finishing;
-    var lease = lease_value;
-    defer lease.deinit();
-    return switch (lease.requestTermination(.permission_required)) {
         .requested => .requested,
         .already_requested => .already_requested,
         .already_terminal => .already_terminal,
@@ -12585,12 +12799,57 @@ fn failUiRequestIdentityCollision(
     poisonAttachment(task);
 }
 
+/// The Task's active Run when it is a scheduled occurrence's Run still
+/// going: the only Run whose approval waits are bounded and end unanswered.
+fn activeUnattendedRun(task: *task_state.Task) ?*task_state.RunRecord {
+    const run_id = switch (task.runtime.active_operation) {
+        .run => |id| id,
+        .none, .compact, .restore => return null,
+    };
+    if (run_id != task.runtime.active_run_id) return null;
+    const run = task_state.findRun(task.durable.runs, run_id) orelse return null;
+    if (run.permission_interaction != .noninteractive or task_state.terminalPayload(run) != null) return null;
+    return run;
+}
+
+fn activeUnattendedRunConst(task: *const task_state.Task) ?*const task_state.RunRecord {
+    return activeUnattendedRun(@constCast(task));
+}
+
+/// How long a release that failed waits before the next attempt. The
+/// clock keeps running: the request stays past its limit until a release
+/// succeeds or the request goes away.
+const unattended_release_retry_ms: u64 = std.time.ms_per_min;
+
+/// When a timed wait next needs a pass: its limit, or after a failed
+/// release, the retry.
+fn unattendedWaitDue(wait: task_state.Task.UnattendedWait) u64 {
+    return @max(wait.since_unix_ms +| unattended_wait_limit_ms, wait.retry_at_unix_ms);
+}
+
+fn retryUnattendedRelease(task: *task_state.Task, now_unix_ms: ?u64) void {
+    const now = now_unix_ms orelse return;
+    if (task.unattended_wait) |*wait| wait.retry_at_unix_ms = now +| unattended_release_retry_ms;
+}
+
+/// The active unattended Run `run_id` names, when its plan is due again.
+fn successorDueRun(task: *task_state.Task, run_id: u64) ?*task_state.RunRecord {
+    const run = activeUnattendedRun(task) orelse return null;
+    return if (run.id == run_id and task.successor_due_run_id == run.id) run else null;
+}
+
+fn hasUnansweredRecord(task: *const task_state.Task, run_id: u64) bool {
+    for (task.durable.ui_history) |entry| if (entry) |record| {
+        if (record.run_id == run_id and record.state == .unanswered) return true;
+    };
+    return false;
+}
+
 fn reviewTaskEligible(task: *const task_state.Task) bool {
     if (task.approval_change != null) return false;
     const attached = task.runtime.attachedConst() orelse return false;
     return task.durable.permission_review_delegated and
         task.durable.permission_profile == .approval_required and
-        task.durable.permission_interaction == .interactive and
         !task.durable.archived and task.deletion == .idle and
         !task.runtime.close_requested and !task.runtime.cancel_requested and
         task.runtime.active_operation == .run and task.runtime.active_run_id != 0 and
@@ -13466,7 +13725,7 @@ fn pushUiRecord(
         stored.after_output_count = task.runtime.pending_ui_after_output_count;
         task.runtime.pending_ui_request_id = 0;
         task.runtime.pending_ui_order = 0;
-        if (stored.isUserDenial() != was_boundary) {
+        if (stored.splitsProcessGroup() != was_boundary) {
             if (task_state.findRun(task.durable.runs, stored.run_id)) |run| run.noteProcessGroupChange();
         }
     } else {
@@ -14194,8 +14453,10 @@ test "permission review delegation defaults off is revocable and is independent 
     task.durable.permission_profile = .full_access;
     try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.testSetPermissionReviewDelegation(1, true));
     task.durable.permission_profile = .approval_required;
+    // A Task a schedule created delegates too: its plan's auto-review mode.
     task.durable.permission_interaction = .noninteractive;
-    try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.testSetPermissionReviewDelegation(1, true));
+    try std.testing.expect(try runtime.testSetPermissionReviewDelegation(1, true));
+    try std.testing.expect(try runtime.testSetPermissionReviewDelegation(1, false));
     task.durable.permission_interaction = .interactive;
     task.runtime.permission_review.generation = std.math.maxInt(u64);
     try std.testing.expectError(error.ReviewGenerationExhausted, runtime.testSetPermissionReviewDelegation(1, true));
@@ -15812,6 +16073,89 @@ test "Host search matches Unicode case variants and preserves raw UTF-8 through 
     try std.testing.expectEqual(@as(usize, 1), hits);
 }
 
+test "an unattended wait is timed only from the moment it waits on a person, and a release that fails keeps its clock" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    task.durable.permission_interaction = .noninteractive;
+    task.durable.permission_review_delegated = true;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "scheduled")};
+    runs[0].?.permission_interaction = .noninteractive;
+    task.durable.runs = &runs;
+    task.runtime.active_run_id = 7;
+    task.runtime.active_operation = .{ .run = 7 };
+    task.runtime.pending_ui_request_id = 3;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    try std.testing.expect(runtime.unattendedRunActive(1));
+    try std.testing.expect(runtime.awaitingUnattendedApproval(1));
+
+    // With the reviewer: nobody is waited on yet, and no clock runs.
+    const identity: task_attachment.PermissionReviewIdentity = .{ .task_id = 1, .run_id = 7, .run_generation = 1, .execution_generation = 1, .binding_epoch = 1, .workspace_epoch = 1, .route_id = 1, .request_id = 3, .policy_generation = 1, .delegation_generation = task.runtime.permission_review.generation };
+    task.runtime.permission_review.phase = .reviewing;
+    task.runtime.permission_review.identity = identity;
+    try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+    try std.testing.expect(!runtime.startUnattendedWaits(1_000));
+    _ = runtime.settleUnattendedWaits(1_000 + 3 * std.time.ms_per_hour, &.{});
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expect(!runtime.unattendedWaitingOnUser(1));
+
+    // Handed to a person: the clock starts now, whatever the review took.
+    const handed = 1_000 + 3 * std.time.ms_per_hour;
+    task.runtime.permission_review.settle(3, .{ .cause = .reviewer_concern, .reason = "Sends data out." });
+    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+    try std.testing.expect(runtime.startUnattendedWaits(handed));
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(@as(?u64, handed + unattended_wait_limit_ms), runtime.earliestUnattendedExpiry());
+    try std.testing.expect(runtime.unattendedWaitingOnUser(1));
+
+    // One millisecond short of the limit nothing is released.
+    _ = runtime.settleUnattendedWaits(handed + unattended_wait_limit_ms - 1, &.{});
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(@as(u64, 0), task.unattended_wait.?.retry_at_unix_ms);
+    // At the limit the release is tried; this Task has no Session to reach,
+    // so it fails: the clock stays, and the next try is a minute later.
+    const due = handed + unattended_wait_limit_ms;
+    const failed = runtime.settleUnattendedWaits(due, &.{});
+    try std.testing.expect(!failed.durable_changed);
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(due + std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    try std.testing.expectEqual(@as(?u64, due + std.time.ms_per_min), runtime.earliestUnattendedExpiry());
+    // Before the retry nothing is tried; at it, it is tried again.
+    _ = runtime.settleUnattendedWaits(due + 1, &.{});
+    try std.testing.expectEqual(due + std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    _ = runtime.settleUnattendedWaits(due + std.time.ms_per_min, &.{});
+    try std.testing.expectEqual(due + 2 * std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+
+    // Once the user's own Run is the active one, nothing is unattended.
+    runs[0].?.permission_interaction = .interactive;
+    try std.testing.expect(!runtime.unattendedRunActive(1));
+    try std.testing.expect(!runtime.awaitingUnattendedApproval(1));
+    _ = runtime.settleUnattendedWaits(due + 3 * std.time.ms_per_min, &.{});
+    try std.testing.expect(task.unattended_wait == null);
+}
+
+test "a plan's next due time moves a waiting card's deadline, and only a waiting card" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    // No wait: the time is kept, but no card changes.
+    try std.testing.expect(!runtime.notePlanDues(&.{.{ .task_id = 1, .due_unix_ms = 9_000 }}));
+    try std.testing.expectEqual(@as(?u64, 9_000), task.plan_due_unix_ms);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "scheduled")};
+    task.durable.runs = &runs;
+    task.unattended_wait = .{ .run_id = 7, .request_id = 3, .since_unix_ms = 1_000 };
+    try std.testing.expectEqual(@as(?u64, 9_000), unattendedDeadline(&task, 7, 3));
+    // The plan is paused, deleted, or Schedule would not fire it: back to
+    // the two-hour limit.
+    try std.testing.expect(runtime.notePlanDues(&.{}));
+    try std.testing.expectEqual(@as(?u64, 1_000 + unattended_wait_limit_ms), unattendedDeadline(&task, 7, 3));
+    try std.testing.expect(!runtime.notePlanDues(&.{}));
+}
+
 test "Schedule terminal observation stays with the initial Run after later Runs start or finish" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -15833,10 +16177,14 @@ test "Schedule terminal observation stays with the initial Run after later Runs 
     later.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .failed, .outcome = .failed, .cause = .permission_required, .session_disposition_at_completion = .reusable };
     later.terminal_publication.store(.published, .release);
     later.terminal_observed = true;
+    // A step a later Run could not get approved is not the occurrence's.
+    var history = [_]?task_state.UiRecord{ .{ .request_id = 1, .run_id = 8, .kind = .permission, .state = .unanswered }, null };
+    task.durable.ui_history = &history;
     const summary = runtime.initialRunTerminalSummary(1).?;
     try std.testing.expectEqual(task_state.RunOutcome.completed, summary.outcome);
-    try std.testing.expect(!summary.permission_required);
-    try std.testing.expectEqual(task_state.PermissionProfile.full_access, summary.permission_profile);
+    try std.testing.expect(!summary.unapproved_steps);
+    history[1] = .{ .request_id = 2, .run_id = 7, .kind = .permission, .state = .unanswered };
+    try std.testing.expect(runtime.initialRunTerminalSummary(1).?.unapproved_steps);
     try std.testing.expectEqual(@as(?task_policy.NavigationSignal, .failed), task_policy.navigationSignal(&task));
     first.event_stream_finalized = false;
     try std.testing.expect(runtime.initialRunTerminalSummary(1) == null);
@@ -16142,17 +16490,11 @@ test "a termination request that never arrived starts no stop and panics nowhere
         task_state.RunTerminationDispatch.dependency_contract,
         requestRunTermination(null, 1, &run, .user_cancel),
     );
-    try std.testing.expectEqual(
-        task_state.RunTerminationDispatch.dependency_contract,
-        requestPermissionTermination(&run),
-    );
 
     // Both callers put it with the answers that mean the request did not
     // take, which is the whole content of the classification.
-    try std.testing.expect(!dispatchStops(.dependency_contract, .pending_stops));
-    try std.testing.expect(!dispatchStops(.dependency_contract, .pending_waits));
-    try std.testing.expect(dispatchStops(.pending, .pending_stops));
-    try std.testing.expect(!dispatchStops(.pending, .pending_waits));
+    try std.testing.expect(!dispatchStops(.dependency_contract));
+    try std.testing.expect(dispatchStops(.pending));
 
     // And neither panic path fires on it. That is the only thing those two
     // sites have to guarantee, and a comparison cannot be made to guarantee
@@ -16172,7 +16514,6 @@ test "restore filters that could not be borrowed are not unchanged filters" {
             .skill = inputs,
             .permission_mode = .default,
             .shell_policy = .unrestricted,
-            .permission_interaction = .interactive,
         },
         .skill = inputs,
         .mcp = null,

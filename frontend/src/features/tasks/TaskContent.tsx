@@ -2075,9 +2075,13 @@ const RunExchange = memo(function RunExchange({
           data-reading-id={entry.identity}
           role="note"
         >
-          {entry.toolName
-            ? t("approval.tool_not_run", { tool: entry.toolName })
-            : t("approval.operation_not_run")}
+          {entry.unanswered
+            ? entry.toolName
+              ? t("approval.tool_unanswered", { tool: entry.toolName })
+              : t("approval.operation_unanswered")
+            : entry.toolName
+              ? t("approval.tool_not_run", { tool: entry.toolName })
+              : t("approval.operation_not_run")}
         </p>
       );
     if (entry.kind === "pending")

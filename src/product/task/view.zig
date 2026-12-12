@@ -854,6 +854,9 @@ pub const PendingUiChoices = struct {
     scope_target: ?[]const u8 = null,
     /// Why MetaWork left the request to a person, when it knows.
     reason: ?permission_decision.Reason = null,
+    /// An unattended Run's request: when it ends unanswered if nobody
+    /// answers, by the wall clock. Null for a Run the user started.
+    unattended_deadline_unix_ms: ?u64 = null,
 };
 
 pub fn writePendingUi(
@@ -957,6 +960,11 @@ pub fn writePendingUi(
         .unverifiable_path => writer.writeAll("{\"kind\":\"unverifiable_path\"}") catch return error.SnapshotTooLarge,
         .unverifiable_url => writer.writeAll("{\"kind\":\"unverifiable_url\"}") catch return error.SnapshotTooLarge,
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"unattendedDeadlineUnixMs\":") catch return error.SnapshotTooLarge;
+    if (choices.unattended_deadline_unix_ms) |deadline|
+        writer.print("\"{d}\"", .{deadline}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
@@ -1400,7 +1408,7 @@ pub const ProcessEntry = union(enum) {
                 if (input.submission) |sub| try addSubmissionBoundary(&items, scratch, run.id, sub) else if (input.order) |order_value| try items.append(scratch, .{ .boundary = order_value });
             };
             for (owner.durable.ui_history) |*slot| if (slot.*) |*record| {
-                if (record.run_id == run.id and record.isUserDenial())
+                if (record.run_id == run.id and record.splitsProcessGroup())
                     try items.append(scratch, .{ .boundary = record.order });
             };
             if (owner.pendingApprovalOrder(run.id)) |order_value|

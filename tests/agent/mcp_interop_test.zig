@@ -3677,7 +3677,6 @@ fn expectSelectedHttpToolResult(version: []const u8, result_kind: []const u8, fr
     restore_options.mcp_selection = prepared;
     restore_options.permission_mode = saved.permission_mode;
     restore_options.shell_policy = saved.shell_policy;
-    restore_options.permission_interaction = saved.permission_interaction;
     const pinned = saved.skill.?.borrow();
     restore_options.skill_catalog = pinned.catalog;
     restore_options.skill_policy = pinned.policy;
@@ -5440,7 +5439,6 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
         try std.testing.expectEqual(@as(usize, 2), task.durable.permission_grants.items.items.len);
     }
     try std.testing.expectEqual(agent.ShellPolicy.unrestricted, restored_inputs.shell_policy);
-    try std.testing.expectEqual(agent.PermissionInteraction.interactive, restored_inputs.permission_interaction);
     const restored_borrow = restored_inputs.agent.borrowSkillRestoreInputs(restored_inputs.skill.?) orelse
         return error.BorrowUnavailable;
     const ids = restored_borrow.policy.granted_skill_ids;

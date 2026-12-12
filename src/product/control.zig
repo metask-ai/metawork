@@ -117,6 +117,7 @@ pub const FileChangeDiffResult = runtime_impl.FileChangeDiffResult;
 pub const FileChangeDiffSink = runtime_impl.FileChangeDiffSink;
 pub const FileChangeDiffAdmission = runtime_impl.FileChangeDiffAdmission;
 pub const ScheduleTimer = runtime_impl.ScheduleTimer;
+pub const UnattendedWaitTimer = runtime_impl.UnattendedWaitTimer;
 pub const SchedulePersistence = runtime_impl.SchedulePersistence;
 pub const SchedulePersistenceCommit = runtime_impl.SchedulePersistenceCommit;
 pub const SchedulePersistenceObservation = runtime_impl.SchedulePersistenceObservation;

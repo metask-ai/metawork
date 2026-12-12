@@ -201,7 +201,6 @@ pub const ReasoningEffort = session_impl.ReasoningEffort;
 pub const max_instruction_text_bytes = session_impl.max_instruction_text_bytes;
 pub const max_instruction_path_bytes = session_impl.max_instruction_path_bytes;
 pub const ShellPolicy = session_impl.ShellPolicy;
-pub const PermissionInteraction = session_impl.PermissionInteraction;
 pub const EventReadyNotification = session_impl.EventReadyNotification;
 pub const EventReadyNotifier = session_impl.EventReadyNotifier;
 pub const SessionOpenOptions = session_impl.SessionOpenOptions;

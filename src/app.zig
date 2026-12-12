@@ -1399,6 +1399,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.unattended_wait_timer_id) {
+                    if (self.control) |control| {
+                        control.onUnattendedWaitTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.mcp_catalog_timer_id) {
                     if (self.control) |control| {
                         control.onMcpRefreshTimer();
@@ -1990,6 +1998,12 @@ pub fn run(init: std.process.Init) !void {
             .arm = app_platform.Adapter.armScheduledTaskTimer,
             .cancel = app_platform.Adapter.cancelScheduledTaskTimer,
         },
+        .unattended_wait_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_at = app_platform.Adapter.armUnattendedWaitTimer,
+            .cancel = app_platform.Adapter.cancelUnattendedWaitTimer,
+        },
         .run_clock = .{
             .context = &app.platform,
             .now_ms_fn = app_platform.Adapter.runNowMonotonicMs,
@@ -2424,6 +2438,7 @@ test "notification activation follows SDK command routing into the real Task Bri
     // and, below, the command a wordless banner still carries.
     composition.platform.window.setNotificationText(bridge_api.notification_text.decode(.{
         .scheduleCompleted = "completed",
+        .scheduleCompletedUnapproved = "completed with unapproved steps",
         .scheduleFailed = "failed",
         .scheduleSkipped = "skipped",
         .scheduleModelUnavailable = "model unavailable",

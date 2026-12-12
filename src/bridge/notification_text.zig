@@ -19,6 +19,7 @@ const platform = @import("native_sdk").platform;
 /// string; `Registration` carries exactly one field per slot.
 pub const Slot = enum {
     schedule_completed,
+    schedule_completed_unapproved,
     schedule_failed,
     schedule_skipped,
     schedule_model_unavailable,
@@ -45,6 +46,7 @@ pub const max_slot_bytes: usize = 256;
 pub fn slotLimit(slot: Slot) usize {
     return @min(max_slot_bytes, switch (slot) {
         .schedule_completed,
+        .schedule_completed_unapproved,
         .schedule_failed,
         .schedule_skipped,
         .schedule_model_unavailable,
@@ -77,6 +79,7 @@ pub const Table = struct {
 /// position as well as by name, so `decode` can index slots by field order.
 pub const Registration = struct {
     scheduleCompleted: []const u8,
+    scheduleCompletedUnapproved: []const u8,
     scheduleFailed: []const u8,
     scheduleSkipped: []const u8,
     scheduleModelUnavailable: []const u8,
@@ -135,6 +138,7 @@ pub fn decode(value: Registration) ?Table {
 test "a decoded table answers every slot with its registered string" {
     const table = decode(.{
         .scheduleCompleted = "定时任务已完成",
+        .scheduleCompletedUnapproved = "定时任务已完成，有步骤未获批准",
         .scheduleFailed = "定时任务失败",
         .scheduleSkipped = "上一次运行仍在进行，本次已跳过",
         .scheduleModelUnavailable = "所选模型已不可用，本次已跳过",
@@ -152,6 +156,7 @@ test "a decoded table answers every slot with its registered string" {
 test "a registration is refused whole rather than installed half-filled" {
     const complete: Registration = .{
         .scheduleCompleted = "a",
+        .scheduleCompletedUnapproved = "i",
         .scheduleFailed = "b",
         .scheduleSkipped = "c",
         .scheduleModelUnavailable = "h",

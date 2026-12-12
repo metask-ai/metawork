@@ -33,6 +33,7 @@ pub const PermissionReviewIdentity = runtime.PermissionReviewIdentity;
 pub const PermissionReviewEffects = runtime.PermissionReviewEffects;
 pub const PermissionReviewOutcome = runtime.PermissionReviewOutcome;
 pub const TerminalSummary = runtime.TerminalSummary;
+pub const PlanDue = runtime.PlanDue;
 pub const RunInput = runtime.RunInput;
 pub const SkillReference = runtime.SkillReference;
 pub const selectSkillInput = runtime.selectSkillInput;

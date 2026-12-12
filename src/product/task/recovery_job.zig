@@ -84,7 +84,6 @@ pub const PreparedAttempt = struct {
     protocol: models_contract.Protocol,
     permission_mode: agent.PermissionMode,
     shell_policy: agent.ShellPolicy,
-    permission_interaction: agent.PermissionInteraction,
 };
 
 /// Callback-time facts supplied by composition when a completed restore
@@ -582,7 +581,6 @@ pub const Job = struct {
             },
             .permission_mode = self.attempt.permission_mode,
             .shell_policy = self.attempt.shell_policy,
-            .permission_interaction = self.attempt.permission_interaction,
             .workspace = .{
                 .canonical_root = self.attempt.workspace.canonical_root,
                 .trust = switch (self.attempt.workspace.trust) {
@@ -724,7 +722,6 @@ test "a restore whose skills cannot be borrowed refuses instead of reopening wit
             .skill = inputs,
             .permission_mode = .default,
             .shell_policy = .unrestricted,
-            .permission_interaction = .interactive,
         },
         .skill = inputs,
         .mcp = null,

@@ -886,9 +886,9 @@ fn answerSession(
         .cancel_prepared_compact => reply(self, method, session.cancelPreparedCompact(request.operation_id)),
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
+        .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
         .pending_ui_observation => unreachable, // answered on the forwarder
-        .permission_stop_request => reply(self, method, session.permissionStopRequest()),
         .capture_restore_inputs => captured: {
             var inputs = session.captureRestoreInputs() catch |err| break :captured replyError(self, err);
             defer inputs.release() catch {};
@@ -899,7 +899,6 @@ fn answerSession(
                     null,
                 .permission_mode = inputs.permission_mode,
                 .shell_policy = inputs.shell_policy,
-                .permission_interaction = inputs.permission_interaction,
             });
         },
         .refresh_skill_catalog => reply(self, method, session.refreshSkillCatalog(

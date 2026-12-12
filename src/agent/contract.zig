@@ -148,7 +148,6 @@ pub const PermissionCallbackOutcome = sdk.protocol.PermissionCallbackOutcome;
 pub const PermissionChoice = sdk.protocol.PermissionChoice;
 pub const PermissionDecision = sdk.protocol.PermissionDecision;
 pub const PermissionDecisionSource = sdk.protocol.PermissionDecisionSource;
-pub const PermissionInteraction = surface.PermissionInteraction;
 pub const PermissionMode = control.PermissionMode;
 pub const PermissionModeUpdate = surface.PermissionModeUpdate;
 pub const PermissionProvenance = sdk.protocol.PermissionProvenance;

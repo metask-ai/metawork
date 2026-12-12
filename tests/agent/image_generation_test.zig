@@ -631,7 +631,7 @@ test "GenerateImage ordinary Runtime exposes the tool without requiring image co
     try std.testing.expectEqual(@as(usize, 0), h.sink.attempts);
 }
 
-test "GenerateImage accept_edits denial and noninteractive permission stop have zero effects" {
+test "GenerateImage accept_edits denial and an unanswered release have zero effects" {
     var denied: Harness = undefined;
     try denied.init("success", .{});
     defer denied.deinit();
@@ -640,18 +640,36 @@ test "GenerateImage accept_edits denial and noninteractive permission stop have 
     try denied.evidence(0, 0, "");
     try std.testing.expectEqual(@as(usize, 0), denied.sink.attempts);
 
+    // Nobody answers a scheduled run's request: canonical Core denies the
+    // step as one nobody could be asked about, and the Run ends normally.
     var h: Harness = undefined;
     try h.init("success", .{});
     defer h.deinit();
-    var config = openOptions(h.root, &h.fixture, .accept_edits);
-    config.permission_interaction = .noninteractive;
-    const session = try h.runtime.createSession(config);
-    try session.configureImageGenerationForTesting(.{ .endpoint = h.fixture.endpoint, .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() });
-    var run = try session.beginRun(try session.prepareRun(.{ .text = "Generate the fixture image." }));
-    defer run.deinit();
-    var terminal = run.execute();
-    defer terminal.deinit();
-    try std.testing.expectEqual(agent.TerminationSignal.permission_required, terminal.termination_signal.?);
+    const session = try h.session(.accept_edits, true);
+    var work: Work = .{ .session = session, .id = try session.prepareRun(.{ .text = "Generate the fixture image." }) };
+    const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+    defer {
+        if (!work.done.load(.acquire)) _ = session.requestTermination(work.id, .{ .interrupted = .user_cancel }) catch {};
+        thread.join();
+        if (work.result) |*result| result.deinit();
+    }
+    var released = false;
+    for (0..20_000) |_| {
+        while (h.runtime.takeEvent()) |value| {
+            var event = value;
+            event.deinit();
+        }
+        if (work.done.load(.acquire)) break;
+        if (!released) if (session.pendingUiRequest()) |request| {
+            try session.releaseUiUnanswered(work.id, request);
+            released = true;
+        };
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(released and work.done.load(.acquire));
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), work.result.?.failure);
+    try std.testing.expect(work.result.?.termination_signal == null);
+    try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), work.result.?.stop_reason);
     try std.testing.expect(session.pendingUiRequest() == null);
     try std.testing.expectEqual(@as(usize, 0), h.sink.attempts);
     try h.evidence(0, 0, "");
