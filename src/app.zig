@@ -2157,7 +2157,11 @@ pub fn run(init: std.process.Init) !void {
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
         .security = .{
-            .permissions = &.{},
+            // Only for Runtime.openPath, which hands an HTML output to the
+            // default browser. The grant reaches nothing else here: the
+            // built-in bridge and the JavaScript window API stay off, and
+            // MetaWork uses no SDK Effects (architecture guard).
+            .permissions = &.{native_sdk.security.permission_filesystem},
             .navigation = .{
                 .allowed_origins = app.automation.allowedOrigins(bridge_api.policy.origins(mode)),
             },

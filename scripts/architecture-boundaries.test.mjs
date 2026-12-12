@@ -4116,30 +4116,27 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     "src/native_sdk_compat/app_single_instance/windows.zig";
   const instanceMacosPath =
     "src/native_sdk_compat/app_single_instance/macos.zig";
-  const browserHandoff = "src/native_sdk_compat/output_browser_handoff.zig";
-  assert.deepEqual(
-    externSymbols(read(browserHandoff), [
-      "shlwapi",
-      "shell32",
-      "CoreFoundation",
-      "CoreServices",
-    ]),
-    [
-      "AssocQueryStringW",
-      "CFArrayCreate",
-      "CFRelease",
-      "CFURLCreateWithBytes",
-      "LSCopyDefaultApplicationURLForURL",
-      "LSOpenFromURLSpec",
-      "ShellExecuteW",
-    ],
-  );
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_output_browser_handoff")'),
+  // HTML outputs go to the default browser through Runtime.defaultApp and
+  // Runtime.openPath; the platform code that did it is gone.
+  assert.ok(
+    !existsSync(
+      new URL("src/native_sdk_compat/output_browser_handoff.zig", root),
     ),
-    ["src/app/platform.zig"],
   );
+  const platformAdapter = read("src/app/platform.zig");
+  assert.doesNotMatch(
+    platformAdapter,
+    /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
+  );
+  const browserOpen = platformAdapter.match(
+    /\.browser => \{[\s\S]*?\n {16}\},/,
+  )?.[0];
+  assert.ok(browserOpen);
+  assert.match(
+    browserOpen,
+    /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
+  );
+  assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
   const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
   assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
     "CoTaskMemFree",
@@ -4554,6 +4551,88 @@ test("Application SDK bindings retain Runtime dependencies for migrated effects"
   const window = read("src/app/window.zig");
   assert.match(window, /runtime\.showNotification\(/u);
   assert.match(window, /runtime\.windowChrome\(/u);
+});
+
+/**
+ * Uses of Native SDK Effects in a Zig source: the generic Effects type and
+ * the types and calls that only exist to drive it, through whatever name
+ * the file imports the SDK as, plus a runner `file_access` binding. The
+ * platform's `effects_wake` loop event is not Effects and is not counted.
+ */
+function sdkEffectsUses(source) {
+  const aliases = [
+    ...source.matchAll(/const (\w+)\s*=\s*@import\("native_sdk"\)/g),
+  ].map(([, alias]) => alias);
+  const uses = [];
+  for (const alias of aliases)
+    for (const [use] of source.matchAll(
+      new RegExp(
+        `\\b${alias}\\.(?:runtime\\.)?(?:Effects|Effect[A-Z]\\w*|UiApp\\w*|ChannelHandle|FileAccessBinding)\\b`,
+        "g",
+      ),
+    ))
+      uses.push(use);
+  for (const [use] of source.matchAll(
+    /\.(?:startChannelSource|hostRequest|bindFileAccess)\s*\(|\.file_access\s*=/g,
+  ))
+    uses.push(use);
+  return uses;
+}
+
+/** The runtime permissions Application passes to the runner, or null. */
+function runnerPermissions(source) {
+  const match = source
+    .replace(/\/\/[^\n]*/g, "")
+    .match(/\.security\s*=\s*\.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/);
+  return match
+    ? match[1]
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    : null;
+}
+
+test("the Runtime filesystem grant reaches only openPath", () => {
+  // Runtime.openPath needs the filesystem permission. It also unlocks the
+  // SDK's built-in bridge commands, the JavaScript window API and the
+  // Effects file_access binding; none of them may be in use.
+  assert.deepEqual(runnerPermissions(read("src/app.zig")), [
+    "native_sdk.security.permission_filesystem",
+  ]);
+  assert.match(read("src/app.zig"), /\.js_window_api = false,/);
+  assert.match(
+    read("src/bridge/policy.zig"),
+    /pub fn builtin\(_: Mode\) native_sdk\.BridgePolicy \{\s*return \.\{\s*\.enabled = false,\s*\};\s*\}/,
+  );
+  // Automation builds widen the built-in commands' origins, never `enabled`.
+  assert.match(
+    read("src/automation/enabled.zig"),
+    /\.enabled = base\.enabled,/,
+  );
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(sdkEffectsUses(read(file)), [], file);
+  // The checks bite.
+  for (const sample of [
+    'const sdk = @import("native_sdk");\nconst Effects = sdk.Effects(Msg);',
+    'const native_sdk = @import("native_sdk");\nvar event: native_sdk.EffectChannelEvent = undefined;',
+    'const n = @import("native_sdk");\nconst Handle = n.runtime.ChannelHandle;',
+    'fx.startChannelSource(1, launches, "native-sdk.app.launches", "confirm");',
+    'fx.hostRequest(.{ .key = 3, .name = "native-sdk.app.launchReply" });',
+    "options.file_access = .{ .roots = &.{}, .permitted = true };",
+  ])
+    assert.notDeepEqual(sdkEffectsUses(sample), [], sample);
+  assert.deepEqual(
+    sdkEffectsUses(
+      'const native_sdk = @import("native_sdk");\nswitch (event) { .effects_wake => {}, else => {} }',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    runnerPermissions(
+      '.security = .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
+    ),
+    ["native_sdk.security.permission_filesystem", '"window"'],
+  );
 });
 
 test("Host URL handoff preserves denied WebView navigation", () => {
