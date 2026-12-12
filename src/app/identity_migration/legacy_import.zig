@@ -1,37 +1,43 @@
 //! Transition T4, part of 正式版身份迁移 in docs/transition-compatibility.md:
-//! importing, with the user's consent, the old credentials the identity
-//! migration could not read on its own. On macOS the migration reads old
-//! keychain entries only through the helper (keychain_helper/); an entry the
-//! helper may not read without asking the user leaves its owner to the user
-//! (`user_action` in the record).
+//! the old macOS keychain entries the identity migration leaves for the
+//! user. Reading an entry another program created makes macOS ask the user,
+//! so the migration reads none at startup; it notes, by owner and by entry,
+//! which old entries exist (`Record.waiting`), and the user imports them
+//! when they agree to.
 //!
-//! The values the user typed in, Models' keys and MCP's secrets, can then be
-//! imported. The user asks for it once (the Bridge command
-//! `metawork.identity.legacyCredentials`), and at the next launch, before
-//! any owner reads a credential, the main program reads each old value
-//! itself, which makes macOS ask the user once per entry; the migration's
-//! own mover then writes, checks and retires it. Owners therefore never see
-//! a credential change under them. What the user declines stays missing,
-//! and the import can be asked for again. Account's refresh token and MCP's
-//! OAuth grants are never imported: signing in and authorizing again replace
-//! them without asking for keychain access.
+//! The values the user typed in, Models' keys and the secrets entered into
+//! MCP connections, can be imported. The user asks for it once (the Bridge
+//! command `metawork.identity.legacyCredentials`), and at the next launch,
+//! before any owner reads a credential, the main program reads each old
+//! value through the store, which makes macOS ask the user once per entry;
+//! the migration's own mover then writes, checks and retires it. Owners
+//! therefore never see a credential change under them. What the user
+//! declines stays waiting and can be asked for again. Account's refresh
+//! token and MCP's OAuth authorizations are never imported: signing in and
+//! authorizing again replace them without a keychain dialog.
 //!
-//! Only the switched release build on macOS can have anything to import.
+//! Every launch also settles the list without reading anything: an old
+//! entry whose value the new service already holds, or that its owner no
+//! longer refers to, is retired and leaves the list; one that is gone just
+//! leaves it. An owner is done once nothing of it waits.
+//!
+//! Only the switched release build on macOS can have anything waiting.
 //! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
 //! the release that switches to the release identity.
 //! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
-//! Remove together: this file; its call in root.zig and its Bridge host in
-//! src/app.zig; the record's import fields; the command
-//! `metawork.identity.legacyCredentials` (src/bridge/commands.zig, app.zon,
-//! src/bridge/dispatcher.zig, frontend/src/bridge/); the Renderer feature
+//! Remove together: this file and credentials_macos.zig; their calls in
+//! root.zig and the Bridge host in src/app.zig; the record's `waiting` and
+//! import fields; the command `metawork.identity.legacyCredentials`
+//! (src/bridge/commands.zig, app.zon, src/bridge/dispatcher.zig,
+//! frontend/src/bridge/); the Renderer feature
 //! frontend/src/features/legacy-import/ with its two uses in
-//! frontend/src/app/App.tsx and its texts; the guard entries. The keychain
-//! helper goes in the same change (keychain_helper/main.zig).
-//! Left on users' machines after removal: the entries left for the user that
-//! were never imported, under the retired services.
+//! frontend/src/app/App.tsx and its texts; the guard entries.
+//! Left on users' machines after removal: the old entries still waiting,
+//! under the retired services.
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const log = @import("metawork_log_contract");
+const account_store = @import("account_credential_store");
 const models_providers = @import("product_models_providers");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const startup = @import("../startup_migration.zig");
@@ -39,6 +45,9 @@ const mcp_startup = @import("../mcp_startup.zig");
 const root = @import("root.zig");
 const record_api = @import("record.zig");
 const credentials = @import("credentials.zig");
+const credentials_macos = @import("credentials_macos.zig");
+
+const max_secret = native_sdk.platform.max_credential_secret_bytes;
 
 pub const Action = enum {
     describe,
@@ -49,8 +58,8 @@ pub const Action = enum {
 };
 
 pub const Description = struct {
-    /// Old values that wait for the user's consent: the owners' entries
-    /// left for the user that have no value under the new service.
+    /// Old values that can be imported: waiting, still there, and with no
+    /// value under the new service.
     items: u32 = 0,
     /// The one-time notice is still to be shown.
     notice: bool = false,
@@ -60,8 +69,9 @@ pub const Description = struct {
     sign_in: bool = false,
 };
 
-/// Describes what waits, and records the user's answer to it.
-pub fn run(context: startup.BeforeCredentials, services: root.Services, store: credentials.Store, action: Action) !Description {
+/// Describes what waits, and records the user's answer to it. Reads no old
+/// value: whether an old entry is there comes from `presence`.
+pub fn run(context: startup.BeforeCredentials, services: root.Services, store: credentials.Store, presence: credentials.Presence, action: Action) !Description {
     var arena = std.heap.ArenaAllocator.init(context.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -73,21 +83,14 @@ pub fn run(context: startup.BeforeCredentials, services: root.Services, store: c
     var record = (try record_api.read(a, context.io, context.files, dir)) orelse return .{};
     var description: Description = .{ .requested = record.import_requested };
     inline for (.{ .models, .mcp }) |owner| {
-        if (@field(record, @tagName(owner)) == .user_action) {
-            const owner_services: credentials.Services = @field(services, @tagName(owner));
-            for (try importAccounts(a, context, owner)) |account| {
-                var buffer: [native_sdk.platform.max_credential_secret_bytes]u8 = undefined;
-                defer std.crypto.secureZero(u8, &buffer);
-                if (try store.get_fn(store.context, .{ .service = owner_services.new, .account = account }, &buffer) == null)
-                    description.items += 1;
-            }
+        const owner_services: credentials.Services = @field(services, @tagName(owner));
+        for (try importable(a, context, owner, @field(record.waiting, @tagName(owner)))) |account| {
+            if (try holds(store, owner_services.new, account)) continue;
+            if (try presence.present_fn(presence.context, .{ .service = owner_services.old, .account = account }))
+                description.items += 1;
         }
     }
-    if (record.account == .user_action) {
-        var buffer: [native_sdk.platform.max_credential_secret_bytes]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buffer);
-        description.sign_in = try store.get_fn(store.context, .{ .service = services.account.new, .account = account_token }, &buffer) == null;
-    }
+    description.sign_in = record.waiting.account.len != 0 and !try holds(store, services.account.new, account_store.refresh_token_account);
     const answered = record.import_notice_answered;
     switch (action) {
         .describe => {},
@@ -106,23 +109,72 @@ pub fn run(context: startup.BeforeCredentials, services: root.Services, store: c
     return description;
 }
 
-const account_token = @import("account_credential_store").refresh_token_account;
-
 /// `run` against the platform credential store. Main thread only.
 pub fn runNative(context: startup.BeforeCredentials, action: Action) !Description {
     var native: credentials.NativeStore = .{ .runtime = context.runtime };
-    return run(context, root.release_services, native.store(), action);
+    var presence: credentials_macos.Presence = .{};
+    return run(context, root.release_services, native.store(), presence.presence(), action);
 }
 
-/// At the launch after the user asked, before any owner reads a credential:
-/// each value left for the user is read through `reader` (the main program,
-/// so macOS asks the user) and moved like the migration moves it. Each one
-/// stands on its own; an owner is done once all of its values are.
+/// Every launch, before any owner reads a credential: retires the waiting
+/// old entries that no longer wait (the new service holds a value, or the
+/// owner no longer refers to them), drops those that are gone, and marks an
+/// owner done once nothing of it waits. Reads no old value.
+pub fn settle(context: startup.BeforeCredentials, services: root.Services, store: credentials.Store, presence: credentials.Presence) !void {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = try std.Io.Dir.cwd().openDir(context.io, context.data_dir, .{ .follow_symlinks = false });
+    defer dir.close(context.io);
+    var record = (try record_api.read(a, context.io, context.files, dir)) orelse return;
+    var changed = false;
+    inline for (.{ .account, .models, .mcp }) |owner| {
+        const state = &@field(record, @tagName(owner));
+        const waiting = &@field(record.waiting, @tagName(owner));
+        if (state.* == .user_action) {
+            const owner_services: credentials.Services = @field(services, @tagName(owner));
+            const step: log.IdentityMigrationStep = owner;
+            if (referred(a, context, owner)) |current| {
+                // Account's halves stand or go together, by the token.
+                const signed_in = owner == .account and try holds(store, owner_services.new, account_store.refresh_token_account);
+                var kept: std.ArrayList([]const u8) = .empty;
+                for (waiting.*) |account| {
+                    const old: credentials.Key = .{ .service = owner_services.old, .account = account };
+                    if (!try presence.present_fn(presence.context, old)) continue;
+                    const replaced = if (owner == .account) signed_in else try holds(store, owner_services.new, account);
+                    // An owner without its file keeps the old entries: a file
+                    // set aside is recovery evidence, and so are they.
+                    const dropped = if (current) |referred_now| !contains(referred_now, account) else false;
+                    if (replaced or dropped) {
+                        if (try retire(owner_services, store, presence, account)) continue;
+                    }
+                    try kept.append(a, account);
+                }
+                if (kept.items.len != waiting.len) {
+                    changed = true;
+                    waiting.* = kept.items;
+                    if (kept.items.len == 0) {
+                        state.* = .done;
+                        log.identityMigration(context.sink, step, .done, 0, 0, null);
+                    }
+                }
+            } else |err| log.identityMigration(context.sink, step, .user_action, 0, 0, err);
+        }
+    }
+    if (changed) try record_api.write(context.allocator, context.io, context.files, dir, record, null);
+}
+
+/// At the launch after the user asked: each importable entry still waiting
+/// is read through `reader` (the store, so macOS asks the user) and moved
+/// like the migration moves it. Each one stands on its own. An entry whose
+/// value the new service already holds is retired unread; one that is gone
+/// leaves the list.
 pub fn importAtLaunch(
     context: startup.BeforeCredentials,
     services: root.Services,
     store: credentials.Store,
     reader: credentials.LegacyReader,
+    presence: credentials.Presence,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(context.allocator);
     defer arena.deinit();
@@ -137,60 +189,93 @@ pub fn importAtLaunch(
     try record_api.write(context.allocator, context.io, context.files, dir, record, null);
     inline for (.{ .models, .mcp }) |owner| {
         const state = &@field(record, @tagName(owner));
+        const waiting = &@field(record.waiting, @tagName(owner));
         if (state.* == .user_action) {
             const owner_services: credentials.Services = @field(services, @tagName(owner));
             const step: log.IdentityMigrationStep = owner;
-            if (importAccounts(a, context, owner)) |accounts| {
+            if (importable(a, context, owner, waiting.*)) |accounts| {
                 var moved: usize = 0;
-                var left: usize = 0;
-                for (accounts) |account| {
-                    // What already moved is not read again: reading an old
-                    // entry here asks the user.
-                    var buffer: [native_sdk.platform.max_credential_secret_bytes]u8 = undefined;
-                    defer std.crypto.secureZero(u8, &buffer);
-                    if (try store.get_fn(store.context, .{ .service = owner_services.new, .account = account }, &buffer) != null) continue;
-                    const report = try credentials.move(&.{.{ .move = account }}, owner_services, store, reader, .delete_or_overwrite, null);
-                    moved += report.moved;
-                    if (report.result != .done) left += 1;
+                var kept: std.ArrayList([]const u8) = .empty;
+                for (waiting.*) |account| {
+                    const finished = if (!contains(accounts, account)) false else finished: {
+                        const old: credentials.Key = .{ .service = owner_services.old, .account = account };
+                        // Never asks for what is not there.
+                        if (!try presence.present_fn(presence.context, old)) break :finished true;
+                        // Nor for what already moved: that only goes.
+                        if (try holds(store, owner_services.new, account))
+                            break :finished try retire(owner_services, store, presence, account);
+                        const report = try credentials.move(&.{.{ .move = account }}, owner_services, store, reader, .delete_or_overwrite, presence, null);
+                        moved += report.moved;
+                        break :finished report.result == .done;
+                    };
+                    if (!finished) try kept.append(a, account);
                 }
-                if (left == 0) state.* = .done;
-                log.identityMigration(context.sink, step, if (left == 0) .done else .user_action, moved, 0, null);
+                waiting.* = kept.items;
+                if (kept.items.len == 0) state.* = .done;
+                log.identityMigration(context.sink, step, if (kept.items.len == 0) .done else .user_action, moved, 0, null);
             } else |err| log.identityMigration(context.sink, step, .user_action, 0, 0, err);
         }
     }
     try record_api.write(context.allocator, context.io, context.files, dir, record, null);
 }
 
-/// The accounts an owner can have imported, read-only through its own code:
-/// every key Models refers to, and MCP's secrets apart from OAuth grants.
-fn importAccounts(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal)) ![]const []const u8 {
+/// Retires one old entry without reading it; false when the store failed,
+/// and the entry keeps waiting.
+fn retire(services: credentials.Services, store: credentials.Store, presence: credentials.Presence, account: []const u8) !bool {
+    return try credentials.discard(account, services, store, presence, null) == .done;
+}
+
+fn holds(store: credentials.Store, service: []const u8, account: []const u8) !bool {
+    var buffer: [max_secret]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    return try store.get_fn(store.context, .{ .service = service, .account = account }, &buffer) != null;
+}
+
+fn contains(accounts: []const []const u8, account: []const u8) bool {
+    for (accounts) |candidate| if (std.mem.eql(u8, candidate, account)) return true;
+    return false;
+}
+
+/// The waiting entries an owner can have imported: every Models key, and of
+/// MCP only the secrets entered into a connection.
+fn importable(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal), waiting: []const []const u8) ![]const []const u8 {
     switch (owner) {
-        .models => {
-            var dir = (try openOptional(context.io, context.models_dir)) orelse return &.{};
-            defer dir.close(context.io);
-            const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return &.{};
-            return accounts.live;
-        },
+        .models => return waiting,
         .mcp => {
             var dir = (try openOptional(context.io, context.mcp_dir)) orelse return &.{};
             defer dir.close(context.io);
-            const locators = (try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse return &.{};
-            const grants = (try mcp_configuration.readOAuthGrantLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse &.{};
-            return apartFrom(a, locators, grants);
+            const entered = (try mcp_configuration.readEnteredSecretLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse return &.{};
+            var accounts: std.ArrayList([]const u8) = .empty;
+            for (waiting) |account| if (contains(entered, account)) try accounts.append(a, account);
+            return accounts.items;
         },
         else => @compileError("not an importing owner"),
     }
 }
 
-/// `locators` without those in `grants`, in their order.
-fn apartFrom(a: std.mem.Allocator, locators: []const []const u8, grants: []const []const u8) ![]const []const u8 {
-    var accounts: std.ArrayList([]const u8) = .empty;
-    for (locators) |locator| {
-        for (grants) |grant| {
-            if (std.mem.eql(u8, grant, locator)) break;
-        } else try accounts.append(a, locator);
+/// What an owner refers to now, read-only through its own code; null when
+/// it has no file to refer from.
+fn referred(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal)) !?[]const []const u8 {
+    switch (owner) {
+        .account => {
+            const accounts = try a.alloc([]const u8, 2);
+            accounts[0] = account_store.refresh_token_account;
+            accounts[1] = account_store.refresh_in_flight_account;
+            return accounts;
+        },
+        .models => {
+            var dir = (try openOptional(context.io, context.models_dir)) orelse return null;
+            defer dir.close(context.io);
+            const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return null;
+            return accounts.live;
+        },
+        .mcp => {
+            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return null;
+            defer dir.close(context.io);
+            return try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits);
+        },
+        else => @compileError("not a credential owner"),
     }
-    return accounts.items;
 }
 
 fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
@@ -198,13 +283,4 @@ fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
         error.FileNotFound => null,
         else => err,
     };
-}
-
-test "identity migration imports MCP's secrets apart from its OAuth grants" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const accounts = try apartFrom(arena.allocator(), &.{ "v1/header", "v1/access", "v1/client", "v1/refresh" }, &.{ "v1/access", "v1/refresh" });
-    try std.testing.expectEqual(@as(usize, 2), accounts.len);
-    try std.testing.expectEqualStrings("v1/header", accounts[0]);
-    try std.testing.expectEqualStrings("v1/client", accounts[1]);
 }

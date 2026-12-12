@@ -712,9 +712,9 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 ## 旧版留下的凭据
 
-过渡兼容，见[过渡兼容](transition-compatibility.md#正式版身份迁移)。macOS 上身份迁移读不到、需要用户同意才能迁移的旧模型 API Key 和连接器密钥，由 Host 记在身份迁移的记录里；Renderer 只显示一次性说明和设置里的入口，并把用户的回答交给 Host。导入不在这条命令里发生：Host 把它安排到下次启动，在任何 owner 读凭据之前由主程序逐项读取，macOS 每项询问一次。
+过渡兼容，见[过渡兼容](transition-compatibility.md#正式版身份迁移)。macOS 上读旧钥匙串条目会弹系统对话框，身份迁移在启动时一个都不读，把旧条目按 owner、按条目记在迁移记录里，留给用户；Renderer 只显示一次性说明和设置里的入口，并把用户的回答交给 Host。导入不在这条命令里发生：Host 把它安排到下次启动，在任何 owner 读凭据之前由主程序逐项读取，macOS 每项询问一次。
 
-- `metawork.identity.legacyCredentials`：同步命令，要求当前连接的窗口并在主线程处理。payload 为 `{ action }`，`action = describe | request | dismiss`，未知字段和其他取值拒绝。`request` 安排下次启动时导入，并视为已回答说明；`dismiss` 只回答说明，入口仍保留。结果为 `{ items, notice, requested, signIn }`：`items` 是还在等用户同意的项数；`notice` 表示一次性说明还没回答；`requested` 表示导入已安排在下次启动；`signIn` 表示登录状态没有迁移、用户也还没有重新登录。只有切换到正式版身份以后的 macOS 正式版构建会有内容，其他构建的结果各项为 0 或 false。Host 读不出或记不下时返回错误。
+- `metawork.identity.legacyCredentials`：同步命令，要求当前连接的窗口并在主线程处理。payload 为 `{ action }`，`action = describe | request | dismiss`，未知字段和其他取值拒绝。`request` 安排下次启动时导入，并视为已回答说明；`dismiss` 只回答说明，入口仍保留。结果为 `{ items, notice, requested, signIn }`：`items` 是可以导入的项数：还在等用户、旧条目确实存在、新服务名下还没有值的模型 API Key 和连接器里填的密钥；`notice` 表示一次性说明还没回答；`requested` 表示导入已安排在下次启动；`signIn` 表示登录状态没有迁移、用户也还没有重新登录。只有切换到正式版身份以后的 macOS 正式版构建会有内容，其他构建的结果各项为 0 或 false。Host 读不出或记不下时返回错误。
 
 ## Composer 草稿
 

@@ -17,6 +17,14 @@
 //! Account's refresh token and the in-flight marker bound to it move as one
 //! unit: either the old pair moves, or, once the new service holds either
 //! of them with a value of its own, the new pair stands and both old ones go.
+//!
+//! That is `move`, on Windows, where the store answers for every service
+//! of the user. On macOS an old keychain entry can be read only by asking
+//! the user, so startup reads none: `leave` only finds, without reading a
+//! value, which old entries exist; it retires those whose value the new
+//! service already holds, and leaves the rest for the user to import
+//! (legacy_import.zig). Items stand on their own: one that fails or waits
+//! never stops the next.
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const faults_api = @import("faults.zig");
@@ -46,21 +54,27 @@ pub const Store = struct {
     }
 };
 
-pub const ReadError = error{
-    StoreFailed,
-    /// Reading would need the user: the macOS helper is missing or refused.
-    NeedsUser,
-};
+pub const ReadError = error{StoreFailed};
 
-/// Where old values are read. On Windows the store itself; on macOS the
-/// helper signed as the retired identity, because the store would ask the
-/// user before letting the release identity read them.
+/// Where old values are read: the store itself. On macOS that asks the user
+/// once per entry, so only an import the user asked for reads there.
 pub const LegacyReader = struct {
     context: *anyopaque,
     read_fn: *const fn (*anyopaque, Key, []u8) ReadError!?[]const u8,
 
     fn read(self: LegacyReader, key: Key, buffer: []u8) ReadError!?[]const u8 {
         return self.read_fn(self.context, key, buffer);
+    }
+};
+
+/// Whether an entry exists, found without reading its value: on macOS an
+/// attributes-only query, which never asks the user.
+pub const Presence = struct {
+    context: *anyopaque,
+    present_fn: *const fn (*anyopaque, Key) StoreError!bool,
+
+    fn present(self: Presence, key: Key) StoreError!bool {
+        return self.present_fn(self.context, key);
     }
 };
 
@@ -102,8 +116,6 @@ pub const Result = enum {
     done,
     /// Something failed; the next launch tries again.
     retry,
-    /// Some old values can be read only with the user's consent.
-    user_action,
 };
 
 pub const Report = struct {
@@ -147,13 +159,16 @@ const Buffers = struct {
     }
 };
 
-const Failure = error{ Retry, NeedsUser };
+const Failure = error{Retry};
 
 const Mover = struct {
     services: Services,
     store: Store,
-    reader: LegacyReader,
+    reader: ?LegacyReader,
     retire: Retire,
+    /// Where an entry must exist before it is overwritten: the store would
+    /// create one that does not.
+    presence: ?Presence,
     faults: ?*faults_api.Faults,
     report: Report = .{ .result = .done },
 
@@ -161,10 +176,9 @@ const Mover = struct {
     /// an earlier retirement left, which is no credential and never moves.
     fn readOld(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!?[]const u8 {
         try faults_api.step(self.faults);
-        const value = self.reader.read(.{ .service = self.services.old, .account = account }, buffer) catch |err| switch (err) {
-            error.NeedsUser => return error.NeedsUser,
-            error.StoreFailed => return error.Retry,
-        } orelse return null;
+        const reader = self.reader orelse unreachable;
+        const read = reader.read(.{ .service = self.services.old, .account = account }, buffer) catch return error.Retry;
+        const value = read orelse return null;
         return if (std.mem.eql(u8, value, retired_value)) null else value;
     }
 
@@ -198,8 +212,42 @@ const Mover = struct {
         try faults_api.step(self.faults);
         if (self.store.delete(key)) |_| return else |_| {}
         if (self.retire == .delete) return error.Retry;
+        if (self.presence) |presence| if (!(presence.present(key) catch return error.Retry)) return;
         try faults_api.step(self.faults);
         self.store.set(key, retired_value) catch return error.Retry;
+    }
+
+    fn present(self: *Mover, key: Key) (faults_api.Crash || Failure)!bool {
+        try faults_api.step(self.faults);
+        const presence = self.presence orelse unreachable;
+        return presence.present(key) catch error.Retry;
+    }
+
+    fn holdsNew(self: *Mover, account: []const u8, buffer: []u8) (faults_api.Crash || Failure)!bool {
+        return try self.readNew(account, buffer) != null;
+    }
+
+    /// macOS: one old entry, never read. Retired when the new service holds
+    /// a value; noted as waiting for the user when it does not.
+    fn leaveOne(self: *Mover, account: []const u8, waiting: *std.ArrayList([]const u8), allocator: std.mem.Allocator, buffers: *Buffers) (faults_api.Crash || Failure || std.mem.Allocator.Error)!void {
+        if (!try self.present(.{ .service = self.services.old, .account = account })) return;
+        if (try self.holdsNew(account, &buffers.new_token)) return self.retireOld(account);
+        try waiting.append(allocator, account);
+    }
+
+    /// Account's pair, never read: once the new service holds either half,
+    /// both old halves go; otherwise both wait.
+    fn leavePair(self: *Mover, pair: Pair, waiting: *std.ArrayList([]const u8), allocator: std.mem.Allocator, buffers: *Buffers) (faults_api.Crash || Failure || std.mem.Allocator.Error)!void {
+        const old_token = try self.present(.{ .service = self.services.old, .account = pair.token });
+        const old_marker = try self.present(.{ .service = self.services.old, .account = pair.marker });
+        if (!old_token and !old_marker) return;
+        if (try self.holdsNew(pair.token, &buffers.new_token) or try self.holdsNew(pair.marker, &buffers.new_marker)) {
+            if (old_token) try self.retireOld(pair.token);
+            if (old_marker) try self.retireOld(pair.marker);
+            return;
+        }
+        if (old_token) try waiting.append(allocator, pair.token);
+        if (old_marker) try waiting.append(allocator, pair.marker);
     }
 
     fn moveOne(self: *Mover, account: []const u8, buffers: *Buffers) (faults_api.Crash || Failure)!void {
@@ -254,32 +302,82 @@ fn ownValue(new: ?[]const u8, old: ?[]const u8) bool {
     return !std.mem.eql(u8, current, previous);
 }
 
-/// Runs `ops` in order. Stops at the first failure or at the first value
-/// only the user can release; what it already did stays done.
+/// Runs every op in order; one that fails is tried again at the next
+/// launch and does not stop the others.
 pub fn move(
     ops: []const Op,
     services: Services,
     store: Store,
     reader: LegacyReader,
     retire: Retire,
+    presence: ?Presence,
     faults: ?*faults_api.Faults,
 ) faults_api.Crash!Report {
     var buffers: Buffers = .{};
     defer buffers.clear();
-    var mover: Mover = .{ .services = services, .store = store, .reader = reader, .retire = retire, .faults = faults };
+    var mover: Mover = .{ .services = services, .store = store, .reader = reader, .retire = retire, .presence = presence, .faults = faults };
+    var failed = false;
     for (ops) |op| {
         const outcome = switch (op) {
             .move => |account| mover.moveOne(account, &buffers),
             .pair => |pair| mover.movePair(pair, &buffers),
             .discard => |account| mover.retireOld(account),
         };
-        outcome catch |err| return mover.report.end(switch (err) {
+        outcome catch |err| switch (err) {
             error.InjectedCrash => return error.InjectedCrash,
-            error.Retry => .retry,
-            error.NeedsUser => .user_action,
-        });
+            error.Retry => failed = true,
+        };
     }
-    return mover.report;
+    return mover.report.end(if (failed) .retry else .done);
+}
+
+/// Retires one old entry without reading it: deleted, or overwritten where
+/// it may not be deleted and still exists.
+pub fn discard(account: []const u8, services: Services, store: Store, presence: Presence, faults: ?*faults_api.Faults) faults_api.Crash!Result {
+    var mover: Mover = .{ .services = services, .store = store, .reader = null, .retire = .delete_or_overwrite, .presence = presence, .faults = faults };
+    mover.retireOld(account) catch |err| switch (err) {
+        error.InjectedCrash => return error.InjectedCrash,
+        error.Retry => return .retry,
+    };
+    return .done;
+}
+
+/// What `leave` found: the old entries left for the user, in `allocator`.
+pub const Left = struct {
+    result: Result,
+    waiting: []const []const u8,
+};
+
+/// macOS at startup: reads no old value. Queued deletions are retired; an
+/// old entry whose value the new service already holds is retired; every
+/// other old entry that exists waits for the user. Entries that do not
+/// exist are skipped, so nothing waits that is not there.
+pub fn leave(
+    allocator: std.mem.Allocator,
+    ops: []const Op,
+    services: Services,
+    store: Store,
+    presence: Presence,
+    faults: ?*faults_api.Faults,
+) (faults_api.Crash || std.mem.Allocator.Error)!Left {
+    var buffers: Buffers = .{};
+    defer buffers.clear();
+    var mover: Mover = .{ .services = services, .store = store, .reader = null, .retire = .delete_or_overwrite, .presence = presence, .faults = faults };
+    var waiting: std.ArrayList([]const u8) = .empty;
+    var failed = false;
+    for (ops) |op| {
+        const outcome = switch (op) {
+            .move => |account| mover.leaveOne(account, &waiting, allocator, &buffers),
+            .pair => |pair| mover.leavePair(pair, &waiting, allocator, &buffers),
+            .discard => |account| mover.retireOld(account),
+        };
+        outcome catch |err| switch (err) {
+            error.InjectedCrash => return error.InjectedCrash,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Retry => failed = true,
+        };
+    }
+    return .{ .result = if (failed) .retry else .done, .waiting = waiting.items };
 }
 
 /// The platform credential store through the Native SDK. Main thread only.
