@@ -4,7 +4,7 @@ import {
   attentionStatus,
   quietStatus,
   type ShellStatus,
-} from "./command-bar-status.ts";
+} from "../stores/feedback-state.ts";
 
 export type ConnectionFailurePresentation = {
   titleId: MessageId;

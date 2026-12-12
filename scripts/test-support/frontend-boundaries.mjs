@@ -86,8 +86,11 @@ export const layers = {
       "platform",
     ],
   },
+  // stores/ may name a message by its catalog type: feedback records which
+  // message to show. The catalog itself, a value, stays out.
   stores: {
     values: ["stores", "contracts"],
+    types: ["i18n"],
     react: false,
     tsx: false,
   },

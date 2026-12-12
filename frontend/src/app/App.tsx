@@ -91,7 +91,7 @@ import {
   type ShellRoute,
   type ShellStatusState,
   type StatusAudience,
-} from "./command-bar-status.ts";
+} from "../stores/feedback-state.ts";
 import {
   connectionFailurePresentation,
   connectionStatus,

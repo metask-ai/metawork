@@ -215,6 +215,14 @@ const violationSamples = [
     { "stores/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
   ],
   ["R5", { "stores/x.ts": 'export * from "../i18n/context.ts";' }],
+  // stores/ names messages by their catalog type, never the catalog itself.
+  ["R5", { "stores/x.ts": 'import { translate } from "../i18n/runtime.ts";' }],
+  [
+    "R5",
+    {
+      "stores/x.ts": 'import { type MessageId, t } from "../i18n/context.ts";',
+    },
+  ],
   // was: components import neither bridge/ nor app-state/. They may now take
   // contract types, but no contract value and nothing from services/.
   [
@@ -570,6 +578,9 @@ test("the boundary check reads real imports, not text", () => {
     {
       "stores/store.ts":
         'import { emptyView } from "../contracts/contracts.ts";',
+      // A message named by its catalog type.
+      "stores/feedback-state.ts":
+        'import type { MessageId } from "../i18n/context.ts";',
       "contracts/contracts.ts": 'import { commands } from "./commands.ts";',
       "services/client.ts":
         'import { commands } from "../contracts/commands.ts";',
@@ -858,7 +869,7 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   const [app, shell, status, css] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
     readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "app", "command-bar-status.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "feedback-state.ts"), "utf8"),
     readFile(resolve(sourceRoot, "index.css"), "utf8"),
   ]);
   assert.match(
