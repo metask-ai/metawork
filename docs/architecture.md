@@ -285,10 +285,15 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
   8. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
   请求接住时 Task 若还不能送审核，之后才切到自动审批，送审核前会用同一个判断函数重新判一次：不能送审核的直接交给人；重新判断出错也交给人。
   授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
-- 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，按交互性二选一：
-  - **交互式 Session**：对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
-  - **无人值守的 Session**：碰到任何询问就会结束这次运行，所以不下发路由规则，ViewImage、ReadOffice 保持 allow。定时任务因此没有敏感读取和主机的判断，要等无人值守改为由 Product 代答以后再补。
+- 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，所有 Session 同一套：
+  - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
+  - 定时任务的 Session 也是这一套：Agent 不再区分交互方式，哪个 Run 没人看着是 Product 记在 Run 上的事实（见下一条）。
   - Core 规则的顺序是 deny → ask → allow；数据目录的 deny 只针对 Write/Edit，和这些 ask 规则不重叠。
+- 无人值守的等待由 Product 定界，Agent 只提供「无人应答」这个出口：
+  - 只有定时任务的触发记录开出的 Run 是 `noninteractive`（Run 上的事实）。它的请求和交互式一样先走上面的判断；要人时通知并等待，最长 2 小时（墙钟，Task 计时，Control 的一次性计时器到点唤醒），或到本计划下一次触发，以先到者为准。
+  - 到期时 Task 先写 `unanswered` 记录，再调 Agent 的 `releaseUiUnanswered`（链路方法 47）。回调因此返回 `UI_UNAVAILABLE`，AgentCore 用「没有人可问」的原文拒绝这一步，Run 继续。
+  - 计划再次到期时，Schedule 先问 Task「上一轮的当前 Run 是否无人值守且在等审批」（纯查询）；是的话只把「这个 Task 的下一次触发已到」登记给 Control 并推迟本次，Task 在自己的下一次生命周期协调里结束那次等待，此后该 Run 的请求一到就以无人应答结束。登记、不在 Schedule 的事务里改 Task，是 Product owner 整体方案的规则。
+  - 这个 Run 的提示带 `host:unattended-approval` 段（随 Run 的指令指纹下发），用户在同一 Task 里发起的 Run 不带。
 - 读取和抓取的目标由 Agent 在执行进程里确定，作为请求事实随待答请求交给 Product（`src/agent/session/permission_facts.zig`），Product 只做比较，不做 I/O。
   - **路径**：先照 AgentCore 自己的规则处理——去掉首尾空白，`~` 和 `~/` 展开为 home，相对路径拼到工作区，按字面折叠 `.` 和 `..`；再由 OS 解析出最终路径。Windows 上用 `GetFinalPathNameByHandleW`，只取属性权限，大小写、8.3 短名、junction、符号链接、结尾的点或空格、`::$DATA` 都会还原；不存在的路径取最近一个存在的祖先，接上其余部分。macOS 上用 `realpath`。硬链接认不出来。
   - **主机**：严格按 curl 的读法解析。带用户信息、反斜杠、百分号转义、空白的 URL，以及十进制整数、十六进制、八进制、缩写这类非标准写法的数字 IP，都没有主机；主机名转小写，去掉结尾的点。非 ASCII 主机在 Windows 上用 `IdnToAscii` 转换，与 curl 的 WinIDN 一致；其他平台上没有主机。超出转换缓冲区的主机也没有主机，不截断。
