@@ -78,7 +78,6 @@ import {
 import {
   attentionStatus,
   beginFeedback,
-  createFeedbackState,
   clearSecurityFeedback,
   dismissFeedback,
   observeFeedback,
@@ -88,10 +87,11 @@ import {
   settleFeedback,
   type FeedbackToken,
   type ShellStatus,
-  type ShellRoute,
-  type ShellStatusState,
   type StatusAudience,
-} from "./command-bar-status.ts";
+} from "../stores/feedback-state.ts";
+import { feedbackStore } from "../stores/feedback.ts";
+import { feedbackWriter } from "../stores/feedback-writer.ts";
+import { useStore } from "../stores/react/use-store.ts";
 import {
   connectionFailurePresentation,
   connectionStatus,
@@ -112,10 +112,7 @@ import { ConnectionFailureScreen } from "../features/connection/ConnectionFailur
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
 import { accountFeedback } from "../features/account/account-feedback.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
-import {
-  SettingsPage,
-  type SettingsFocusTarget,
-} from "../features/settings/SettingsPage.tsx";
+import { SettingsPage } from "../features/settings/SettingsPage.tsx";
 import {
   LegacyImportNotice,
   LegacyImportSettingsRow,
@@ -242,6 +239,10 @@ import {
   useHostConnection,
   useHostSession,
 } from "../services/react/host.tsx";
+import {
+  useHostCommand,
+  useHostCommandPending,
+} from "../services/react/host-command.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -294,6 +295,12 @@ import { WorkspaceRemovalMenu } from "../features/workspaces/WorkspaceRemovalMen
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { PendingScopes } from "../stores/pendingScopes.ts";
+import type {
+  NavigationActions,
+  SettingsFocusTarget,
+  ShellRoute,
+} from "../stores/navigation.ts";
+import { NavigationProvider } from "../stores/react/navigation.ts";
 import {
   readyModelOptions,
   modelOptionId,
@@ -550,15 +557,7 @@ function AppContent() {
   const fileChangeRequestGeneration = useRef(0);
   const fileChangeFocusRequest = useRef(0);
   const fileChangeRequestsInFlight = useRef(new Set<string>());
-  const [statuses, setStatuses] =
-    useState<ShellStatusState>(createFeedbackState);
-  const feedbackRef = useRef(statuses);
-  const feedbackContext = useRef({
-    taskId: null as string | null,
-    scope: "",
-    route: "workbench" as ShellRoute,
-    settingsOpen: false,
-  });
+  const statuses = useStore(feedbackStore);
   const [stopFeedback, setStopFeedback] = useState<TaskStopFeedback[]>([]);
   const stopFeedbackController = useRef(
     new TaskStopFeedbackController(setStopFeedback),
@@ -572,7 +571,14 @@ function AppContent() {
     lastObservation: null as string | null,
   });
   const [accountBusy, setAccountBusy] = useState(false);
-  const [executionBusy, setExecutionBusy] = useState(false);
+  // The model configuration commands: custom providers, the catalog
+  // refresh, the defaults. One at a time, under the shared key other
+  // features watch; useHostCommand owns their generation checks.
+  const executionCommand = useHostCommand<{
+    accepted: boolean;
+    errorCode: string;
+  }>({ exclusive: true, refresh: true, refreshOnError: true });
+  const executionBusy = useHostCommandPending("models.configuration");
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
     useState<ApprovalMode | null>(null);
@@ -641,7 +647,10 @@ function AppContent() {
     retry: retryViewSynchronization,
   } = useHostSession();
   const hostConnection = useHostConnection();
-  const bridgeGenerationRef = useRef("0");
+  // The generation now, owned by the Host session, for the continuations
+  // here that still compare it after an await; useHostCommand takes them
+  // over as their features move.
+  const bridgeGenerationRef = hostConnection.generation;
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
@@ -686,7 +695,6 @@ function AppContent() {
   const taskPendingScopes = useRef(new PendingScopes());
   const cancelPendingTasks = useRef(new PendingScopes());
   const accountBusyRef = useRef<object | null>(null);
-  const executionBusyRef = useRef(false);
   const accountCancelBusyRef = useRef<object | null>(null);
   const workspaceBusyRef = useRef(false);
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
@@ -946,64 +954,14 @@ function AppContent() {
       }
     })();
   }
-  function updateFeedbackState(
-    update: (current: ShellStatusState) => ShellStatusState,
-  ) {
-    const next = update(feedbackRef.current);
-    feedbackRef.current = next;
-    setStatuses(next);
-  }
-  function beginOperationFeedback(source: string, audience: StatusAudience) {
-    const started = beginFeedback(feedbackRef.current, source, {
-      ...quietStatus("feedback.pending", audience),
-      local: true,
-    });
-    updateFeedbackState(() => started.state);
-    return started.token;
-  }
-  function settleOperationFeedback(
-    token: FeedbackToken,
-    status: ShellStatus | null,
-    diagnosticSecurityEpoch?: string,
-  ) {
-    updateFeedbackState((current) =>
-      settleFeedback(
-        current,
-        token,
-        status
-          ? {
-              ...status,
-              local: true,
-              diagnostic:
-                diagnosticSecurityEpoch &&
-                diagnosticSecurityEpoch === snapshotStore.get()?.securityEpoch
-                  ? status.diagnostic
-                  : undefined,
-            }
-          : null,
-        Boolean(status && localFeedbackApplicable(token.key, status.audience)),
-      ),
-    );
-  }
-  function observeLocalFeedback(source: string, status: ShellStatus | null) {
-    updateFeedbackState((current) =>
-      observeFeedback(
-        current,
-        source,
-        "result",
-        status ? { ...status, local: true } : null,
-        Boolean(status && localFeedbackApplicable(source, status.audience)),
-      ),
-    );
-  }
-  function localFeedbackApplicable(source: string, audience: StatusAudience) {
-    const context = feedbackContext.current;
-    if (context.settingsOpen || context.route !== "workbench") return false;
-    if (audience.scope === "task") return audience.taskId === context.taskId;
-    if (audience.scope === "workspace")
-      return source.endsWith(`:${context.scope}`);
-    return audience.scope === "execution";
-  }
+  // The feedback store's writes, under the names the call sites here use
+  // until their features take them over.
+  const {
+    update: updateFeedbackState,
+    begin: beginOperationFeedback,
+    settle: settleOperationFeedback,
+    observeLocal: observeLocalFeedback,
+  } = feedbackWriter;
   function observeAccountFeedback(
     account: AppSnapshot["account"],
     announce: boolean,
@@ -1087,8 +1045,6 @@ function AppContent() {
     setCancelPending({});
     resetAccountFeedback();
     updateFeedbackState(resetFeedback);
-    executionBusyRef.current = false;
-    setExecutionBusy(false);
     skillRefreshPending.current = false;
     setSkillRefreshRequest({ busy: false, error: null });
   }
@@ -1865,12 +1821,12 @@ function AppContent() {
       return changed ? { ...current, entries } : current;
     });
   }, [composerDraftScope, snapshot.taskIndex, snapshotLoaded]);
-  feedbackContext.current = {
+  feedbackWriter.setContext({
     taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
     scope: composerDraftScope,
     route,
     settingsOpen,
-  };
+  });
   const attachmentAudience = useRef({
     scope: composerDraftScope,
     generation: bridgeGeneration,
@@ -2625,7 +2581,6 @@ function AppContent() {
         taskReadingMemory.reading.clear();
         taskReadingMemory.processDisclosure.clear();
         taskReadingMemory.toolDisclosure.clear();
-        bridgeGenerationRef.current = generation;
         approvalRequestsRef.current.reset(generation);
         snapshotWriter.clear();
         setApprovalRequests({});
@@ -2949,17 +2904,17 @@ function AppContent() {
       setAccountBusy(true);
     }
     const request = ++accountFeedbackRequest.current.serial;
-    const epoch = feedbackRef.current.epoch;
+    const epoch = feedbackStore.get().epoch;
     const current = () =>
       request === accountFeedbackRequest.current.serial &&
-      epoch === feedbackRef.current.epoch;
+      epoch === feedbackStore.get().epoch;
     accountFeedbackRequest.current.awaitingSync = true;
     accountFeedbackRequest.current.unknown = null;
     accountFeedbackRequest.current.attemptId = null;
     let token: FeedbackToken;
     function startCycle(id: ShellStatus["id"]) {
       const started = beginFeedback(
-        feedbackRef.current,
+        feedbackStore.get(),
         "account:operation",
         quietStatus(id, { scope: "account" }),
       );
@@ -3047,7 +3002,7 @@ function AppContent() {
     accountBusyRef.current = pending;
     setAccountBusy(true);
     const started = beginFeedback(
-      feedbackRef.current,
+      feedbackStore.get(),
       "account:recharge",
       quietStatus("account.feedback.sending", { scope: "account" }),
     );
@@ -3082,25 +3037,10 @@ function AppContent() {
       errorCode: string;
     }>,
   ) {
-    if (bridgeUnavailable || executionBusyRef.current) return false;
-    executionBusyRef.current = true;
-    setExecutionBusy(true);
-    const generation = bridgeGenerationRef.current;
-    try {
-      const result = await invoke();
-      if (generation !== bridgeGenerationRef.current) return false;
-      await refreshCommittedView();
-      return generation === bridgeGenerationRef.current && result.accepted;
-    } catch {
-      if (generation === bridgeGenerationRef.current)
-        await refreshCommittedView();
-      return false;
-    } finally {
-      if (generation === bridgeGenerationRef.current) {
-        executionBusyRef.current = false;
-        setExecutionBusy(false);
-      }
-    }
+    const outcome = await executionCommand.run(invoke, {
+      key: "models.configuration",
+    });
+    return outcome.kind === "settled" && outcome.value.accepted;
   }
   async function mutateAutomaticWorkspaceRoot(
     invoke: () => Promise<{
@@ -3601,6 +3541,26 @@ function AppContent() {
       settingsRestoreFocus.current = null;
     });
   }
+  // The navigation features may ask for. Its implementation stays here until
+  // the navigation PR moves it to app/navigation.ts; the provided object is
+  // stable and calls the functions of the latest render.
+  const navigation = useRef<NavigationActions | null>(null);
+  navigation.current = {
+    openTask,
+    openNewTaskDraft,
+    openAppPage,
+    openSettings,
+  };
+  const navigationActions = useMemo<NavigationActions>(
+    () => ({
+      openTask: (taskId) => navigation.current?.openTask(taskId),
+      openNewTaskDraft: (projectId) =>
+        navigation.current?.openNewTaskDraft(projectId),
+      openAppPage: (route) => navigation.current?.openAppPage(route),
+      openSettings: (target) => navigation.current?.openSettings(target),
+    }),
+    [],
+  );
   function rememberHandoff(draft: HandoffDraft) {
     draftStore.set(
       { kind: "handoff", operationId: draft.operationId },
@@ -7672,9 +7632,11 @@ function AppContent() {
     </AppShell>
   );
   return (
-    <FileMenuProvider value={fileMenuHandler}>
-      {shell}
-      {feedbackDialog}
-    </FileMenuProvider>
+    <NavigationProvider value={navigationActions}>
+      <FileMenuProvider value={fileMenuHandler}>
+        {shell}
+        {feedbackDialog}
+      </FileMenuProvider>
+    </NavigationProvider>
   );
 }

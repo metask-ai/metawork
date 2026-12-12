@@ -36,7 +36,7 @@ import {
   GlobalInstructionsSettings,
   type GlobalInstructionsActions,
 } from "./GlobalInstructionsSettings.tsx";
-export type SettingsFocusTarget = "title" | "account" | "models" | "archived";
+import type { SettingsFocusTarget } from "../../stores/navigation.ts";
 
 type SettingsSection =
   "general" | "account" | "models" | "instructions" | "archived" | "about";

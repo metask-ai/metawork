@@ -17,7 +17,7 @@ const { SkillsPage, filterSkills } = await vite.ssrLoadModule(
   "/src/features/skills/SkillsPage.tsx",
 );
 const { statusVisibleInCommandBar } = await vite.ssrLoadModule(
-  "/src/app/command-bar-status.ts",
+  "/src/stores/feedback-state.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");

@@ -215,6 +215,14 @@ const violationSamples = [
     { "stores/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
   ],
   ["R5", { "stores/x.ts": 'export * from "../i18n/context.ts";' }],
+  // stores/ names messages by their catalog type, never the catalog itself.
+  ["R5", { "stores/x.ts": 'import { translate } from "../i18n/runtime.ts";' }],
+  [
+    "R5",
+    {
+      "stores/x.ts": 'import { type MessageId, t } from "../i18n/context.ts";',
+    },
+  ],
   // was: components import neither bridge/ nor app-state/. They may now take
   // contract types, but no contract value and nothing from services/.
   [
@@ -279,6 +287,43 @@ const violationSamples = [
         'import { useHostSession } from "../services/react/host.tsx";',
     },
   ],
+  // stores/react/ binds the stores to React: it takes stores/ and
+  // contracts/ only, and nothing below it takes it.
+  [
+    "R5",
+    {
+      "stores/selectors.ts": 'import { useStore } from "./react/use-store.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/react/x.ts":
+        'import type { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/react/x.ts":
+        'import { useHostSession } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/react/x.ts":
+        'import { useNavigationActions } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/x.tsx":
+        'import { useNavigationActions } from "../stores/react/navigation.ts";',
+    },
+  ],
+  ["R4", { "stores/react/x.ts": 'import { y } from "../../features/x/y.ts";' }],
   // R6: the transport and the store stay React-free.
   ["R6", { "services/connection.ts": 'import { useState } from "react";' }],
   [
@@ -300,6 +345,8 @@ const violationSamples = [
   // was: app-state/ is React-free and holds no .tsx.
   ["R6", { "stores/x.ts": 'import { useMemo } from "react";' }],
   ["R6", { "stores/x.tsx": "export const x = 1;" }],
+  // Their React binding holds no views.
+  ["R6", { "stores/react/view.tsx": "export const view = <div />;" }],
   // R7: only a feature's hooks and app/provider.tsx get the Host client.
   [
     "R7",
@@ -402,6 +449,64 @@ const violationSamples = [
         'import { useHostConnection } from "./services/react/host.tsx";',
     },
   ],
+  // HostProvider makes a connection and takes the command bar port: only
+  // app/ renders it.
+  [
+    "R7",
+    {
+      "features/x/y.tsx":
+        'import { HostProvider } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { HostProvider as Host } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    { "main.tsx": 'import { HostProvider } from "./services/react/host.tsx";' },
+  ],
+  // The runtime of the shared hooks stays inside services/react, types
+  // included, even for a feature's hooks and app/.
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { useHostRuntime } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import type { HostRuntime } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'export { HostPendingContext } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "app/provider.tsx":
+        'import { HostRuntimeContext } from "../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "app/App.tsx":
+        'const runtime = import("../services/react/runtime.ts");\nexport {};',
+    },
+  ],
+  ["R7", { "main.tsx": 'import "./services/react/runtime.ts";' }],
   // R8: only app/ imports a store's write side, types included.
   [
     "R8",
@@ -482,6 +587,35 @@ const violationSamples = [
     {
       "stores/snapshot.ts":
         'type W = import("./snapshot-writer.ts").SnapshotWrite;\nexport {};',
+    },
+  ],
+  // Only app/ provides what it implements for features.
+  [
+    "R8",
+    {
+      "features/x/y.tsx":
+        'import { NavigationProvider } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import * as navigation from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'export { NavigationProvider as Provider } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "main.tsx":
+        'import { NavigationProvider } from "./stores/react/navigation.ts";',
     },
   ],
   // R9, was: window.zero only in bridge/ (now services/).
@@ -570,6 +704,9 @@ test("the boundary check reads real imports, not text", () => {
     {
       "stores/store.ts":
         'import { emptyView } from "../contracts/contracts.ts";',
+      // A message named by its catalog type.
+      "stores/feedback-state.ts":
+        'import type { MessageId } from "../i18n/context.ts";',
       "contracts/contracts.ts": 'import { commands } from "./commands.ts";',
       "services/client.ts":
         'import { commands } from "../contracts/commands.ts";',
@@ -618,6 +755,33 @@ test("the boundary check reads real imports, not text", () => {
       // app/ holds the Host connection: the acceptance hub and the scope.
       "app/navigation.ts":
         'import { useHostConnection } from "../services/react/host.tsx";',
+    },
+    // The shared Host hooks: public to features and app/; their runtime
+    // only to services/react.
+    {
+      "features/mcp/hooks.ts": [
+        'import { useHostCommand } from "../../services/react/host-command.ts";',
+        'import { useHostRead } from "../../services/react/host-read.ts";',
+      ].join("\n"),
+      "features/mcp/McpPage.tsx":
+        'import { useHostCommandPending, type HostCommandOutcome } from "../../services/react/host-command.ts";',
+      "app/App.tsx":
+        'import { useHostCommand } from "../services/react/host-command.ts";',
+      "services/react/host-command.ts":
+        'import { useHostRuntime } from "./runtime.ts";',
+      "services/react/host.tsx":
+        'import { HostRuntimeContext } from "./runtime.ts";',
+    },
+    // The React binding of the stores, and who takes it.
+    {
+      "stores/react/navigation.ts": [
+        'import { createContext, useContext } from "react";',
+        'import type { NavigationActions } from "../navigation.ts";',
+      ].join("\n"),
+      "features/x/y.tsx":
+        'import { useNavigationActions } from "../../stores/react/navigation.ts";',
+      "app/App.tsx":
+        'import { NavigationProvider } from "../stores/react/navigation.ts";',
     },
     // services/ and the global declaration entry take the Native SDK types.
     {
@@ -855,10 +1019,10 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
 });
 
 test("Settings is a full content overlay that preserves the App mount", async () => {
-  const [app, shell, status, css] = await Promise.all([
+  const [app, shell, navigation, css] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
     readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "app", "command-bar-status.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "navigation.ts"), "utf8"),
     readFile(resolve(sourceRoot, "index.css"), "utf8"),
   ]);
   assert.match(
@@ -876,7 +1040,7 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   assert.match(app, /overlay=\{\s*settingsOpen \?/);
   assert.doesNotMatch(app, /route === "settings" \?\s*\(/);
   assert.doesNotMatch(app, /settingsOpen \? "settings" : route/);
-  assert.doesNotMatch(status, /export type ShellRoute\s*=[^;]*"settings"/);
+  assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);
   assert.match(
     shell,
     /className="commandbar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,

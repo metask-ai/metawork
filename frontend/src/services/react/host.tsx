@@ -11,6 +11,25 @@ import {
 import { initialViewScope, type ViewScope } from "../../contracts/contracts.ts";
 import { BridgeClient } from "../client.ts";
 import { AppConnection, type AppConnectionCallbacks } from "../connection.ts";
+import type { HostFeedbackPort } from "./host-command.ts";
+import {
+  beginPending,
+  endPending,
+  isPending,
+  noPending,
+} from "./pending-registry.ts";
+import {
+  HostPendingContext,
+  HostRuntimeContext,
+  type HostRuntime,
+} from "./runtime.ts";
+
+/**
+ * Which connection and which Host content a result belongs to: the
+ * generation, and the security epoch the Host announced in it ("0" before
+ * the first).
+ */
+export type HostFence = { generation: string; securityEpoch: string };
 
 /**
  * The Host session as React state: which connection generation the Renderer
@@ -20,6 +39,11 @@ import { AppConnection, type AppConnectionCallbacks } from "../connection.ts";
 export type HostSession = {
   /** AppConnection's current generation; "0" while there is none. */
   generation: string;
+  /**
+   * The security epoch the connection last announced for this generation;
+   * "0" until it announces one. A change replaces all Host content shown.
+   */
+  securityEpoch: string;
   /** The connection holds a confirmed view of the current generation. */
   ready: boolean;
   /** View synchronization failed and waits for a retry. */
@@ -60,6 +84,12 @@ export type HostConnection = {
   listen(events: HostConnectionEvents): () => void;
   /** The view scope the connection reads; kept for a later connection. */
   setScope(scope: ViewScope): Promise<void>;
+  /**
+   * The generation now, for the App's continuations that compare it after
+   * an await until their features move to useHostCommand (plan §5.1,
+   * kind 2). Read only.
+   */
+  generation: { readonly current: string };
 };
 
 type HostContextValue = {
@@ -78,10 +108,13 @@ function useHostContext() {
 
 /**
  * Holds the BridgeClient and the lifetime of its AppConnection, and provides
- * the session they report. `client` is for tests; the Renderer makes its own.
+ * the session they report, and the shared pending registry. `client` is for
+ * tests; the Renderer makes its own. `feedback` is the command bar the app
+ * layer wires in for useHostCommand; without it, no feedback is shown.
  */
 export function HostProvider(props: {
   client?: BridgeClient;
+  feedback?: HostFeedbackPort;
   children: ReactNode;
 }) {
   const client = useMemo(
@@ -89,11 +122,17 @@ export function HostProvider(props: {
     [props.client],
   );
   const [generation, setGeneration] = useState("0");
+  const [securityEpoch, setSecurityEpoch] = useState("0");
   const [ready, setReady] = useState(false);
   const [viewSyncFailed, setViewSyncFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const connectionRef = useRef<AppConnection | null>(null);
   const generationRef = useRef("0");
+  const securityEpochRef = useRef("0");
+  const feedbackRef = useRef(props.feedback ?? null);
+  feedbackRef.current = props.feedback ?? null;
+  const [pending, setPending] = useState(noPending);
+  const pendingRef = useRef(noPending);
   const scopeRef = useRef<ViewScope>(initialViewScope);
   const hubRef = useRef<HostConnectionEvents | null>(null);
   const retryRef = useRef<{
@@ -115,15 +154,20 @@ export function HostProvider(props: {
       onReady: (next) => {
         if (!cancelled) setReady(next);
       },
-      onSecurityInvalidated: (securityEpoch, nextGeneration) => {
-        if (!cancelled)
-          hubRef.current?.onSecurityInvalidated(securityEpoch, nextGeneration);
+      onSecurityInvalidated: (nextEpoch, nextGeneration) => {
+        if (cancelled) return;
+        if (nextGeneration === generationRef.current)
+          securityEpochRef.current = nextEpoch;
+        hubRef.current?.onSecurityInvalidated(nextEpoch, nextGeneration);
+        setSecurityEpoch(securityEpochRef.current);
       },
       onGeneration: (next) => {
         if (cancelled) return;
         generationRef.current = next;
+        securityEpochRef.current = "0";
         hubRef.current?.onGeneration(next);
         setGeneration(next);
+        setSecurityEpoch("0");
       },
       onViewSyncFailed: (failed) => {
         if (!cancelled) setViewSyncFailed(failed);
@@ -203,13 +247,37 @@ export function HostProvider(props: {
         scopeRef.current = scope;
         return connectionRef.current?.setScope(scope) ?? Promise.resolve();
       },
+      generation: {
+        get current() {
+          return generationRef.current;
+        },
+      },
     }),
     [],
   );
 
+  const runtime = useMemo<HostRuntime>(() => {
+    const write = (next: typeof pendingRef.current) => {
+      pendingRef.current = next;
+      setPending(next);
+    };
+    return {
+      fence: () => ({
+        generation: generationRef.current,
+        securityEpoch: securityEpochRef.current,
+      }),
+      feedback: () => feedbackRef.current,
+      isPending: (at, key) => isPending(pendingRef.current, at, key),
+      beginPending: (at, key) =>
+        write(beginPending(pendingRef.current, at, key)),
+      endPending: (at, key) => write(endPending(pendingRef.current, at, key)),
+    };
+  }, []);
+
   const session = useMemo<HostSession>(
     () => ({
       generation,
+      securityEpoch,
       ready,
       viewSyncFailed,
       unavailable: viewSyncFailed || !ready,
@@ -217,18 +285,32 @@ export function HostProvider(props: {
       refresh,
       retry,
     }),
-    [generation, ready, viewSyncFailed, retrying, refresh, retry],
+    [
+      generation,
+      securityEpoch,
+      ready,
+      viewSyncFailed,
+      retrying,
+      refresh,
+      retry,
+    ],
   );
   const value = useMemo(
     () => ({ client, session, connection }),
     [client, session, connection],
   );
   return (
-    <HostContext.Provider value={value}>{props.children}</HostContext.Provider>
+    <HostContext.Provider value={value}>
+      <HostRuntimeContext.Provider value={runtime}>
+        <HostPendingContext.Provider value={pending}>
+          {props.children}
+        </HostPendingContext.Provider>
+      </HostRuntimeContext.Provider>
+    </HostContext.Provider>
   );
 }
 
-/** The Host session: generation, readiness, refresh and retry. */
+/** The Host session: generation, security epoch, readiness, refresh, retry. */
 export function useHostSession(): HostSession {
   return useHostContext().session;
 }

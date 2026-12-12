@@ -1,4 +1,5 @@
 import type { MessageId } from "../i18n/context.ts";
+import type { ShellRoute } from "./navigation.ts";
 
 export type StatusAudience =
   | { scope: "connection" }
@@ -52,8 +53,6 @@ export function clearSecurityFeedback(
   }
   return { ...state, entries, announcement: null };
 }
-export type ShellRoute =
-  "workbench" | "skills" | "mcp" | "scheduled-tasks" | "inbox";
 
 type StatusDetails = Pick<ShellStatus, "values" | "diagnostic" | "sourceId">;
 
@@ -218,4 +217,35 @@ export function selectCommandBarFeedback(
         scopes.indexOf(left.audience.scope) -
         scopes.indexOf(right.audience.scope),
     );
+}
+
+/**
+ * Where the person is looking, as the app layer tells the feedback store
+ * on each render: a local result is announced only when it is in view.
+ */
+export type FeedbackContext = {
+  taskId: string | null;
+  scope: string;
+  route: ShellRoute;
+  settingsOpen: boolean;
+};
+
+export const initialFeedbackContext: FeedbackContext = {
+  taskId: null,
+  scope: "",
+  route: "workbench",
+  settingsOpen: false,
+};
+
+/** Whether a local result for `audience`, from `source`, is in view. */
+export function localFeedbackApplicable(
+  context: FeedbackContext,
+  source: string,
+  audience: StatusAudience,
+): boolean {
+  if (context.settingsOpen || context.route !== "workbench") return false;
+  if (audience.scope === "task") return audience.taskId === context.taskId;
+  if (audience.scope === "workspace")
+    return source.endsWith(`:${context.scope}`);
+  return audience.scope === "execution";
 }

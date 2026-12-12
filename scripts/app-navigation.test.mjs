@@ -9,7 +9,7 @@ import {
   quietStatus,
   selectCommandBarFeedback,
   statusVisibleInCommandBar,
-} from "../frontend/src/app/command-bar-status.ts";
+} from "../frontend/src/stores/feedback-state.ts";
 
 import {
   newTaskDraftMoveDecision,
