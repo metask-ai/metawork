@@ -1,4 +1,3 @@
-import { OfficeComponentSettings } from "../features/settings/OfficeComponentSettings.tsx";
 import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
@@ -6839,13 +6838,6 @@ export default function App() {
       overlay={
         settingsOpen ? (
           <SettingsPage
-            componentsContent={
-              <OfficeComponentSettings
-                key={bridgeGeneration}
-                client={client}
-                generation={bridgeGeneration}
-              />
-            }
             aboutContent={
               <AboutSettingsContent
                 updates={snapshot.updates}

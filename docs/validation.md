@@ -813,4 +813,4 @@ Windows 工作区文件树证据（`git show 6018338e203aa8550473ecea735aedbce4f
 
 运行 `zig build test-office-component` 验证用户确认、并发、取消、摘要失败、磁盘空间不足及崩溃清理。将 `METAWORK_OFFICE_INPUT_DIR` 指向按锁校验的原文件目录，可实测安装、冷启动修复和生产 Shell 跨重启读取旧代次。
 
-运行 `zig build build-office-component-test-host`，将宿主绝对路径传给 `METAWORK_OFFICE_COMPONENT_TEST_HOST`，再运行 `node --test scripts/office-component-settings.test.mjs`。在干净目录从设置页安装，用该代次的解释器执行 `-I -B scripts/office-component/smoke.py`，记录实际架构、扩展加载及三种格式的新建、修改和重开结果。区分正式站命中与上游回退；应用升级而输入摘要不变时应能在零传输下恢复同一代次。
+真实安装的代次用其解释器执行 `-I -B scripts/office-component/smoke.py`，记录实际架构、扩展加载及三种格式的新建、修改和重开结果。区分正式站命中与上游回退；应用升级而输入摘要不变时应能在零传输下恢复同一代次。

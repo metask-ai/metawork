@@ -5,7 +5,6 @@
 const std = @import("std");
 const log = @import("metawork_log_contract");
 const renderer_errors = @import("renderer_errors.zig");
-const component = @import("metawork_product_office_component");
 const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
@@ -214,12 +213,6 @@ pub const McpSecretSlot = union(enum) {
 };
 
 /// Application-owned Models effects that cannot run inside Product Control.
-pub const ComponentHost = struct {
-    context: *anyopaque,
-    describe_fn: *const fn (*anyopaque) component.Snapshot,
-    change_fn: *const fn (*anyopaque, u32, component.Action) bool,
-};
-
 pub const UpdatesHost = struct {
     context: *anyopaque,
     check_fn: *const fn (*anyopaque) update.CommandOutcome,
@@ -487,7 +480,6 @@ pub const Dispatcher = struct {
     mcp_draft_probe: ?McpDraftReply = null,
     mcp_draft_add: ?McpDraftReply = null,
     models_host: ?ModelsHost = null,
-    component_host: ?ComponentHost = null,
     updates_host: ?UpdatesHost = null,
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
@@ -655,8 +647,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.read_preview_video, .function = readPreviewVideo },
             .{ .name = commands.open_external_link, .function = openExternalLink },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
-            .{ .name = commands.components_describe, .function = describeComponent },
-            .{ .name = commands.components_change, .function = changeComponent },
             .{ .name = commands.updates_check, .function = checkUpdates },
             .{ .name = commands.updates_open_download, .function = openUpdateDownload },
             .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
@@ -1436,31 +1426,6 @@ pub const Dispatcher = struct {
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
         const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
         return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
-    }
-
-    fn describeComponent(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
-        defer parsed.deinit();
-        const host = self.component_host orelse return error.ComponentUnavailable;
-        var w = std.Io.Writer.fixed(output);
-        try std.json.Stringify.value(host.describe_fn(host.context), .{}, &w);
-        return w.buffered();
-    }
-
-    fn changeComponent(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(struct { generation: []const u8, revision: u32, action: component.Action }, invocation.request.payload);
-        defer parsed.deinit();
-        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
-        const host = self.component_host orelse return error.ComponentUnavailable;
-        return std.fmt.bufPrint(output, "{{\"accepted\":{}}}", .{host.change_fn(host.context, parsed.value.revision, parsed.value.action)});
     }
 
     fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

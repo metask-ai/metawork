@@ -306,4 +306,4 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 ## Office 组件
 
-由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。进度由设置页查询，不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
+由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。

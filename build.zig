@@ -3329,7 +3329,6 @@ fn wireAgentCore(
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
-    bridge.addImport("metawork_product_office_component", office_component);
     bridge.addImport("metawork_product_update", product_update);
     bridge.addImport("metawork_product_inbox", product_inbox);
     bridge.addImport("metawork_product_feedback", product_feedback);

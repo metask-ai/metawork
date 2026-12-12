@@ -490,4 +490,4 @@ Windows 支持 x86_64 与 arm64，统一使用 [AgentCore ABI 合同](agentcore-
 
 ## 按需安装的 Office Python 组件
 
-用户可以在设置中预下载、取消、修复或重装本机文档创作环境，查看组件状态和下载进度。应用管理四个目标各自锁定的 CPython 解释器与文档库，无需用户安装系统 Python、配置 PATH 或提权。组件独立于应用安装包发布。[发布流程](release.md#office-python-组件)
+应用管理四个目标各自锁定的 CPython 解释器与文档库，无需用户安装系统 Python、配置 PATH 或提权。组件独立于应用安装包发布。[发布流程](release.md#office-python-组件)

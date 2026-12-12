@@ -194,7 +194,6 @@ const FrozenFileDelivery = struct {
 };
 
 const office_component = @import("app/office_component.zig");
-const component_model = @import("metawork_product_office_component");
 
 const App = struct {
     env_map: *std.process.Environ.Map,
@@ -508,7 +507,6 @@ const App = struct {
                 if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                 break :unavailable null;
             };
-            if (self.office_python != null) self.dispatcher.?.component_host = .{ .context = self, .describe_fn = describeOfficeComponent, .change_fn = changeOfficeComponent };
         }
         control_storage.* = try product_control.Runtime.init(
             std.heap.c_allocator,
@@ -799,16 +797,6 @@ const App = struct {
         };
         self.inbox.?.start(active);
         self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
-    }
-
-    fn describeOfficeComponent(ctx: *anyopaque) component_model.Snapshot {
-        const self: *App = @ptrCast(@alignCast(ctx));
-        return self.office_python.?.snapshot();
-    }
-
-    fn changeOfficeComponent(ctx: *anyopaque, revision: u32, action: component_model.Action) bool {
-        const self: *App = @ptrCast(@alignCast(ctx));
-        return self.office_python.?.request(revision, action);
     }
 
     fn requestUpdateCheck(context: *anyopaque) product_update.CommandOutcome {
