@@ -36,6 +36,7 @@ const product_task = @import("metawork_product_task");
 const task_persistence = product_task.history;
 const TaskPersistenceCommit = task_persistence.Commit;
 const TaskPersistence = task_persistence.Capability;
+
 const TaskPersistenceHealth = task_persistence.Health;
 const checkpoint_store = product_task.checkpoint_store;
 const file_change_store = product_task.file_change_store;
@@ -1516,6 +1517,16 @@ pub const DraftsLive = struct {
     }
 };
 
+/// When the next `task.history_commit_slow` may be recorded, and how many
+/// slow commits went unrecorded since the last one.
+const SlowHistoryCommits = struct {
+    /// Longer than one 60 Hz frame on the main thread.
+    const threshold_ms: u64 = 16;
+    const interval_ms: u64 = std.time.ms_per_hour;
+    next_record_ms: ?u64 = null,
+    suppressed: u64 = 0,
+};
+
 pub const Runtime = struct {
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
@@ -1548,6 +1559,11 @@ pub const Runtime = struct {
     approval_history_dirty: bool = false,
     approval_history_unknown: ?task_persistence.CommitToken = null,
     ordinary_history_unknown: ?task_persistence.CommitToken = null,
+    /// A durable Agent event boundary the current drain pass applied that no
+    /// whole-history commit has covered yet. The pass commits once before it
+    /// returns, however many boundaries it crossed.
+    event_history_pending: bool = false,
+    slow_history_commits: SlowHistoryCommits = .{},
     pending_handoff: ?HandoffTransaction = null,
     /// Bounded diagnostic count of canonical Agent events that arrived after
     /// their Run's terminal drain was finalized. Runtime-only evidence for
@@ -7272,6 +7288,10 @@ pub const Runtime = struct {
         remaining: *usize,
         started: std.Io.Timestamp,
     ) void {
+        // One whole-history commit covers every durable boundary of the pass.
+        // It is made before the pass returns, so terminal finalization and the
+        // next main-loop turn observe committed history.
+        defer self.commitDrainedEventHistory();
         while (remaining.* != 0) {
             if (started.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds >=
                 self.limits.max_event_drain_ns) return;
@@ -7279,7 +7299,7 @@ pub const Runtime = struct {
             remaining.* -= 1;
             var envelope = value;
             defer envelope.deinit();
-            self.applyEvent(&envelope) catch |err| {
+            const durable = self.applyEventUncommitted(&envelope) catch |err| {
                 switch (err) {
                     error.ProjectionCapacity, error.ToolCapacity => {
                         self.recordEventProjectionFailure(envelope.session_id, envelope.run_id);
@@ -7288,13 +7308,23 @@ pub const Runtime = struct {
                     else => self.recordEventPipelineFailure(envelope.session_id, envelope.run_id),
                 }
                 if (first_projection_error.* == null) first_projection_error.* = err;
+                // Events applied before the failure are durable before the Run stops.
+                self.commitDrainedEventHistory();
                 self.agent_runtime.requestRunTermination(
                     envelope.session_id,
                     envelope.run_id,
                     .{ .event_pump_failure = .consumer_rejected },
                 ) catch {};
+                continue;
             };
+            if (durable) self.event_history_pending = true;
         }
+    }
+
+    fn commitDrainedEventHistory(self: *Runtime) void {
+        if (!self.event_history_pending) return;
+        self.event_history_pending = false;
+        self.commitTaskStateNoFail();
     }
 
     fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
@@ -7317,7 +7347,15 @@ pub const Runtime = struct {
         };
     }
 
+    /// Applies one event and commits history at its durable boundary. The
+    /// event drain uses `applyEventUncommitted` and commits once per pass.
     pub fn applyEvent(self: *Runtime, envelope: *const lifecycle.OwnedCoreEvent) Error!void {
+        if (try self.applyEventUncommitted(envelope)) self.commitTaskStateNoFail();
+    }
+
+    /// Applies and publishes one event. True when it crossed a durable
+    /// boundary that the caller still has to commit.
+    fn applyEventUncommitted(self: *Runtime, envelope: *const lifecycle.OwnedCoreEvent) Error!bool {
         const outcome = self.task_runtime.applyEvent(
             envelope,
             self.taskEventEffects(),
@@ -7343,7 +7381,7 @@ pub const Runtime = struct {
             return @errorCast(err);
         };
         switch (outcome) {
-            .unknown, .unchanged => {},
+            .unknown, .unchanged => return false,
             .late_terminal => |late| {
                 // A late event cannot change a published product terminal, and
                 // is not by itself proof of an AgentCore contract violation.
@@ -7352,12 +7390,13 @@ pub const Runtime = struct {
                     .run_id = envelope.run_id,
                     .count = late.count,
                 });
+                return false;
             },
             .applied => |application| {
-                if (application.durable_boundary) self.commitTaskStateNoFail();
                 self.encoded_views.invalidateEvent(application.task_id, envelope.run_id);
                 self.snapshot.markEvent(application.task_id, envelope.run_id);
                 if (self.revision != std.math.maxInt(u64)) self.revision += 1;
+                return application.durable_boundary;
             },
         }
     }
@@ -10111,6 +10150,28 @@ pub const Runtime = struct {
         return self.commitTaskHistory(checkpoint_override, purpose, null);
     }
 
+    /// A whole-history commit holds the main thread. One that takes longer
+    /// than a frame is recorded, at most once an hour; the others in between
+    /// are counted, so the log shows when real histories reach that size.
+    fn noteHistoryCommitDuration(self: *Runtime, started_ms: ?u64, rows: usize) void {
+        const sink = self.log_sink orelse return;
+        const now_ms = self.run_clock.now() orelse return;
+        const duration_ms = now_ms -| (started_ms orelse return);
+        if (duration_ms <= SlowHistoryCommits.threshold_ms) return;
+        const slow = &self.slow_history_commits;
+        if (slow.next_record_ms) |next| if (now_ms < next) {
+            slow.suppressed +|= 1;
+            return;
+        };
+        sink.record(.info, .@"task.history_commit_slow", .{
+            .duration_ms = duration_ms,
+            .history_rows = rows,
+            .history_bytes = self.projection_bytes,
+            .suppressed = slow.suppressed,
+        });
+        slow.* = .{ .next_record_ms = now_ms +| SlowHistoryCommits.interval_ms };
+    }
+
     fn recordHistoryInvariantRejected(self: *Runtime, failure: task_persistence.ValidationFailure) void {
         if (self.log_sink) |sink| sink.record(.@"error", .@"task.history_invariant_rejected", .{
             .scope = failure.scope,
@@ -10120,6 +10181,7 @@ pub const Runtime = struct {
     }
 
     fn commitTaskHistory(self: *Runtime, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
+        const started_ms = self.run_clock.now();
         if (purpose == .required and self.requiredHistoryBlocked()) return error.TaskBusy;
         const resolved_pending = self.ordinary_history_unknown != null;
         if (!self.resolveOrdinaryHistoryCommit()) return error.TaskPersistenceOutcomeUnknown;
@@ -10149,20 +10211,20 @@ pub const Runtime = struct {
             self.markTaskPersistenceWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;
         }
-        if (self.containsKnownHistoryCredential(scratch.state, scratch.preserved)) {
-            self.markTaskPersistenceWriteFailed(.internal);
-            return error.TaskStoreEncodeFailed;
-        }
+        // The store refuses a candidate holding a known credential. It holds
+        // every credential synchronized above, and retired ones besides.
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         if (transaction) |tx| candidate.header_scope = .{ .task_ids = tx.plan.ids.items, .created_workspace = tx.workspace };
         const outcome = if (transaction != null) self.task_persistence.commitConfirmed(&candidate) else self.task_persistence.commit(&candidate);
         switch (outcome) {
             .committed => {
                 self.approval_history_dirty = false;
+                self.event_history_pending = false;
                 if (self.task_persistence_health != .ready) {
                     self.setTaskPersistenceHealth(.ready, .unknown);
                     self.bumpRevision();
                 }
+                self.noteHistoryCommitDuration(started_ms, candidate.rows);
             },
             .failed => {
                 if (candidate.failure) |failure| self.recordHistoryInvariantRejected(failure);
@@ -13801,6 +13863,302 @@ fn finalizeTestTerminalDrain(control: *Runtime) void {
             }
         }.count,
     });
+}
+
+/// An Agent Runtime holding a queue of events for Task 3, Run 7, so a test
+/// drives the real `drainAgentEvents` the way the main loop does.
+const TestEventQueue = struct {
+    events: std.ArrayList(lifecycle.OwnedCoreEvent) = .empty,
+    head: usize = 0,
+    history: ?*const TestDrainHistory = null,
+    /// Completed Tools the history held when each termination was requested.
+    terminations: [4]usize = undefined,
+    termination_count: usize = 0,
+
+    const Notification = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "notify_event_consumer")).pointer.child).@"fn".return_type.?;
+    const vtable: lifecycle.RuntimePort.VTable = vtable: {
+        var copy = lifecycle.RuntimePort.quiet.vtable.*;
+        copy.take_event = take;
+        copy.has_pending_events = hasPending;
+        copy.pending_event_count = pendingCount;
+        copy.notify_event_consumer = notify;
+        copy.request_run_termination = terminate;
+        break :vtable copy;
+    };
+
+    fn install(self: *TestEventQueue, control: *Runtime) void {
+        control.agent_runtime.* = .{ .context = self, .vtable = &vtable };
+    }
+
+    fn deinit(self: *TestEventQueue) void {
+        for (self.events.items[self.head..]) |*event| event.deinit();
+        self.events.deinit(std.testing.allocator);
+    }
+
+    fn push(self: *TestEventQueue, encoded: []const u8) !void {
+        var event = try testEnvelope(3, 7, encoded);
+        errdefer event.deinit();
+        try self.events.append(std.testing.allocator, event);
+    }
+
+    fn pushResult(self: *TestEventQueue, index: usize) !void {
+        var json: [256]u8 = undefined;
+        try self.push(try std.fmt.bufPrint(&json, "{{\"tool_result\":{{\"id\":\"call-{d}\",\"name\":\"Read\",\"input\":\"{{}}\",\"content\":\"result {d}\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{ index, index }));
+    }
+
+    /// Rejected by Task as a pipeline failure, not a capacity loss.
+    fn pushRejected(self: *TestEventQueue) !void {
+        try self.push("{\"text_chunk\":\"x\"}");
+        self.events.items[self.events.items.len - 1].delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "out.docx", 1, @splat(2));
+    }
+
+    fn take(context: ?*anyopaque) ?lifecycle.OwnedCoreEvent {
+        const self: *TestEventQueue = @ptrCast(@alignCast(context.?));
+        if (self.head == self.events.items.len) return null;
+        self.head += 1;
+        return self.events.items[self.head - 1];
+    }
+
+    fn hasPending(context: ?*anyopaque) bool {
+        return pendingCount(context, 0, null) != 0;
+    }
+
+    fn pendingCount(context: ?*anyopaque, _: u64, _: ?u64) usize {
+        const self: *TestEventQueue = @ptrCast(@alignCast(context.?));
+        return self.events.items.len - self.head;
+    }
+
+    fn notify(_: ?*anyopaque) Notification {
+        return .scheduled;
+    }
+
+    fn terminate(context: ?*anyopaque, _: u64, _: u64, _: lifecycle.TerminationSignal) lifecycle.Error!void {
+        const self: *TestEventQueue = @ptrCast(@alignCast(context.?));
+        self.terminations[self.termination_count] = self.history.?.completed;
+        self.termination_count += 1;
+    }
+};
+
+/// Counts whole-history commits and keeps what the last committed candidate
+/// held of Task 3, Run 7.
+const TestDrainHistory = struct {
+    commits: usize = 0,
+    resolves: usize = 0,
+    outcome: TaskPersistenceCommit = .committed,
+    completed: usize = 0,
+    phase: [16]u8 = @splat(0),
+    revision: u64 = 0,
+    rows: usize = 0,
+    control: ?*const Runtime = null,
+    clock: ?*TestMillisecondClock = null,
+    commit_ms: u64 = 0,
+
+    fn commit(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *TestDrainHistory = @ptrCast(@alignCast(context.?));
+        self.commits += 1;
+        if (self.clock) |clock| clock.now_ms += self.commit_ms;
+        if (self.outcome != .committed) {
+            candidate.token = @splat(7);
+            return self.outcome;
+        }
+        candidate.rows = self.rows;
+        if (self.control) |control| self.revision = control.revision;
+        for (candidate.value.tasks) |task| if (task.id == 3) for (task.runs) |run| if (run.id == 7) {
+            self.completed = 0;
+            for (run.tools) |tool| {
+                if (std.mem.eql(u8, tool.state, "completed")) self.completed += 1;
+            }
+            self.phase = @splat(0);
+            @memcpy(self.phase[0..run.phase.len], run.phase);
+        };
+        return .committed;
+    }
+
+    fn resolve(context: ?*anyopaque, _: task_persistence.CommitToken) TaskPersistenceCommit {
+        const self: *TestDrainHistory = @ptrCast(@alignCast(context.?));
+        self.resolves += 1;
+        return .outcome_unknown;
+    }
+
+    fn capability(self: *TestDrainHistory) TaskPersistence {
+        return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve };
+    }
+
+    fn committedPhase(self: *const TestDrainHistory) []const u8 {
+        return std.mem.sliceTo(&self.phase, 0);
+    }
+};
+
+const TestMillisecondClock = struct {
+    now_ms: u64 = 1_000,
+    fn now(context: ?*anyopaque) ?u64 {
+        return @as(*TestMillisecondClock, @ptrCast(@alignCast(context.?))).now_ms;
+    }
+};
+
+/// Tool calls start before their results, as when one response issues them.
+fn startTestTools(control: *Runtime, count: usize) !void {
+    for (0..count) |index| {
+        var json: [128]u8 = undefined;
+        var start = try testEnvelope(3, 7, try std.fmt.bufPrint(&json, "{{\"tool_start\":{{\"id\":\"call-{d}\",\"name\":\"Read\",\"input\":\"{{}}\"}}}}", .{index}));
+        defer start.deinit();
+        try control.applyEvent(&start);
+    }
+    // Only the event count bounds these passes, never the host's speed.
+    control.limits.max_event_drain_ns = std.math.maxInt(u64);
+}
+
+test "an Agent event drain pass commits its durable events once" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 16);
+    for (0..16) |index| try queue.pushResult(index);
+    const commits = history.commits;
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(commits + 1, history.commits);
+    try std.testing.expectEqual(16, history.completed);
+    try std.testing.expectEqual(0, TestEventQueue.pendingCount(&queue, 0, null));
+}
+
+test "an Agent event drain that stops at its event limit commits what it applied" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 10);
+    control.limits.max_events_per_drain = 4;
+    for (0..10) |index| try queue.pushResult(index);
+    const commits = history.commits;
+    for ([_]usize{ 4, 8, 10 }, 1..) |completed, drains| {
+        try control.drainAgentEvents();
+        try std.testing.expectEqual(commits + drains, history.commits);
+        try std.testing.expectEqual(completed, history.completed);
+    }
+}
+
+test "an Agent event pipeline failure commits the events before it, then stops the Run" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{ .history = &history };
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 4);
+    // The first failure records a new fact and commits with it. The second
+    // records nothing new, so the pass itself commits before stopping the Run.
+    try queue.pushResult(0);
+    try queue.pushRejected();
+    try queue.pushResult(1);
+    try queue.pushResult(2);
+    try queue.pushRejected();
+    try queue.pushResult(3);
+    try std.testing.expectError(error.InvalidDeliveryReceipt, control.drainAgentEvents());
+    try std.testing.expectEqualSlices(usize, &.{ 1, 3 }, queue.terminations[0..queue.termination_count]);
+    try std.testing.expectEqual(4, history.completed);
+    try std.testing.expectEqual(.consumer_rejected, control.testTask(3).?.durable.runs[0].?.event_projection_failure.?);
+}
+
+test "a Run terminal in the same Agent event drain is finalized over committed results" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 4);
+    for (0..4) |index| try queue.pushResult(index);
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    try control.drainAgentEvents();
+    try std.testing.expect(run.event_stream_finalized);
+    try std.testing.expectEqual(4, history.completed);
+    try std.testing.expectEqualStrings("completed", history.committedPhase());
+}
+
+test "an Agent event drain resolves an unknown history outcome once per pass" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 5);
+    history.outcome = .outcome_unknown;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.task_persistence_health);
+    const commits = history.commits;
+    for (0..5) |index| try queue.pushResult(index);
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(1, history.resolves);
+    try std.testing.expectEqual(commits, history.commits);
+}
+
+test "the revision an Agent event drain publishes is already committed" {
+    var history: TestDrainHistory = .{};
+    var control = try testRuntimeWith(.{ .task_persistence = history.capability() });
+    defer control.deinit();
+    history.control = &control;
+    var queue: TestEventQueue = .{};
+    defer queue.deinit();
+    queue.install(&control);
+    defer control.agent_runtime.* = test_agent_port;
+    try startTestTools(&control, 3);
+    for (0..3) |index| try queue.pushResult(index);
+    const before = control.revision;
+    try control.drainAgentEvents();
+    // Every event revision of the pass precedes its commit; the Renderer
+    // reads only after the drain returns.
+    try std.testing.expectEqual(before + 3, history.revision);
+    var storage: [16 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    var expected: [32]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, view, try std.fmt.bufPrint(&expected, "\"revision\":\"{d}\"", .{control.revision})) != null);
+    try std.testing.expect(control.revision >= history.revision);
+    try std.testing.expectEqual(3, history.completed);
+}
+
+test "task.history_commit_slow records a slow commit at most once an hour" {
+    var records: TestRunLog = .{ .only = .@"task.history_commit_slow" };
+    var clock: TestMillisecondClock = .{};
+    var history: TestDrainHistory = .{ .clock = &clock, .rows = 123 };
+    var control = try testRuntimeWith(.{
+        .task_persistence = history.capability(),
+        .log_sink = records.sink(),
+        .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now },
+    });
+    defer control.deinit();
+    // A commit of exactly one frame is not slow.
+    history.commit_ms = 16;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(0, records.count);
+    history.commit_ms = 40;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.history_commit_slow", .info, .{ .duration_ms = 40, .history_rows = 123, .history_bytes = control.projection_bytes, .suppressed = 0 });
+    control.commitTaskStateNoFail();
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(1, records.count);
+    clock.now_ms += std.time.ms_per_hour;
+    history.commit_ms = 25;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"task.history_commit_slow", .info, .{ .duration_ms = 25, .suppressed = 2 });
+    // A failed commit is the health owner's to report.
+    history.outcome = .failed;
+    clock.now_ms += std.time.ms_per_hour;
+    control.commitTaskStateNoFail();
+    try std.testing.expectEqual(2, records.count);
 }
 
 test "terminal Run waits for its Session queue before publishing completion" {
@@ -26790,24 +27148,6 @@ test "history import degradation survives normalized startup metadata" {
     var control = try testRuntimeWith(.{ .task_persistence = capability });
     defer control.deinit();
     try std.testing.expectEqual(TaskPersistenceHealth.degraded, control.task_persistence_health);
-}
-
-test "rejected credential-bearing history frees the encoded candidate on every attempt" {
-    const Account = struct {
-        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
-            try callback(context, "unredacted-history-key");
-        }
-    };
-    var owner: u8 = 0;
-    var storage: [96 * 1024]u8 = undefined;
-    var history: TestTaskPersistence = .{ .storage = &storage };
-    var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
-    defer control.deinit();
-    control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
-    try control.replaceTracked(&control.testTask(3).?.durable.title, "unredacted-history-key", control.limits.max_task_title_bytes);
-    const before = history.commits;
-    for (0..8) |_| try std.testing.expectError(error.TaskStoreEncodeFailed, control.commitTaskState());
-    try std.testing.expectEqual(before, history.commits);
 }
 
 test "learned short credentials scrub Runtime retained and readonly originals without changing tags" {

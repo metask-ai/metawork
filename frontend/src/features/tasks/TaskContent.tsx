@@ -21,9 +21,9 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { runFileReferenceLinks } from "../../app-state/run-file-references.ts";
-import { runMessage } from "../../app-state/run-input.ts";
-import { resolveWorkspaceFileLink } from "../../app-state/workspace-file-links.ts";
+import { runFileReferenceLinks } from "../../stores/run-file-references.ts";
+import { runMessage } from "../../stores/run-input.ts";
+import { resolveWorkspaceFileLink } from "../../stores/workspace-file-links.ts";
 import {
   Fragment,
   memo,

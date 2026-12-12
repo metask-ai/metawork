@@ -79,6 +79,9 @@ pub const Candidate = struct {
     preserved: PreservedFrames = .{},
     token: ?CommitToken = null,
     failure: ?ValidationFailure = null,
+    /// Output: the rows the store holds once this candidate is written. For
+    /// diagnostics only.
+    rows: usize = 0,
 };
 
 /// Used only by existing cross-thread history jobs, not synchronous commits.

@@ -9,7 +9,7 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
   customModelsUnavailableNotice,
   modelSetupNotice,
-} from "../frontend/src/app-state/model-setup.ts";
+} from "../frontend/src/stores/model-setup.ts";
 
 const fixture = JSON.parse(
   readFileSync(

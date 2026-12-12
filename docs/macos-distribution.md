@@ -135,7 +135,7 @@ DMG 是拖放式分发，不提供能代替用户退出旧 Host 的安装器事�
 
 ### 正式产物的验证与恢复
 
-打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证，按现有 UTF-8 `trim()` 规则暂存更新公钥。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序 ReleaseSafe 构建开启自动更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
+打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证，按现有 UTF-8 `trim()` 规则暂存更新公钥。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单（`scripts/macos-icon-preflight.mjs`，这是 MetaWork 自己的打包检查，不是 Native SDK 兼容能力）。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序 ReleaseSafe 构建开启自动更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
 
 SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可证、公钥与托盘 PNG。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 改为含架构的文件名，并从同一份已 staple 的 app 用 ditto 生成更新 ZIP。
 

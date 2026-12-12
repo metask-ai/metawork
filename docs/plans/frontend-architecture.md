@@ -743,8 +743,8 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | PR | 内容 | 为什么排在这里 | App.tsx 预计减少 |
 |---|---|---|---|
 | A | 边界守卫改成表驱动，用今天的目录名落地 R1–R6、R9、R10，每条带合成违规样例；清掉今天 5 处 features → app 导入（`product-identity.ts` 搬到 account；`FeedbackReports` 改收自己声明的窄端口 `AutomaticErrorReportsSetting`，由 App 从 `useHostSettings` 适配后传入，`HostSettingsControl` 不搬；`new-task-model-selection.ts` 搬到 `app-state/`）。不改行为。**实施说明见 §10.4** | 改名之前必须先有 R1，否则改名会让规则静默失效 | 约 0（新增 12 行、删 3 行：2 行 import 路径，其余是端口适配） |
-| B | **12-12 做了合同、fixture 和 `services/` 三件；`app-state/` → `stores/` 没在这个 PR 做，仍待做。实施记录见 §10.5。** 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
-| C | `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350 |
+| B | **12-12 做了合同、fixture 和 `services/` 三件，实施记录见 §10.5；`app-state/` → `stores/` 挪到 PR C 做了（§10.6）。** 机械改名，用 `git mv`：`app-state/` → `stores/`（D5）；合同文件从 `bridge/` 拆到 `contracts/`，其余通信层从 `bridge/` 改名为 `services/`（D6，12-12 用户定）；fixture 从 `bridge/__fixtures__/` 搬到 `contracts/__fixtures__/`（12-12 用户定），做完前端不再有 `bridge/` 目录。同时加上 R11，把 R1、R4–R7、R9 的层名换成 `services`。不改任何逻辑。`bridge/feedback.ts` 里的 `feedbackStageBytes` 和 `utf8Parts` 是传输用的分块，不是合同，PR B 拆分时要留在 `services/` | 放在搬逻辑之前，后面的 PR 直接落在最终路径上。`stores/` 影响 9 个直接引用的测试、经 `test-support` 间接引用的 18 个测试，以及 `probe-product-state.mjs`。`contracts/`、fixture 和 `services/` 合计约 130 处 import、131 处脚本路径（含每次构建都跑的 `verify-frontend-build.mjs:44` 和 `generate-renderer-wire.mjs:9` 的写入目标）、`build.zig` 21 行、2 份文档、3 行 Zig 注释（§2.4 表中 ①②③） | 0 |
+| C | **12-12 已做，实施记录见 §10.6。** `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350（实际 −72：接纳中枢留在 App.tsx，见 §10.6） |
 | D | `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300 |
 | 1 | 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60 |
 | 2 | MCP | 17 个命令，都是「提交然后刷新」，内部耦合低。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200 |
@@ -923,6 +923,63 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `build.zig` 的 `@embedFile` | 21 行 | 22 行 | `38c223af` 新加 `permission-sensitive-read.fixture`；样本共 23 个，只有 `skill-builtin.fixture` 没被嵌入 |
 | 文档 | `project-structure.md:51`、`transition-compatibility.md:150,165` | `project-structure.md:52,60`、`transition-compatibility.md:151,166` | 行号后移一行；`project-structure.md:60` 那段也写了 `bridge/`，一并改 |
 | Zig 注释 | 3 行 | 3 行 | 一致 |
+
+### 10.6 PR C 实施记录（12-12，基于 main `a02e35bc`）
+
+**提交**：
+1. `refactor(renderer): rename app-state/ to stores/`：只改路径。`git mv` 12 个文件；30 个文件里的 import 和脚本路径（含 `test-support/product-view-fixture.mjs`、`probe-product-state.mjs`）；守卫的 R1 登记表和层表；`project-structure.md` 两处。R1 加了旧目录 `app-state/` 的违规样例。不涉及 `build.zig` 和任何 Zig 文件。
+2. `refactor(renderer): move the Host connection out of App into services/react`：会话层、快照 store、`app/provider.tsx`，App.tsx 改接它们；层表给 `services/react/` 单独一行；新测试 `scripts/host-session.test.mjs`。
+3. `test(renderer): guard the Host access points and the store writers`：R7、R8 和违规样例；`project-structure.md` 加 `services/react/` 一行和两条规则。
+4. 本文 §10.1 的 B、C 两行和本节。
+5. `test(renderer): keep the Host connection in app/ and the store read module to the read side`：审阅后补的两处守卫，见下面 R7、R8 的最后一条。
+
+**做了什么**：
+- `services/react/host.tsx`：
+  - `HostProvider` 持有 `BridgeClient`（可由测试注入，默认自建）和 `AppConnection` 的生命周期：创建、`start`、`pagehide` 时停、卸载时停。
+  - `useHostSession()` 返回 `generation`、`ready`、`viewSyncFailed`、`unavailable`、`retrying`、`refresh()`、`retry()`。`retry()` 就是原来的 `retryViewSynchronization`，原样搬过来：同一时刻只跑一次；跑的那次不替换连接时，要求替换的调用等它结束后再跑一次；`expectedGeneration` 已经过去的调用什么都不做。
+  - `useHostClient()`；`useHostConnection()` 给 app 层用：`listen(events)` 挂快照接纳中枢（同一时刻一个），`setScope(scope)` 设视图范围。连接还没建好时设的范围会记下，建好后先应用再 `start`。
+- `stores/snapshot-writer.ts` 持有快照，是唯一能改它的模块：`accept(snapshot)`、`clear()`。`stores/snapshot.ts` 从它取读面，导出 `snapshotStore`（`get`、`subscribe`）。`snapshotStore.get()` 取代 `latestSnapshotRef`，语义不变：连接送来的原样快照，第一份之前、换代和安全失效之后是 `null`。
+- `app/provider.tsx`：`AppProvider` 组装 `HostProvider`，挂载和卸载时清空快照 store（store 是模块状态，这样它和以前 App 的 ref 一样随 provider 开始、结束）。`App.tsx` 的默认导出用它包住内容，渲染整个 App 的测试不用改。
+- App.tsx 移出的：连接 effect 里建连接、`start`/`stop`、`pagehide`、`onReady`、`onViewSyncFailed` 的部分；`refreshSnapshot`；`retryViewSynchronization`；`bridgeReady`、`bridgeGeneration`、`viewSyncFailed`、`connectionBusy` 四个状态和 `bridgeUnavailable` 的派生；`connection`、`connectionRetryRef`、`latestSnapshotRef`；只写不读的 `connectionBusyRef` 直接删掉。会话字段用旧名解构（`generation: bridgeGeneration` 等），调用点不动，随各功能 PR 迁出时再换成 `useHostSession()`。
+- App.tsx 留下的：快照接纳中枢的四个回调（`onSnapshot`、`onStatus`、`onSecurityInvalidated`、`onGeneration`），经 `hostConnection.listen` 挂上，在原来 `latestSnapshotRef` 赋值的位置调 `snapshotWriter.accept`/`clear`；`rootRenderBlockReason` 和连接状态报给命令栏（命令栏状态还在 App，PR D 移到 `stores/feedback`）；`bridgeGenerationRef` 和 await 之后的代次比较（§5.1 第 2 类，PR D 交给 `useHostCommand`）；视图范围的拼装（改调 `hostConnection.setScope`）。
+
+**守卫**（`scripts/test-support/frontend-boundaries.mjs`）：
+- 层表：`services/react/` 单独一行，可以用 React、放 `.tsx`，只导入 `services/react/`、`services/`、`contracts/`；features 可以导入它；`services/` 其余部分、`stores/`、`components/` 不能（R5）。R9（`window.zero`）和 R12（`@native-sdk/cli`）照样拦它。R11 登记表里 `react/` 的说明改成实际内容。
+- **R7**：拿 Host client——按名字导入 `useHostClient`、命名空间导入或 `import()` `services/react/host.tsx`、为取值导入 `services/client.ts`（含只执行的 `import "…"`）——只允许 `features/<x>/hooks.ts`、`features/<x>/hooks/**` 和 `app/provider.tsx`。只检查可以导入 `services/` 的几层（根文件、`app/`、features），其余几层 R5 已经拦住。R10 上限表里的 `app/` 文件迁移期间豁免。登记的例外只有一个：`ScheduledTasksPage.tsx` 为 `instanceof` 值导入 `BridgeCommandTimeoutError`，PR 1 把错误类搬走后删掉（§13）；真实源码树上断言这个例外仍然需要，用不上了测试就失败。
+  - 违规样例：`McpPage.tsx` 导入 `useHostClient`、改名导入、命名空间导入、值导入 `BridgeClient`；功能里的普通文件 `export { useHostClient }`、`import()` host 模块、只执行地导入 `client.ts`；`hooks.tsx`（不是 `hooks.ts`）；表外的 `app/navigation.ts`；`main.tsx`。
+  - 为此 `moduleReferences` 多报两项：每个引用绑定了哪些名字（含类型）、其中哪些以值绑定。PR A 的一个正例（功能里的普通文件值导入 `client.ts` 的 `BridgeCommandTimeoutError`）按 R7 改成只取类型，另加 `useHostSession`。
+  - 审阅后补：连接句柄 `useHostConnection`（挂接纳中枢、设视图范围，比 client 权力大）只允许 `app/` 导入，功能的 `hooks` 也不行；按名字导入、改名转导出、命名空间导入或 `import()` host 模块都算，并进 R7。登记例外只管它的 `client.ts` 导入，不管连接。违规样例：`features/x/y.tsx`、`features/mcp/hooks.ts` 导入，功能里转导出，`ScheduledTasksPage.tsx` 导入，`main.tsx` 导入；正例：`app/navigation.ts` 导入。
+- **R8**：`stores/<name>-writer.ts` 只允许 `app/` 导入，类型导入也算；唯一例外是这个 store 自己的读模块 `stores/<name>.ts`。违规样例：功能导入 `snapshot-writer.ts`（值和类型各一个）、`stores/selectors.ts` 导入、别的 store 的读模块导入、`main.tsx` 导入。
+  - 审阅后补：读模块从写入口只能按名字取读面 `<name>Source`（驼峰，如 `snapshotSource`、`runInputSource`），可以改名转导出；取别的名字、命名空间导入、`export *`、只执行的导入、`import("…")` 类型都算违规，这样它没法把 `accept`、`clear` 转手出去。违规样例：`snapshot.ts` 导入 `snapshotWriter` 再导出 `accept`、`export { snapshotWriter as accept }`、读面和写面一起导入、命名空间、`export *`、只执行的导入、类型导入、`import()` 类型。
+- 在真实源码树里临时植入违规（`McpPage.tsx` 导入 `useHostClient`，`TaskList.tsx` 导入 `snapshot-writer.ts`），分别报 R7、R8；把 `ScheduledTasksPage.tsx` 的导入临时改成只取类型，「例外仍然需要」的断言失败。审阅后补的两处也植入过：`TaskList.tsx` 导入 `useHostConnection` 报 R7，`stores/snapshot.ts` 多取 `snapshotWriter` 并导出 `accept` 报 R8。都已还原。
+- **R10**：`App.tsx` 上限仍是 103，等于改完后的实测值（基线 `a02e35bc` 也是 103）。移出的代码里没有 `client.<member>`：连接是 `new AppConnection(client, …)`，中枢里的 `client.releaseAttachment` 留在 App。`app/provider.tsx` 为 0，不进表。
+
+**代次语义差异**：没有。下面两处结构变化核对过，都不改变行为：
+- 连接改在 App 的全部 effect 之后启动，原来是在 App 的 effect 中间。原来排在它后面的 effect：设视图范围（挂载时就是初始范围，provider 建好连接时应用）、重新对账（挂载时 store 为空，直接返回）、提交会话、键盘、`onShortcut`、`onFileDrop` 订阅、面板 opener 清空、新任务准入，都不依赖连接已经启动。「在连接启动前订阅通知点击、注册通知文案」那两个 effect 仍在前面。
+- 原来连接 effect 的依赖里有 `observeUiResponseSnapshot` 和 `taskDrafts.pruneDrafts`，它们一变连接就会重建。两者都是稳定的回调（`useCallback`，依赖为空或只依赖稳定回调），所以从来没重建过；现在它们一变只会重挂中枢，不动连接。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −300 ~ −350 | −72（7,752 → 7,680） | 接纳中枢四个回调约 170 行留在 App.tsx。它的 13 步写的是输入框、任务、审批、账号、命令栏这些 App 局部状态，挪进 `provider.tsx` 就要连这些状态一起搬，等于提前做后面几个功能 PR。按 §7，中枢随各功能 PR 一步一步改成 store 的同步订阅。`bridgeGenerationRef` 和 25 行续体比较留给 PR D |
+| `HostSession.securityEpoch` | §4.2 有 | 没加 | 还没有读者。PR D 的 `useHostRead`（fence）和 `useHostCommand`（`securityEpochChanged`）是第一批读者，到时一起加 |
+| `useHostConnection()` | §4.2 没有 | 加了，R7 只许 `app/` 导入 | 中枢在 App 里，连接在 provider 里，中枢得挂到连接上；视图范围由 app 拼好交给连接 |
+| `retry` 的参数 | `{ replaceConnection? }` | 另有 `expectedGeneration?` | 原 `retryViewSynchronization` 的第二个参数，附件恢复路径在用 |
+| 写入口 | `accept` / `invalidate` / `reset` | `accept` / `clear` | 对 store 来说，安全失效、换代、provider 卸载是同一个动作：清空。为什么清空由会话事件区分，store 不需要知道 |
+| store 放在哪 | `snapshot.ts` 是 store，写入口在 `*-writer.ts` | 值放在 `snapshot-writer.ts`，`snapshot.ts` 从它取读面 | JS 模块挡不住别人导入导出的名字。只有持有值的模块能改它，所以值放在写模块里，R8 管住谁能导入它；读模块是 R8 唯一的例外，而且只能取读面 `snapshotSource` |
+| store 里放什么 | 快照、代次、接收时间 | 只有快照，语义同 `latestSnapshotRef` | 渲染用的快照在 App 的 `useReducer` 里，是合并过的（保留已读的 Run），安全失效后是空视图而不是 `null`，和 `latestSnapshotRef` 不等价；它又和导航状态在同一个 reducer 里。等 PR D 拆 `stores/navigation` 时一起定，本 PR 不改渲染路径 |
+| `useSnapshot` | §4.2 有 | 没加 | 还没有读者；现行 R6 不许 `stores/` 导入 React（§9 最终形态的 R6 只禁 `.tsx`）。第一个用 `useSnapshot` 的 PR 一并放开 R6 |
+| R7 例外 | 没写 | `ScheduledTasksPage.tsx` 一处 | 按 §9 的字面，它值导入 `client.ts` 就违规；§13 已经安排 PR 1 处理 |
+| §10.3 `frontend-boundaries:216` 第一个断言 | PR C 处理 | 不用改 | App 用旧名解构会话，`appMutationDisabled = bridgeUnavailable` 仍然成立，含义也没变 |
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`、`npm run format:check`：通过。
+- 边界测试两个套件 94/94（含 R7、R8 的样例和真实源码树）。审阅后补完两处守卫，重跑 `check`、`format:check`、两个边界套件和 `host-session`：100/100。那个提交在源码里只改了两处注释，渲染整个 App 的套件没有重跑。
+- 渲染整个 App 的 8 个套件：499/499。
+- 受影响模块的使用方：`host-session`（新）、`account-panel`、`new-task-model-selection`、`scheduled-tasks`、`skills-center`、`task-completion-receipt`、`text-context-menu`、`renderer-errors`、`app-connection`、`app-store`、`app-history`、`app-navigation`、`account-menu`、`markdown-render`、`task-stop-feedback`、`probe-product-state`、`feedback-coordination`、`attachment-receive` 和两个边界套件：373/373。
+- 完整 `npm run test:node`：1,888 个用例，1,878 通过、10 跳过、0 失败（比 PR B 合入后的 1,882 多出的 6 个是 `host-session`）。
+- `git diff --stat a02e35bc..HEAD`：没有 CSS、`i18n/`、`contracts/__fixtures__/`、`build.zig`、Zig 文件的改动；DOM 只多了两层不渲染元素的 provider。
 
 ## 11. 长期文档要改的地方（问题 9）
 

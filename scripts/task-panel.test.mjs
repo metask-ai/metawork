@@ -1,7 +1,4 @@
-import {
-  initialAppState,
-  appReducer,
-} from "../frontend/src/app-state/store.ts";
+import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
 import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {

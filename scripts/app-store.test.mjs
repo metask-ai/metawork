@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  initialAppState,
-  appReducer,
-} from "../frontend/src/app-state/store.ts";
-import { PendingScopes } from "../frontend/src/app-state/pendingScopes.ts";
-import { navigableTasks } from "../frontend/src/app-state/task-visibility.ts";
+import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
+import { PendingScopes } from "../frontend/src/stores/pendingScopes.ts";
+import { navigableTasks } from "../frontend/src/stores/task-visibility.ts";
 
 function task(id, workspaceId, archived = false) {
   return {
