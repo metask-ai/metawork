@@ -1,4 +1,4 @@
-import type { AppSnapshot } from "../bridge/contracts.ts";
+import type { AppSnapshot } from "../contracts/contracts.ts";
 
 // A reading goal is a Run identity, not a transport cursor. Cursor lifetime
 // ends with its loaded interval; a lost interval is fetched again in pages.

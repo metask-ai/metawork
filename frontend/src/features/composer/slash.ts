@@ -4,7 +4,7 @@ import type {
   SkillCatalogView,
   TaskActionBlocker,
   TaskRunInput,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 export type ComposerTextDraft = {
   kind: "text";

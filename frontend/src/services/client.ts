@@ -1,35 +1,34 @@
-import { MetaWorkError } from "./metawork-error.ts";
+import { MetaWorkError } from "../contracts/metawork-error.ts";
 import type { Locale } from "../platform/local-preferences.ts";
 import type {
   SkillReadScope,
   SkillReader,
   SkillImportTarget,
   SkillImportEffect,
-} from "./contracts.ts";
+} from "../contracts/contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
 import {
   decodeLegacyCredentials,
   type LegacyCredentials,
   type LegacyCredentialsAction,
-} from "./legacy-credentials.ts";
+} from "../contracts/legacy-credentials.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
-import { object } from "./wire-codec.ts";
+import { object } from "../contracts/wire-codec.ts";
 import {
   decodeFeedbackDescription,
   decodeFeedbackResult,
   decodeFeedbackStage,
-  utf8Parts,
   type FeedbackDescription,
   type FeedbackReport,
   type FeedbackResult,
-} from "./feedback.ts";
+} from "../contracts/feedback.ts";
 import {
   decodeHostSettings,
   decodeSettingsResult,
   type HostSettings,
   type SettingsChange,
   type SettingsResult,
-} from "./settings.ts";
+} from "../contracts/settings.ts";
 import {
   decodeDraftImport,
   decodeDraftRead,
@@ -43,7 +42,7 @@ import {
   type DraftWriteOutcome,
   type WireHandoffRecord,
   type WireNewDraft,
-} from "./drafts.ts";
+} from "../contracts/drafts.ts";
 import {
   decodeSkillScope,
   decodeRunProcessPage,
@@ -52,13 +51,13 @@ import {
   decodeSendInputResult,
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
-} from "./decode-contracts.ts";
+} from "../contracts/decode-contracts.ts";
 import {
   commands,
   events,
   RENDERER_BRIDGE_CONTRACT_ID,
   RENDERER_BRIDGE_CONTRACT_REVISION,
-} from "./commands.ts";
+} from "../contracts/commands.ts";
 import type { NativeSdkJson, NativeSdkShortcutDetail } from "@native-sdk/cli";
 import type {
   HostSignal,
@@ -95,7 +94,7 @@ import type {
   InboxSendResult,
   InboxPeople,
   ReasoningEffort,
-} from "./contracts.ts";
+} from "../contracts/contracts.ts";
 import {
   assertCancelAccepted,
   assertCompactCancelAccepted,
@@ -165,15 +164,15 @@ import {
   decodeGlobalInstructionsSaveResult,
   decodeExternalLinkOpenResult,
   decodeWorkspaceOpenResult,
-} from "./decode-contracts.ts";
-import { RendererBridgeContractError } from "./contract-error.ts";
+} from "../contracts/decode-contracts.ts";
+import { RendererBridgeContractError } from "../contracts/contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
 export {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
-} from "./contract-error.ts";
+} from "../contracts/contract-error.ts";
 export type NativeBridge = NonNullable<typeof window.zero>;
 const defaultCommandTimeoutMs = 10000;
 // The state that says a file operation did what it was asked. Every other
@@ -213,6 +212,22 @@ export type BridgeClientOptions = {
 };
 const utf8 = new TextEncoder();
 const utf8Decoder = new TextDecoder();
+/** Bytes per staged part: escaped, the largest still fits one Bridge message. */
+export const feedbackStageBytes = 128 * 1024;
+
+/** UTF-8 parts no longer than `limit`, never splitting a character. */
+export function utf8Parts(bytes: Uint8Array, limit = feedbackStageBytes) {
+  const parts: Uint8Array[] = [];
+  let start = 0;
+  while (start < bytes.length) {
+    let end = Math.min(bytes.length, start + limit);
+    while (end < bytes.length && end > start && (bytes[end]! & 0xc0) === 0x80)
+      end--;
+    parts.push(bytes.subarray(start, end));
+    start = end;
+  }
+  return parts;
+}
 export class BridgeClient {
   private readonly viewCache = new ViewCache();
   private readonly bridgeOverride?: NativeBridge;

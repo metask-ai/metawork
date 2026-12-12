@@ -2,7 +2,7 @@ import { UserInputMessage } from "./UserInputMessage.tsx";
 import type {
   AdditionalInputView,
   RunInputView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { MessageInfoBar } from "./MessageInfoBar.tsx";
 import type { RunTimestamp } from "./run-presentation.ts";

@@ -1,4 +1,4 @@
-import { MetaWorkError } from "./metawork-error.ts";
+import { MetaWorkError } from "../contracts/metawork-error.ts";
 export class PreviewCapacityError extends MetaWorkError {
   constructor() {
     super("PreviewCapacityError", "", true);

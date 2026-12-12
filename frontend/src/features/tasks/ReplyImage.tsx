@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import type { FilePreview, FileTarget } from "../../bridge/contracts.ts";
+import type { FilePreview, FileTarget } from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,

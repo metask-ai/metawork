@@ -1,4 +1,4 @@
-import type { TaskView } from "../bridge/contracts.ts";
+import type { TaskView } from "../contracts/contracts.ts";
 
 export type CompletionAcknowledgement = {
   taskId: string;

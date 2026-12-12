@@ -2,7 +2,7 @@ import type {
   MessageIdentity,
   RunInputView,
   RunView,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 
 /** The identity of a Run's own message, which it had before the Run took it. */
 export function runMessage(

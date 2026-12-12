@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 
-import type { AccountView } from "../../bridge/contracts.ts";
+import type { AccountView } from "../../contracts/contracts.ts";
 import { accountErrorText } from "../../i18n/account-error.ts";
 import { useI18n, type Locale } from "../../i18n/context.ts";
 import { formatAccountDecimal } from "./account-summary-format.ts";

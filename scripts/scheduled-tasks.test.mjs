@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 import { calendarInstant } from "../frontend/src/features/scheduled-tasks/calendar-time.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -65,7 +65,7 @@ test.after(async () => {
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",

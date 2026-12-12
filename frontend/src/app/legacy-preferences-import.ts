@@ -15,7 +15,7 @@
  *
  * Only this file names the old keys.
  */
-import type { BridgeClient } from "../bridge/client.ts";
+import type { BridgeClient } from "../services/client.ts";
 import {
   readLocalPreference,
   removeLocalPreference,

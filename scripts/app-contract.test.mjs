@@ -1,14 +1,14 @@
-import { decodeAppSnapshot as decodeScopedSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeAppSnapshot as decodeScopedSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 import {
   initialViewScope,
   modelErrorCategories,
-} from "../frontend/src/bridge/contracts.ts";
+} from "../frontend/src/contracts/contracts.ts";
 import {
   decodeProductStateFixture as decodeAppSnapshot,
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
-import { decodeSendInputResult } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeSendInputResult } from "../frontend/src/contracts/decode-contracts.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -47,12 +47,12 @@ import {
   decodeAttachmentChooseResult,
   decodeAttachmentReleaseResult,
   decodeAutomaticWorkspaceRootMutationResult,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/app-snapshot.fixture",
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -179,7 +179,7 @@ test("MCP authorization failure detail is bounded display text tied to its failu
 const modelsUnavailableFixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/models-unavailable.fixture",
+      "../frontend/src/contracts/__fixtures__/models-unavailable.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -484,7 +484,7 @@ test("Skill recovery state matches the Host fixture and enforces Retry authority
   const asset = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/skill-recovery-required.fixture",
+        "../frontend/src/contracts/__fixtures__/skill-recovery-required.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -515,7 +515,7 @@ test("Built-in Skill provenance does not grant file management", () => {
     JSON.parse(
       readFileSync(
         new URL(
-          "../frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+          "../frontend/src/contracts/__fixtures__/skill-builtin.fixture",
           import.meta.url,
         ),
         "utf8",
@@ -591,7 +591,7 @@ test("Skill reads validate source checks and inventory against the requested sco
         JSON.parse(
           readFileSync(
             new URL(
-              "../frontend/src/bridge/__fixtures__/skill-builtin.fixture",
+              "../frontend/src/contracts/__fixtures__/skill-builtin.fixture",
               import.meta.url,
             ),
           ),
@@ -1547,7 +1547,7 @@ test("a multimodal message's selected Skill decodes from the independent Host fi
   snapshot.tasks[0].runs[0].input = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/multimodal-skill-input.fixture",
+        "../frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -2146,7 +2146,7 @@ test("Skill catalogs and typed Skill history decode without exposing loader inte
   const catalog = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/skill-catalog-ready.fixture",
+        "../frontend/src/contracts/__fixtures__/skill-catalog-ready.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -2267,7 +2267,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
   blockerHistory.scheduledTasks[0].occurrences = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/scheduled-occurrences.fixture",
+        "../frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4147,7 +4147,7 @@ test("Skill preparation distinguishes cancellation, diagnostics and bound confir
   const preview = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/skill-import-preview.fixture",
+        "../frontend/src/contracts/__fixtures__/skill-import-preview.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4236,7 +4236,7 @@ test("Skill management responses keep mutations and file access explicit", () =>
   const detail = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/skill-detail.fixture",
+        "../frontend/src/contracts/__fixtures__/skill-detail.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4264,7 +4264,7 @@ test("file Session candidate fixture matches the Host pending serializer", () =>
   candidate.tasks[0].pendingUi = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/permission-file-target.fixture",
+        "../frontend/src/contracts/__fixtures__/permission-file-target.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4317,7 +4317,7 @@ test("a sensitive read fixture matches the Host pending serializer and its remem
   candidate.tasks[0].pendingUi = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/permission-sensitive-read.fixture",
+        "../frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4431,7 +4431,7 @@ test("complete model declarations and tokens survive the shared Host fixture", (
   const metadata = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/model-metadata.fixture",
+        "../frontend/src/contracts/__fixtures__/model-metadata.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4606,7 +4606,7 @@ test("unavailable Host attachment fixture stays decodable without advertising im
   value.capabilities.attachments = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/attachments-unavailable.fixture",
+        "../frontend/src/contracts/__fixtures__/attachments-unavailable.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -4699,7 +4699,7 @@ test("actual interrupted Compact fixture is accepted by the existing snapshot de
     JSON.parse(
       readFileSync(
         new URL(
-          "../frontend/src/bridge/__fixtures__/compact-interrupted.fixture",
+          "../frontend/src/contracts/__fixtures__/compact-interrupted.fixture",
           import.meta.url,
         ),
         "utf8",
@@ -4874,7 +4874,7 @@ test("active Compact identity must match the sole active compact", () => {
   const compact = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/compact-interrupted.fixture",
+        "../frontend/src/contracts/__fixtures__/compact-interrupted.fixture",
         import.meta.url,
       ),
       "utf8",

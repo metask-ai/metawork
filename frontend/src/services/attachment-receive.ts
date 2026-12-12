@@ -1,4 +1,4 @@
-import { MetaWorkError } from "./metawork-error.ts";
+import { MetaWorkError } from "../contracts/metawork-error.ts";
 import type {
   FileTarget,
   MediaTarget,
@@ -6,7 +6,7 @@ import type {
   AttachmentAddBeginResult,
   AttachmentAddAcceptance,
   AttachmentCancelResult,
-} from "./contracts.ts";
+} from "../contracts/contracts.ts";
 export type ReferenceSource =
   | { kind: "workspace_file"; target: FileTarget }
   | {

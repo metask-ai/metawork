@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { BridgeClient } from "../../bridge/client.ts";
-import type { RunView, TaskSummary, TaskView } from "../../bridge/contracts.ts";
+import type { BridgeClient } from "../../services/client.ts";
+import type {
+  RunView,
+  TaskSummary,
+  TaskView,
+} from "../../contracts/contracts.ts";
 import {
   newFeedbackKey,
   runDiagnostics,
@@ -9,7 +13,7 @@ import {
   type FeedbackRequest,
   type FeedbackReport,
   type FeedbackResult,
-} from "../../bridge/feedback.ts";
+} from "../../contracts/feedback.ts";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";

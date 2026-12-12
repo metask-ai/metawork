@@ -1038,8 +1038,8 @@ test("Product Models contract has one protocol axis and no ProviderKind", () => 
     "src/product/schedule.zig",
     "src/automation/enabled.zig",
     "src/automation/disabled.zig",
-    "frontend/src/bridge/contracts.ts",
-    "frontend/src/bridge/decode-contracts.ts",
+    "frontend/src/contracts/contracts.ts",
+    "frontend/src/contracts/decode-contracts.ts",
   ];
   const retiredIdentifiers =
     /\bProviderKind\b|\bCustomProviderProtocol\b|\bprovider_kind\b|\bproviderKindForProtocol\b|\bprotocolForProviderKind\b/u;
@@ -1159,7 +1159,7 @@ test("Product Models owns custom providers independently of Account", () => {
   const control = read("src/product/control/runtime.zig");
   const app = read("src/app.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  const bridgeClient = read("frontend/src/bridge/client.ts");
+  const bridgeClient = read("frontend/src/services/client.ts");
   const modelSettings = read(
     "frontend/src/features/settings/CustomModelsSettings.tsx",
   );
@@ -3997,7 +3997,7 @@ test("all active test roots are connected without test-count assertions", () => 
 
 test("Renderer Bridge catalogs and contract identity are exact mirrors", () => {
   const zigCommands = read("src/bridge/commands.zig");
-  const rendererCommands = read("frontend/src/bridge/commands.ts");
+  const rendererCommands = read("frontend/src/contracts/commands.ts");
   const appManifest = read("app.zon");
   const commandPattern =
     /"(metawork\.[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+)"/g;
@@ -4151,9 +4151,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     ),
     ["src/app/logging.zig"],
   );
-  const officePublish = "src/native_sdk_compat/office_resource_publish.zig";
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
-  const mcpQuarantine = "src/native_sdk_compat/mcp_quarantine.zig";
   assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
     "AssignProcessToJobObject",
     "CreateJobObjectW",
@@ -4170,31 +4168,34 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  assert.deepEqual(externSymbols(read(officePublish), ["c"]), ["renameatx_np"]);
-  assert.deepEqual(externSymbols(read(mcpQuarantine), ["c"]), ["renameatx_np"]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_mcp_quarantine_compat")'),
-    ),
-    ["src/app/mcp_platform.zig"],
-  );
+  // Office resource publication and MCP quarantine are exclusive renames
+  // through Application's Foundation fs engine, not compatibility seams.
+  for (const path of [
+    "src/native_sdk_compat/office_resource_publish.zig",
+    "src/native_sdk_compat/mcp_quarantine.zig",
+  ])
+    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
+    assert.doesNotMatch(
+      read(file),
+      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+      file,
+    );
   assert.doesNotMatch(
-    read(mcpQuarantine),
-    /@import\("(?:native_sdk|metawork_product_mcp)"\)|\.rename\(|\.hardLink\(|\.copyFile\(/,
+    read("src/product/mcp/configuration.zig"),
+    /renameatx_np|renamePreserve\(/,
+  );
+  assert.match(
+    read("src/app/office_skills.zig"),
+    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
+  );
+  assert.match(
+    read("src/app/mcp_platform.zig"),
+    /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
   );
   assert.match(
     read("src/app/stores.zig"),
-    /store\.quarantine_move = mcp_platform\.quarantineMove\(\)/,
-  );
-  assert.doesNotMatch(
-    read("src/product/mcp/configuration.zig"),
-    /renameatx_np|renamePreserve\(|metawork_mcp_quarantine_compat/,
-  );
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_office_resource_publish_compat")'),
-    ),
-    ["src/app/office_skills.zig"],
+    /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
   );
 
   assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);
@@ -4655,7 +4656,7 @@ test("Host URL handoff preserves denied WebView navigation", () => {
 
 test("system notification text is one closed vocabulary across Host and Renderer", () => {
   const contract = read("src/bridge/notification_text.zig");
-  const wire = read("frontend/src/bridge/contracts.ts");
+  const wire = read("frontend/src/contracts/contracts.ts");
   const binding = read("frontend/src/features/tasks/notification-text.ts");
   const window = read("src/app/window.zig");
 
@@ -4866,7 +4867,7 @@ test("the whole-app protocol and Product Control keep their retired Workbench na
   assert.equal(
     existsSync(
       new URL(
-        "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+        "frontend/src/contracts/__fixtures__/workbench-snapshot.fixture",
         root,
       ),
     ),

@@ -3,7 +3,7 @@ import type {
   TaskView,
   AppSnapshot,
   ApprovalFailureReason,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 export type ApprovalIntent = {
   taskId: string;

@@ -1,4 +1,4 @@
-import type { NotificationTextRegistration } from "../../bridge/contracts.ts";
+import type { NotificationTextRegistration } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 
 /**

@@ -1893,7 +1893,7 @@ pub fn run(init: std.process.Init) !void {
     app.execution = execution_owner;
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
-        office_skills.prepare(std.heap.c_allocator, init.io, paths_state.dataDir()) catch |failure| failed: {
+        office_skills.prepare(std.heap.c_allocator, init.io, fs_engine_state.files(@intFromEnum(fs_clients.Client.office_resources)), paths_state.dataDir()) catch |failure| failed: {
             logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = officeSkillFailureOrigin(failure) });
             break :failed null;
         }
@@ -1924,7 +1924,7 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
-    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, history_relocation);
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, fs_engine_state.files(@intFromEnum(fs_clients.Client.mcp_quarantine)), history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
         .io = init.io,

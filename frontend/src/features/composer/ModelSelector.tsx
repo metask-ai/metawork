@@ -3,7 +3,7 @@ import type {
   ModelMetadata,
   ReasoningEffort,
   ReasoningEffortChoice,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";

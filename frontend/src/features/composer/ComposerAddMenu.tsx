@@ -1,7 +1,7 @@
 import { SkillOptionContent } from "./SkillOptionContent.tsx";
 import type { RefObject } from "react";
 
-import type { SkillCatalogView } from "../../bridge/contracts.ts";
+import type { SkillCatalogView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";

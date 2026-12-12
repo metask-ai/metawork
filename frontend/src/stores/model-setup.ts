@@ -3,7 +3,7 @@ import type {
   ModelsView,
   NewTaskAdmissionView,
   ModelRef,
-} from "../bridge/contracts.ts";
+} from "../contracts/contracts.ts";
 import { accountUnconfirmed } from "./account-identity.ts";
 
 export function supportsCustomProviders(capabilities: {

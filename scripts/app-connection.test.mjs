@@ -4,9 +4,9 @@ import test from "node:test";
 import {
   AppConnection,
   AppScopeSupersededError,
-} from "../frontend/src/bridge/connection.ts";
-import { RendererBridgeContractError } from "../frontend/src/bridge/client.ts";
-import { initialViewScope } from "../frontend/src/bridge/contracts.ts";
+} from "../frontend/src/services/connection.ts";
+import { RendererBridgeContractError } from "../frontend/src/services/client.ts";
+import { initialViewScope } from "../frontend/src/contracts/contracts.ts";
 import {
   connectionFailurePresentation,
   connectionStatus,

@@ -1,11 +1,11 @@
-import { decodeAppSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
-import { maxSnapshotPreparationSteps } from "../frontend/src/bridge/generated-wire.ts";
+import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
+import { maxSnapshotPreparationSteps } from "../frontend/src/contracts/generated-wire.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { fetchAppSnapshot } from "../frontend/src/bridge/snapshot/snapshot-client.ts";
-import { RendererBridgeContractError } from "../frontend/src/bridge/contract-error.ts";
+import { fetchAppSnapshot } from "../frontend/src/services/snapshot/snapshot-client.ts";
+import { RendererBridgeContractError } from "../frontend/src/contracts/contract-error.ts";
 
 const snapshotCommand = "metawork.app.snapshot";
 const chunkCommand = "metawork.app.snapshot.chunk";
@@ -18,7 +18,7 @@ test("App snapshots are assembled from identity-checked chunks", async () => {
   const expected = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/product-view.fixture",
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -84,7 +84,7 @@ test("a malformed snapshot is a typed terminal contract failure", async () => {
 test("a valid snapshot larger than 8 MiB is assembled within the Host budget", async () => {
   const fixture = readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/product-view.fixture",
+      "../frontend/src/contracts/__fixtures__/product-view.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -161,7 +161,7 @@ test("scoped snapshot transport assembles split UTF-8 and rejects malformed UTF-
   const wire = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/product-view.fixture",
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -203,7 +203,7 @@ test("snapshot preparation uses the same command and a fixed identity before chu
   const expected = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/product-view.fixture",
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
         import.meta.url,
       ),
       "utf8",

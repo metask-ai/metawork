@@ -5,14 +5,14 @@ import type {
   RunFileChanges,
   ProcessToolKind,
   ToolView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { runElapsedSeconds, type RunPresentation } from "./run-presentation.ts";
 import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
 import type { ProcessSegment } from "./assistant-output.ts";
-import { processToolKinds } from "../../bridge/contracts.ts";
+import { processToolKinds } from "../../contracts/contracts.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
 
 function toolActivityMessage(name: string | null): MessageId | null {
