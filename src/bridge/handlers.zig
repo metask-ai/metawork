@@ -334,10 +334,10 @@ pub const FeedbackSubmit = struct {
     runId: ?[]const u8 = null,
 };
 
-/// A change to the settings the user decides; absent fields are unchanged.
 /// Transition T4: `describe`, `request` or `dismiss`.
 pub const LegacyCredentials = struct { action: []const u8 };
 
+/// A change to the settings the user decides; absent fields are unchanged.
 pub const SettingsChange = struct {
     displayLanguage: ?[]const u8 = null,
     automaticErrorReports: ?bool = null,
