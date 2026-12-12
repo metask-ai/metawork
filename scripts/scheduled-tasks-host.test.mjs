@@ -138,13 +138,13 @@ function scheduleSnapshot(change = () => undefined) {
   });
 }
 
-const commandNames = [
-  "createScheduledTask",
-  "updateScheduledTask",
-  "setScheduledTaskEnabled",
-  "runScheduledTaskNow",
-  "deleteScheduledTask",
-  "recoverScheduledTaskStore",
+const requestNames = [
+  "create",
+  "update",
+  "setEnabled",
+  "runNow",
+  "delete",
+  "recoverStore",
 ];
 
 /**
@@ -167,15 +167,17 @@ async function renderScheduledTasks(ctx, snapshot, replies = {}) {
     return gate.promise;
   });
   const sent = [];
-  const client = Object.fromEntries(
-    commandNames.map((name) => [
-      name,
-      (...values) => {
-        sent.push([name, ...values]);
-        return replies[name]?.(...values) ?? Promise.resolve(undefined);
-      },
-    ]),
-  );
+  const client = {
+    scheduledTasks: Object.fromEntries(
+      requestNames.map((name) => [
+        name,
+        (...values) => {
+          sent.push([name, ...values]);
+          return replies[name]?.(...values) ?? Promise.resolve(undefined);
+        },
+      ]),
+    ),
+  };
   const opened = [];
   const navigation = {
     openTask: (taskId) => opened.push(taskId),
@@ -230,7 +232,7 @@ test("a command waits for the committed view in its generation, then the page go
     ctx,
     scheduleSnapshot(),
     {
-      runScheduledTaskNow: async (id) => ({
+      runNow: async (id) => ({
         scheduledTaskId: id,
         taskId: listedTaskId,
         accepted: true,
@@ -238,7 +240,7 @@ test("a command waits for the committed view in its generation, then the page go
     },
   );
   fireEvent.click(runNow());
-  assert.deepEqual(sent, [["runScheduledTaskNow", "8", "1"]]);
+  assert.deepEqual(sent, [["runNow", "8", "1"]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(runNow().disabled, true);
   assert.deepEqual(opened, []);
@@ -250,7 +252,7 @@ test("a command waits for the committed view in its generation, then the page go
 
 test("a failure waits for the committed view too, then shows on the page", async (ctx) => {
   const { refreshes } = await renderScheduledTasks(ctx, scheduleSnapshot(), {
-    runScheduledTaskNow: async () => {
+    runNow: async () => {
       throw new Error("rejected");
     },
   });
@@ -271,7 +273,7 @@ test("a result that arrives in a newer generation is dropped: no refresh, no Tas
   const { raise, refreshes, opened } = await renderScheduledTasks(
     ctx,
     scheduleSnapshot(),
-    { runScheduledTaskNow: () => reply.promise },
+    { runNow: () => reply.promise },
   );
   fireEvent.click(runNow());
   assert.equal(runNow().disabled, true);
@@ -294,7 +296,7 @@ test("a failure that arrives in a newer generation shows nothing", async (ctx) =
   const { raise, refreshes } = await renderScheduledTasks(
     ctx,
     scheduleSnapshot(),
-    { runScheduledTaskNow: () => reply.promise },
+    { runNow: () => reply.promise },
   );
   fireEvent.click(runNow());
   await raise("onGeneration", "2");
@@ -327,7 +329,7 @@ test("store recovery confirmed after the session became unavailable is not sent"
     state.capabilities.scheduledTaskRecoveryAvailable = true;
   });
   const { raise, sent } = await renderScheduledTasks(ctx, snapshot, {
-    recoverScheduledTaskStore: async () => ({ outcome: "recovered" }),
+    recoverStore: async () => ({ outcome: "recovered" }),
   });
   fireEvent.click(
     screen.getByRole("button", { name: "Start with a clean store" }),

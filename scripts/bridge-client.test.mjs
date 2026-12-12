@@ -201,7 +201,7 @@ test("Product store recovery uses revision-bound typed commands", async () => {
   assert.deepEqual(await client.recoverTaskHistory("17"), {
     outcome: "recovered",
   });
-  assert.deepEqual(await client.recoverScheduledTaskStore("18"), {
+  assert.deepEqual(await client.scheduledTasks.recoverStore("18"), {
     outcome: "recovered",
   });
   assert.deepEqual(calls, [

@@ -6,16 +6,8 @@ import {
 } from "../../services/react/host-command.ts";
 import { useHostClient } from "../../services/react/host.tsx";
 
-/** The Host commands of scheduled tasks: the narrow port this feature uses. */
-type ScheduledTaskHost = Pick<
-  BridgeClient,
-  | "createScheduledTask"
-  | "updateScheduledTask"
-  | "setScheduledTaskEnabled"
-  | "runScheduledTaskNow"
-  | "deleteScheduledTask"
-  | "recoverScheduledTaskStore"
->;
+/** The Host requests of scheduled tasks: the narrow port this feature uses. */
+type ScheduledTaskHost = Pick<BridgeClient, "scheduledTasks">;
 
 /**
  * What the page awaits: the command's value, or its error thrown; a command
@@ -51,16 +43,16 @@ export function useScheduledTaskCommands() {
   const send = <T>(call: () => Promise<T>) => settledValue(command.run(call));
   return {
     create: (input: ScheduledTaskMutation) =>
-      send(() => client.createScheduledTask(input)),
+      send(() => client.scheduledTasks.create(input)),
     update: (id: string, epoch: string, input: ScheduledTaskMutation) =>
-      send(() => client.updateScheduledTask(id, epoch, input)),
+      send(() => client.scheduledTasks.update(id, epoch, input)),
     setEnabled: (id: string, epoch: string, enabled: boolean) =>
-      send(() => client.setScheduledTaskEnabled(id, epoch, enabled)),
+      send(() => client.scheduledTasks.setEnabled(id, epoch, enabled)),
     runNow: (id: string, epoch: string) =>
-      send(() => client.runScheduledTaskNow(id, epoch)),
+      send(() => client.scheduledTasks.runNow(id, epoch)),
     remove: (id: string, epoch: string) =>
-      send(() => client.deleteScheduledTask(id, epoch)),
+      send(() => client.scheduledTasks.delete(id, epoch)),
     recover: (expectedRevision: string) =>
-      send(() => client.recoverScheduledTaskStore(expectedRevision)),
+      send(() => client.scheduledTasks.recoverStore(expectedRevision)),
   };
 }
