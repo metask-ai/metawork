@@ -28,8 +28,11 @@ const tool = "build_support/product_ownership.zig";
 const fixtures = "build_support/product_ownership";
 
 const RATCHET = {
-  // G3: function types in Task code outside registered capabilities.
-  taskCallbacks: 57,
+  // G3: function types in Task code outside registered capabilities. The
+  // input queue's move to input_queue.zig counts its four parameter
+  // callbacks twice, once more on their forwarders in runtime.zig, until
+  // the protocol replaces them (PR 2a).
+  taskCallbacks: 61,
   // G1, G8: distinct Task methods Control production code calls.
   taskMethodsCalledByControl: 209,
   // G5: lines where Control production code reads an aggregate's own field

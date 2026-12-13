@@ -88,7 +88,10 @@ test("Task owns deletion start and rejects lifecycle reentry in release builds",
     control,
     /task_runtime\.(?:requestDeletion|markDeletionStopFailed)\(/,
   );
-  assert.match(task, /if \(self\.advancing_inputs\) @panic\(/);
+  assert.match(
+    read("src/product/task/input_queue.zig"),
+    /if \(self\.advancing_inputs\) @panic\(/,
+  );
   assert.match(
     control,
     /fn syncLifecycleFactsWithScheduleTimer\([^\n]*\) bool \{\s*if \(self\.task_runtime\.isAdvancingInputs\(\)\) @panic\(/,
