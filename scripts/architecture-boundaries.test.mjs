@@ -88,11 +88,27 @@ test("Task owns deletion start and rejects lifecycle reentry in release builds",
     control,
     /task_runtime\.(?:requestDeletion|markDeletionStopFailed)\(/,
   );
-  assert.match(task, /if \(self\.advancing_inputs\) @panic\(/);
-  assert.match(
-    control,
-    /fn syncLifecycleFactsWithScheduleTimer\([^\n]*\) bool \{\s*if \(self\.task_runtime\.isAdvancingInputs\(\)\) @panic\(/,
-  );
+  // Task's input advance has no reentry flag of its own: Control's driver is
+  // the one caller of `step` and `settle`, and its entry keeps the tripwire
+  // (docs/plans/product-owner-architecture.md §1.2).
+  for (const file of zigFiles("src/product/task/")) {
+    assert.doesNotMatch(
+      read(file),
+      /\badvancing_inputs\b|isAdvancingInputs/,
+      file,
+    );
+  }
+  assert.doesNotMatch(control, /isAdvancingInputs|advancing_inputs/);
+  const driver = read("src/product/control/task_driver.zig");
+  for (const entry of ["drive", "driveCommand"]) {
+    assert.match(
+      driver,
+      new RegExp(
+        `pub fn ${entry}\\([^\\n]*\\{\\s*if \\(self\\.task_driver\\.driving\\) @panic\\(`,
+      ),
+      `${entry} keeps the driver's reentry tripwire`,
+    );
+  }
 });
 
 function filesWithExtensions(directory, extensions) {
@@ -3025,8 +3041,8 @@ test("Product Task kernels have one physical home without taking the executor", 
     /\.task_runtime\.(?:advanceWaitingInput|submitWaitingInput|inputContinuation|pendingInput)\(/,
   );
   assert.match(
-    projection,
-    /fn restoreWaitingInput\([^\n]*\{\s*const self:[^\n]*\n\s*_ = self\.admitUserTaskConversationRestore\(/,
+    read("src/product/control/exec_resources.zig"),
+    /fn restoreForQueuedInput\([^\n]*\{\s*const self = [^\n]*\n\s*return self\.admitUserTaskConversationRestore\(/,
   );
   const modelAuthority = projection.match(
     /fn taskModelIntentAuthority\([^\n]*\{([\s\S]*?)\n    \}/,
@@ -3038,7 +3054,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /\.task_runtime\.find\([^\n]*\.source_generation\s*=/,
   );
   const restoreCoordination = projection.match(
-    /fn prepareTaskRestoreFilters\([\s\S]*?\n    fn beginTaskModelRebind\(/,
+    /fn prepareTaskRestoreFilters\([\s\S]*?\n    (?:pub )?fn beginTaskModelRebind\(/,
   );
   assert.ok(restoreCoordination);
   assert.doesNotMatch(
@@ -3211,7 +3227,16 @@ test("Product Task kernels have one physical home without taking the executor", 
     "writeProjectionList",
     "prepareShutdown",
   ]) {
-    assert.match(taskRuntime, new RegExp(`pub fn ${operation}\\(`));
+    // Task's own modules: a Run starts in run_admission.zig, reached only
+    // through Task's protocol, not as a Runtime method.
+    assert.match(
+      [
+        taskRuntime,
+        read("src/product/task/run_admission.zig"),
+        read("src/product/task/input_queue.zig"),
+      ].join("\n"),
+      new RegExp(`pub fn ${operation}\\(`),
+    );
   }
   for (const persistenceType of [
     "Commit",

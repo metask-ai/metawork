@@ -274,6 +274,7 @@ const Files = struct {
     }
 };
 
+// guard: owner-callback
 pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput) Allocator.Error!?task.OwnedFileReaders {
     const control: *Control = @ptrCast(@alignCast(ctx));
     const route = control.custom_providers.visionTarget(execution.input().target);

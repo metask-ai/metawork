@@ -8127,6 +8127,51 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     try std.testing.expect(fake_core.selected_skill_block == null);
 }
 
+test "an explicit Run behind a waiting message reports what its own admission meets first" {
+    // A message waits for the Workspace's Skill catalog. An explicit Run
+    // asked for meanwhile meets that same catalog first and reports it, as
+    // before the protocol; it never overtakes the message.
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer skill_enablement_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 3,
+    }, .{
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+    });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&control);
+    probe.hold_queries.store(true, .release);
+    defer probe.hold_queries.store(false, .release);
+    const accepted = try control.sendInput("behind-the-catalog", task_id, .{ .text = "waits for the catalog" });
+    try std.testing.expectEqual(.accepted, accepted.outcome);
+    const task = control.testTask(task_id).?;
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.InputWaitReason.catalog_loading, task.input_submissions.items[0].waiting_reason.?);
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "explicit Run" }));
+    try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+    probe.hold_queries.store(false, .release);
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    // The message ran; the explicit Run did not.
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+}
+
 test "Skill input is accepted once while fresh preparation waits and failed freshness withdraws grants" {
     fake_core.reset();
     fake_core.setCatalogPlan(.degraded);
@@ -15006,6 +15051,271 @@ const ImageAdmissionProbe = struct {
     }
 };
 
+/// Every history candidate the writer captures, read for one value.
+const CapturedHistory = struct {
+    secret: []const u8,
+    commits: usize = 0,
+    exposed: usize = 0,
+
+    fn commit(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        input.token = @splat(29);
+        const bytes = product_task.history.encodeAlloc(std.testing.allocator, input.value, input.preserved, product_control.persistenceLimits(.{}, 16)) catch return .failed;
+        defer std.testing.allocator.free(bytes);
+        self.commits += 1;
+        if (std.mem.indexOf(u8, bytes, self.secret) != null) self.exposed += 1;
+        return .committed;
+    }
+
+    fn resolve(_: ?*anyopaque, _: product_task.history.CommitToken) product_task.history.Commit {
+        return .committed;
+    }
+
+    fn capability(self: *@This()) product_task.history.Capability {
+        return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve, .recover_fn = commit };
+    }
+};
+
+/// Fails the main thread's next allocation once it is armed, and no other.
+const OneFailure = struct {
+    backing: std.mem.Allocator,
+    main: std.Thread.Id,
+    armed: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (std.Thread.getCurrentId() == self.main and self.armed.swap(false, .acq_rel)) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// A file delivery preparation that offers none and arms the allocation
+/// failure: the Run preparation's next step (its instructions) cannot
+/// allocate, so `gather_run_resources` is refused after the image's
+/// credential was registered.
+const RefuseAfterImage = struct {
+    allocation: *OneFailure,
+    fn prepare(context: *anyopaque, _: fixture.product_workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.allocation.armed.store(true, .release);
+        return null;
+    }
+};
+
+test "a credential the execution table registers is gone from every Task before the pass writes history or publishes" {
+    // Three ways the execution table learns a credential for one Task's
+    // Run: an image preparation; the binding candidate Models resolves; and
+    // an image preparation after which the Run's resources are refused.
+    const Path = enum { image, binding, image_refused };
+    inline for ([_]Path{ .image, .binding, .image_refused }) |path| {
+        const secret = switch (path) {
+            .image => "late-image-secret",
+            .binding => "late-binding-secret",
+            .image_refused => "late-refused-secret",
+        };
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var history: CapturedHistory = .{ .secret = secret };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(root);
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+        defer automatic_root.deinit();
+        var schedule_support: TestScheduleSupport = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = history.capability();
+        // A user home: a Run's instructions read its global file, so their
+        // preparation allocates (the refused path fails it).
+        configuration.directories.canonical_user_home = root;
+        configuration.directories.testing_automatic_workspace_root = &automatic_root;
+        configuration.schedule_timer = schedule_support.timer();
+        configuration.schedule_persistence = schedule_support.persistence();
+        configuration.schedule_notifier = schedule_support.notifier();
+        var allocation: OneFailure = .{ .backing = std.testing.allocator, .main = std.Thread.getCurrentId() };
+        var control = try product_control.Runtime.init(allocation.allocator(), std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 2,
+            .max_scheduled_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const first = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        try waitInitialTaskCatalog(&control, first);
+        try settleWorkspaceSkillQueries(&control, try control.taskWorkspaceId(first));
+        const other = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        try waitInitialTaskCatalog(&control, other);
+
+        var image: ImageAdmissionProbe = .{ .secret = secret };
+        var refusal: RefuseAfterImage = .{ .allocation = &allocation };
+        switch (path) {
+            .image => control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare }),
+            .image_refused => {
+                control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
+                control.setFileDeliveryPreparation(.{ .context = &refusal, .prepare_fn = RefuseAfterImage.prepare });
+            },
+            .binding => {
+                // Models now resolves the Task's model with a credential
+                // nothing in Product knows yet; the Task's next Run binds it.
+                try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+                try std.testing.expect(control.testTask(first).?.durable.model_intent != null);
+                control.testTask(first).?.runtime.execution().?.model_intent_revision = 0;
+            },
+        }
+        defer control.setImageRunPreparation(null);
+        defer control.setFileDeliveryPreparation(null);
+        // Shown in the clear before anyone knew it was a credential: the
+        // other Task's title, a record of history Product keeps for a Task
+        // it no longer holds, and a scheduled plan's instructions.
+        const plan = try control.createScheduledTask(.{
+            .title = "Morning summary",
+            .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+            .approval_mode = .manual,
+            .input = "Use " ++ secret,
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        control.syncLifecycle();
+        try std.testing.expect(!control.schedule.takeChanged());
+        const schedule_commits = schedule_support.commits;
+        try control.renameTask(other, "notes " ++ secret);
+        try control.task_runtime.retainRecord(.{ .kind = .task, .id = 93, .order = 93, .payload = "{\"checkpoint_anchor\":\"none\",\"note\":\"" ++ secret ++ "\"}" });
+        try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) != null);
+
+        const commits = history.commits;
+        const exposed = history.exposed;
+        switch (path) {
+            .image, .binding => _ = try runPreparedTask(&control, first, .{ .text = "use the new credential" }),
+            .image_refused => for (0..5000) |_| {
+                if (control.runTask(first, .{ .text = "use the new credential" })) |_|
+                    return error.TestUnexpectedResult
+                else |err| switch (err) {
+                    error.CatalogLoading => {
+                        try control.drainAgentEvents();
+                        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                    },
+                    error.OutOfMemory => break,
+                    else => return err,
+                }
+            } else return error.TestUnexpectedResult,
+        }
+        switch (path) {
+            .image => try std.testing.expectEqual(@as(usize, 1), image.calls),
+            .binding => {
+                // The Run is on the binding Models resolved for it.
+                const task = control.testTask(first).?;
+                try std.testing.expectEqual(task.durable.model_intent.?.revision, task.runtime.execution().?.model_intent_revision);
+            },
+            .image_refused => {
+                // The image was prepared and its credential registered;
+                // then the Run's resources were refused and went back.
+                try std.testing.expectEqual(@as(usize, 1), image.calls);
+                try std.testing.expectEqual(@as(usize, 1), image.released);
+                try std.testing.expect(control.testTask(first).?.durable.runs[0] == null);
+                // The next history write is the first after the pass.
+                try control.renameTask(first, "after the refusal");
+            },
+        }
+        // The history written after the credential was registered (in the
+        // same pass for a Run that started, at the next write otherwise):
+        // without it, everywhere.
+        try std.testing.expect(history.commits > commits);
+        try std.testing.expectEqual(exposed, history.exposed);
+        try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) == null);
+        for (control.task_runtime.retained.items) |record|
+            try std.testing.expect(std.mem.indexOf(u8, record.payload, secret) == null);
+        var snapshot: [256 * 1024]u8 = undefined;
+        const encoded = try control.writeAggregateFixture(&snapshot);
+        try std.testing.expect(std.mem.indexOf(u8, encoded, secret) == null);
+        // The plan's durable instructions were scrubbed, and the pass
+        // published that change, plan due times for waiting cards included,
+        // before it returned.
+        try std.testing.expect(schedule_support.commits > schedule_commits);
+        try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
+        try std.testing.expect(!control.schedule.takeChanged());
+        if (path != .image_refused) try waitTaskRunSettled(&control, first, 0);
+    }
+}
+
+test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal, without today's entry (D3)" {
+    // The facts said MCP admitted restores; the apply started before the
+    // execution table ran. The table asks again before today's restore
+    // entry, which would report it as unavailable and fail the message.
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try waitInitialTaskCatalog(&control, task_id);
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    for (0..10_000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+
+    runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    runtime.mcp_operation.phase = .apply;
+    runtime.sessions_mutex.unlock(std.testing.io);
+    defer {
+        runtime.sessions_mutex.lockUncancelable(std.testing.io);
+        runtime.mcp_operation.phase = .idle;
+        runtime.sessions_mutex.unlock(std.testing.io);
+    }
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
+        .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
+        .work = .{ .restore_legacy = .conversation },
+    });
+    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_legacy.refused);
+    // Today's entry was not called: no restore started.
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    // And Task's disposition for it is to wait, as `startWaitingInput` does
+    // when the facts already say so.
+    const policy = product_task.testing.policy_module;
+    try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, policy.dispose(.queued_restore, policy.admissionError(error.McpRestoreBusy)).wait.?);
+}
+
 test "image permission review carries Host cost facts without trusting a same-named tool" {
     const cases = .{
         .{ "host", "GenerateImage", true },
@@ -15107,6 +15417,53 @@ test "image Run admission freezes per-Run input and retains scrub ownership thro
     try settleInputScenario(scenario);
     try std.testing.expectEqual(@as(usize, 1), image.released);
     try std.testing.expect(fake_core.image_tool_seen);
+}
+
+test "a follow-up's Skill step and the Run admission after it each give back their catalog offer" {
+    // An interactive Task in a Workspace with Skills prepares its catalog
+    // for the follow-up and again for the Run that follows in the same
+    // pass: each offer is lent for its own `settle` and goes back after it.
+    // The testing allocator fails the test on a leak.
+    fake_core.reset();
+    fake_core.input_enabled = true;
+    fake_core.setNextPlan(.controlled);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer skill_enablement_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 3,
+    }, .{
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+    });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "source for follow-up" });
+    try waitControlSnapshot(&control, "\"inputReady\":true");
+    const sent = try control.sendInput("skill-follow-up", task_id, .{ .text = "follow up" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    fake_core.releaseControlled();
+    const task = control.testTask(task_id).?;
+    for (0..10_000) |_| {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[1]) |*run| if (task_state.terminalPayload(run) != null and
+            task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), task.durable.runs[0].?.additional_inputs[0].?.transferred_to_run_id);
 }
 
 test "image Run follow-up resolves the next configuration and admission rollback releases its owner" {

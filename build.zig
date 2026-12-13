@@ -1859,9 +1859,11 @@ fn addMcpInteropTests(
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
     b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls").dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
     cases.addOptions("mcp_interop_options", fixture_options);
+    const interop_filter = b.option([]const u8, "interop-filter", "MCP interop test name filter");
     const tests = b.addTest(.{
         .name = "metawork-mcp-interop",
         .root_module = cases,
+        .filters = if (interop_filter) |filter| &.{filter} else &.{},
     });
     const run = b.addRunArtifact(tests);
     b.step(

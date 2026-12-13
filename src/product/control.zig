@@ -142,7 +142,6 @@ pub const TransportFailureDecision = runtime_impl.TransportFailureDecision;
 pub const decideTransportFailure = runtime_impl.decideTransportFailure;
 
 pub const SendInputResult = runtime_impl.SendInputResult;
-pub const SendInputReason = runtime_impl.SendInputReason;
 pub const InputTarget = runtime_impl.InputTarget;
 
 const history_impl = @import("product_control_history_schema");

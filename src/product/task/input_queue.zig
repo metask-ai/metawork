@@ -1,0 +1,1354 @@
+//! Task's message queue (docs/plans/product-owner-architecture.md §5.1):
+//! what a Task accepts, what waits and why, what fails, what continues into
+//! the next Run, and what an explicit resend may take again.
+
+const std = @import("std");
+const agent = @import("metawork_agent_contract");
+const log = @import("metawork_log_contract");
+const task_state = @import("product_task_state");
+const task_policy = @import("product_task_policy");
+const run_logging = @import("run_logging.zig");
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const EditError = runtime.EditError;
+const InputAction = runtime.InputAction;
+const InputSubmission = runtime.InputSubmission;
+const InputWaitReason = runtime.InputWaitReason;
+const MultimodalAttachment = runtime.MultimodalAttachment;
+const OperationEffects = runtime.OperationEffects;
+const ProjectedText = runtime.ProjectedText;
+const ProjectionEffects = runtime.ProjectionEffects;
+const ReleaseEffects = runtime.ReleaseEffects;
+const RunError = runtime.RunError;
+const RunInput = runtime.RunInput;
+const SendInputReason = runtime.SendInputReason;
+const SendInputResult = runtime.SendInputResult;
+const Submission = runtime.Submission;
+const acceptsOrdinaryInput = runtime.acceptsOrdinaryInput;
+const checkInputBudget = runtime.checkInputBudget;
+const copyRunInput = runtime.copyRunInput;
+const deinitRunInput = runtime.deinitRunInput;
+const hasWaitingInputs = runtime.hasWaitingInputs;
+const inputContinuationSlot = runtime.inputContinuationSlot;
+const projectionAuthorityQuery = runtime.projectionAuthorityQuery;
+const retry_input_budget_bytes = runtime.retry_input_budget_bytes;
+const selectSkillInput = runtime.selectSkillInput;
+const takeRunPresentationOrder = runtime.takeRunPresentationOrder;
+const validateRunInput = runtime.validateRunInput;
+const find = runtime.findTask;
+const protocol = @import("protocol.zig");
+const run_admission = @import("run_admission.zig");
+const Leaves = runtime.Leaves;
+const findConst = runtime.findTaskConst;
+
+/// Message acceptance is Task-local and independent of execution readiness.
+pub fn receiveInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: RunInput, effects: OperationEffects) RunError!Submission {
+    return self.receiveInputReplacingRetry(task_id, operation_id, input, effects, null);
+}
+
+pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []const u8, input: RunInput, effects: OperationEffects, original: ?[]const u8) RunError!Submission {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    if (!acceptsOrdinaryInput(task)) return error.TaskClosing;
+    if (operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
+    for (operation_id) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidInput;
+    for (task.input_submissions.items) |record| if (std.mem.eql(u8, operation_id, record.submission.operationId())) return error.InvalidInput;
+    for (task.durable.runs) |entry| if (entry) |run| {
+        if (run.submission) |submission| if (std.mem.eql(u8, operation_id, submission.operationId())) return error.InvalidInput;
+        for (run.additional_inputs) |additional| if (additional) |record| {
+            if (std.mem.eql(u8, operation_id, record.operationId())) return error.InvalidInput;
+        };
+    };
+    var retired: ?usize = null;
+    if (task.input_submissions.items.len >= effects.limits.max_pending_inputs_per_task) {
+        for (task.input_submissions.items, 0..) |record, index| if (record.state != .waiting) {
+            if (original) |id| if (std.mem.eql(u8, id, record.submission.operationId())) continue;
+            retired = index;
+            break;
+        };
+        if (retired == null) return error.ProjectionCapacity;
+    } else try task.input_submissions.ensureUnusedCapacity(self.allocator, 1);
+    const text = switch (input) {
+        .text => |value| value,
+        .multimodal => |value| value.text,
+        .skill => null,
+    };
+    if (text) |value| {
+        if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidInput;
+        if (input == .text and std.mem.trim(u8, value, " \t\r\n").len == 0) return error.MissingInstruction;
+    }
+    var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
+    var input_arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer input_arena.deinit();
+    const measured = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, if (effects.reference_images) input_arena.allocator() else null);
+    _ = try checkInputBudget(self.log_sink, task_id, null, measured, effects.limits);
+    if (text) |value| if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
+    const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
+    const replaced_bytes = if (original) |id| blk: {
+        const run = self.refusedRoot(task_id, id) orelse break :blk 0;
+        break :blk if (run.unsent_input) |owned| owned.bytes.len else 0;
+    } else 0;
+    var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes + replaced_bytes, selection);
+    errdefer payload.deinit(self.allocator);
+    const credential = if (task.runtime.executionConst()) |execution| execution.projectedSecret() else &.{};
+    var credentials: []const []const u8 = &.{credential};
+    if (task.runtime.active_operation == .run) {
+        if (task_state.findRun(task.durable.runs, task.runtime.active_operation.run)) |run|
+            credentials = run.redactionSecrets();
+    }
+    var safe = try copyRunInput(self, task, input, credentials, effects);
+    errdefer deinitRunInput(self, effects.release, &safe);
+    try effects.text.reserveBytes(task_state.additional_input_projection_bytes);
+    errdefer effects.text.releaseBytes(task_state.additional_input_projection_bytes);
+    var submission: Submission = .{ .operation_id_len = @intCast(operation_id.len), .received_at_unix_ms = effects.run_clock.nowUnixMs(), .presentation_order = null };
+    @memcpy(submission.operation_id[0..operation_id.len], operation_id);
+    for (task.durable.runs) |entry| if (entry) |run| {
+        if (run.id > (submission.anchor_run_id orelse 0)) {
+            submission.anchor_run_id = run.id;
+            submission.after_output_count = run.outputPartCount();
+        }
+    };
+    submission.presentation_order = if (submission.anchor_run_id) |id|
+        try takeRunPresentationOrder(task, task_state.findRun(task.durable.runs, id).?)
+    else
+        try task.durable.takePresentationOrder();
+    if (retired) |index| {
+        var previous = task.input_submissions.orderedRemove(index);
+        invalidateSubmissionBoundary(task, previous.submission);
+        self.releaseSubmissionPayload(&previous);
+        self.releaseRetryInput(task_id, &previous, effects.release);
+        deinitRunInput(self, effects.release, &previous.input);
+        effects.release.releaseProjectionBytes(task_state.additional_input_projection_bytes);
+    }
+    // A newly accepted message owns a new preparation boundary. A direct
+    // tasks.run caller may have abandoned a catalog_loading retry, leaving
+    // a completed ticket behind. Keep tickets owned by existing queued or
+    // continuation work so additional messages cannot restart its query.
+    if (!hasWaitingInputs(task) and inputContinuation(self, task_id) == null)
+        task.skill_preparation = null;
+    task.input_submissions.appendAssumeCapacity(.{ .submission = submission, .input = safe, .payload = payload, .force_new_run = original != null });
+    if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
+    task.initial_personal_catalog = null;
+    self.pending_input_bytes += payload.bytes.len;
+    if (task.deletion == .failed) task.deletion = .idle;
+    task.durable.recent_order = self.takeRecentOrder();
+    return submission;
+}
+
+/// The Conversation position an edit-and-rerun would name, or why there
+/// is none. The position itself was recorded when that Run's input was
+/// submitted; nothing here recomputes it.
+pub fn editablePosition(self: *const Runtime, task_id: u64, run_id: u64) EditError!u64 {
+    const task = findConst(self, task_id) orelse return error.UnknownTask;
+    if (!acceptsOrdinaryInput(task)) return error.TaskClosing;
+    if (task.runtime.active_operation != .none or task.approval_change != null) return error.TaskBusy;
+    const run = task_state.findRunConst(task.durable.runs, run_id) orelse return error.NoSuchRun;
+    return switch (task_policy.editablePosition(task, run)) {
+        .position => |position| position,
+        .unavailable => |reason| switch (reason) {
+            // A turn a previous rewind already took out of the
+            // Conversation is not there to be replaced a second time.
+            .superseded => error.RunChanged,
+            .no_position => error.RewindUnavailable,
+            .compacted => error.RewindCompacted,
+        },
+    };
+}
+
+/// Accepts an edited earlier message while the Task has no active
+/// operation. The queue still waits for Core quiescence before rewinding.
+///
+/// This is deliberately not the resend of #115/#149. That one is a new
+/// submission appended to the Conversation; this one replaces a turn
+/// inside it.
+pub fn receiveEditedInput(
+    self: *Runtime,
+    task_id: u64,
+    operation_id: []const u8,
+    run_id: u64,
+    input: RunInput,
+    effects: OperationEffects,
+) RunError!Submission {
+    const position = self.editablePosition(task_id, run_id) catch |err| return switch (err) {
+        error.RewindCompacted => error.RewindCompacted,
+        error.RewindUnavailable => error.RewindPositionRejected,
+        else => |other| other,
+    };
+    const submission = try self.receiveInput(task_id, operation_id, input, effects);
+    const task = find(self, task_id) orelse unreachable;
+    const index = task.input_submissions.items.len - 1;
+    const record = &task.input_submissions.items[index];
+    std.debug.assert(std.mem.eql(u8, record.submission.operationId(), submission.operationId()));
+    record.rewind_to_position = position;
+    // Never joins a Run already in flight: adoption would put the edited
+    // text into the very turn the rewind is about to drop.
+    record.force_new_run = true;
+    // The declared impact of this mutation, applied to the half of the
+    // queue Core already adopted: those messages went into the turn this
+    // rewind removes, and their text comes back for an explicit resend
+    // while the turn is still shown, which it is until the rewind lands.
+    self.applyMutationImpact(task_id, .rewind);
+    // The other half never reached Core and never will. It leaves the
+    // record with the turns it was written to follow.
+    self.dropWaitingInputsExcept(task_id, index, effects.release);
+    return submission;
+}
+
+pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
+    const task = find(self, task_id) orelse return .none;
+    if (task.durable.archived or task.deletion != .idle) return .none;
+    if (inputContinuation(self, task_id)) |source| {
+        // A continuation opens a new Run after the durable policy is settled.
+        if (task.approval_change != null or task.verifying_run_id != null) return .{ .wait = null };
+        return .{ .continuation = source.id };
+    }
+    var next: ?usize = null;
+    for (task.input_submissions.items, 0..) |record, index| if (record.state == .waiting and record.payload != null) {
+        next = index;
+        break;
+    };
+    const index = next orelse return .none;
+    const wait = struct {
+        fn at(position: usize, reason: InputWaitReason) InputAction {
+            return .{ .wait = .{ .index = position, .reason = reason } };
+        }
+    }.at;
+    if (task.runtime.close_failed) return .{ .fail = .{ .index = index, .reason = .session_close_failed, .blocking_task_id = task_id } };
+    if (task.runtime.close_requested) return wait(index, .session_closing);
+    if (task.runtime.cancel_requested) return wait(index, .run_stopping);
+    if (task.approval_change) |change| {
+        if (task.runtime.active_operation != .run or change.phase == .outcome_unknown or change.phase == .recovering) return wait(index, .approval_mode_change);
+    }
+    switch (task.runtime.active_operation) {
+        .compact => return wait(index, .compacting),
+        .restore => return wait(index, .session_recovering),
+        .none => {
+            if (task.verifying_run_id != null) return wait(index, .approval_mode_change);
+            if (task.runtime.worker_leases.hasLive()) return wait(index, .task_busy);
+            // An edited message has to rewind the Conversation, and that
+            // is idle-only at the Core boundary -- which is stricter than
+            // having no active operation. Its declared impact says
+            // `core_quiescence = .required`, and an unfinalized terminal
+            // event means Core has not quiesced yet, so wait exactly as a
+            // manual compaction waits.
+            if (task.input_submissions.items[index].rewind_to_position != null and
+                task_state.hasUnfinalizedTerminalEvents(task)) return wait(index, .run_finishing);
+            return .{ .start = index };
+        },
+        .run => |id| {
+            if (task.input_submissions.items[index].force_new_run) return wait(index, .run_active);
+            if (task.input_submissions.items[index].payload.?.input != .text) return wait(index, .run_active);
+            const run = task_state.findRun(task.durable.runs, id) orelse return wait(index, .run_changed);
+            if (run.input == .skill) return wait(index, .run_active);
+            if (task_state.terminalPayload(run) != null) return wait(index, .run_finishing);
+            if (run.pending_termination.load(.acquire) != .none) return wait(index, .run_stopping);
+            if (run.agent_handoff.load(.acquire) != .running) return wait(index, .run_not_ready);
+            var has_slot = false;
+            for (run.additional_inputs) |entry| if (entry == null) {
+                has_slot = true;
+                break;
+            };
+            if (!has_slot) return wait(index, .run_active);
+            var lease = run.execution.?.run_control.tryAcquireLease() orelse return wait(index, .run_not_ready);
+            defer lease.deinit();
+            // No answer is not readiness, which is the same choice the
+            // lease acquisition one line up already makes.
+            const observation = lease.inputObservation() orelse return wait(index, .run_not_ready);
+            if (!observation.ready) return wait(index, .run_not_ready);
+            return .{ .submit = .{ .index = index, .run_id = id } };
+        },
+    }
+}
+
+pub fn pendingInput(self: *Runtime, task_id: u64, index: usize) ?*InputSubmission {
+    const task = find(self, task_id) orelse return null;
+    if (index >= task.input_submissions.items.len) return null;
+    return &task.input_submissions.items[index];
+}
+
+pub const WaitingInput = struct {
+    input: RunInput,
+    skill_selection: ?task_state.SkillSelection,
+};
+
+/// Borrows only the payload needed by synchronous Run preparation.
+pub fn borrowWaitingInput(self: *Runtime, task_id: u64, index: usize) ?WaitingInput {
+    const record = pendingInput(self, task_id, index) orelse return null;
+    if (record.state != .waiting) return null;
+    const payload = record.payload orelse return null;
+    return .{ .input = payload.input, .skill_selection = payload.skill_selection };
+}
+
+pub fn beginInputPreparation(self: *Runtime, task_id: u64, index: usize) bool {
+    const record = pendingInput(self, task_id, index) orelse return false;
+    if (record.state != .waiting or record.preparation_attempted) return false;
+    record.preparation_attempted = true;
+    return true;
+}
+
+pub const InputFailure = struct {
+    reason: SendInputReason,
+    blocking_task_id: ?u64 = null,
+    // Preserve allocation failures behind the product's capacity_reached result.
+    cause: ?anyerror = null,
+};
+
+// ---------------------------------------------------------------- protocol
+
+/// Whether the driver has input work to step for this Task: a message that
+/// waits, a continuation, or an admission under way. Waiting work counts:
+/// its facts may have changed since the last pass.
+pub fn hasInputWork(self: *const Runtime, task: *const task_state.Task) bool {
+    return hasWaitingInputs(task) or inputContinuationSlot(task) != null or
+        run_admission.admissionInFlight(self, task.durable.id);
+}
+
+/// One transition of a Task's input units: the message at the head of its
+/// queue, its continuation, or the admission one of them started. Null when
+/// an admission ended here; `out` says how.
+pub fn queueStep(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves, out: *run_admission.Out) ?protocol.Step {
+    if (run_admission.admissionFor(self, task_id)) |admission|
+        return run_admission.admissionStep(self, admission, facts, leaves, out);
+    _ = find(self, task_id) orelse return .idle;
+    if (facts.shutting_down) {
+        const cancelled = cancelWaitingInputs(self, task_id, .shutting_down, .all);
+        const stopped = cancelInputContinuation(self, task_id, null, .shutting_down);
+        return if (cancelled or stopped) .{ .progressed = .{ .pass_done = true } } else .idle;
+    }
+    switch (inputAction(self, task_id)) {
+        .none => return .idle,
+        .wait => |waiting| {
+            if (waiting) |input| recordInputWaiting(self, task_id, input.index, input.reason);
+            return .idle;
+        },
+        .fail => |action| {
+            failWaitingInput(self, task_id, action.index, .{ .reason = action.reason, .blocking_task_id = action.blocking_task_id });
+            return .{ .progressed = .{} };
+        },
+        .continuation => switch (inspectInputContinuation(self, task_id)) {
+            .wait => return .idle,
+            .ended => return .{ .progressed = .{} },
+            .ready => |batch| {
+                const admission = run_admission.beginAdmission(self, task_id, .{ .continuation = batch.source_id }, batch.binding_epoch, .continuation_binding);
+                return run_admission.admissionStep(self, admission, facts, leaves, out);
+            },
+        },
+        .submit => |action| {
+            switch (facts.workspace) {
+                .available => {},
+                .refused => |err| {
+                    failWaitingInput(self, task_id, action.index, .{ .reason = task_policy.refusalReason(task_policy.admissionError(err)) });
+                    return .{ .progressed = .{} };
+                },
+            }
+            const receipt = submitWaitingInput(self, task_id, action.index, action.run_id, leaves.operation) catch |err| {
+                switch (err) {
+                    error.TaskBusy, error.RunChanged, error.RunStopping, error.RunNotReady => {
+                        recordInputWaiting(self, task_id, action.index, switch (err) {
+                            error.TaskBusy => .task_busy,
+                            error.RunChanged => .run_changed,
+                            error.RunStopping => .run_stopping,
+                            else => .run_not_ready,
+                        });
+                        return .idle;
+                    },
+                    else => failWaitingInput(self, task_id, action.index, .{ .reason = task_policy.refusalReason(task_policy.admissionError(err)), .cause = err }),
+                }
+                return .{ .progressed = .{} };
+            };
+            if (receipt.outcome == .rejected) {
+                // These rejections leave the message waiting.
+                if (receipt.reason) |reason| switch (reason) {
+                    .run_changed => recordInputWaiting(self, task_id, action.index, .run_changed),
+                    .run_not_ready => recordInputWaiting(self, task_id, action.index, .run_not_ready),
+                    .run_stopping => recordInputWaiting(self, task_id, action.index, .run_stopping),
+                    .too_late => recordInputWaiting(self, task_id, action.index, .run_finishing),
+                    .task_busy => recordInputWaiting(self, task_id, action.index, .task_busy),
+                    else => {},
+                };
+                return .{ .progressed = .{ .pass_done = true } };
+            }
+            return .{ .progressed = .{} };
+        },
+        .start => |index| return startWaitingInput(self, task_id, index, facts, leaves, out),
+    }
+}
+
+/// The waiting message at the queue head may start a Run: Task's own gates,
+/// then the restore or the admission it needs.
+fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const protocol.TaskFacts, leaves: Leaves, out: *run_admission.Out) ?protocol.Step {
+    const task = find(self, task_id) orelse return .idle;
+    if (task.model_intent_prepared) return waitStep(self, task_id, index, .model_selection_preparing);
+    if (task.approval_change != null) return waitStep(self, task_id, index, .approval_mode_change);
+    if (facts.history_blocked) return waitStep(self, task_id, index, .history_blocked);
+    const authority = facts.authority;
+    const continuation = self.recoveryProjectionWithAuthority(task, authority).continuation;
+    if (!authority.shutting_down and task_policy.taskLifecycle(task) == .open and
+        (continuation == .available or continuation.unavailable == .execution_rebind_required))
+    {
+        const record = &task.input_submissions.items[index];
+        const metask = runtime.metaskInput(task, authority);
+        const recovering = if (metask.blocker) |reason|
+            reason == .metask_authorization_recovering
+        else
+            false;
+        if (!recovering) record.metask_recovery_epoch = null;
+        if (metask.blocker) |reason| {
+            if (reason == .models_catalog_loading) return waitStep(self, task_id, index, .models_catalog_loading);
+            if (recovering) {
+                // Wait for the one renewal attempt underway when this
+                // message reached the queue head, not every retry after.
+                const epoch = metask.recovery_epoch orelse 0;
+                const waited = record.metask_recovery_epoch orelse {
+                    record.metask_recovery_epoch = epoch;
+                    return waitStep(self, task_id, index, .metask_authorization_recovering);
+                };
+                if (waited == epoch) return waitStep(self, task_id, index, .metask_authorization_recovering);
+                failWaitingInput(self, task_id, index, .{ .reason = .metask_connection_unavailable });
+                return .{ .progressed = .{} };
+            }
+            failWaitingInput(self, task_id, index, .{ .reason = reason });
+            return .{ .progressed = .{} };
+        }
+    }
+    if (authority.shutting_down or task_policy.taskLifecycle(task) != .open or
+        !task_policy.continuationAvailable(continuation))
+    {
+        if (continuation == .unavailable) switch (continuation.unavailable) {
+            .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
+                // D3 (§7 Q1): while MCP applies its configuration the
+                // Agent admits no restore. The message waits; MCP's apply
+                // ends with a wake, and the next pass restores.
+                if (authority.runtime_admission == .busy) return waitStep(self, task_id, index, .session_recovering);
+                if (beginInputPreparation(self, task_id, index)) {
+                    const key = run_admission.OperationKey.of(task.input_submissions.items[index].submission.operationId());
+                    const admission = run_admission.beginAdmission(self, task_id, .{ .queued = key }, task.durable.binding_epoch, .restore);
+                    return run_admission.admissionStep(self, admission, facts, leaves, out);
+                }
+            },
+            else => {},
+        };
+        const reason: SendInputReason = if (continuation == .unavailable) switch (continuation.unavailable) {
+            .session_poisoned => .session_poisoned,
+            .checkpoint_unavailable => .checkpoint_unavailable,
+            .execution_rebind_required => .execution_rebind_required,
+            .workspace_unavailable => .workspace_unavailable,
+            else => .binding_unavailable,
+        } else .binding_unavailable;
+        failWaitingInput(self, task_id, index, .{ .reason = reason });
+        return .{ .progressed = .{} };
+    }
+    const key = run_admission.OperationKey.of(task.input_submissions.items[index].submission.operationId());
+    const admission = run_admission.beginAdmission(self, task_id, .{ .queued = key }, task.durable.binding_epoch, .entry);
+    return run_admission.admissionStep(self, admission, facts, leaves, out);
+}
+
+fn waitStep(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) protocol.Step {
+    recordInputWaiting(self, task_id, index, reason);
+    return .idle;
+}
+
+/// An explicit command's Run joins no queue, and its admission ends in the
+/// pass that drives it. It never overtakes a waiting message: its own Run
+/// preparation refuses it then (`TaskBusy`), after what its admission meets
+/// first (a rebind under way, a catalog still loading), as before the
+/// protocol.
+pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) void {
+    self.command_result = null;
+    const admission = run_admission.beginAdmission(self, task_id, .command, expected_binding_epoch, .entry);
+    admission.command_skill = skill;
+}
+
+pub fn cancelInputPreparation(self: *Runtime, task_id: u64, effects: OperationEffects) void {
+    const task = find(self, task_id) orelse return;
+    if (task.runtime.restore_job) |job| {
+        job.requestCancellation();
+        _ = effects.executor.cancel(job);
+    }
+}
+
+/// Task decides when an original is cancelled or handed to a real Run;
+/// composition executes that resource action in the attachment owner.
+pub const InputResourceDisposition = union(enum) { discard, keep_original, retain_for_retry: u64 };
+
+pub const InputResourceSettlement = struct { task_id: u64, resource_id: u64, disposition: InputResourceDisposition };
+
+/// The next attachment original whose fate Task decided and Attachment has
+/// not yet carried out, across every Task.
+pub fn takeInputResourceSettlement(self: *Runtime) ?InputResourceSettlement {
+    for (self.tasks) |entry| if (entry) |task| {
+        const id = task.durable.id;
+        if (takeInputResourceAction(self, id)) |action|
+            return .{ .task_id = id, .resource_id = action.resource_id, .disposition = action.disposition };
+    };
+    return null;
+}
+
+pub fn takeInputResourceAction(self: *Runtime, task_id: u64) ?struct { resource_id: u64, disposition: InputResourceDisposition } {
+    const task = find(self, task_id) orelse return null;
+    for (task.input_submissions.items) |*record| {
+        if (record.state == .waiting or record.input != .multimodal) continue;
+        for (record.input.multimodal.attachments) |*item| if (item.resource_id != 0) {
+            const id = item.resource_id;
+            item.resource_id = 0;
+            return .{ .resource_id = id, .disposition = if (record.retry_payload) |retry| .{ .retain_for_retry = retry.attachments[0].resource_id } else .discard };
+        };
+    }
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.input != .multimodal) continue;
+        for (run.input.multimodal.attachments) |*item| if (item.resource_id != 0) {
+            const id = item.resource_id;
+            item.resource_id = 0;
+            return .{ .resource_id = id, .disposition = .keep_original };
+        };
+    };
+    return null;
+}
+
+pub fn releaseSubmissionPayload(self: *Runtime, record: *InputSubmission) void {
+    if (record.payload) |*payload| {
+        std.debug.assert(payload.bytes.len <= self.pending_input_bytes);
+        self.pending_input_bytes -= payload.bytes.len;
+        payload.deinit(self.allocator);
+        record.payload = null;
+    }
+}
+
+pub fn retainRetryInput(self: *Runtime, record: *InputSubmission) void {
+    const original = record.payload orelse return;
+    var input = original.input;
+    var attachments: [agent.multimodal_input_limits.max_parts]task_state.MultimodalAttachment = undefined;
+    if (input == .multimodal) {
+        for (input.multimodal.attachments, attachments[0..input.multimodal.attachments.len]) |part, *target| {
+            target.* = part;
+            if (part.resource_id != 0) {
+                target.bytes = &.{};
+                target.reference = &.{};
+            }
+        }
+        input.multimodal.attachments = attachments[0..input.multimodal.attachments.len];
+    }
+    const retry = task_state.OwnedRunInput.cloneSelected(self.allocator, input, retry_input_budget_bytes - self.retry_input_bytes, original.skill_selection) catch return;
+    self.retry_input_bytes += retry.bytes.len;
+    record.retry_payload = retry;
+}
+
+pub fn releaseRetryInput(self: *Runtime, task_id: u64, record: *InputSubmission, discard: ?ReleaseEffects) void {
+    if (record.retry_payload) |*retry| {
+        if (discard) |effects| if (effects.discard_retry_attachment_fn) |release| {
+            for (retry.attachments) |part| if (part.resource_id != 0) release(effects.context, task_id, part.resource_id);
+        };
+        self.retry_input_bytes -= retry.bytes.len;
+        retry.deinit(self.allocator);
+        record.retry_payload = null;
+    }
+}
+
+pub fn releaseUnsentInput(self: *Runtime, run: *task_state.RunRecord) void {
+    if (run.unsent_input) |*payload| {
+        self.pending_input_bytes -= payload.bytes.len;
+        payload.deinit(self.allocator);
+        run.unsent_input = null;
+        run.noteProjectionChange();
+    }
+}
+
+pub fn refusedRoot(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.RunRecord {
+    const task = find(self, task_id) orelse return null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        const root = run.submission orelse continue;
+        if (run.retryableBudgetRefusal() and std.mem.eql(u8, root.operationId(), operation_id)) return run;
+    };
+    return null;
+}
+
+pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?*InputSubmission {
+    const task = find(self, task_id) orelse return null;
+    for (task.input_submissions.items) |*record| {
+        if (record.state == .failed and std.mem.eql(u8, record.submission.operationId(), operation_id)) return record;
+    }
+    return null;
+}
+
+pub fn inputRetryBlockedByClose(self: *const Runtime, task_id: u64) bool {
+    const task = findConst(self, task_id) orelse return true;
+    return task.runtime.close_failed or task.runtime.close_requested or task.runtime.hasClosingSession();
+}
+
+pub fn finishRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, submission: Submission) void {
+    if (self.retrySubmission(task_id, operation_id)) |record| {
+        record.retried_as = submission;
+        self.releaseRetryInput(task_id, record, null);
+        return;
+    }
+    if (self.refusedRoot(task_id, operation_id)) |run| {
+        run.resent_as = submission;
+        self.releaseUnsentInput(run);
+        return;
+    }
+    const record = self.retainedInputRecord(task_id, operation_id).?;
+    record.retried_as = submission;
+    self.releaseAdditionalRetryText(record);
+}
+
+pub fn discardRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) bool {
+    if (self.retrySubmission(task_id, operation_id)) |record| {
+        if (record.retry_payload == null) return false;
+        self.releaseRetryInput(task_id, record, effects);
+        return true;
+    }
+    if (self.refusedRoot(task_id, operation_id)) |run| {
+        if (run.unsent_input == null) return false;
+        self.releaseUnsentInput(run);
+        return true;
+    }
+    const record = self.retainedInputRecord(task_id, operation_id) orelse return false;
+    if (record.retry_text == null) return false;
+    self.releaseAdditionalRetryText(record);
+    return true;
+}
+
+/// Where a walk over the attachments kept for resends stands.
+pub const RetryCursor = struct { slot: usize = 0, record: usize = 0, part: usize = 0 };
+pub const RetryAttachment = struct { task_id: u64, resource_id: u64 };
+
+/// The next attachment a failed message keeps for its resend.
+pub fn nextRetryAttachment(self: *const Runtime, cursor: *RetryCursor) ?RetryAttachment {
+    while (cursor.slot < self.tasks.len) : ({
+        cursor.slot += 1;
+        cursor.record = 0;
+        cursor.part = 0;
+    }) {
+        const task = self.tasks[cursor.slot] orelse continue;
+        while (cursor.record < task.input_submissions.items.len) : ({
+            cursor.record += 1;
+            cursor.part = 0;
+        }) {
+            const retry = task.input_submissions.items[cursor.record].retry_payload orelse continue;
+            while (cursor.part < retry.attachments.len) {
+                const part = retry.attachments[cursor.part];
+                cursor.part += 1;
+                if (part.resource_id != 0) return .{ .task_id = task.durable.id, .resource_id = part.resource_id };
+            }
+        }
+    }
+    return null;
+}
+
+/// Attachment no longer keeps one of a resend's originals: the resend
+/// cannot be made, so its kept input goes.
+pub fn dropRetryInput(self: *Runtime, task_id: u64, resource_id: u64, effects: ReleaseEffects) bool {
+    const task = find(self, task_id) orelse return false;
+    for (task.input_submissions.items) |*record| {
+        const retry = record.retry_payload orelse continue;
+        for (retry.attachments) |part| if (part.resource_id == resource_id) {
+            self.releaseRetryInput(task_id, record, effects);
+            return true;
+        };
+    }
+    return false;
+}
+
+pub fn cancelWaitingInputsForShutdown(self: *Runtime) void {
+    for (self.tasks) |entry| if (entry) |task| {
+        _ = self.cancelWaitingInputs(task.durable.id, .shutting_down, .all);
+    };
+}
+
+/// Which of the waiting batch a retirement leaves alone.
+pub const WaitingInputScope = union(enum) {
+    all,
+    /// Edited messages waiting for their own rewind. One of them is the
+    /// reason the Run that just ended was stopped, so it waits for its
+    /// turn instead of failing with it.
+    except_rewinds: *const task_state.RunRecord,
+};
+
+/// Freeze the current batch by changing its records, never a sticky Task flag.
+pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason, scope: WaitingInputScope) bool {
+    const task = find(self, task_id) orelse return false;
+    task.skill_preparation = null;
+    var changed = false;
+    for (task.input_submissions.items) |*record| {
+        switch (scope) {
+            .all => {},
+            .except_rewinds => if (record.rewind_to_position != null) continue,
+        }
+        if (record.state != .waiting) continue;
+        record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
+        record.reason = reason;
+        if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason }, switch (scope) {
+            .all => null,
+            .except_rewinds => |run| run,
+        });
+        self.releaseSubmissionPayload(record);
+        changed = true;
+    }
+    return changed;
+}
+
+pub fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submission) void {
+    if (submission.anchor_run_id) |id| if (task_state.findRun(task.durable.runs, id)) |run| {
+        run.process_state_revision +%= 1;
+        run.noteProjectionChange();
+    };
+}
+
+/// An edited message takes the place of every turn after it, so the
+/// messages the user had queued behind those turns were written for a
+/// Conversation that is about to go away. They leave the record outright
+/// instead of being retired in place: a retired message would keep
+/// standing in a conversation nothing shows any more, and it would hold
+/// the Task's pending-input budget for a batch that can never run. The
+/// Renderer hands their text back to the composer as a draft before it
+/// sends the edit, so nothing the user wrote disappears silently. `keep`
+/// is the edited message itself, which is driving this.
+pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effects: ReleaseEffects) void {
+    const task = find(self, task_id) orelse return;
+    task.skill_preparation = null;
+    var index = task.input_submissions.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (index == keep) continue;
+        if (task.input_submissions.items[index].state != .waiting) continue;
+        var record = task.input_submissions.orderedRemove(index);
+        invalidateSubmissionBoundary(task, record.submission);
+        self.releaseSubmissionPayload(&record);
+        self.releaseRetryInput(task_id, &record, effects);
+        deinitRunInput(self, effects, &record.input);
+        effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
+    }
+}
+
+pub fn stopInputs(self: *Runtime, task_id: u64) bool {
+    const task = find(self, task_id) orelse return false;
+    const changed = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
+    const continuation_changed = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
+    if (task.runtime.active_operation == .run) {
+        if (task_state.findRun(task.durable.runs, task.runtime.active_operation.run)) |run|
+            run.input_stop_requested = true;
+    }
+    return changed or continuation_changed;
+}
+
+/// What an `admission_failed` was, for the log. The wire keeps that one
+/// reason for refusals that have none of their own; the log names who
+/// refused and how seriously. Null for a refusal no row names.
+fn admissionFailedLog(cause: ?anyerror) ?struct { level: log.Level, origin: log.Origin } {
+    const err = cause orelse return null;
+    return switch (task_policy.admissionError(err)) {
+        // A restore under way, or held back while MCP applies.
+        error.RestoreBusy, error.McpRestoreBusy => .{ .level = .info, .origin = .internal },
+        // The history store could not take the write, or its outcome is
+        // not known yet.
+        error.TaskPersistenceOutcomeUnknown, error.TaskPersistenceUnavailable => .{ .level = .warn, .origin = .environment },
+        error.TaskPersistenceFailed => .{ .level = .@"error", .origin = .environment },
+        error.RecoveryUnavailable => .{ .level = .warn, .origin = .unknown },
+        else => null,
+    };
+}
+
+pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
+    if (cause) |err| if (err == error.OutOfMemory) return .@"error";
+    if (reason == .admission_failed) if (admissionFailedLog(cause)) |entry| return entry.level;
+    return switch (reason) {
+        .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
+        .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
+        .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
+    };
+}
+
+pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin {
+    if (reason == .admission_failed) if (admissionFailedLog(cause)) |entry| return entry.origin;
+    return switch (reason) {
+        .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
+        .models_catalog_failed => .external_service,
+        .workspace_unavailable, .metask_connection_unavailable => .environment,
+        .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
+    };
+}
+
+/// Logs when a waiting message starts to wait and when its reason
+/// changes; the queue rechecks often, and a repeated reason is not news.
+pub fn recordInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) void {
+    const record = pendingInput(self, task_id, index) orelse return;
+    if (record.state != .waiting or record.waiting_reason == reason) return;
+    record.waiting_reason = reason;
+    if (self.log_sink) |sink| sink.record(.info, .@"input.waiting", .{
+        .task_id = task_id,
+        .input_order = record.submission.presentation_order,
+        .reason = reason,
+    });
+}
+
+pub fn keepInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) bool {
+    self.recordInputWaiting(task_id, index, reason);
+    return false;
+}
+
+pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: InputFailure, terminal_run: ?*const task_state.RunRecord) void {
+    const sink = self.log_sink orelse return;
+    const terminal = if (terminal_run) |run| run_logging.classify(run, task_state.productTerminalFacts(run).?, .live) else null;
+    sink.record(if (terminal) |value| value.level else inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
+        .task_id = task_id,
+        .run_id = if (terminal_run) |run| @as(?u64, run.id) else null,
+        .reason = failure.reason,
+        .blocking_task_id = failure.blocking_task_id,
+        .origin = if (terminal) |value| value.origin else inputFailureOrigin(failure.reason, failure.cause),
+    });
+}
+
+pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: InputFailure) void {
+    const reason = failure.reason;
+    const blocking_task_id = failure.blocking_task_id;
+    std.debug.assert((reason == .session_close_failed) == (blocking_task_id != null));
+    std.debug.assert(blocking_task_id == null or blocking_task_id.? != 0);
+    const record = pendingInput(self, task_id, index) orelse return;
+    if (record.state != .waiting) return;
+    find(self, task_id).?.skill_preparation = null;
+    record.state = .failed;
+    self.input_failure_changed = true;
+    record.reason = reason;
+    record.blocking_task_id = blocking_task_id;
+    self.recordInputFailed(task_id, failure, null);
+    if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
+    self.releaseSubmissionPayload(record);
+}
+
+pub fn takeInputFailureChanges(self: *Runtime) bool {
+    const changed = self.input_failure_changed;
+    self.input_failure_changed = false;
+    return changed;
+}
+
+/// Admission has already installed the real Run; only move correlation here.
+pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, input_id: ?u64, effects: ReleaseEffects) void {
+    const task = find(self, task_id) orelse return;
+    if (index >= task.input_submissions.items.len) return;
+    const run = task_state.findRun(task.durable.runs, run_id) orelse return;
+    const record = &task.input_submissions.items[index];
+    if (input_id) |id| {
+        for (run.additional_inputs) |*entry| if (entry.*) |*additional| {
+            if (additional.id == id) additional.submission = record.submission;
+        };
+    } else {
+        invalidateSubmissionBoundary(task, record.submission);
+        run.submission = record.submission;
+        // Messages accepted before the first Run existed keep their
+        // relative position after this root and before its first output.
+        // Earlier failed/cancelled records stay before this root.
+        for (task.input_submissions.items[index + 1 ..]) |*later| {
+            if (later.submission.anchor_run_id == null) {
+                later.submission.anchor_run_id = run_id;
+                later.submission.after_output_count = 0;
+                invalidateSubmissionBoundary(task, later.submission);
+            }
+        }
+    }
+    if (input_id == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal())) {
+        run.unsent_input = record.payload;
+        record.payload = null;
+        // Task history now owns these files. A resend uses the very same
+        // reference and snapshot without transferring the files again.
+        if (run.unsent_input) |*owned| for (owned.attachments) |*part| {
+            part.resource_id = 0;
+        };
+    }
+    self.releaseSubmissionPayload(record);
+    deinitRunInput(self, effects, &record.input);
+    if (input_id == null) effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
+    _ = task.input_submissions.orderedRemove(index);
+}
+
+/// Eligibility never depends on checkpoint storage health.
+pub fn beginSendInputOperation(self: *Runtime, task_id: u64, operation_id: []const u8) RunError!*task_state.SendInputResult {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    if (operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
+    task.send_input_result = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
+    const result = &task.send_input_result.?;
+    @memcpy(result.operation_id[0..operation_id.len], operation_id);
+    return result;
+}
+
+/// Immediately targets this Run. Safe history is reserved before the SDK
+/// effect; neither a rejection nor an uncertain result can schedule work.
+pub fn submitInput(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects) RunError!void {
+    return self.submitInputImpl(task_id, binding_epoch, run_id, text, effects, null);
+}
+
+pub fn submitWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, effects: OperationEffects) RunError!SendInputResult {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    const record = pendingInput(self, task_id, index) orelse return error.InvalidInput;
+    const input = (record.payload orelse return error.InvalidInput).input;
+    if (input != .text or record.state != .waiting) return error.UnsupportedInput;
+    _ = try self.beginSendInputOperation(task_id, record.submission.operationId());
+    self.submitInputImpl(task_id, task.durable.binding_epoch, run_id, input.text, effects, index) catch |err| return err;
+    const result = task.send_input_result.?;
+    switch (result.outcome) {
+        .submitted, .unknown => self.finishWaitingInput(task_id, index, run_id, result.input_id, effects.release),
+        .rejected => switch (result.reason orelse .invalid_input) {
+            .run_changed, .run_not_ready, .run_stopping, .too_late, .task_busy => {},
+            else => self.failWaitingInput(task_id, index, .{ .reason = result.reason orelse .invalid_input }),
+        },
+        .started => unreachable,
+    }
+    return result;
+}
+
+pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects, queued_index: ?usize) RunError!void {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
+    if (inputContinuation(self, task_id) != null) return error.TaskBusy;
+    if (task.read_only_history != null or task.durable.archived or task.runtime.close_requested or task.deletion != .idle) return error.TaskClosing;
+    if (task.approval_change) |change| {
+        if (change.phase == .recovering or change.phase == .outcome_unknown) return error.TaskBusy;
+    }
+    switch (task.runtime.active_operation) {
+        .run => |id| if (id != run_id) return error.RunChanged,
+        else => return error.RunChanged,
+    }
+    const run = task_state.findRun(task.durable.runs, run_id) orelse return error.RunChanged;
+    if (run.input == .skill) return error.UnsupportedInput;
+    if (task.runtime.cancel_requested or run.pending_termination.load(.acquire) != .none) return error.RunStopping;
+    if (task_state.terminalPayload(run) != null) return error.RunChanged;
+    if (run.agent_handoff.load(.acquire) != .running) return error.RunNotReady;
+    var lease = run.execution.?.run_control.tryAcquireLease() orelse return error.RunNotReady;
+    defer lease.deinit();
+    // As above: a Run whose readiness cannot be observed is not ready.
+    const observation = lease.inputObservation() orelse return error.RunNotReady;
+    if (!observation.ready) return error.RunNotReady;
+    if (!std.unicode.utf8ValidateSlice(text) or std.mem.trim(u8, text, " \t\r\n").len == 0) return error.MissingInstruction;
+    const submitted = (run.host_input_bytes orelse 0) +| run.accepted_additional_bytes +| text.len;
+    if (run.durable_budget) |budget| if (submitted > budget.input_cap_bytes) {
+        task.send_input_result.?.reason = .combined_input_too_large;
+        if (queued_index) |index| task.input_submissions.items[index].size_limit = .{ .measured = submitted, .limit = budget.input_cap_bytes };
+        if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .input_cap_bytes = budget.input_cap_bytes, .cause = .combined_input_too_large });
+        return;
+    };
+    if (text.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
+    if (run.next_input_id == std.math.maxInt(u64)) return error.ProjectionCapacity;
+    var slot: ?usize = null;
+    for (run.additional_inputs, 0..) |entry, i| if (entry == null) {
+        slot = i;
+        break;
+    };
+    const index = slot orelse return error.ProjectionCapacity;
+    if (queued_index == null and text.len > agent.max_submitted_input_bytes - self.pending_input_bytes)
+        return error.ProjectionCapacity;
+    const raw = if (queued_index) |queued| task.input_submissions.items[queued].payload.?.bytes else try self.allocator.dupe(u8, text);
+    if (queued_index == null) self.pending_input_bytes += raw.len;
+    var raw_owned = queued_index == null;
+    defer if (raw_owned) self.releaseInputPayload(raw);
+    if (queued_index == null) try effects.text.reserveBytes(task_state.additional_input_projection_bytes);
+    errdefer if (queued_index == null) effects.text.releaseBytes(task_state.additional_input_projection_bytes);
+    const projected: ProjectedText = if (queued_index) |queued| .{
+        .value = task.input_submissions.items[queued].input.text.value,
+        .redacted = task.input_submissions.items[queued].input.text.redacted,
+        .truncated = false,
+    } else try effects.text.project(text, effects.limits.max_user_message_bytes, run.redactionSecrets(), 0);
+    const result = &task.send_input_result.?;
+    const id = run.next_input_id;
+    run.next_input_id += 1;
+    var record: task_state.AdditionalInput = .{
+        .id = id,
+        .after_output_count = run.outputPartCount(),
+        .operation_id_len = result.operation_id_len,
+        .text = projected.value,
+        .redacted = projected.redacted,
+        .raw_text = raw,
+    };
+    @memcpy(record.operation_id[0..record.operation_id_len], result.operationId());
+    run.additional_inputs[index] = record;
+    run.input_continuation_binding_epoch = binding_epoch;
+    result.run_id = run_id;
+    switch (lease.submitInput(id, text)) {
+        .accepted => |sequence| {
+            self.noteSearchChange();
+            run.noteProjectionChange();
+            raw_owned = false;
+            if (queued_index) |queued| self.transferQueuedText(task, queued);
+            run.accepted_additional_bytes += text.len;
+            run.additional_inputs[index].?.sequence = sequence;
+            run.input_continuation_cancelled = false;
+            run.input_continuation_failure = null;
+            result.outcome = .submitted;
+            result.input_id = id;
+            result.sequence = sequence;
+        },
+        .unknown => {
+            self.noteSearchChange();
+            run.noteProjectionChange();
+            raw_owned = false;
+            if (queued_index) |queued| self.transferQueuedText(task, queued);
+            run.additional_inputs[index].?.state = .unknown;
+            result.outcome = .unknown;
+            result.input_id = id;
+        },
+        .rejected => |reason| {
+            if (queued_index == null) {
+                effects.text.discardCandidate(projected.value);
+                effects.text.releaseBytes(task_state.additional_input_projection_bytes);
+            }
+            run.additional_inputs[index] = null;
+            if (reason == .checkpoint_budget_required) if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .status = reason });
+            result.reason = switch (reason) {
+                .stale_run => .run_changed,
+                .not_ready => .run_not_ready,
+                .stopping => .run_stopping,
+                .unsupported_input => .unsupported_input,
+                .invalid_input => .invalid_input,
+                .resource_limit => .resource_limit,
+                .checkpoint_budget_required => .checkpoint_budget_required,
+                .too_late => .too_late,
+                .unavailable => .binding_unavailable,
+            };
+            result.run_id = null;
+        },
+    }
+}
+
+pub fn transferQueuedText(self: *Runtime, task: *task_state.Task, index: usize) void {
+    const record = &task.input_submissions.items[index];
+    const payload = record.payload.?;
+    std.debug.assert(payload.input == .text and payload.input.text.ptr == payload.bytes.ptr);
+    self.allocator.free(payload.arguments);
+    self.allocator.free(payload.attachments);
+    record.payload = null;
+    // The Run now owns the exact raw buffer, safe projection and charge.
+    record.input = .{ .text = .{ .value = &.{} } };
+}
+
+pub fn releaseInputPayload(self: *Runtime, raw: []u8) void {
+    std.debug.assert(self.pending_input_bytes >= raw.len);
+    self.pending_input_bytes -= raw.len;
+    std.crypto.secureZero(u8, raw);
+    self.allocator.free(raw);
+}
+
+pub fn discardInputPayloads(self: *Runtime, run: *task_state.RunRecord) void {
+    for (run.additional_inputs) |*entry| if (entry.*) |*record| {
+        if (record.raw_text) |raw| self.releaseInputPayload(raw);
+        record.raw_text = null;
+    };
+}
+
+pub fn hasInputContinuation(self: *Runtime, task_id: u64) bool {
+    return inputContinuation(self, task_id) != null;
+}
+
+pub fn inputContinuation(self: *Runtime, task_id: u64) ?*task_state.RunRecord {
+    const task = find(self, task_id) orelse return null;
+    const slot = inputContinuationSlot(task) orelse return null;
+    return &task.durable.runs[slot].?;
+}
+
+pub const ScheduleConfirmation = enum { confirmed, pending, failed };
+
+/// The Tasks with a continuation pending, and of those the ones a
+/// scheduled occurrence holds back (`gated`).
+pub const ContinuationIterator = struct {
+    runtime: *Runtime,
+    gated: bool,
+    slot: usize = 0,
+
+    pub fn next(self: *ContinuationIterator) ?u64 {
+        while (self.slot < self.runtime.tasks.len) {
+            const entry = self.runtime.tasks[self.slot];
+            self.slot += 1;
+            const task = entry orelse continue;
+            const source = inputContinuation(self.runtime, task.durable.id) orelse continue;
+            if (self.gated and !source.input_continuation_schedule_gate) continue;
+            return task.durable.id;
+        }
+        return null;
+    }
+};
+
+/// A scheduled occurrence still owns this Task's submission: its
+/// continuation waits for Schedule's confirmation.
+pub fn gateScheduledContinuation(self: *Runtime, task_id: u64) void {
+    const source = inputContinuation(self, task_id) orelse return;
+    source.input_continuation_schedule_gate = true;
+}
+
+/// What Schedule confirmed for a gated continuation.
+pub fn settleScheduledContinuation(self: *Runtime, task_id: u64, confirmation: ScheduleConfirmation) bool {
+    const source = inputContinuation(self, task_id) orelse return false;
+    if (!source.input_continuation_schedule_gate) return false;
+    switch (confirmation) {
+        .confirmed => source.input_continuation_schedule_gate = false,
+        .pending => {},
+        .failed => return self.cancelInputContinuation(task_id, source.id, .schedule_failed),
+    }
+    return false;
+}
+
+/// The single executor for a declared impact. Operations that disturb work
+/// in progress call this instead of deciding inline what they may destroy.
+pub fn applyMutationImpact(self: *Runtime, task_id: u64, mutation: task_policy.TaskMutation) void {
+    switch (task_policy.mutationImpact(mutation).queued_input) {
+        .held, .unaffected => {},
+        .resendable => |reason| _ = self.retainInputContinuationForResend(task_id, reason),
+    }
+}
+
+/// Retire the queued batch but hand its text to one explicit resend instead
+/// of destroying it. Bytes move into the shared resend budget; the text is
+/// never copied, and a batch that does not fit is released as before.
+pub fn retainInputContinuationForResend(self: *Runtime, task_id: u64, reason: SendInputReason) bool {
+    const task = find(self, task_id) orelse return false;
+    var changed = false;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        var has_payload = false;
+        for (run.additional_inputs) |input| if (input) |record| {
+            has_payload = has_payload or record.raw_text != null;
+        };
+        if (!run.input_continuation_pending and !has_payload) continue;
+        run.noteProjectionChange();
+        run.input_continuation_cancelled = true;
+        run.input_continuation_pending = false;
+        run.input_continuation_failure = reason;
+        for (run.additional_inputs) |*input| if (input.*) |*record| {
+            const raw = record.raw_text orelse continue;
+            record.continuation_cancel_reason = reason;
+            record.raw_text = null;
+            if (self.moveIntoRetryBudget(raw)) record.retry_text = raw else self.releaseInputPayload(raw);
+        };
+        changed = true;
+    };
+    if (changed) task.skill_preparation = null;
+    return changed;
+}
+
+pub fn moveIntoRetryBudget(self: *Runtime, raw: []u8) bool {
+    if (raw.len > retry_input_budget_bytes - self.retry_input_bytes) return false;
+    std.debug.assert(self.pending_input_bytes >= raw.len);
+    self.pending_input_bytes -= raw.len;
+    self.retry_input_bytes += raw.len;
+    return true;
+}
+
+pub fn releaseAdditionalRetryText(self: *Runtime, record: *task_state.AdditionalInput) void {
+    const raw = record.retry_text orelse return;
+    std.debug.assert(self.retry_input_bytes >= raw.len);
+    self.retry_input_bytes -= raw.len;
+    std.crypto.secureZero(u8, raw);
+    self.allocator.free(raw);
+    record.retry_text = null;
+}
+
+/// Text a mutation retired and kept for one explicit resend. `text` is
+/// empty once the resend has been accepted; `retried_as` then identifies it.
+pub const RetainedInput = struct { text: ?[]const u8, retried_as: ?Submission };
+
+pub fn retainedInputForRetry(self: *Runtime, task_id: u64, operation_id: []const u8) ?RetainedInput {
+    const record = self.retainedInputRecord(task_id, operation_id) orelse return null;
+    return .{ .text = record.retry_text, .retried_as = record.retried_as };
+}
+
+/// An accepted resend keeps the record reachable, so a repeated command
+/// answers with the submission it already produced.
+pub fn retainedInputRecord(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.AdditionalInput {
+    const task = find(self, task_id) orelse return null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        for (run.additional_inputs) |*input| if (input.*) |*record| {
+            if (record.retry_text == null and record.retried_as == null) continue;
+            if (std.mem.eql(u8, record.operationId(), operation_id)) return record;
+        };
+    };
+    return null;
+}
+
+pub fn cancelInputContinuation(self: *Runtime, task_id: u64, source_id: ?u64, reason: SendInputReason) bool {
+    const task = find(self, task_id) orelse return false;
+    var changed = false;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (source_id) |id| if (run.id != id) continue;
+        var has_payload = false;
+        for (run.additional_inputs) |input| if (input) |record| {
+            has_payload = has_payload or record.raw_text != null;
+        };
+        if (!run.input_continuation_pending and !has_payload) continue;
+        run.noteProjectionChange();
+        run.input_continuation_cancelled = true;
+        run.input_continuation_pending = false;
+        run.input_continuation_failure = reason;
+        for (run.additional_inputs) |*input| if (input.*) |*record| {
+            if (record.raw_text != null) record.continuation_cancel_reason = reason;
+        };
+        self.discardInputPayloads(run);
+        changed = true;
+    };
+    if (changed) task.skill_preparation = null;
+    return changed;
+}
+
+pub fn mergeInputContinuation(self: *Runtime, run: *task_state.RunRecord, max: usize) (std.mem.Allocator.Error || error{ InputContinuationTooLarge, MissingInputPayload })![]u8 {
+    var size: usize = 0;
+    var count: usize = 0;
+    for (run.additional_inputs) |entry| if (entry) |record| {
+        if (record.state != .unadopted or record.continuation_cancel_reason != null) continue;
+        const raw = record.raw_text orelse return error.MissingInputPayload;
+        const separator: usize = if (count == 0) 0 else 2;
+        if (size > max or separator > max - size or raw.len > max - size - separator)
+            return error.InputContinuationTooLarge;
+        size += separator + raw.len;
+        count += 1;
+    };
+    if (count == 0) return error.MissingInputPayload;
+    const merged = try self.allocator.alloc(u8, size);
+    var offset: usize = 0;
+    for (run.additional_inputs) |entry| if (entry) |record| {
+        if (record.state != .unadopted or record.continuation_cancel_reason != null) continue;
+        if (offset != 0) {
+            @memcpy(merged[offset..][0..2], "\n\n");
+            offset += 2;
+        }
+        const raw = record.raw_text.?;
+        @memcpy(merged[offset..][0..raw.len], raw);
+        offset += raw.len;
+    };
+    return merged;
+}
+
+pub fn inspectInputContinuation(self: *Runtime, task_id: u64) union(enum) {
+    wait,
+    ended,
+    ready: struct { source_id: u64, binding_epoch: u64 },
+} {
+    const task = find(self, task_id) orelse return .wait;
+    const source = inputContinuation(self, task_id) orelse return .wait;
+    if (task.runtime.worker_leases.hasLive() or !source.event_stream_finalized or source.input_continuation_schedule_gate) return .wait;
+    switch (source.checkpoint.state.load(.acquire)) {
+        .exporting, .candidate_ready, .failure_ready => return .wait,
+        .settled => if (source.coverage != .covered) {
+            _ = self.cancelInputContinuation(task_id, source.id, .checkpoint_failed);
+            return .ended;
+        },
+        .none => {},
+    }
+    if (source.input_continuation_binding_epoch != task.durable.binding_epoch) {
+        _ = self.cancelInputContinuation(task_id, source.id, .binding_changed);
+        return .ended;
+    }
+    return .{ .ready = .{ .source_id = source.id, .binding_epoch = source.input_continuation_binding_epoch } };
+}
+
+pub fn prepareInputContinuation(self: *Runtime, task_id: u64, max_bytes: usize) union(enum) {
+    wait,
+    ended,
+    ready: struct { source_id: u64, binding_epoch: u64, text: []u8 },
+} {
+    const ready = switch (inspectInputContinuation(self, task_id)) {
+        .wait => return .wait,
+        .ended => return .ended,
+        .ready => |value| value,
+    };
+    const task = find(self, task_id).?;
+    const source = task_state.findRun(task.durable.runs, ready.source_id).?;
+    source.noteProjectionChange();
+    source.input_continuation_pending = false;
+    source.input_continuation_attempted = true;
+    const text = self.mergeInputContinuation(source, max_bytes) catch |err| {
+        task.skill_preparation = null;
+        source.input_continuation_failure = if (err == error.InputContinuationTooLarge) .combined_input_too_large else .resource_limit;
+        self.discardInputPayloads(source);
+        return .ended;
+    };
+    return .{ .ready = .{ .source_id = source.id, .binding_epoch = source.input_continuation_binding_epoch, .text = text } };
+}
+
+pub fn finishInputContinuation(self: *Runtime, task_id: u64, source_id: u64, reason: ?SendInputReason) void {
+    const task = find(self, task_id) orelse return;
+    const source = task_state.findRun(task.durable.runs, source_id) orelse return;
+    source.noteProjectionChange();
+    if (reason) |failure| source.input_continuation_failure = failure;
+    self.discardInputPayloads(source);
+}
+
+pub fn markInputTransferred(self: *Runtime, task_id: u64, source_id: u64, target_id: ?u64) void {
+    const task = find(self, task_id) orelse unreachable;
+    const run = task_state.findRun(task.durable.runs, source_id) orelse unreachable;
+    run.noteProjectionChange();
+    for (run.additional_inputs) |*entry| if (entry.*) |*record| {
+        if (record.state != .unadopted and record.state != .transferred) continue;
+        if (record.continuation_cancel_reason != null) continue;
+        record.state = if (target_id != null) .transferred else .unadopted;
+        record.transferred_to_run_id = target_id;
+    };
+}
+
+// ---------------------------------------------------------------- commands
+
+/// Which command a message came in through, as `input.rejected` logs it.
+pub const InputCommand = enum { send, edit, retry };
+
+fn logInputRejected(self: *Runtime, task_id: u64, action: InputCommand, reason: SendInputReason, cause: ?anyerror) void {
+    const sink = self.log_sink orelse return;
+    sink.record(inputFailureLevel(reason, cause), .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = inputFailureOrigin(reason, cause) });
+}
+
+/// A command refused before acceptance: the reason it reports is Task's,
+/// from what refused it.
+pub fn rejectInput(self: *Runtime, task_id: u64, action: InputCommand, result: *task_state.InputAcceptance, cause: anyerror) void {
+    const reason = task_policy.refusalReason(task_policy.admissionError(cause));
+    result.reason = reason;
+    logInputRejected(self, task_id, action, reason, cause);
+}
+
+/// A command that failed outright, without a result.
+pub fn noteInputRejected(self: *Runtime, task_id: u64, action: InputCommand, cause: anyerror) void {
+    logInputRejected(self, task_id, action, task_policy.refusalReason(task_policy.admissionError(cause)), cause);
+}
+
+pub const RetryPlan = union(enum) {
+    /// The result says it all: the earlier resend, or why there is none.
+    answered,
+    /// Resend through acceptance what was kept for it: history's own input,
+    /// or the retained input the command stages again.
+    resend: union(enum) { history: RunInput, retained: RunInput },
+};
+
+/// Which kept input an explicit resend takes, and whether it may now
+/// (docs/plans/product-owner-architecture.md §2.2.1, D4). A repeated
+/// command answers with the submission it already produced.
+pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *const protocol.TaskFacts, result: *task_state.InputAcceptance) RetryPlan {
+    var retried_as: ?Submission = null;
+    var retained: ?RunInput = null;
+    var history: ?RunInput = null;
+    if (retrySubmission(self, task_id, original)) |record| {
+        retried_as = record.retried_as;
+        if (record.retry_payload) |payload| {
+            retained = payload.input;
+            if (payload.input == .multimodal and payload.input.multimodal.attachments[0].resource_id == 0) history = payload.input;
+        }
+    } else if (refusedRoot(self, task_id, original)) |run| {
+        retried_as = run.resent_as;
+        if (run.unsent_input) |owned| history = owned.input;
+    } else if (retainedInputForRetry(self, task_id, original)) |kept| {
+        // A batch a Task mutation retired resends through the same surface.
+        retried_as = kept.retried_as;
+        if (kept.text) |text| retained = .{ .text = text };
+    } else return refuseRetry(self, task_id, result, .invalid_input);
+    if (retried_as) |existing| {
+        result.operation_id = existing.operation_id;
+        result.operation_id_len = existing.operation_id_len;
+        result.reason = null;
+        result.outcome = .accepted;
+        return .answered;
+    }
+    if (retained == null and history == null) return refuseRetry(self, task_id, result, .invalid_input);
+    if (inputRetryBlockedByClose(self, task_id)) return refuseRetry(self, task_id, result, .session_releasing);
+    // A resend waits on a loading catalog or a renewal like any message.
+    if (findConst(self, task_id)) |task| if (runtime.metaskInput(task, facts.authority).blocker) |reason|
+        if (reason != .models_catalog_loading and reason != .metask_authorization_recovering)
+            return refuseRetry(self, task_id, result, reason);
+    return .{ .resend = if (history) |input| .{ .history = input } else .{ .retained = retained.? } };
+}
+
+fn refuseRetry(self: *Runtime, task_id: u64, result: *task_state.InputAcceptance, reason: SendInputReason) RetryPlan {
+    result.reason = reason;
+    logInputRejected(self, task_id, .retry, reason, null);
+    return .answered;
+}
