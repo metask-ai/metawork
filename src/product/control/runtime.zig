@@ -12744,33 +12744,11 @@ test "queued input recovery does not run global lifecycle reconciliation" {
     defer control.deinit();
     const missing_task = std.math.maxInt(u64);
     const reads_before = clock.reads;
-    // What a queued message's restore asks of other owners, through the
-    // driver's execution table, and Task's disposition of what it reports.
-    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
-        std.testing.allocator,
-        .metask,
-        .anthropic_messages,
-        try std.testing.allocator.dupe(u8, "fixture-model"),
-        try std.testing.allocator.dupe(u8, "https://fixture.invalid/v1"),
-        1,
-        try std.testing.allocator.dupe(u8, "fixture-secret"),
-        "",
-    );
-    const outcome = task_driver.testExecute(&control, .{
-        .ticket = .{ .task_id = missing_task, .unit = .input, .binding_epoch = 1, .serial = 1 },
-        .work = .{ .gather_restore_inputs = .{ .admit = .{
-            .candidate = candidate,
-            .captured = null,
-            .workspace_id = 1,
-            .workspace_epoch = 1,
-            .source_execution_generation = 1,
-            .recheck_mcp = true,
-        } } },
-    });
-    // The test Runtime has no recovery binding for that Workspace.
-    try std.testing.expectEqual(@as(anyerror, error.RecoveryUnavailable), outcome.restore_inputs.refused);
-    const failure = task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(userRestoreRefusal(outcome.restore_inputs.refused))).fail;
-    try std.testing.expectEqual(.admission_failed, failure.reason);
+    // A queued message's restore, through Task's one admission as the
+    // driver steps it, and Task's disposition of how it ends.
+    const ended = task_driver.driveRestore(&control, missing_task, 1, .queued);
+    const failure = task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(ended.failed)).fail;
+    try std.testing.expectEqual(.task_unavailable, failure.reason);
     try std.testing.expectEqual(reads_before, clock.reads);
 
     // The explicit command still synchronizes other lifecycle facts.

@@ -389,6 +389,9 @@ const task_capabilities = [_]type{
     product_task.PermissionReviewEffects,
     product_task.ApprovalExecutor,
     product_task.ApprovalNotifier,
+    // The Agent's port a restore is lent (`Leaves.recovery`): the Agent's,
+    // it reaches no Task record.
+    @FieldType(@typeInfo(@FieldType(product_task.Leaves, "recovery")).optional.child, "agent_runtime"),
 };
 
 /// G1: registered methods of `Port` that do not exist on it, and those of
@@ -526,8 +529,10 @@ fn childTypes(comptime T: type) []const type {
 /// descending into `stops`.
 pub fn reachableTypes(comptime roots: []const type, comptime stops: []const type) []const type {
     comptime {
-        // A restore's outcome reaches the Agent's port and what it hands out.
-        @setEvalBranchQuota(20_000_000);
+        // Quadratic in the types reached. The largest walk is `settle`'s
+        // (about 800 types, a restore's confirmed write capture among them),
+        // stopped at the capabilities and the Agent's port.
+        @setEvalBranchQuota(2_000_000);
         var seen: []const type = &.{};
         var queue: []const type = roots;
         while (queue.len > 0) {

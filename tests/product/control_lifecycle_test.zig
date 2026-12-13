@@ -17154,6 +17154,50 @@ test "recovery contract: a candidate is revalidated and adopted through one conf
     try std.testing.expect((try c.projected(task.durable.id)).continuation_available);
 }
 
+test "recovery contract: a candidate that fails revalidation is destroyed and never adopted (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    // An adoption's confirmed write carries the Task's next epoch: noted,
+    // never held.
+    c.held.hold_epoch = epoch + 1;
+    c.held.released.store(true, .release);
+    fake_core.armControlledRestore();
+    const attempt = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // Models changes the target connection's catalog while it restores: the
+    // candidate the worker returns no longer matches the target it froze.
+    _ = try configureTaskRebindModel(&c.control, "third-model");
+    fake_core.releaseControlledRestore();
+    const Ended = struct {
+        task: *task_state.Task,
+        attempt: u64,
+        fn done(e: *const @This()) bool {
+            const job = e.task.runtime.restore_job orelse return true;
+            return job.attempt.attempt_id != e.attempt;
+        }
+    };
+    const ended: Ended = .{ .task = task, .attempt = attempt };
+    try c.waitUntil(&ended, Ended.done);
+    try c.waitUntil(task, RecoveryContract.settled);
+    // The main thread's revalidation rejected it: no adoption was written,
+    // the binding and its generation stand, and the original configuration
+    // came back once.
+    try std.testing.expect(!c.held.entered.load(.acquire));
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expect(task.runtime.last_restore_failure != null);
+}
+
 test "recovery contract: an unknown adoption freezes history until a readback, never a retry (PA §4.6)" {
     var c: RecoveryContract = undefined;
     try c.init(.{});

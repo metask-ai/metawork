@@ -1140,6 +1140,9 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     rebind.original_credential = &.{};
                 };
                 candidate.execution.clearCredential();
+                // Handed over below: the close owner never holds the
+                // credential, not even for a moment.
+                std.debug.assert(candidate.execution.secret.len == 0);
                 // Only the ordinary close worker receives this binding.
                 // It is never published as an executable attachment.
                 task.initial_catalog_preparation = .uninitialized;
