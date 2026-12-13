@@ -119,8 +119,8 @@ const commandBar = {
 };
 
 const requestNames = [
-  "refreshModelsCatalog",
-  "resetModelsStore",
+  "refreshCatalog",
+  "resetStore",
   "createCustomProvider",
   "createBuiltinProvider",
   "removeCustomModel",
@@ -128,7 +128,7 @@ const requestNames = [
   "updateCustomProvider",
   "replaceCustomProviderCredential",
   "replaceCustomModel",
-  "setModelReasoningEffort",
+  "setReasoningEffort",
 ];
 
 /**
@@ -151,16 +151,18 @@ function hostHarness(ctx) {
     return gate.promise;
   });
   const sent = [];
-  const client = Object.fromEntries(
-    requestNames.map((name) => [
-      name,
-      (...values) => {
-        const reply = deferred();
-        sent.push({ name, values, reply });
-        return reply.promise;
-      },
-    ]),
-  );
+  const client = {
+    models: Object.fromEntries(
+      requestNames.map((name) => [
+        name,
+        (...values) => {
+          const reply = deferred();
+          sent.push({ name, values, reply });
+          return reply.promise;
+        },
+      ]),
+    ),
+  };
   const wrapper = ({ children }) =>
     createElement(
       I18nContext.Provider,
@@ -354,7 +356,7 @@ test("a configuration command that the Host refused or that failed reads the com
 test("the catalog refresh shows it is under way, then nothing once accepted, or that it failed", async (ctx) => {
   const app = await renderModels(ctx);
   await act(async () => app.view.result.current.configuration.refreshCatalog());
-  assert.equal(app.sent[0].name, "refreshModelsCatalog");
+  assert.equal(app.sent[0].name, "refreshCatalog");
   assert.equal(feedbackEntry("models:catalog")?.id, "feedback.pending");
   await act(async () =>
     app.sent[0].reply.resolve({ accepted: true, errorCode: "none" }),

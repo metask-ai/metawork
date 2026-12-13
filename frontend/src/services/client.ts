@@ -58,7 +58,6 @@ import type {
   RunProcessPage,
   ViewScope,
   ApprovalMode,
-  Protocol,
   NewTaskModelSelectionIntent,
   TaskRunInput,
   TaskWorkspaceIntent,
@@ -71,7 +70,6 @@ import type {
   FilePreviewLoadOptions,
   MediaTarget,
   FileChangeDiffResult,
-  ModelMetadata,
   NotificationTextRegistration,
   InboxConversationPage,
   InboxTaskDetail,
@@ -80,7 +78,6 @@ import type {
   InboxFileOpen,
   InboxSendResult,
   InboxPeople,
-  ReasoningEffort,
 } from "../contracts/contracts.ts";
 import {
   assertCancelAccepted,
@@ -99,8 +96,6 @@ import {
   decodeInboxFileOpen,
   decodeInboxSendResult,
   decodeInboxPeople,
-  decodeExecutionCommandResult,
-  decodeReasoningEffortResult,
   decodeCatalogRefreshResult,
   decodeProjectPinResult,
   decodeWorkspaceRemovalResult,
@@ -137,6 +132,7 @@ import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
 import { AccountRequests } from "./requests/account.ts";
 import { McpRequests } from "./requests/mcp.ts";
+import { ModelRequests } from "./requests/models.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
 import { UpdateRequests } from "./requests/updates.ts";
@@ -224,6 +220,10 @@ export class BridgeClient {
   /** The `metawork.mcp` requests. */
   readonly mcp = new McpRequests((command, payload, timeoutMs) =>
     this.invoke(command, payload, timeoutMs),
+  );
+  /** The `metawork.models` requests. */
+  readonly models = new ModelRequests((command, payload) =>
+    this.invoke(command, payload),
   );
   /** The `metawork.skills` requests. */
   readonly skills = new SkillRequests(
@@ -1017,157 +1017,6 @@ export class BridgeClient {
         expectedRevision,
         text,
       }),
-    );
-  }
-  async refreshModelsCatalog() {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.modelsRefreshCatalog, {}),
-    );
-  }
-  async setModelReasoningEffort(
-    modelRef: { sourceId: string; modelId: string },
-    reasoningEffort: ReasoningEffort,
-  ) {
-    return decodeReasoningEffortResult(
-      await this.invoke(commands.modelsSetReasoningEffort, {
-        modelRef,
-        reasoningEffort,
-      }),
-    );
-  }
-  async resetModelsStore(expectedRevision: string) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.modelsResetStore, { expectedRevision }),
-    );
-  }
-  async createCustomProvider(input: {
-    displayName: string;
-    protocol: Protocol;
-    normalizedBaseUrl: string;
-    apiKey: string;
-    model?: { id: string; displayName?: string; metadata?: ModelMetadata };
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customProviderCreate, {
-        displayName: input.displayName,
-        protocol: input.protocol,
-        normalizedBaseUrl: input.normalizedBaseUrl,
-        apiKey: input.apiKey,
-        ...(input.model ? { model: input.model } : {}),
-      }),
-    );
-  }
-  async createBuiltinProvider(input: {
-    providerId: string;
-    baseUrl: string;
-    apiKey: string;
-    model?: { id: string; displayName?: string; metadata?: ModelMetadata };
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.builtinProviderCreate, input),
-    );
-  }
-  async updateBuiltinProviderBaseUrl(input: {
-    providerId: string;
-    expectedProviderRevision: string;
-    baseUrl: string;
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.builtinProviderUpdateBaseUrl, input),
-    );
-  }
-  async updateCustomProvider(input: {
-    providerId: string;
-    expectedProviderRevision: string;
-    displayName: string;
-    protocol: Protocol;
-    normalizedBaseUrl: string;
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customProviderUpdate, input),
-    );
-  }
-  async replaceCustomProviderCredential(
-    providerId: string,
-    expectedProviderRevision: string,
-    apiKey: string,
-  ) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customProviderReplaceCredential, {
-        providerId,
-        expectedProviderRevision,
-        apiKey,
-      }),
-    );
-  }
-  async removeCustomProvider(
-    providerId: string,
-    expectedProviderRevision: string,
-  ) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customProviderRemove, {
-        providerId,
-        expectedProviderRevision,
-      }),
-    );
-  }
-  async testCustomModel(
-    sourceId: string,
-    expectedProviderRevision: string,
-    modelId: string,
-    expectedSourceGeneration: string,
-    expectedCatalogGeneration: string,
-  ) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customModelTest, {
-        model: { sourceId, modelId },
-        expectedProviderRevision,
-        expectedSourceGeneration,
-        expectedCatalogGeneration,
-      }),
-    );
-  }
-  async addCustomModel(input: {
-    providerId: string;
-    expectedProviderRevision: string;
-    expectedCatalogGeneration: string;
-    model: {
-      id: string;
-      displayName?: string;
-      metadata?: ModelMetadata;
-    };
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customModelAdd, input),
-    );
-  }
-  async replaceCustomModel(input: {
-    selection: {
-      sourceId: string;
-      modelId: string;
-    };
-    expectedProviderRevision: string;
-    expectedCatalogGeneration: string;
-    replacement: {
-      id: string;
-      displayName?: string;
-      metadata?: ModelMetadata;
-    };
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customModelReplace, input),
-    );
-  }
-  async removeCustomModel(input: {
-    selection: {
-      sourceId: string;
-      modelId: string;
-    };
-    expectedProviderRevision: string;
-    expectedCatalogGeneration: string;
-  }) {
-    return decodeExecutionCommandResult(
-      await this.invoke(commands.customModelRemove, input),
     );
   }
   async handoffSessions(binding: string, account: string, referenced: string) {

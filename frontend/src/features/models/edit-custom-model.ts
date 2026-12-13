@@ -1,4 +1,4 @@
-import type { BridgeClient } from "../../services/client.ts";
+import type { ModelRequests } from "../../services/requests/models.ts";
 import type {
   CustomProviderView,
   ModelsView,
@@ -11,7 +11,7 @@ import type {
 import { declareImageInput } from "../../stores/model-declaration.ts";
 
 type Client = Pick<
-  BridgeClient,
+  ModelRequests,
   | "updateCustomProvider"
   | "replaceCustomProviderCredential"
   | "replaceCustomModel"

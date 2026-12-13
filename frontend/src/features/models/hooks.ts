@@ -7,6 +7,7 @@ import type {
   ReasoningEffortResult,
 } from "../../contracts/contracts.ts";
 import type { BridgeClient } from "../../services/client.ts";
+import type { ModelRequests } from "../../services/requests/models.ts";
 import {
   useHostCommand,
   useHostCommandPending,
@@ -56,19 +57,8 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The Host requests of the model configuration: the narrow port it uses. */
-type ConfigurationHost = Pick<
-  BridgeClient,
-  | "refreshModelsCatalog"
-  | "resetModelsStore"
-  | "createCustomProvider"
-  | "createBuiltinProvider"
-  | "removeCustomModel"
-  | "testCustomModel"
-  | "updateCustomProvider"
-  | "replaceCustomProviderCredential"
-  | "replaceCustomModel"
->;
+/** The Host requests of the models: the narrow port this feature uses. */
+type ModelsHost = Pick<BridgeClient, "models">;
 
 /**
  * The model configuration's commands, for the views that offer them. Each
@@ -82,10 +72,10 @@ export type ModelConfiguration = {
   refreshCatalog(): void;
   resetStore(expectedRevision: string): Promise<boolean>;
   createCustomProvider: (
-    input: Parameters<BridgeClient["createCustomProvider"]>[0],
+    input: Parameters<ModelRequests["createCustomProvider"]>[0],
   ) => Promise<boolean>;
   createBuiltinProvider: (
-    input: Parameters<BridgeClient["createBuiltinProvider"]>[0],
+    input: Parameters<ModelRequests["createBuiltinProvider"]>[0],
   ) => Promise<boolean>;
   /** Edits a user-added model as `models`, the view shown, has it. */
   saveCustomModel(
@@ -118,7 +108,7 @@ export type ModelConfiguration = {
 export function useModelConfiguration(
   feedback: ModelFeedback,
 ): ModelConfiguration {
-  const client: ConfigurationHost = useHostClient();
+  const client: ModelsHost = useHostClient();
   const { refresh } = useHostSession();
   const command = useHostCommand<{ accepted: boolean; errorCode: string }>({
     exclusive: true,
@@ -145,7 +135,7 @@ export function useModelConfiguration(
       // holds back, shows that it failed. One that ends in a newer
       // generation settles nothing: the feedback was reset with it.
       const token = feedback.begin("models:catalog", { scope: "execution" });
-      void run(() => client.refreshModelsCatalog()).then((outcome) => {
+      void run(() => client.models.refreshCatalog()).then((outcome) => {
         if (outcome.kind === "stale") return;
         feedback.settle(
           token,
@@ -158,11 +148,11 @@ export function useModelConfiguration(
       });
     },
     resetStore: (expectedRevision) =>
-      configure(() => client.resetModelsStore(expectedRevision)),
+      configure(() => client.models.resetStore(expectedRevision)),
     createCustomProvider: (input) =>
-      configure(() => client.createCustomProvider(input)),
+      configure(() => client.models.createCustomProvider(input)),
     createBuiltinProvider: (input) =>
-      configure(() => client.createBuiltinProvider(input)),
+      configure(() => client.models.createBuiltinProvider(input)),
     async saveCustomModel(models, input) {
       let outcome: CustomModelEditResult = {
         accepted: false,
@@ -174,7 +164,7 @@ export function useModelConfiguration(
       await settledValue(
         run(async () => {
           outcome = await editCustomModel(
-            client,
+            client.models,
             models,
             async () => {
               await refresh();
@@ -197,7 +187,7 @@ export function useModelConfiguration(
       modelId,
     ) =>
       configure(() =>
-        client.removeCustomModel({
+        client.models.removeCustomModel({
           selection: { sourceId: providerId, modelId },
           expectedProviderRevision: providerRevision,
           expectedCatalogGeneration: catalogGeneration,
@@ -211,7 +201,7 @@ export function useModelConfiguration(
       catalogGeneration,
     ) =>
       configure(() =>
-        client.testCustomModel(
+        client.models.testCustomModel(
           providerId,
           revision,
           modelId,
@@ -236,7 +226,7 @@ type EffortModel = Pick<
  * at once in the new one.
  */
 export function useReasoningEffort() {
-  const client: Pick<BridgeClient, "setModelReasoningEffort"> = useHostClient();
+  const client: ModelsHost = useHostClient();
   const command = useHostCommand<ReasoningEffortResult>({
     exclusive: true,
     refresh: true,
@@ -249,7 +239,7 @@ export function useReasoningEffort() {
     if (!option?.reasoningEffort) return;
     const audience = { scope: "execution" } as const;
     await command.run(
-      () => client.setModelReasoningEffort(option.modelRef, effort),
+      () => client.models.setReasoningEffort(option.modelRef, effort),
       {
         feedback: {
           source: `model-effort:${option.selectionId}`,

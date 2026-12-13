@@ -315,14 +315,14 @@ test("Provider creation can carry its first model without a second command", asy
     id: "custom-model",
     metadata: declareImageInput(undefined, true),
   };
-  await client.createCustomProvider({
+  await client.models.createCustomProvider({
     displayName: "Custom",
     protocol: "openai_responses",
     normalizedBaseUrl: "https://example.com/responses",
     apiKey: "fixture-secret",
     model: vision,
   });
-  await client.createBuiltinProvider({
+  await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "fixture-secret",
@@ -346,53 +346,53 @@ test("Custom Provider and model commands carry split source-qualified revisions"
     }),
   });
 
-  await client.createCustomProvider({
+  await client.models.createCustomProvider({
     displayName: "Provider",
     protocol: "openai_responses",
     normalizedBaseUrl: "https://api.example.com/v1/responses",
     apiKey: "create-secret",
   });
-  await client.createBuiltinProvider({
+  await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "builtin-secret",
   });
-  await client.updateBuiltinProviderBaseUrl({
+  await client.models.updateBuiltinProviderBaseUrl({
     providerId: "source-2",
     expectedProviderRevision: "29",
     baseUrl: "https://gateway.example.com/deepseek/v1",
   });
-  await client.updateCustomProvider({
+  await client.models.updateCustomProvider({
     providerId: "source-1",
     expectedProviderRevision: "2",
     displayName: "Provider 2",
     protocol: "openai_responses",
     normalizedBaseUrl: "https://api.example.com/v1/responses",
   });
-  await client.replaceCustomProviderCredential(
+  await client.models.replaceCustomProviderCredential(
     "source-1",
     "3",
     "replacement-secret",
   );
-  await client.testCustomModel("source-1", "3", "model-a", "5", "7");
-  await client.addCustomModel({
+  await client.models.testCustomModel("source-1", "3", "model-a", "5", "7");
+  await client.models.addCustomModel({
     providerId: "source-1",
     expectedProviderRevision: "3",
     expectedCatalogGeneration: "7",
     model: { id: "model-b" },
   });
-  await client.replaceCustomModel({
+  await client.models.replaceCustomModel({
     selection: { sourceId: "source-1", modelId: "model-b" },
     expectedProviderRevision: "11",
     expectedCatalogGeneration: "13",
     replacement: { id: "model-c" },
   });
-  await client.removeCustomModel({
+  await client.models.removeCustomModel({
     selection: { sourceId: "source-1", modelId: "model-c" },
     expectedProviderRevision: "17",
     expectedCatalogGeneration: "19",
   });
-  await client.removeCustomProvider("source-1", "23");
+  await client.models.removeCustomProvider("source-1", "23");
 
   assert.deepEqual(calls, [
     {
@@ -1036,7 +1036,7 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
       return { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
-  assert.deepEqual(await client.resetModelsStore("41"), {
+  assert.deepEqual(await client.models.resetStore("41"), {
     accepted: true,
     errorCode: "none",
     attemptId: null,
@@ -1067,7 +1067,7 @@ test("a model's reasoning effort is set through Models and its two refusals stay
   const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
   for (const expected of results)
     assert.deepEqual(
-      await client.setModelReasoningEffort(kimi, "max"),
+      await client.models.setReasoningEffort(kimi, "max"),
       expected,
     );
   assert.deepEqual(calls[0], {
@@ -1082,7 +1082,7 @@ test("a model's reasoning effort is set through Models and its two refusals stay
     const rejecting = new BridgeClient({
       bridge: bridgeWith(async () => malformed),
     });
-    await assert.rejects(rejecting.setModelReasoningEffort(kimi, "low"));
+    await assert.rejects(rejecting.models.setReasoningEffort(kimi, "low"));
   }
 });
 

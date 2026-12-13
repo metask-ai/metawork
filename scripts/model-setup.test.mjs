@@ -89,6 +89,9 @@ const { ScheduledTaskRequests } = await vite.ssrLoadModule(
 const { AccountRequests } = await vite.ssrLoadModule(
   "/src/services/requests/account.ts",
 );
+const { ModelRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/models.ts",
+);
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -279,7 +282,7 @@ async function renderApp(
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       return { accepted: true, errorCode: "none", attemptId: null };
     },
-    refreshModelsCatalog: async () => {
+    "models.refreshCatalog": async () => {
       calls.refresh++;
       return { accepted: true, errorCode: "none", attemptId: null };
     },
@@ -300,6 +303,12 @@ async function renderApp(
       ctx.mock.method(
         AccountRequests.prototype,
         name.slice("account.".length),
+        fn,
+      );
+    else if (name.startsWith("models."))
+      ctx.mock.method(
+        ModelRequests.prototype,
+        name.slice("models.".length),
         fn,
       );
     else ctx.mock.method(BridgeClient.prototype, name, fn);
@@ -1248,7 +1257,7 @@ test("an accepted model reset remains accepted when its own refresh advances sec
   const state = customModels();
   state.models.persistenceHealth = "recovery_required";
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "resetModelsStore", async () => {
+  ctx.mock.method(ModelRequests.prototype, "resetStore", async () => {
     calls++;
     state.securityEpoch = "2";
     state.revision = String(BigInt(state.revision) + 1n);

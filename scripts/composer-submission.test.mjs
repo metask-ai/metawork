@@ -1657,10 +1657,12 @@ test("A Metask draft waits out its connection, then sends the same text", async 
 
 test("An existing Task offers model catalog retry while preserving its draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
   const refresh = ctx.mock.method(
-    BridgeClient.prototype,
-    "refreshModelsCatalog",
+    ModelRequests.prototype,
+    "refreshCatalog",
     async () => ({ accepted: true, reason: null }),
   );
   const user = userEvent.setup({ document });
@@ -1792,11 +1794,13 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   };
   fixture.snapshot.models.defaultSelectionDisplayName = "kimi-k3.1-pro";
   await fixture.publish();
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
   let settle;
   const setEffort = ctx.mock.method(
-    BridgeClient.prototype,
-    "setModelReasoningEffort",
+    ModelRequests.prototype,
+    "setReasoningEffort",
     () =>
       new Promise((resolve) => {
         settle = resolve;

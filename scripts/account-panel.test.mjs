@@ -607,7 +607,7 @@ test("Models without a persistence capability do not offer destructive reset", (
 test("Execution commands never enter the Account busy or error scope", () => {
   assert.doesNotMatch(
     accountCommandsSource,
-    /runAccountCommand\(\(\) =>\s*client\.(?:refreshModelsCatalog|configureMetaskSelection|selectModelsDefault|createCustomProvider|updateCustomProvider|replaceCustomProviderCredential|removeCustomProvider|testCustomModel)/,
+    /runAccountCommand\(\(\) =>\s*client\.models\./,
   );
   // That the model configuration runs under its own key, and not under
   // `account`, is models-host's "a configuration command holds
