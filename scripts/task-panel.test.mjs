@@ -76,6 +76,9 @@ const vite = await createServer({
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
+const { WorkspaceRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/workspaces.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -8471,6 +8474,12 @@ async function renderAppFixture(
         name.slice("skills.".length),
         fn,
       );
+    else if (name.startsWith("workspaces."))
+      ctx.mock.method(
+        WorkspaceRequests.prototype,
+        name.slice("workspaces.".length),
+        fn,
+      );
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -8573,7 +8582,7 @@ test("App Workspace selection failure stays by its draft with source diagnostics
     1440,
     {},
     {
-      chooseWorkspace: async () => {
+      "workspaces.choose": async () => {
         throw new Error("safe-picker-diagnostic <plain text>");
       },
     },
@@ -8618,7 +8627,7 @@ test("App compact errors stay local and their diagnostics survive dismissing the
       compact: async () => {
         throw new Error("safe-compact-diagnostic");
       },
-      refreshWorkspaceSkillCatalog: async () => ({
+      "workspaces.refreshSkillCatalog": async () => ({
         accepted: true,
         reason: null,
       }),

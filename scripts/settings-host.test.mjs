@@ -176,9 +176,11 @@ function hostHarness(ctx) {
       return reply.promise;
     };
   const client = {
-    chooseAutomaticWorkspaceRoot: request("chooseAutomaticWorkspaceRoot"),
-    resetAutomaticWorkspaceRoot: request("resetAutomaticWorkspaceRoot"),
-    retryAutomaticWorkspaceRoot: request("retryAutomaticWorkspaceRoot"),
+    workspaces: {
+      chooseAutomaticRoot: request("workspaces.chooseAutomaticRoot"),
+      resetAutomaticRoot: request("workspaces.resetAutomaticRoot"),
+      retryAutomaticRoot: request("workspaces.retryAutomaticRoot"),
+    },
     instructions: {
       readGlobal: request("instructions.readGlobal"),
       saveGlobal: request("instructions.saveGlobal"),
@@ -342,10 +344,12 @@ test("an automatic workspace root change the Host applied awaits the committed v
       name: text("settings.automatic_workspace.choose"),
     }),
   );
-  assert.deepEqual(app.named("chooseAutomaticWorkspaceRoot")[0].values, ["5"]);
+  assert.deepEqual(app.named("workspaces.chooseAutomaticRoot")[0].values, [
+    "5",
+  ]);
   await act(async () =>
     app
-      .named("chooseAutomaticWorkspaceRoot")[0]
+      .named("workspaces.chooseAutomaticRoot")[0]
       .reply.resolve({ outcome: "cancelled" }),
   );
   assert.equal(app.refreshes.length, 0);
@@ -355,10 +359,10 @@ test("an automatic workspace root change the Host applied awaits the committed v
   assert.equal(reset.disabled, false);
 
   fireEvent.click(reset);
-  assert.deepEqual(app.named("resetAutomaticWorkspaceRoot")[0].values, ["5"]);
+  assert.deepEqual(app.named("workspaces.resetAutomaticRoot")[0].values, ["5"]);
   await act(async () =>
     app
-      .named("resetAutomaticWorkspaceRoot")[0]
+      .named("workspaces.resetAutomaticRoot")[0]
       .reply.resolve({ outcome: "applied" }),
   );
   assert.equal(app.refreshes.length, 1);
@@ -380,7 +384,7 @@ test("a failed automatic workspace root command awaits the committed view, then 
   );
   await act(async () =>
     app
-      .named("chooseAutomaticWorkspaceRoot")[0]
+      .named("workspaces.chooseAutomaticRoot")[0]
       .reply.reject(new Error("lost")),
   );
   assert.equal(app.refreshes.length, 1);
@@ -413,6 +417,83 @@ test("an automatic workspace root command is not sent while the session is unava
   assert.equal(host.refreshes.length, 0);
 });
 
+// D9: the row's command, its failure and an answer it waits for belong to
+// the connection generation it was asked in.
+
+async function newGeneration(app) {
+  await app.raise("onGeneration", "2");
+  await app.raise("onSecurityInvalidated", "2", "2");
+  await app.raise("onReady", true);
+}
+
+const automaticRootButton = (id) =>
+  screen.getByRole("button", {
+    name: text(`settings.automatic_workspace.${id}`),
+  });
+
+test("an automatic workspace root failure answered in a newer generation shows nothing and reads no view", async (ctx) => {
+  const app = await renderSettings(ctx);
+  fireEvent.click(automaticRootButton("choose"));
+  assert.equal(automaticRootButton("choosing").disabled, true);
+  await newGeneration(app);
+  // The new generation has nothing of the old one in flight.
+  assert.equal(automaticRootButton("choose").disabled, false);
+  const elsewhere = automaticRootButton("reset");
+  elsewhere.focus();
+  await act(async () =>
+    app
+      .named("workspaces.chooseAutomaticRoot")[0]
+      .reply.reject(new Error("the old connection ended")),
+  );
+  await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  // Nothing of it moves focus either.
+  assert.equal(document.activeElement === elsewhere, true);
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(
+    shown(text("settings.automatic_workspace.command_failed")),
+    false,
+  );
+  assert.equal(automaticRootButton("choose").disabled, false);
+});
+
+test("an automatic workspace root change applied in a newer generation reads no view", async (ctx) => {
+  const app = await renderSettings(ctx);
+  fireEvent.click(automaticRootButton("reset"));
+  await newGeneration(app);
+  assert.equal(automaticRootButton("reset").disabled, false);
+  await act(async () =>
+    app
+      .named("workspaces.resetAutomaticRoot")[0]
+      .reply.resolve({ outcome: "applied" }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(shown(text("settings.automatic_workspace.resetting")), false);
+});
+
+test("a new generation shows no automatic workspace root failure of an older one", async (ctx) => {
+  const app = await renderSettings(ctx);
+  fireEvent.click(automaticRootButton("choose"));
+  await act(async () =>
+    app
+      .named("workspaces.chooseAutomaticRoot")[0]
+      .reply.reject(new Error("lost")),
+  );
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(
+    shown(text("settings.automatic_workspace.command_failed")),
+    true,
+  );
+  await newGeneration(app);
+  assert.equal(
+    shown(text("settings.automatic_workspace.command_failed")),
+    false,
+  );
+  // Asked again in the new generation, the row is its own.
+  fireEvent.click(automaticRootButton("choose"));
+  assert.equal(app.named("workspaces.chooseAutomaticRoot").length, 2);
+  assert.equal(automaticRootButton("choosing").disabled, true);
+});
+
 test("an automatic workspace root command stays in flight while another section shows", async (ctx) => {
   const app = await renderSettings(ctx);
   fireEvent.click(
@@ -426,10 +507,10 @@ test("an automatic workspace root command stays in flight while another section 
     name: text("settings.automatic_workspace.choosing"),
   });
   assert.equal(choosing.disabled, true);
-  assert.equal(app.named("chooseAutomaticWorkspaceRoot").length, 1);
+  assert.equal(app.named("workspaces.chooseAutomaticRoot").length, 1);
   await act(async () =>
     app
-      .named("chooseAutomaticWorkspaceRoot")[0]
+      .named("workspaces.chooseAutomaticRoot")[0]
       .reply.resolve({ outcome: "cancelled" }),
   );
   assert.equal(

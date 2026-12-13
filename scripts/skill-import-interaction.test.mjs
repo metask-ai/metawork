@@ -86,6 +86,9 @@ const vite = await createServer({
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
+const { WorkspaceRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/workspaces.ts",
+);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
@@ -619,13 +622,19 @@ async function fixture(ctx, configure = () => {}) {
     },
     "skills.refreshCatalog": () =>
       new Promise((resolve) => refreshes.push({ args: ["personal"], resolve })),
-    refreshWorkspaceSkillCatalog: (...args) =>
+    "workspaces.refreshSkillCatalog": (...args) =>
       new Promise((resolve) => refreshes.push({ args, resolve })),
   }))
     if (name.startsWith("skills."))
       ctx.mock.method(
         SkillRequests.prototype,
         name.slice("skills.".length),
+        fn,
+      );
+    else if (name.startsWith("workspaces."))
+      ctx.mock.method(
+        WorkspaceRequests.prototype,
+        name.slice("workspaces.".length),
         fn,
       );
     else ctx.mock.method(BridgeClient.prototype, name, fn);

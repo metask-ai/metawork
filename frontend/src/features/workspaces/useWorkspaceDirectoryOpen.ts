@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import type {
   WorkspaceOpenFailureReason,
   WorkspaceOpenResult,
@@ -33,8 +34,9 @@ export function useWorkspaceDirectoryOpen(
     try {
       const result = await onOpen();
       setOpenFailure(result.opened ? null : result.reason);
-    } catch {
-      setOpenFailure("request_failed");
+    } catch (error) {
+      // An answer of an older generation shows nothing.
+      if (!isStaleHostCommand(error)) setOpenFailure("request_failed");
     } finally {
       setOpening(false);
     }

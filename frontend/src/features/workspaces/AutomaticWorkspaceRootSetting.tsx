@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import type { AppSnapshot } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 
 type AutomaticWorkspaceRoot = AppSnapshot["automaticWorkspaceRoot"];
 export type AutomaticWorkspaceRootAction = "choose" | "reset" | "retry";
@@ -9,7 +10,8 @@ export type AutomaticWorkspaceRootMutationOutcome =
   "applied" | "cancelled" | false;
 /**
  * The automatic workspace root's commands, each conditioned on the
- * generation of the root it was asked from.
+ * generation of the root it was asked from. An answer of an older
+ * connection generation rejects with StaleHostCommandError.
  */
 export type AutomaticWorkspaceRootActions = Record<
   AutomaticWorkspaceRootAction,
@@ -31,18 +33,27 @@ export type AutomaticWorkspaceRootSettingState = {
  * The automatic workspace root row's command state. It lives as long as the
  * Settings page, not the General section: a command asked for stays in
  * flight, and its failure shown, while the person looks at another section
- * and comes back.
+ * and comes back. Both belong to the connection generation they were asked
+ * in, `session`: a new one shows neither, and an answer an older one brings
+ * back is not shown.
  */
 export function useAutomaticWorkspaceRootSetting(
   automaticWorkspaceRoot: AutomaticWorkspaceRoot,
   actions: AutomaticWorkspaceRootActions,
+  session: string,
 ): AutomaticWorkspaceRootSettingState {
-  const [automaticRootPending, setAutomaticRootPending] = useState<{
+  const [automaticRootRequest, setAutomaticRootRequest] = useState<{
     action: AutomaticWorkspaceRootAction;
     generation: string;
+    session: string;
   } | null>(null);
-  const [automaticRootMutationFailed, setAutomaticRootMutationFailed] =
-    useState(false);
+  // The connection generation whose command failed, if any.
+  const [automaticRootFailure, setAutomaticRootFailure] = useState<
+    string | null
+  >(null);
+  const automaticRootPending =
+    automaticRootRequest?.session === session ? automaticRootRequest : null;
+  const automaticRootMutationFailed = automaticRootFailure === session;
   const automaticRootChooseButton = useRef<HTMLButtonElement>(null);
   const automaticRootResetButton = useRef<HTMLButtonElement>(null);
   const automaticRootRetryButton = useRef<HTMLButtonElement>(null);
@@ -55,8 +66,8 @@ export function useAutomaticWorkspaceRootSetting(
     )
       return;
     const action = automaticRootPending.action;
-    setAutomaticRootPending(null);
-    setAutomaticRootMutationFailed(false);
+    setAutomaticRootRequest(null);
+    setAutomaticRootFailure(null);
     restoreAutomaticRootFocus(action);
   }, [automaticWorkspaceRoot.generation, automaticRootPending]);
   function restoreAutomaticRootFocus(action: AutomaticWorkspaceRootAction) {
@@ -80,8 +91,8 @@ export function useAutomaticWorkspaceRootSetting(
   ) {
     if (automaticRootPending) return;
     const generation = automaticWorkspaceRoot.generation;
-    setAutomaticRootMutationFailed(false);
-    setAutomaticRootPending({ action, generation });
+    setAutomaticRootFailure(null);
+    setAutomaticRootRequest({ action, generation, session });
     const invoke =
       action === "choose"
         ? actions.choose
@@ -91,7 +102,10 @@ export function useAutomaticWorkspaceRootSetting(
     let outcome: AutomaticWorkspaceRootMutationOutcome;
     try {
       outcome = await invoke(generation);
-    } catch {
+    } catch (error) {
+      // The new generation already shows nothing of it, and a command asked
+      // in it takes its place.
+      if (isStaleHostCommand(error)) return;
       outcome = false;
     }
     // A canonical refresh can win the race with a lost/late command result.
@@ -99,8 +113,8 @@ export function useAutomaticWorkspaceRootSetting(
     // value and the action state; never paint a stale local failure over it.
     if (automaticRootGeneration.current !== generation) return;
     if (outcome === "applied") return;
-    setAutomaticRootPending(null);
-    setAutomaticRootMutationFailed(outcome === false);
+    setAutomaticRootRequest(null);
+    setAutomaticRootFailure(outcome === false ? session : null);
     restoreAutomaticRootFocus(action);
   }
   return {

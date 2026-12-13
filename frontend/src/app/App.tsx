@@ -139,7 +139,10 @@ import {
   useInbox,
 } from "../features/inbox/MessageInbox.tsx";
 import { McpRunInstallations } from "../features/mcp/McpRunInstallations.tsx";
-import { WorkspaceDirectoryFact } from "../features/workspaces/WorkspaceDirectoryFact.tsx";
+import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
+import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
+import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDirectory.tsx";
+import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
@@ -272,7 +275,6 @@ import {
   taskDisplayState,
   type SearchResult,
 } from "../stores/selectors.ts";
-import { WorkspaceRemovalMenu } from "../features/workspaces/WorkspaceRemovalMenu.tsx";
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { PendingScopes } from "../stores/pendingScopes.ts";
@@ -528,12 +530,15 @@ function AppContent() {
   const account = useAccountCommands(feedbackWriter.update);
   const accountBusy = useHostCommandPending("account");
   const accountCancelBusy = useHostCommandPending("account.cancel");
+  // A directory choice or Add project in flight holds the new task's draft:
+  // it can be neither sent nor moved to another directory or model.
+  const workspaceChoosing = useHostCommandPending("workspace.choose");
+  const workspaceChoices = useWorkspaceChoices();
   const updateControls = useUpdateControls();
   // The model configuration commands: user-added models, the catalog
   // refresh, the reset. The models feature runs them under the shared key
   // `models.configuration`, which the Settings page observes.
   const modelConfiguration = useModelConfiguration(feedbackWriter);
-  const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
     useState<ApprovalMode | null>(null);
   const [newTaskRequestedModel, setNewTaskRequestedModel] =
@@ -621,7 +626,6 @@ function AppContent() {
   const pendingTaskDraftRetention = useRef(new Set<string>());
   const taskPendingScopes = useRef(new PendingScopes());
   const cancelPendingTasks = useRef(new PendingScopes());
-  const workspaceBusyRef = useRef(false);
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
   const taskInformationTrigger = useRef<HTMLButtonElement>(null);
   const taskPanelOpeners = useRef(new Map<string, HTMLButtonElement>());
@@ -1946,7 +1950,7 @@ function AppContent() {
     composerContentReady &&
     !attachmentBusy &&
     !bridgeUnavailable &&
-    !workspaceBusy &&
+    !workspaceChoosing &&
     localSubmissionCount < maxLocalTaskSubmissions &&
     (!newTaskDraftActive || taskIdentityPending || canCreateTask);
   const inputDisabledReason: MessageId | undefined =
@@ -2638,7 +2642,7 @@ function AppContent() {
       !appMutationDisabled &&
       !handoffLocked &&
       !(session && !session.creationUnknown) &&
-      !workspaceBusyRef.current
+      !workspaceChoosing
     );
   }
   function reportDraftPreserved(targetId: string) {
@@ -2663,46 +2667,33 @@ function AppContent() {
   async function chooseWorkspaceForDraft() {
     if (!beginDraftContextChange()) return null;
     const requestedAudience = attachmentAudience.current;
-    const scope = composerDraftScope;
-    const token = beginOperationFeedback(`workspace:selection:${scope}`, {
-      scope: "workspace",
-      workspaceId: composerWorkspaceId ?? null,
-    });
     const current = () => attachmentAudience.current === requestedAudience;
-    workspaceBusyRef.current = true;
-    setWorkspaceBusy(true);
-    try {
-      const result = await client.chooseWorkspace();
-      await refreshSnapshot();
-      if (current() && result.selected) {
-        retireUnknownDraftSubmission();
-        newTaskDrafts.setDirectory({
-          kind: "explicit",
-          workspaceId: result.workspaceId,
-        });
-      }
-      settleOperationFeedback(token, null);
-      return current() && result.selected ? result : null;
-    } catch (error) {
-      if (current()) {
-        const diagnostic = errorText(error);
-        settleOperationFeedback(
-          token,
-          attentionStatus(
-            diagnostic === "WorkspaceDirectoryCapacity"
-              ? "workspace.directory_capacity"
-              : "workspace.selection_failed",
-            { scope: "workspace", workspaceId: null },
-            { diagnostic },
-          ),
-          snapshot.securityEpoch,
+    const result = await workspaceChoices.choose({
+      source: `workspace:selection:${composerDraftScope}`,
+      audience: {
+        scope: "workspace",
+        workspaceId: composerWorkspaceId ?? null,
+      },
+      // A failure shows only while the draft that asked is still in view.
+      settle: (outcome) => {
+        if (outcome.kind === "settled" || !current()) return null;
+        const diagnostic = errorText(outcome.error);
+        return attentionStatus(
+          diagnostic === "WorkspaceDirectoryCapacity"
+            ? "workspace.directory_capacity"
+            : "workspace.selection_failed",
+          { scope: "workspace", workspaceId: null },
+          { diagnostic },
         );
-      }
-      return null;
-    } finally {
-      workspaceBusyRef.current = false;
-      setWorkspaceBusy(false);
-    }
+      },
+    });
+    if (!result?.selected || !current()) return null;
+    retireUnknownDraftSubmission();
+    newTaskDrafts.setDirectory({
+      kind: "explicit",
+      workspaceId: result.workspaceId,
+    });
+    return result;
   }
   function setDraftWorkspaceById(workspaceId: string) {
     if (!beginDraftContextChange()) return;
@@ -2722,33 +2713,6 @@ function AppContent() {
         workspaceId === automaticWorkspaceOptionId ? null : workspaceId,
     });
     window.requestAnimationFrame(() => composer.current?.focus());
-  }
-  async function addProject() {
-    if (appMutationDisabled || workspaceBusyRef.current) return;
-    const token = beginOperationFeedback("workspace:add-project", {
-      scope: "workspace",
-      workspaceId: null,
-    });
-    workspaceBusyRef.current = true;
-    setWorkspaceBusy(true);
-    try {
-      await client.addProject();
-      settleOperationFeedback(token, null);
-    } catch (error) {
-      settleOperationFeedback(
-        token,
-        attentionStatus(
-          errorText(error) === "WorkspaceDirectoryCapacity"
-            ? "workspace.directory_capacity"
-            : "task.add_project_failed",
-          { scope: "workspace", workspaceId: null },
-        ),
-      );
-    } finally {
-      await refreshSnapshot().catch(() => undefined);
-      workspaceBusyRef.current = false;
-      setWorkspaceBusy(false);
-    }
   }
   async function changeTaskProject(
     task: TaskSummary,
@@ -2830,54 +2794,6 @@ function AppContent() {
               error instanceof BridgeCommandTimeoutError
                 ? "task.pin_not_confirmed"
                 : "task.pin_failed",
-              audience,
-              { diagnostic: errorText(error) },
-            ),
-      );
-      return;
-    }
-    await refreshSnapshot().catch(() => undefined);
-  }
-  async function setProjectPinned(workspace: WorkspaceView, pinned: boolean) {
-    if (appMutationDisabled) return;
-    const audience = {
-      scope: "workspace" as const,
-      workspaceId: workspace.id,
-    };
-    const token = beginOperationFeedback(
-      `workspace:pin:${workspace.id}`,
-      audience,
-    );
-    try {
-      const result = await client.setProjectPinned(
-        workspace.id,
-        workspace.epoch,
-        pinned,
-      );
-      settleOperationFeedback(
-        token,
-        result.reason === null
-          ? null
-          : attentionStatus("workspace.pin_failed", audience, {
-              diagnostic: result.reason,
-            }),
-      );
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      const confirmed =
-        error instanceof BridgeCommandTimeoutError &&
-        snapshotStore
-          .get()
-          ?.workspaces.find((current) => current.id === workspace.id)
-          ?.projectPinned === pinned;
-      settleOperationFeedback(
-        token,
-        confirmed
-          ? null
-          : attentionStatus(
-              error instanceof BridgeCommandTimeoutError
-                ? "workspace.pin_not_confirmed"
-                : "workspace.pin_failed",
               audience,
               { diagnostic: errorText(error) },
             ),
@@ -4055,7 +3971,7 @@ function AppContent() {
     );
     try {
       const result = workspace
-        ? await client.refreshWorkspaceSkillCatalog(
+        ? await client.workspaces.refreshSkillCatalog(
             workspace.id,
             workspace.epoch,
           )
@@ -4742,7 +4658,6 @@ function AppContent() {
   );
   const workspaceSelectionFeedback =
     statuses.entries[`workspace:selection:${composerDraftScope}`];
-  const addProjectFeedback = statuses.entries["workspace:add-project"];
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
       entry?.local &&
@@ -4753,14 +4668,6 @@ function AppContent() {
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
   const modelsCatalogFeedback = statuses.entries["models:catalog"];
-  function renderProjectPinFeedback(workspace: WorkspaceView) {
-    const entry = statuses.entries[`workspace:pin:${workspace.id}`];
-    return entry?.tone === "attention" && !entry.dismissed ? (
-      <p role="status" className="task-list-empty">
-        {t(entry.id, entry.values)}
-      </p>
-    ) : null;
-  }
   function renderProjectFeedback(task: TaskSummary) {
     const entry = [`task:project:${task.id}`, `task:pin:${task.id}`]
       .map((key) => statuses.entries[key])
@@ -5180,7 +5087,7 @@ function AppContent() {
             onAction={runModelSetupAction}
           />
         }
-        actionDisabled={appMutationDisabled || workspaceBusy}
+        actionDisabled={appMutationDisabled || workspaceChoosing}
         stopAction={
           taskOperationInFlight || localSubmissionCount > 0 ? "run" : null
         }
@@ -5369,19 +5276,7 @@ function AppContent() {
                 task={activeTask}
                 models={snapshot.models}
                 workspaceDirectory={
-                  <WorkspaceDirectoryFact
-                    workspace={composerWorkspace}
-                    disabled={appMutationDisabled}
-                    onOpen={
-                      composerWorkspace
-                        ? () =>
-                            client.openWorkspace(
-                              composerWorkspace.id,
-                              composerWorkspace.epoch,
-                            )
-                        : undefined
-                    }
-                  />
+                  <TaskWorkspaceDirectory workspace={composerWorkspace} />
                 }
                 workspaceDiagnostic={composerCatalogFeedback?.diagnostic}
                 permissionProfilesEnabled={
@@ -5716,55 +5611,18 @@ function AppContent() {
                           void setTaskPinned(task, pinned)
                         }
                         renderProjectFeedback={renderProjectFeedback}
-                        onAddProject={() => void addProject()}
-                        addProjectNotice={
-                          addProjectFeedback?.tone === "attention" ? (
-                            <p className="task-list-empty" role="status">
-                              {t(
-                                addProjectFeedback.id,
-                                addProjectFeedback.values,
-                              )}
-                            </p>
-                          ) : undefined
-                        }
+                        onAddProject={() => void workspaceChoices.addProject()}
+                        addProjectNotice={<AddProjectNotice />}
                         renderWorkspaceHeading={(workspace, heading) => (
-                          <>
-                            <WorkspaceRemovalMenu
-                              workspace={workspace}
-                              pinned={workspace.projectPinned}
-                              onTogglePin={() =>
-                                void setProjectPinned(
-                                  workspace,
-                                  !workspace.projectPinned,
-                                )
-                              }
-                              openDisabled={appMutationDisabled}
-                              onNewTask={() => {
-                                dismissDrawer();
-                                openNewTaskDraft(workspace.id);
-                              }}
-                              onOpen={() =>
-                                client.openWorkspace(
-                                  workspace.id,
-                                  workspace.epoch,
-                                )
-                              }
-                              onRemove={async () => {
-                                try {
-                                  const result = await client.removeProject(
-                                    workspace.id,
-                                    workspace.epoch,
-                                  );
-                                  return result.accepted;
-                                } finally {
-                                  await refreshSnapshot();
-                                }
-                              }}
-                            >
-                              {heading}
-                            </WorkspaceRemovalMenu>
-                            {renderProjectPinFeedback(workspace)}
-                          </>
+                          <ProjectHeading
+                            workspace={workspace}
+                            onNewTask={() => {
+                              dismissDrawer();
+                              openNewTaskDraft(workspace.id);
+                            }}
+                          >
+                            {heading}
+                          </ProjectHeading>
                         )}
                         taskMutationDisabled={appMutationDisabled}
                         synchronized={!bridgeUnavailable}

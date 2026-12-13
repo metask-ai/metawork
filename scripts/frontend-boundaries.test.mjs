@@ -974,10 +974,6 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
   assert.doesNotMatch(app, /taskHistoryMutationBlocked/);
   assert.doesNotMatch(store, /taskHistoryMutationBlocked/);
   assert.match(app, /const taskMutationDisabled =\s*appMutationDisabled \|\|/);
-  assert.match(
-    app,
-    /actionDisabled=\{appMutationDisabled \|\| workspaceBusy\}/,
-  );
   assert.match(app, /<TaskList[\s\S]*tasks=\{navigableTaskItems\}/);
   assert.match(taskList, /className="task-list-item focus-ring"/);
   assert.match(taskList, /disabled=\{\s*taskMutationDisabled/);

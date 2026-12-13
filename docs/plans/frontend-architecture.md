@@ -757,7 +757,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 5 | **12-13 已做，实施记录见 §10.12。** 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580（实际 −277：设置页里模型那一节的接线、输入框的模型 props、Task 的模型选择和 `runModelSetupAction` 的跨功能分派仍在 App，见 §10.12） |
 | 6 | **12-13 已做，实施记录见 §10.13。** 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层；实际 −139：到 `d4ad0f4c` 这个元素只剩 138 行，归档的任务列表状态、T4 那一行、账号和模型命令的实例仍由 App 传，见 §10.13） |
 | 7 | **12-13 已做，实施记录见 §10.14。** 审批 | 必须在审批第 2 步之后。约 115 行 | −115（实际 −125：回答权限请求也属于审批，一起搬了；换代时清空请求那一步仍由中枢调用，见 §10.14） |
-| 8 | 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250 |
+| 8 | **12-13 已做，实施记录见 §10.15。** 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250（实际 −142：草稿目录选择、输入框的目录刷新仍在 App，见 §10.15） |
 | 9 | 导航、搜索、通知、快捷键、完成回执 | 把 `NavigationActions` 的实现从 App.tsx 移到 `app/navigation.ts`，`GlobalSearch` 的状态归 search | −350 ~ −450 |
 | 10 | 任务列表 | 改名、归档、删除的对话框；历史恢复提示；登记 key `task:<id>` | −700 ~ −780 |
 | 11 | 任务面板（含工作区文件树） | 预览、改动 diff、成果，第 4 类局部序号随之迁走 | −650 ~ −700 |
@@ -788,9 +788,9 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 用例 | 断言的内容 | 在哪个 PR 处理 |
 |---|---|---|
 | `frontend-boundaries:177` | `canCreateTask` 表达式、`!newTaskDraftActive \|\| taskIdentityPending \|\| canCreateTask` | 15 |
-| `frontend-boundaries:216` | `appMutationDisabled = bridgeUnavailable`、`actionDisabled=…workspaceBusy`、`<TaskList…tasks=`、`<ConfirmationNotice…task-persistence-error` | C（第一个断言）、8、10 |
+| `frontend-boundaries:216` | `appMutationDisabled = bridgeUnavailable`、`actionDisabled=…workspaceBusy`、`<TaskList…tasks=`、`<ConfirmationNotice…task-persistence-error` | C（第一个断言）、8、10（8 已做：用例现在在 `:957`，`actionDisabled` 那条删掉，改成 `workspaces-host` 的行为测试「a Task history persistence failure holds neither the draft's directory nor its sending; the session does」；`workspace.choose` 挡住目录选择器由同一文件的选目录、加项目用例覆盖，见 §10.15） |
 | `frontend-boundaries:248` | 历史持久化降级时的提示 | 10 |
-| `frontend-boundaries:256` | `setDraftWorkspaceById…kind: "explicit"`、`onSelectTask={(id) => { openTask(id)` | 8、10 |
+| `frontend-boundaries:256` | `setDraftWorkspaceById…kind: "explicit"`、`onSelectTask={(id) => { openTask(id)` | 8、10（8 没动：用例现在在 `:995`，`setDraftWorkspaceById` 是草稿目录选择，按说明留在 App，归输入框那个 PR（15），断言照样成立，见 §10.15） |
 | `frontend-boundaries:267` | `composerWorkspaceId`、`selectedTaskSummary` | 15 |
 | `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6、9（D 不用改；6 已做：用例现在在 `:1030`，读外壳的几条随外壳改读 `app/settings/SettingsPage.tsx`，读 App 的四条守的是导航状态，PR 6 不搬，照样成立，随导航的实现搬到 `app/navigation.ts` 时在 PR 9 改，见 §10.13） |
 | `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4（已做：取消的两条改成 `account-host` 的行为测试「an operation holds `account` and a cancellation `account.cancel`, one of each at a time」；超时那条守的是 App 里的 `reconcileCommandTimeout`，不是账号，留在 App，见 §10.11） |
@@ -810,6 +810,8 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 - `task-completion-receipt`、`task-stop-feedback`、`attachment-removal`、`host-settings`
 
 **PR 7（审批）**：上表没有标给它的源码文本断言，核对过也没有读审批代码的源码断言。只改了 2 处调用名（D13）：`task-approval-mode` 改调 `client.tasks.setApprovalMode`，`task-panel` 改在 `TaskRequests.prototype` 上打桩 `setApprovalMode`（§10.14）。
+
+**PR 8（工作区和项目）**：上表标给它的两条，`:216` 的 `actionDisabled` 改成行为测试，`:256` 的 `setDraftWorkspaceById` 随草稿目录选择留在 App（见上表）。另外核对过，其他源码断言没有读工作区命令的。调用名（D13）改了 6 个测试文件，清单在 §10.15。
 
 **写死路径的地方**：
 - `text-context-menu.test.mjs:23` 按 `/src/app/App.tsx` 打桩，`renderer-errors.test.mjs:34` 按 `/src/main.tsx` 打桩。所以 `main.tsx` 要一直从 `./app/App.tsx` 导入。
@@ -1932,6 +1934,154 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
 - `git diff --stat 9d9356c7..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：视图和它们的 props 没改，App 渲染的 JSX 只是状态和回调换成了 `approvals` 的。
 
+### 10.15 功能迁移 8 实施记录：工作区和项目（12-13，基于 main `0cfd05a4`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `test(renderer): pin the workspace commands as the whole App runs them`：新测试文件 `workspaces-host`，经整页 App 钉住 main 的规则。`metawork.workspaces` 的命令在 client 的原生桥上按命令名回答，所以后面每个提交跑的是同一个文件。只加测试，在 main 的 App 上 14/14 通过；后面的提交不改这 14 条的断言。
+2. `refactor(renderer): move the workspace requests into services/requests`：D13 的第八个命名空间，`services/requests/workspaces.ts` 的 `WorkspaceRequests`，10 个请求整个搬，`client.workspaces` 提供。R10：44 → 39。
+3. `refactor(renderer): move the workspace commands out of App`：选目录、加项目、置顶项目、打开目录、移除项目进 `features/workspaces/hooks.ts`，走 `useHostCommand`；`workspaceBusy` 改为登记 key `workspace.choose`；§10.3 的 `actionDisabled` 断言改成行为测试；六条 D9 用例。
+4. `refactor(renderer): run the automatic workspace root commands through useHostCommand`：PR 6 留下的自动工作目录三个命令；三条 D9 用例（在 `settings-host`）。
+5. `test(renderer): test what the mutation check found untested in the workspaces`：变异核对发现的 6 处没有用例（见「变异核对」），补了 4 个用例、加强 1 个。新的整页用例在 main 的前端上也通过。
+6. 本节、§10.1 第 8 行、§10.3、§13。
+
+App.tsx 6,463 → 6,321（−142，方案估 −200 ~ −250）：提交 2 +1（一行调用换行），提交 3 −143。差的部分是按说明留下的：草稿目录选择（`beginDraftContextChange`、`chooseWorkspaceForDraft`、`setDraftWorkspaceById`、`retireUnknownDraftSubmission`、`reportDraftPreserved`、目录选择器的 props 和它下面的选择反馈、切草稿时清旧选择反馈的 effect）归输入框那个 PR（15）；输入框里 `/` 的目录刷新（`refreshComposerSkillCatalog`，用 `client.workspaces.refreshSkillCatalog`）也归 15；文件树归 11。
+
+**清点**（核对 main `0cfd05a4`）：
+- `metawork.workspaces` 有 10 个命令：`choose`、`addProject`、`open`、`remove`、`removeProject`、`setProjectPinned`、`chooseAutomaticRoot`、`resetAutomaticRoot`、`retryAutomaticRoot`、`refreshSkillCatalog`。产品代码的调用点：App 6 处（选目录 2675、加项目 2735、置顶 2852、打开 5378 和 5747、移除 5754），输入框的目录刷新 1 处（4058），设置页的自动工作目录 3 处（`features/workspaces/hooks.ts`）。`remove` 产品代码没用，只有 `bridge-client` 测试调用；它属于同一个命名空间，一起搬了（同 MCP 的 `createStdioServer`）。
+- 三个会打开原生对话框的（`choose`、`addProject`、`chooseAutomaticRoot`）原来直接调 `bridge().invoke`，不带命令超时；现在走超时为 0 的 `invoke`，和原来完全相同（先例：MCP 的批准、Skill 的选导入和导出）。
+- 进行中：`workspaceBusy`（state，536）加 `workspaceBusyRef`（624），选目录和加项目共用，`finally` 里无条件清（§5.1 第 2 类）；置顶、打开、移除在 App 里没有进行中状态，打开和移除的在视图里（`useWorkspaceDirectoryOpen` 的 `opening`，`WorkspaceRemovalMenu` 的 `removing`）。
+- 反馈：选目录 `workspace:selection:<草稿范围>`，加项目 `workspace:add-project`，置顶 `workspace:pin:<id>`，都经 App 的 `beginOperationFeedback` / `settleOperationFeedback`；打开和移除没有命令栏反馈，失败显示在视图里。
+- 代次判断：App 里这几个命令都没有比较代次。选目录看草稿的受众（`attachmentAudience`，含渲染时的代次）决定要不要应用、要不要显示失败；反馈本身在换代时被中枢重置，之后的 settle 无效（`feedbackTokenCurrent`）。
+
+**结构**：
+- `features/workspaces/hooks.ts`，窄端口 `Pick<BridgeClient, "workspaces">`：
+  - `useWorkspaceChoices()`：`choose(feedback)`、`addProject()`。两个都持有 `workspace.choose`，一次一个。App 持有唯一实例：选目录由草稿发起，加项目由任务列表的按钮发起。
+  - `useProjectCommands()`：`setPinned`、`open`、`remove`，给等结果的视图。
+  - `useAutomaticWorkspaceRootCommands()`：自动工作目录（提交 4）。
+- 组装组件（读会话、反馈 store，调上面的 hook）：
+  - `ProjectHeading.tsx`：任务列表里一个项目的标题，`WorkspaceRemovalMenu` 加置顶的反馈；App 的 `renderWorkspaceHeading` 只渲染它，传新任务草稿的导航。
+  - `AddProjectNotice.tsx`：任务列表「项目」一节里加项目失败的提示（`addProjectNotice` slot）。
+  - `TaskWorkspaceDirectory.tsx`：Task 信息里的工作目录（`WorkspaceDirectoryFact`）。
+- 视图（`WorkspaceRemovalMenu`、`WorkspaceDirectoryFact`、`useWorkspaceDirectoryOpen`、`AutomaticWorkspaceRootSetting`）的 props 和 DOM 不变；两个等结果的视图多认出过期结果（见 D9）。自动工作目录那一行的状态 hook 多收一个参数：连接代次（见下）。
+- 留在 App 的：草稿目录选择（见上）。`chooseWorkspaceForDraft` 只剩草稿的部分：守卫、给出反馈的位置和失败的文字、把选到的目录放进草稿。反馈条目 `workspace:selection:<草稿范围>` 归草稿：键里有草稿范围，切草稿时由 App 的 effect 清掉，`reportDraftPreserved` 也写同一个键；所以选目录的命令收调用方给的 `feedback`（`HostCommandCall` 的那个形状），由 `useHostCommand` 成对 begin / settle。
+
+**`workspace.choose` 的读方**（逐一核对 main `0cfd05a4`，现在都读 `useHostCommandPending("workspace.choose")`，App 里叫 `workspaceChoosing`）：
+
+| 读的是什么 | 读方 | main 行号 | 现在 | §6 表 |
+|---|---|---|---|---|
+| `workspaceBusy` | 输入框 `canSubmit` | 1949 | 1953 | 有（2160） |
+| `workspaceBusy` | 输入框目录选择器的 `actionDisabled`（`ComposerFooter` 只用它禁用目录选择器，711） | 5183 | 5090 | 有（6054） |
+| `workspaceBusyRef` | 草稿上下文守卫 `beginDraftContextChange`（2633）：选目录 2664、选已列出的目录 `setDraftWorkspaceById` 2708、新任务草稿换模型 `onSelectModel` 5245 | 2641 | 2645（调用方 2668、2699、5152） | **漏了** |
+| `workspaceBusyRef` | 加项目自己的互斥 | 2727 | `useWorkspaceChoices` 的 `exclusive`，按 key 判断 | 发起方自己 |
+
+- 守卫原来同步读 ref，现在读渲染出来的登记。差别只在同一个事件里、React 还没渲染之前：用户的两次操作是两个事件，中间已经渲染过。选目录和加项目自己的「一次一个」由 `exclusive` 按 key 同步判断，不受影响。
+- 「一定会结束」：登记在 `run` 的 `finally` 里撤，和原来的 `finally` 一样无条件；另外新代次开始时立即不算（D9 第 1 条）。
+- 用例：`workspaces-host` 的「a directory choice holds the draft…」「Add project holds the draft…」（发不出、目录选择器禁用、换不了模型，等完视图才放开），「a directory choice waits while Add project is in flight」。
+
+**刷新规则和反馈顺序**（逐个核对 main `0cfd05a4`；新实现一致，`workspaces-host`、`settings-host` 每条都有用例）：
+
+| 命令 | main 的写法 | 规则 | 新实现 |
+|---|---|---|---|
+| 选目录（草稿） | 守卫 → begin → `chooseWorkspace()` → `await refreshSnapshot()`（不吞错）→ 草稿还在看时放进草稿 → settle 空；抛错时草稿还在看就 settle 失败（带诊断）；`finally` 清忙 | 结果之后等视图，读不到视图算这次选择失败；目录在视图之后才放进草稿；忙一直到最后 | 外层 `run`（key、`exclusive`、调用方给的 `feedback`），里面先用内层实例发 Host 命令，再 `await refresh()`（不吞错）；App 拿到结果再放进草稿 |
+| 加项目 | 不可用或忙就返回 → begin → `addProject()` → settle（空或失败，不带诊断）→ `finally` 里 `await refreshSnapshot().catch()` → 清忙 | 先显示结果，再等视图（读不到不算失败），忙一直到等完 | 外层 `run` 持有 key；里面内层实例发命令、带 `feedback`（返回之前 settle），然后等视图（吞错） |
+| 置顶项目 | 不可用就返回 → begin → 结果：settle（Host 的理由作诊断，但没传安全代次，诊断不保留）→ 等视图（吞错）；抛错：先等视图（吞错），再按超时和最新快照判断已确认、未确认或失败 | 结果先显示后等视图；失败先等视图再解释 | `useHostCommand({ refreshOnError: true })` 带 `feedback`，结果之后在调用里等视图；状态里不放诊断（和 main 保存下来的一样） |
+| 打开目录 | 直接调用 | 不等 | `useHostCommand()`，`settledValue` |
+| 移除项目 | `try { Host } finally { await refreshSnapshot() }`（不吞错） | 任何答复之后等视图，读不到视图算移除失败 | `useHostCommand()`，有结果或失败时在调用里等视图（不吞错），再 `settledValue` |
+| 自动工作目录（选、恢复默认、重试） | 不可用答 `false`；`applied` 等视图（吞错）；`cancelled` 直接答；抛错等视图（吞错）再答 `false` | 同左 | `useHostCommand({ refresh: applied, refreshOnError: true })`，`settledValue`；不可用仍答 `false` |
+| 输入框的目录刷新 | `refreshComposerSkillCatalog` | — | 不动，归 PR 15，只改调用名 |
+
+`refresh` 选项做不到的三处照原样写在调用里：选目录读不到视图要算失败（选项吞错）；加项目要先 settle 再等视图（选项先等视图再 settle）；移除读不到视图要算失败。选目录和加项目还要让 key 盖住等视图的这段（main 在等完之后才清 `workspaceBusy`），所以 key 放在外层的 `run` 上，Host 命令用内层实例单独判断代次：旧代次的答复在内层就是 `stale`，外层随之是 `stale`，不会在新代次里等视图。
+
+**视图形态**：
+- 选目录、加项目：§10.8 第 3 条的两种都不贴，照 PR 4 账号的做法。输入框和任务列表本来就不持有这两个命令的忙闲，也不 await 结果，只收 `disabled` 一类的值和无返回值的回调；忙闲来自共享登记的 key。
+- 项目菜单（打开、移除）和 Task 信息里的目录：a。理由：
+  - 视图的状态不是一个值：菜单有菜单开关、确认框、`removing`、`removeFailed`，还有打开失败的提示、关掉提示后焦点回哪里；`command.pending` 按实例算，替代不了。
+  - 这些视图只经整页 App 测试（`task-archive-visibility`、`composer-submission`），没有经 props 的用例，改成 b 不换来行为上的好处。
+  - 不按代次 key 重挂：项目菜单在任务列表里，任务列表本来就按代次 key 重挂；Task 信息在换代时随对话框关掉。过期结果经 `settledValue` 用 `StaleHostCommandError` 拒绝，视图认出它直接返回，`finally` 照常结束 `opening`、`removing`，不靠重挂（D9 第 5、6 条的不重挂用例）。
+- 自动工作目录那一行：a。状态仍由组合页调用、生命期是整页（切节回来仍在途，PR 6 的理由不变）；这一行显示的「进行中」「失败」属于发起时的连接代次，组合页把会话的代次传进来，渲染时只算当前代次的。这相当于「按代次 key 重挂」，又不必卸载整页。状态 hook 不自己读会话，因为视图测试的夹具 `settings-page.mjs` 不在 `HostProvider` 下渲染。
+- 过期结果都经 `services/react/settled-value.ts`：打开、移除、自动工作目录的结果给视图；选目录的内层命令在外层调用里。
+
+**代次语义差异**（D9，逐条列出，每条都有测试）：
+1. `workspace.choose` 在新代次开始时立即不算：草稿能发送、目录选择器可用、能换目录和模型，加项目能再点。原来 `workspaceBusy` 一直到旧代次的命令回来才清（原生对话框什么时候关由用户定）。测试：`workspaces-host`「a new generation ends a directory choice's hold…」「a new generation ends Add project's hold…」。
+2. 换代后才回来的选目录结果：不放进草稿、不显示、不等视图。原来在新代次里等一次视图（读不到还会进失败分支，只是草稿的受众已变，不显示）；草稿的受众已变，所以也不放进草稿。测试同上第一个。
+3. 换代后才回来的加项目结果：不显示、不等视图。原来反馈已被换代重置，settle 无效，但仍在新代次里等一次视图。测试同上第二个。
+4. 换代后才回来的置顶结果：不显示、不等视图。原来在新代次里等一次视图。测试：「a pin answered in a newer generation shows nothing and reads no view」。
+5. 换代后才回来的移除答复：不等视图；确认框不显示「移除失败」、按钮恢复。原来在新代次里等一次视图；菜单随任务列表的代次 key 卸载，经整页看不到，不重挂时会显示失败（只要那次等视图失败或 Host 没接受）。测试：「a removal answered in a newer generation reads no view」「without the Task list's generation key, a removal answered in a newer generation shows no failure and frees its confirmation」。
+6. 换代后才回来的打开失败：不显示。原来 Task 信息里的目录在换代时随对话框关掉，经整页看不到；不重挂时会显示「无法打开」。测试：「without a remount, a folder opened from Task information and answered in a newer generation shows no failure」。
+7. 自动工作目录：换代后才回来的失败不显示「命令失败」；旧代次的任何答复都不等视图。原来只要那时快照里根目录的代次没变，失败照样显示；`applied` 和失败都在新代次里等一次视图（§13 记的就是这一条）。测试：`settings-host`「an automatic workspace root failure answered in a newer generation shows nothing and reads no view」「an automatic workspace root change applied in a newer generation reads no view」。
+8. 自动工作目录那一行的「进行中」和「失败」属于发起时的连接代次：新代次那一帧按钮恢复、文字变回、旧失败不显示；新代次里再点是它自己的。原来一直到旧答复回来、根目录代次变了或关掉设置页。测试：「a new generation shows no automatic workspace root failure of an older one」，以及第 7 条第一个用例里的「新代次那一帧没有在途」。
+
+不算差异、核对过的结构变化：
+- 草稿上下文守卫改读渲染出来的登记（见读方表）。
+- 选目录失败、而草稿已经不在看时：原来不 settle，留下一条不显示的「进行中」条目，直到下一次选目录或切草稿；现在 settle 为空，条目去掉。两者都不显示（选择器下面只显示 `attention`；本地条目不进命令栏）。
+- 选目录成功：原来先放进草稿再 settle 空，现在先 settle 再放进草稿；中间只隔微任务，同一批渲染。
+- 会话不可用时：选目录、加项目、置顶原来就由守卫挡住，现在由 `useHostCommand` 挡住，都不 begin 反馈；打开和移除现在不发出、视图显示失败，但它们的按钮在不可用时本来就禁用（`openDisabled`、`disabled`）。
+- 置顶的反馈状态里不再写诊断：main 写了但没传安全代次，反馈 store 不保留，所以保存下来的状态相同（`workspaces-host` 断言了没有诊断）。
+- 组装组件自己读会话和反馈 store：同一个 Context、同一个 store，`useStore` 在写入方的批次里渲染（§10.7）。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
+- 调用名（D13，提交 2）：
+  - `bridge-client` 7 处调用：`client.chooseWorkspace`、`openWorkspace`（3 处）、`setProjectPinned`（2 处）、`refreshWorkspaceSkillCatalog` → `client.workspaces.choose`、`.open`、`.setProjectPinned`、`.refreshSkillCatalog`；移除那组用例的方法表 `removeWorkspace` → `remove`、调用改 `client.workspaces[method]`，用例标题随之变成 `workspaces.remove …` / `workspaces.removeProject …`。
+  - `composer-submission`：多加载 `WorkspaceRequests`；5 处打桩从 `BridgeClient.prototype` 的 `refreshWorkspaceSkillCatalog`（2）、`openWorkspace`、`chooseWorkspace`（2）改到 `WorkspaceRequests.prototype` 的 `refreshSkillCatalog`、`open`、`choose`；三个用例里只为打桩加载的 `BridgeClient` 删掉。
+  - `task-archive-visibility`：多加载 `WorkspaceRequests`；夹具键 `removeProject`、`addProject`、`chooseWorkspace` → `"workspaces.removeProject"`、`"workspaces.addProject"`、`"workspaces.choose"`，打桩循环把 `workspaces.` 开头的打到 `WorkspaceRequests.prototype`；其余 14 处打桩改到 `WorkspaceRequests.prototype`（`openWorkspace` 4 → `open`，`removeWorkspace` 3 → `remove`，`removeProject` 2，`chooseWorkspace`、`addProject`、`setProjectPinned` 各 1，另有两个循环：一个同时打桩 `removeProject` 和 `removeWorkspace` → `remove`；一个同时打桩 `chooseWorkspace`、`createTask`、`sendInput`，改成按请求类分别打桩）。
+  - `task-panel`、`skill-import-interaction`：多加载 `WorkspaceRequests`；夹具键 `chooseWorkspace`、`refreshWorkspaceSkillCatalog` → `"workspaces.choose"`、`"workspaces.refreshSkillCatalog"`，打桩循环同上。
+  - `settings-host`：夹具 client 的三个自动工作目录请求挂到 `workspaces` 下，记录名 `chooseAutomaticWorkspaceRoot` 等 → `workspaces.chooseAutomaticRoot` 等（7 处）。
+- 接线：`scripts/test-support/settings-page.mjs` 给自动工作目录那一行的状态 hook 传一个连接代次 `"1"`（提交 4，1 行）；用到它的 `account-menu`、`account-panel`、`composer-controls`、`models-host` 用例没动。
+- §10.3：`frontend-boundaries`「Task persistence failure remains diagnostic without blocking mutations」删掉 `actionDisabled=…workspaceBusy` 那条，改成 `workspaces-host` 的行为测试（提交 3）。
+- 边界测试：R10 的 `App.tsx` 上限 44 → 39（提交 2）。
+- 新测试：`workspaces-host` 25 个（提交 1 的 14 个钉住 main，提交 3 的 1 个行为测试和 6 个 D9，提交 5 的 4 个），`settings-host` 3 个（D9）。
+
+**变异核对**：34 处，在 `workspaces-host`、`settings-host` 上跑（App 和组装组件的几处另加 `composer-submission`、`task-archive-visibility`），每个测试限时 30 秒，每个进程堆上限 2 GB，峰值 2.42 GB：
+- 选目录 4 处：不带 key、在 key 外等视图、读不到视图吞错、不经内层实例直接发（main 的写法）；选目录和加项目不互斥 1 处；
+- 加项目 3 处：先等视图再 settle、在 key 外等视图、过期答复也等视图；
+- 置顶 4 处：把 Host 的理由存成诊断、结果先等视图、失败后不等视图、过期答复也等视图；打开 1 处：等视图；移除 2 处：读不到视图吞错、过期答复也等视图；
+- 视图 2 处：打开目录、移除确认把过期结果当失败；
+- App 5 处：`canSubmit`、`actionDisabled`、草稿守卫不看 key；草稿已经不在看时仍显示选目录的失败、仍把目录放进草稿；
+- 组装组件 5 处：项目菜单不看会话、不显示置顶反馈、显示已关掉的置顶反馈、不显示加项目失败、Task 信息里的目录不看会话；
+- 自动工作目录 7 处：hook 把过期当失败、每个结果都等视图、失败后不等视图；这一行的在途跨代次、失败跨代次、把过期当失败；组合页传固定的代次。
+
+第一轮 27 处被拦住，漏掉 7 处：
+- 草稿已经不在看时的两处（main 的规则，留在 App 的草稿代码里，没有用例）：补「a choice answered after its draft left view is neither applied nor explained when the draft returns」（选中、失败两种）。
+- 项目菜单、Task 信息里的目录不看会话（main 的规则，现在由组装组件接线）：补「a project's folder, new task and removal wait for the session」「Task information's folder waits for the session」。
+- 自动工作目录的两处「把过期当失败」：这一行的状态按连接代次算，过期答复当成失败也只记在旧代次下，看不到文字；看得到的只有焦点被挪回按钮。D9 第 7 条的第一个用例加了「焦点不动」。
+- 显示已关掉的置顶反馈：拦不住是预期的。置顶的反馈没有关掉的入口（只有输入框的目录刷新和模型目录的提示能关），`!dismissed` 是从 main 原样搬来的判断，到不了。
+- 补完重跑这 7 处：前 6 处都被拦住，各自只拦住对应的用例。
+
+新的整页用例也在 main 的前端上跑过（`git checkout 0cfd05a4 -- frontend/src`，跑完还原）：钉住 main 规则的 18 个都通过，4 个整页的 D9 用例都失败，说明列出的差异是真的。另外 3 个用例直接渲染本 PR 新加的组装组件，main 上没有这些模块。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −200 ~ −250 | −142（6,463 → 6,321） | 见开头 |
+| R10 | 按实际调低 | 44 → 39 | 去掉 5 个旧方法名；输入框的目录刷新留在 App，多了一个 `client.workspaces` |
+| §6 表的读方 | `canSubmit`、`actionDisabled` | 另有草稿上下文守卫 | 表里漏了，见读方表 |
+| 发起方 | workspaces（选目录、加项目） | 同；选目录的反馈位置和文字由草稿给 | 反馈条目归草稿，见「结构」 |
+| 结构 | §4.3：视图自己调 hook | 组装组件 3 个，视图不变 | 见「视图形态」 |
+| 类型化请求 | D13 | `services/requests/workspaces.ts`，10 个 | 命名空间整个搬了，含产品代码不用的 `remove` |
+| §10.3 `:256` | 8、10 | 8 没动 | 草稿目录选择留在 App |
+
+**看到但没改的**（已记入 §13）：
+- 选目录和移除项目：Host 已经接受之后读不到已提交视图时，界面说这次失败了；加项目、置顶在同样情况下不算失败。两种规则不一致，照原样保留。
+- 加项目在途时，任务列表的「添加项目」按钮不禁用（点了什么也不发），输入框的目录选择器是禁用的。
+- 置顶失败的原因没带安全代次，反馈 store 不保留诊断，哪里都看不到。
+
+**留给后面 PR 的**：
+- PR 11：工作区文件树（`WorkspaceFileTree`、`useWorkspaceFileTree`）。
+- PR 15：草稿目录选择（见开头）和输入框的目录刷新；`frontend-boundaries:995` 读 `setDraftWorkspaceById` 的断言随之改写。
+
+**检查**（HEAD 为提交 5）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。`tsc` 和边界测试每个提交都单独过。
+- 每次跑测试前，脚本都先真正等到机器上没有 `zig`、`node --test` 在跑才开始（Product PR 2b 的会话在跑 Zig，有几次等了 5–10 分钟）。都在看门狗下：每个进程堆上限 2 GB，整个进程树的工作集超过上限（定向 12 GB，完整 14 GB）就杀；每个测试限时 180 秒（定向）。
+- 提交 1：`workspaces-host` 在 main 的 App 上 14/14，峰值 0.57 GB。
+- 提交 2：8 个整页套件，加 `bridge-client`、`settings-host`、`workspaces-host`、`attachment-receive` 和两个边界套件：702/702，峰值 4.39 GB。
+- 提交 3：8 个整页套件，加 `workspaces-host`、`settings-host`、`composer-controls`、`composer-render`、`host-command`、`store-bindings`、`i18n`、`reply-files` 和两个边界套件：917/917，峰值 5.13 GB。
+- 提交 4：8 个整页套件，加 `settings-host`、`workspaces-host`、引用设置页模块的 `account-menu`、`account-panel`、`composer-controls`、`models-host`，以及 `host-command`、`i18n` 和两个边界套件：882/882，峰值 5.49 GB；之后收掉一处测不到的分支（改进提交 4），`settings-host`、`account-menu`、`composer-controls` 204/204。
+- 提交 5：`workspaces-host`、`settings-host` 53/53，峰值 0.81 GB。
+- 完整 `npm run test:node`（提交 5）：2,094 个，2,084 通过、10 跳过、0 失败；比 #551 合入后的 2,066 多 28 个，就是 `workspaces-host` 25 个和 `settings-host` 3 个。峰值 7.98 GB，用时 100 秒。第一次完整运行有 8 个失败，都不是本 PR 的：一个 Zig 测试程序报 `OutOfMemory`，PowerShell 以 `0xC000012D`（提交内存到上限）退出，.NET 起不来，几个文件启动就挂、没有断言失败；当时这台机器的桌面程序已经占了约 32 GB 提交内存（上限 50.8 GB）。等提交内存回落后原样重跑，全部通过。
+- `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
+- `git diff --stat 0cfd05a4..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：三个组装组件渲染的是原来 App 里那几段 JSX，视图的 props 和 DOM 没改。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -1969,9 +2119,12 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 改模型的多步编辑（改地址、换 API Key、替换模型）中途换代时，后面的步骤仍在新连接上读视图、发命令，靠 Host 的修订号 CAS 保证不改错；`useHostCommand` 只丢最终结果（PR 5 时发现，main 上就是这样，见 §10.12）。要不要在换代时停下后面的步骤，是编辑的业务规则。
 - `frontend-boundaries`「timed-out mutations resync from Host state without automatic replay」里读 App 的那条正则 `/instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/` 跨整个文件匹配：文件里只要有一处超时判断，后面随便哪里有一处刷新就通过，`reconcileCommandTimeout` 不再刷新也拦不住（PR 4 时发现，main 上就是这样）。它守的是任务命令的超时处理，建议在搬任务命令的 PR（10）里改成行为测试。PR 4 没改。
 - 全局指令的读和存不按连接代次过滤：换代后才回来的读取结果或保存结果照样显示（编辑器自己的序号只在重读和卸载时加一）；client 在 `HostProvider` 的生命期里不变，重连后编辑器也不重读。保存靠修订号 CAS，不会写错文件（PR 6 时发现，main 上就是这样）。**已处理**：PR 6 的提交 6 改走 `useHostRead` / `useHostCommand`，五条 D9 差异见 §10.13。
-- 自动工作目录的三个命令（选目录、恢复默认、重试）不走 `useHostCommand`，换代后才回来的结果不丢：只要那时快照里根目录的代次和发出时相同，失败照样显示「命令失败」（PR 6 时发现，main 上就是这样）。建议 PR 8 把 `metawork.workspaces` 搬进 `services/requests/` 时一起改，按 D9 列出并配测试。
+- 自动工作目录的三个命令（选目录、恢复默认、重试）不走 `useHostCommand`，换代后才回来的结果不丢：只要那时快照里根目录的代次和发出时相同，失败照样显示「命令失败」（PR 6 时发现，main 上就是这样）。建议 PR 8 把 `metawork.workspaces` 搬进 `services/requests/` 时一起改，按 D9 列出并配测试。**已处理**：PR 8 的提交 4 改走 `useHostCommand`，这一行的「进行中」「失败」也按连接代次算，两条 D9 差异见 §10.15。
 - 测试里传了设置页从来不收的 props：`account-panel` 的 `permissionProfiles`、`onSetDefaultPermissionProfile`，`composer-controls` 的 `onRefresh` 和 `initialSection: "permissions"`（没有这一节，页面什么都不显示）。都是已删功能留下的，不影响结果（PR 6 时发现，没动）。
 - 权限请求的回答（`respondUi`）不按连接代次过滤，回答的状态（`useUiResponseStates`：阶段和锁）换代也不清：换代后才回来的结果照样改面板的阶段，例如旧连接上的发送失败在新代次里显示「失败」、可以再答；旧连接上被接受的回答在新代次里仍显示「等快照」、仍锁着，直到快照里请求消失（PR 7 时发现，main 上就是这样）。PR 7 照原样搬，没有走 `useHostCommand`：过期结果不再改状态的话，阶段会停在「发送中」、面板一直锁着。按 D9 改要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，属于审批的 UI 响应规则，交给审批机制的后续步骤（§10.14）。
+- 选目录（新任务草稿的「打开本地文件夹」）和移除项目：Host 已经接受之后（目录已登记、移除已生效），如果读不到已提交视图，界面说这次失败了（「未能打开工作区，请重新选择。」「未能移除项目，请重试。」）；加项目、置顶在同样情况下不算失败（读视图的错误归连接报告）。两种写法的规则不一致（PR 8 时发现，main 上就是这样），PR 8 照原样保留，见 §10.15。要不要统一，是这两个视图的规则。
+- 加项目在途时（`workspace.choose`），任务列表的「添加项目」按钮不禁用，点了什么也不发；输入框的目录选择器在途时是禁用的（PR 8 时发现，main 上就是这样）。按钮要不要禁用是任务列表的规则（PR 10）。
+- 置顶项目失败的原因（Host 的理由、超时的错误文字）写进反馈时没有带安全代次，反馈 store 不保留诊断，哪里都看不到（PR 8 时发现，main 上就是这样）。PR 8 保持不保留，见 §10.15。
 
 ## 14. 决定（12-12 用户已批准）
 

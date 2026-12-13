@@ -98,6 +98,9 @@ const vite = await createServer({
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
+const { WorkspaceRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/workspaces.ts",
+);
 
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -1177,8 +1180,8 @@ test("Composer shows loading on a cold directory switch, then uses that director
     },
   );
   ctx.mock.method(
-    BridgeClient.prototype,
-    "refreshWorkspaceSkillCatalog",
+    WorkspaceRequests.prototype,
+    "refreshSkillCatalog",
     async () => ({ accepted: true, reason: null }),
   );
   f.snapshot.workspaces.push({
@@ -1295,8 +1298,8 @@ test("a restarted Automatic task opens both Skill pickers using its Workspace ca
     },
   );
   const refresh = ctx.mock.method(
-    BridgeClient.prototype,
-    "refreshWorkspaceSkillCatalog",
+    WorkspaceRequests.prototype,
+    "refreshSkillCatalog",
     async (id, epoch) => {
       assert.deepEqual([id, epoch], [workspace.id, workspace.epoch]);
       return { accepted: true, reason: null };
@@ -2188,12 +2191,11 @@ test("App composes MCP installation cards only into their owning Task and Run", 
 
 test("Task information shows the directory name and opens the bound Workspace by identity", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const user = userEvent.setup({ document });
   const workspace = fixture.snapshot.workspaces[0];
   const openWorkspace = ctx.mock.method(
-    BridgeClient.prototype,
-    "openWorkspace",
+    WorkspaceRequests.prototype,
+    "open",
     async () => ({ opened: false, reason: "directory_unavailable" }),
   );
   await user.click(screen.getByRole("button", { name: "Task information" }));
@@ -2259,11 +2261,10 @@ test("Task information shows the directory name and opens the bound Workspace by
 
 test("App explains Workspace selection failures below the Composer and preserves the draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const user = userEvent.setup({ document });
   const pick = ctx.mock.method(
-    BridgeClient.prototype,
-    "chooseWorkspace",
+    WorkspaceRequests.prototype,
+    "choose",
     async () => {
       throw new Error("WorkspaceDirectoryCapacity");
     },
@@ -3483,7 +3484,6 @@ test("creation rejection after security refresh releases its session for an expl
 test("a working directory opened outside the project list becomes a project only on successful first creation", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const project = fixture.snapshot.workspaces[0];
   const directory = {
     ...structuredClone(project),
@@ -3493,8 +3493,8 @@ test("a working directory opened outside the project list becomes a project only
     projectEntry: false,
   };
   const chooseWorkspace = ctx.mock.method(
-    BridgeClient.prototype,
-    "chooseWorkspace",
+    WorkspaceRequests.prototype,
+    "choose",
     async () => ({ selected: true, workspaceId: directory.id }),
   );
   fixture.snapshot.workspaces.push(directory);
