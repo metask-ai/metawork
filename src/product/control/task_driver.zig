@@ -166,6 +166,92 @@ fn admitRestore(self: *Runtime, task_id: u64) product_task.CommandResult {
     }
 }
 
+/// What a lifecycle pass's settling of restore attempts changed.
+pub const RecoveryPass = struct {
+    changed: bool = false,
+    durable_changed: bool = false,
+    mcp_refresh_needed: bool = false,
+
+    pub fn include(self: *RecoveryPass, next: RecoveryPass) void {
+        self.changed = self.changed or next.changed;
+        self.durable_changed = self.durable_changed or next.durable_changed;
+        self.mcp_refresh_needed = self.mcp_refresh_needed or next.mcp_refresh_needed;
+    }
+};
+
+/// Control's lifecycle pass settles the restore attempts whose jobs
+/// finished: a recovery job's completion comes back to Task through
+/// lifecycle coordination (§1.2), and only here is Task lent what settling
+/// one takes. Twice over the Tasks: a confirmed result holds the shared
+/// history writer until its Task adopts or rejects it, so a Task earlier in
+/// the collection that found the writer busy asks again in the same wake.
+// guard: reentry-root
+pub fn driveRecovery(self: *Runtime) RecoveryPass {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    var pass: RecoveryPass = .{};
+    for (0..2) |_| {
+        var units = self.task_runtime.unitsWithWork().restoring();
+        while (units.next()) |task_id| settleRestore(self, task_id, &pass);
+    }
+    return pass;
+}
+
+/// One Task's restore attempt, to the point where it waits again.
+fn settleRestore(self: *Runtime, task_id: u64, pass: *RecoveryPass) void {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    while (true) {
+        const facts = taskFacts(self, task_id);
+        switch (self.task_runtime.step(task_id, &facts, recoveryLeaves(self, &slot))) {
+            .idle => return,
+            .progressed => |progress| {
+                pass.changed = true;
+                if (progress.changes.durable) pass.durable_changed = true;
+                if (progress.pass_done) return;
+            },
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, recoveryLeaves(self, &slot));
+                if (applyRecoverySettled(pass, settled)) return;
+            },
+        }
+    }
+}
+
+/// What settling a restore attempt reports goes into the lifecycle pass's
+/// own report. True when this Task's pass is done.
+fn applyRecoverySettled(pass: *RecoveryPass, settled: protocol.Settled) bool {
+    for (settled.effects) |effect| switch (effect) {
+        // The lifecycle pass asks MCP to refresh once it ends.
+        .recover_expired_mcp_catalog => pass.mcp_refresh_needed = true,
+        else => unreachable,
+    };
+    pass.changed = pass.changed or settled.published;
+    if (settled.changes.durable) pass.durable_changed = true;
+    return settled.pass_done;
+}
+
+/// The leaves of the lifecycle pass: what settling a restore attempt takes.
+fn recoveryLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var leaves = taskLeaves(self, slot);
+    leaves.settle_restores = .{
+        .approval_executor = self.approvalExecutor(),
+        .approval_notifier = self.approvalNotifier(),
+        .persistence = self.task_persistence,
+    };
+    return leaves;
+}
+
 /// Test seam: the MCP step of a Run's admission, without the Run.
 // guard: reentry-root
 pub fn testMcpStep(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
@@ -329,16 +415,31 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
                 .committed
             else |err|
                 .{ .failed = err } },
+            .restore_adoption => .{ .persist = exec_resources.captureRecoveryBinding(context.control) },
         },
-        .gather_restore_inputs => |request| .{ .restore_inputs = if (exec_resources.gatherRestoreInputs(context.control, task_id, request.candidate, request.captured, .{
-            .workspace_id = request.workspace_id,
-            .workspace_epoch = request.workspace_epoch,
-            .source_execution_generation = request.source_execution_generation,
-            .recheck_mcp = request.recheck_mcp,
-        }, context.slot)) |inputs|
-            .{ .ready = inputs }
-        else |err|
-            .{ .refused = err } },
+        .gather_restore_inputs => |request| .{ .restore_inputs = switch (request) {
+            .admit => |admit| if (exec_resources.gatherRestoreInputs(context.control, task_id, admit.candidate, admit.captured, .{
+                .workspace_id = admit.workspace_id,
+                .workspace_epoch = admit.workspace_epoch,
+                .source_execution_generation = admit.source_execution_generation,
+                .recheck_mcp = admit.recheck_mcp,
+            }, context.slot)) |inputs|
+                .{ .ready = inputs }
+            else |err|
+                .{ .refused = err },
+            .recheck => |recheck| .{ .checked = exec_resources.recheckRestore(context.control, task_id, .{
+                .workspace_id = recheck.workspace_id,
+                .workspace_epoch = recheck.workspace_epoch,
+                .target = if (recheck.check_target) .{
+                    .source_generation = recheck.target_source_generation,
+                    .catalog_generation = recheck.target_catalog_generation,
+                    .protocol = recheck.target_protocol,
+                } else null,
+                .metask_provider = recheck.metask_provider,
+                .filters = recheck.filters,
+                .copy_failed = recheck.copy_failed,
+            }, recheck.captured_skill) },
+        } },
     };
 }
 

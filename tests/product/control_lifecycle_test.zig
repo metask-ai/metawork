@@ -15315,14 +15315,14 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
     );
     const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
         .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
-        .work = .{ .gather_restore_inputs = .{
+        .work = .{ .gather_restore_inputs = .{ .admit = .{
             .candidate = candidate,
             .captured = null,
             .workspace_id = task.durable.workspace_id,
             .workspace_epoch = task.durable.workspace_epoch,
             .source_execution_generation = task.durable.execution_generation,
             .recheck_mcp = true,
-        } },
+        } } },
     });
     try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_inputs.refused);
     // Nothing was gathered for a start: no restore started.

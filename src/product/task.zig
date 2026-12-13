@@ -96,11 +96,8 @@ pub const RunNotifier = runtime.RunNotifier;
 pub const EventDrainStatus = runtime.EventDrainStatus;
 pub const EventEffects = runtime.EventEffects;
 pub const ReleaseEffects = runtime.ReleaseEffects;
-pub const RecoveryAuthorityQuery = runtime.RecoveryAuthorityQuery;
 pub const RestoreCapabilities = runtime.RestoreCapabilities;
 pub const ModelIntentAuthority = runtime.ModelIntentAuthority;
-pub const RecoveryExternalAuthority = runtime.RecoveryExternalAuthority;
-pub const RecoveryEffects = runtime.RecoveryEffects;
 pub const LifecycleEffects = runtime.LifecycleEffects;
 
 /// The Task protocol (docs/plans/product-owner-architecture.md §1.2): the

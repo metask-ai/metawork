@@ -18,6 +18,7 @@ const task_state = @import("product_task_state");
 const task_attachment = @import("product_task_attachment");
 const task_recovery = @import("product_task_recovery");
 const recovery_job = @import("product_task_recovery_job");
+const task_persistence = @import("product_task_persistence");
 const task_view = @import("product_task_view");
 const product_instructions = @import("metawork_product_instructions").source;
 
@@ -237,11 +238,24 @@ pub const RunResourceRequest = struct {
 pub const Persist = enum {
     /// The Run's reserved record, before the Run is submitted.
     projection_before_submit,
+    /// A restore's confirmed write: a rebind's baseline, or the adoption of
+    /// a candidate's binding. Its outcome when unknown is frozen until a
+    /// readback decides it (§1.5, `restore_adoption`).
+    restore_adoption,
 };
 
-/// What a restore asks of other owners. Its owned values go to Control and
-/// come back in `RestoreInputs`; on a refusal Control releases them.
-pub const RestoreRequest = struct {
+pub const RestoreRequest = union(enum) {
+    /// A restore's start.
+    admit: RestoreAdmit,
+    /// A running restore's result is about to be taken: what the Workspace,
+    /// Models, Account and the capability filters say now.
+    recheck: RestoreRecheck,
+};
+
+/// What a restore's start asks of other owners. Its owned values go to
+/// Control and come back in `RestoreInputs`; on a refusal Control releases
+/// them.
+pub const RestoreAdmit = struct {
     /// The candidate the binding need resolved for the Task's intent.
     candidate: models_contract.OwnedSourceCandidate,
     /// What the Session restores with, as Task captured it. Null when there
@@ -345,10 +359,40 @@ pub const PersistResult = union(enum) {
     committed,
     /// The writer's own refusal.
     failed: anyerror,
+    /// The writer cannot take a confirmed write now: it is busy, or the
+    /// approval lane is full.
+    writer_busy,
+    /// The writer's capture for a restore's confirmed write, which Task
+    /// queues on its approval lane. Owned.
+    capture: task_persistence.OwnedCandidate,
+};
+
+/// What a running restore's result is checked against.
+pub const RestoreRecheck = struct {
+    workspace_id: u64,
+    workspace_epoch: u64,
+    /// Ask Account and Models about the intent's target at the generations
+    /// the job resolved, with the job's protocol. Not in the original
+    /// configuration's restore, nor a restore without a rebind.
+    check_target: bool = false,
+    target_source_generation: u64 = 0,
+    target_catalog_generation: u64 = 0,
+    target_protocol: models_contract.Protocol = .anthropic_messages,
+    /// The job's provider is Metask, which Account must admit now.
+    metask_provider: bool,
+    /// Narrow the capability filters again from what the job captured: it
+    /// keeps some.
+    filters: bool = false,
+    /// A copy of the Skill inputs the job captured, handed to Control, which
+    /// releases it. Null when none were captured or no copy could be made
+    /// (`copy_failed`, and the filters cannot be narrowed now).
+    captured_skill: ?*agent.SkillRestoreInputs = null,
+    copy_failed: bool = false,
 };
 
 pub const RestoreInputsResult = union(enum) {
     ready: RestoreInputs,
+    checked: RestoreAuthority,
     /// The owner's own refusal (Workspace, Models, Account, Skill, MCP,
     /// Agent). Control released what the request handed it.
     refused: anyerror,
@@ -364,6 +408,31 @@ pub const RestoreInputs = struct {
     execution_generation: u64,
     /// The intent's authority in Models when Control resolved it.
     authority: IntentAuthority,
+};
+
+/// What the owners say about a running restore now. The slice is lent for
+/// `settle`; the filters are Task's to keep or release.
+pub const RestoreAuthority = struct {
+    shutting_down: bool,
+    workspace: struct {
+        canonical_root: []const u8,
+        kind: enum { manual, automatic },
+        identity_exact: bool,
+        automatic_owner_exact: bool,
+    },
+    /// Account and Models still answer for the intent's target as the job
+    /// resolved it. Null when not asked.
+    target_current: ?bool,
+    /// Account admits the job's provider now.
+    provider_authorized: bool,
+    filters: ?union(enum) { ready: RestoreFilters, unavailable },
+};
+
+/// Capability filters narrowed from what a restore captured: owned.
+pub const RestoreFilters = struct {
+    skill: ?*agent.SkillRestoreInputs,
+    mcp: ?*agent.McpSelection,
+    mcp_catalog_generation: ?u64,
 };
 
 pub const RestoreWorkspace = struct {

@@ -565,6 +565,17 @@ pub const Leaves = struct {
     workspace_order: WorkspaceOrderEffect,
     /// What a restore's start is lent beyond the operation's leaves.
     recovery: ?RecoveryLeaves = null,
+    /// What settling a restore attempt takes: lent only in Control's
+    /// lifecycle pass, where Task settles its attempts and nothing else.
+    settle_restores: ?RestoreSettleLeaves = null,
+};
+
+/// The approval lane a restore's confirmed write and its checkpoint
+/// retirements run on, and the history store the write goes to.
+pub const RestoreSettleLeaves = struct {
+    approval_executor: ExecutorPort,
+    approval_notifier: task_execution.Notifier,
+    persistence: task_persistence.Capability,
 };
 
 /// The Agent a restore's bounded job runs against, and the durable budget
@@ -1226,11 +1237,7 @@ pub const DeletionEffects = struct {
     }
 };
 
-pub const RecoveryAuthorityQuery = recovery_runtime.RecoveryAuthorityQuery;
-
 pub const RecoveryExternalAuthority = recovery_runtime.RecoveryExternalAuthority;
-
-pub const RecoveryEffects = recovery_runtime.RecoveryEffects;
 
 pub const RecoverySync = recovery_runtime.RecoverySync;
 
@@ -1250,7 +1257,6 @@ pub const LifecycleEffects = struct {
     join_rebind_closes: bool = false,
     max_title_bytes: usize,
     text: TextProjection,
-    recovery: RecoveryEffects,
     release: ReleaseEffects,
     checkpoint: CheckpointEffects,
     notifier: task_execution.Notifier,
@@ -1437,6 +1443,10 @@ pub const Runtime = struct {
     /// restore while the driver admits it. How it ended is the command's
     /// result.
     restore_command: ?recovery_runtime.CommandRestore = null,
+    /// The need a restore attempt awaits, and the confirmed write whose
+    /// capture the Task's record carries meanwhile (one step and one settle).
+    attempt_awaiting: ?protocol.Ticket = null,
+    restore_write: ?recovery_runtime.RestoreWrite = null,
     /// What the explicit command's admission came to, for the command.
     command_result: ?run_admission.CommandResult = null,
     settled_effects: [8]protocol.LeafEffect = undefined,
@@ -2741,13 +2751,22 @@ pub const Runtime = struct {
     pub const TaskIdIterator = struct {
         runtime: *const Runtime,
         slot: usize = 0,
+        /// The Tasks with a restore under way instead, for the lifecycle
+        /// pass that settles their attempts.
+        restores: bool = false,
+
+        pub fn restoring(self: TaskIdIterator) TaskIdIterator {
+            return .{ .runtime = self.runtime, .restores = true };
+        }
 
         pub fn next(self: *TaskIdIterator) ?u64 {
             while (self.slot < self.runtime.tasks.len) {
                 const entry = self.runtime.tasks[self.slot];
                 self.slot += 1;
                 const task = entry orelse continue;
-                if (input_queue.hasInputWork(self.runtime, task)) return task.durable.id;
+                if (self.restores) {
+                    if (task.runtime.restore_job != null) return task.durable.id;
+                } else if (input_queue.hasInputWork(self.runtime, task)) return task.durable.id;
             }
             return null;
         }
@@ -2767,6 +2786,8 @@ pub const Runtime = struct {
 
     /// The one way Task's input units advance.
     pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
+        // A restore attempt's result settles only in the lifecycle pass.
+        if (leaves.settle_restores != null) return recovery_runtime.attemptStep(self, task_id, facts);
         if (self.restore_command) |*command| if (command.admission.task_id == task_id)
             return recovery_runtime.commandStep(self, command, facts, leaves);
         var out: run_admission.Out = .{};
@@ -2785,7 +2806,10 @@ pub const Runtime = struct {
     /// The one way what Control did for a need comes back. A ticket that no
     /// longer names the unit's need only releases what the outcome carries.
     pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: Leaves) protocol.Settled {
-        if (ticket.unit == .recovery) if (recovery_runtime.commandSettle(self, ticket, outcome, leaves)) |settled| return settled;
+        if (ticket.unit == .recovery) {
+            if (recovery_runtime.commandSettle(self, ticket, outcome, leaves)) |settled| return settled;
+            if (recovery_runtime.attemptSettle(self, ticket, outcome, leaves)) |settled| return settled;
+        }
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
@@ -7278,22 +7302,12 @@ pub const Runtime = struct {
 
     pub const RestoreFilters = recovery_runtime.RestoreFilters;
 
-    pub const RestoreCapabilityEffects = recovery_runtime.RestoreCapabilityEffects;
-
     pub fn restoreSkillFacts(self: *const Runtime, task_id: u64) @typeInfo(@TypeOf(recovery_runtime.restoreSkillFacts)).@"fn".return_type.? {
         return recovery_runtime.restoreSkillFacts(self, task_id);
     }
 
-    pub fn modelRestoreAuthority(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) RecoveryExternalAuthority.Execution {
-        return recovery_runtime.modelRestoreAuthority(self, task_id, effects);
-    }
-
     fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) error{Unavailable}!bool {
         return recovery_runtime.sameRestoreFilters(capabilities, current);
-    }
-
-    pub fn refreshModelRestoreCapabilities(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) bool {
-        return recovery_runtime.refreshModelRestoreCapabilities(self, task_id, effects);
     }
 
     pub fn restoreAdmissionDetached(self: *const Runtime, task_id: u64) error{ UnknownTask, RecoveryUnavailable }!bool {
@@ -7790,42 +7804,6 @@ pub const Runtime = struct {
         return changed;
     }
 
-    fn retireUnusedRecoveryCheckpoint(task: *const task_state.Task, record: checkpoint_record.Record, effects: RecoveryEffects) void {
-        return recovery_runtime.retireUnusedRecoveryCheckpoint(task, record, effects);
-    }
-
-    fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects) void {
-        return recovery_runtime.finishRecovery(self, task, job, effects, release);
-    }
-
-    fn rebindAuthority(task: *const task_state.Task, job: *const recovery_job.Job, effects: RecoveryEffects) RecoveryExternalAuthority {
-        return recovery_runtime.rebindAuthority(task, job, effects);
-    }
-
-    fn enqueueRecovery(job: *recovery_job.Job, effects: RecoveryEffects) void {
-        return recovery_runtime.enqueueRecovery(job, effects);
-    }
-
-    fn beginOriginalRestore(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects) void {
-        return recovery_runtime.beginOriginalRestore(self, task, job, effects, release);
-    }
-
-    fn startRebindCloseWorker(self: *Runtime, task: *task_state.Task, notifier: task_execution.Notifier, retrying: bool) std.Thread.SpawnError!void {
-        return recovery_runtime.startRebindCloseWorker(self, task, notifier, retrying);
-    }
-
-    fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects, notifier: task_execution.Notifier) @typeInfo(@TypeOf(recovery_runtime.syncRebindPreparation)).@"fn".return_type.? {
-        return recovery_runtime.syncRebindPreparation(self, task, job, effects, release, notifier);
-    }
-
-    pub fn syncRecoveryCompletions(self: *Runtime, effects: RecoveryEffects, release: ReleaseEffects, notifier: task_execution.Notifier) RecoverySync {
-        return recovery_runtime.syncRecoveryCompletions(self, effects, release, notifier);
-    }
-
-    fn syncTaskRecovery(self: *Runtime, task: *task_state.Task, effects: RecoveryEffects, release: ReleaseEffects, notifier: task_execution.Notifier) RecoverySync {
-        return recovery_runtime.syncTaskRecovery(self, task, effects, release, notifier);
-    }
-
     /// The only production entry point that settles asynchronous Task-owned
     /// lifecycle state on the composition thread.
     pub fn reconcileLifecycle(
@@ -7839,11 +7817,6 @@ pub const Runtime = struct {
         );
         result.changed = titles.changed;
         result.durable_changed = titles.durable_changed;
-
-        const recovery = self.syncRecoveryCompletions(effects.recovery, effects.release, effects.notifier);
-        result.changed = recovery.changed or result.changed;
-        result.durable_changed = recovery.durable_changed or result.durable_changed;
-        result.mcp_refresh_needed = recovery.mcp_refresh_needed;
 
         const operations = self.syncOperationRecords(effects.events);
         result.changed = operations.changed or result.changed;
@@ -7865,11 +7838,11 @@ pub const Runtime = struct {
             rebind_close_settled = (close.changed and rebind_close) or rebind_close_settled;
         }
         // A settled close can end recovery and release the shared history
-        // barrier. Advance its owner and every writer waiter in this turn,
-        // including shutdown where no later wake runs. This is one bounded
-        // pass after physical closes, never a loop driven by `changed`.
-        if (rebind_close_settled)
-            result.include(self.syncRecoveryCompletions(effects.recovery, effects.release, effects.notifier));
+        // barrier: Control's lifecycle pass settles its owner and every
+        // writer waiter in this turn, including shutdown where no later wake
+        // runs. One bounded pass after physical closes, never a loop driven
+        // by `changed`.
+        result.rebind_close_settled = rebind_close_settled;
         // Checkpoint/close reconciliation above can retire the final lease on
         // this very pass. Do not retain the scrub credential until another wake.
         self.releaseQuiescentRunEffects(effects.release);
@@ -7885,7 +7858,7 @@ pub const Runtime = struct {
     }
 };
 
-const CheckpointCoverageOverlay = struct {
+pub const CheckpointCoverageOverlay = struct {
     prior_run_id: u64,
     prior_compact_id: u64,
     next_run_id: u64,

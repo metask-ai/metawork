@@ -31,12 +31,12 @@ const RATCHET = {
   // G3: function types in Task code outside registered capabilities. PR 2a
   // removed the input queue's seven callback fields and its four parameter
   // callbacks (57 -> 46).
-  taskCallbacks: 45,
+  taskCallbacks: 39,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 196,
+  taskMethodsCalledByControl: 193,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned.
-  controlInternalReads: 63,
+  controlInternalReads: 61,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication).
@@ -49,11 +49,11 @@ const RATCHET = {
   portCommands: 26,
   portQueries: 90,
   portProtocol: 9,
-  portOther: 71,
+  portOther: 68,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry.
-  g4ExceptionPaths: 23,
+  g4ExceptionPaths: 20,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -68,9 +68,6 @@ const G4_EXCEPTIONS = {
   // again (the Task -> Control -> Task chains, §2.4). Approval effects: PR 3.
   startApprovalRecovery: "approval_callbacks",
   retireRecoveryCheckpoint: "approval_callbacks",
-  // Recovery effects: PR 2b.
-  taskRuntimeRecoveryAuthority: "recovery_callbacks",
-  refreshModelRestoreCapabilities: "recovery_callbacks",
   // Release effects, and Workspace removal releasing a Task's Session:
   // PR 4 (S8).
   releaseTaskRuntimeSession: "release_callbacks",
@@ -266,11 +263,8 @@ const TASK_EXPORTS = [
   "EventDrainStatus",
   "EventEffects",
   "ReleaseEffects",
-  "RecoveryAuthorityQuery",
   "RestoreCapabilities",
   "ModelIntentAuthority",
-  "RecoveryExternalAuthority",
-  "RecoveryEffects",
   "LifecycleEffects",
   "Protocol",
   "PermissionProfile",

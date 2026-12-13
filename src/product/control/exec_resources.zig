@@ -67,6 +67,18 @@ pub fn commitBeforeSubmit(h: Handle) Error!void {
 }
 
 // guard: exec-table
+pub fn recheckRestore(h: Handle, task_id: u64, scope: Runtime.RecheckScope, captured_skill: ?*agent.SkillRestoreInputs) protocol.RestoreAuthority {
+    const self = controlOf(h);
+    return self.recheckTaskRestore(task_id, scope, captured_skill);
+}
+
+// guard: exec-table
+pub fn captureRecoveryBinding(h: Handle) protocol.PersistResult {
+    const self = controlOf(h);
+    return self.history_writer.captureRecoveryBinding();
+}
+
+// guard: exec-table
 pub fn gatherRestoreInputs(h: Handle, task_id: u64, candidate: models_contract.OwnedSourceCandidate, captured: ?agent.SessionRestoreInputs, scope: Runtime.RestoreScope, slot: *task_driver.RunSlot) Error!protocol.RestoreInputs {
     const self = controlOf(h);
     return self.gatherTaskRestoreInputs(task_id, candidate, captured, scope, slot);

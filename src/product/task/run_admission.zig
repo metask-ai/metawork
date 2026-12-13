@@ -1555,6 +1555,9 @@ pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.
                 refuse(self, admission, err, out);
             },
             .committed => submitRun(self, admission, leaves, out),
+            // A Run's projection is an ordinary write: never captured for
+            // the approval lane, never refused as busy.
+            .writer_busy, .capture => unreachable,
         },
         .continuation_merge, .entry, .gate => unreachable,
     }
@@ -1800,6 +1803,7 @@ pub fn releaseOutcome(outcome: protocol.Outcome, out: *Out) void {
         .mcp => |result| if (result == .replace) out.effect(.discard_mcp_reference),
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result),
-        .skills, .persist => {},
+        .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, null),
+        .skills => {},
     }
 }
