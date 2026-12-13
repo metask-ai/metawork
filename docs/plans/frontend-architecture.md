@@ -753,7 +753,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 1 | **12-12 已做，实施记录见 §10.8。** 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60（实际 −62） |
 | 2 | **12-13 已做，实施记录见 §10.9。** MCP | 17 个命令，内部耦合低（实际是 18 个调用点、三种刷新规则，见 §10.9）。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200（实际 −184） |
 | 3 | **12-13 已做，实施记录见 §10.10。** Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200（实际 −125：「使用 Skill」的跨功能回调和目录刷新的状态仍由 app 持有，见 §10.10） |
-| 4 | 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370 |
+| 4 | **12-13 已做，实施记录见 §10.11。** 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370（实际 −284：账号反馈的显示和设置页的接线仍在 App，见 §10.11） |
 | 5 | 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580 |
 | 6 | 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层） |
 | 7 | 审批 | 必须在审批第 2 步之后。约 115 行 | −115 |
@@ -793,8 +793,8 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `frontend-boundaries:256` | `setDraftWorkspaceById…kind: "explicit"`、`onSelectTask={(id) => { openTask(id)` | 8、10 |
 | `frontend-boundaries:267` | `composerWorkspaceId`、`selectedTaskSummary` | 15 |
 | `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6 |
-| `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4 |
-| `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4 |
+| `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4（已做：取消的两条改成 `account-host` 的行为测试「an operation holds `account` and a cancellation `account.cancel`, one of each at a time」；超时那条守的是 App 里的 `reconcileCommandTimeout`，不是账号，留在 App，见 §10.11） |
+| `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4（`:619` 已做：改成 `feedback-interaction` 的行为测试「opening Account settings sends no account command」；`:607` 的第一条随 `runAccountCommand` 改读 `features/account/hooks.ts`，第二条仍归 PR 5，见 §10.11） |
 | `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 5 或 15 |
 | `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management；已做，改读 `McpManagement.tsx`，见 §10.9）、9 |
 | `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3（已做：改读 `features/skills/SkillsManagement.tsx`，另断言 App 的 Skill 路由挂的是 `<SkillsManagement`；`commitSkillMutation` 的刷新规则改成 `skills-host` 的行为测试，见 §10.10） |
@@ -1120,7 +1120,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 
 **留给后面 PR 的**：
 - App 里 39 处 `bridgeGenerationRef.current`（原 45 处），和 `beginOperationFeedback` 等旧名，随功能 PR 换成 `useHostCommand` 的 `run` 和 `feedback`。
-- 登记 key：`account`、`account.cancel` 在 PR 4，`workspace.choose` 在 PR 8，`task:<id>`（连同删 `PendingScopes`）在 PR 10。
+- 登记 key：`account`、`account.cancel` 在 PR 4（已做，§10.11），`workspace.choose` 在 PR 8，`task:<id>`（连同删 `PendingScopes`）在 PR 10。
 - PR 3 迁 `useSkillScope` 时核对第一份快照前的安全代次（`"0"` 和占位 `"1"`）。
 - `NavigationActions` 的第一个使用方是 PR 1 的 `openTask`；实现在 PR 9 移出 App.tsx。
 
@@ -1400,6 +1400,129 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 测试和 `zig fmt` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删。
 - `git diff --stat eeda0abe..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：组装组件不渲染元素，`SkillReadFailure` 渲染原来那段 JSX。
 
+### 10.11 功能迁移 4 实施记录：账号和更新（12-13，基于 main `868fc3ba`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `feat(renderer): fence a Host command by the security epoch when asked`：`useHostCommand` 加选项 `fence: "securityEpoch"`（见「共享原语的补充」）。
+2. `refactor(renderer): move the account commands out of App`：账号的命令、命令栏反馈和请求状态进 `features/account/hooks.ts` 的 `useAccountCommands`；进行中改为共享登记的 `account`、`account.cancel`；中枢里账号那一步改为快照 store 的同步监听。R10：70 → 64。
+3. `refactor(renderer): move the update controls out of App`：更新命令纯搬动到 `useUpdateControls`。R10：64 → 58。
+4. `refactor(renderer): move the account and update requests into services/requests`：D13 的第四、五个命名空间 `services/requests/account.ts`、`services/requests/updates.ts`。
+5. 本节、§10.1 第 4 行、§10.3、§10.7 的指引、§13。
+
+**结构**：
+- `useAccountCommands(writeFeedback)`：账号的 6 个操作（登录、重试确认、刷新用量、退出、取消、打开充值页）、它们的命令栏反馈，以及反馈跨快照跟踪的请求状态（原 App 的 `accountFeedbackRequest`）。App 持有唯一的实例，把操作传给提供它们的视图：账号菜单、设置页、模型设置提示和对话框、任务里的充值提示。反馈要跟着用户的命令跨过多次快照，不管命令是从哪个视图发起的，所以实例挂在 App 上，和迁移 3 的目录刷新同理（§10.10）。
+- 窄端口 `Pick<BridgeClient, "account">`、`Pick<BridgeClient, "updates">`。一个 `useHostCommand({ exclusive: true, fence: "securityEpoch" })` 实例跑 6 个账号操作：取消用 key `account.cancel`，其余用 `account`。
+- **反馈写入口**：账号的反馈是一个跨快照的周期（发送中 → 已收到 → 观察快照里的结果；被拒；结果未知），不是 `useHostCommand` 的 begin/settle 成对反馈，所以不走命令栏端口。功能不能导入 `feedback-writer.ts`（R8），由 App 把反馈 store 的 `update` 作为端口 `AccountFeedbackWrite` 传进来，功能用 `stores/feedback-state.ts` 的纯转换写自己的条目。先例是 PR A 的 `AutomaticErrorReportsSetting`：功能声明需要的窄端口，由 app 接上。
+- `useUpdateControls()`：原 App 里的 `updateControls` 对象原样搬来（见「更新」）。
+- 视图（`AccountIdentity`、`SettingsPage`、`AboutSettingsContent`、`ModelSetupNotice`、`ModelSetupDialog`、`TaskContent` 的 `recharge`）的 props 和 DOM 都没变。设置页里账号反馈的显示（`accountFeedbackEntries`、关掉、诊断展开）是设置页的组合，仍在 App，归 PR 6。
+
+**共享原语的补充（提交 1）**：
+- main 在新代次和安全代次失效两种时候都清掉账号的进行中（`resetFeedbackContext` 和 `invalidateFeedbackSecurity` 都调 `resetAccountFeedback`），`feedback-interaction` 的「an old Account reply after security reset cannot release a newer Account busy slot」要的就是这一点。共享登记原来只按代次记账，安全代次变了，旧调用仍占着 key，直到它的回复回来。
+- 做法：`useHostCommand` 的选项 `fence: "securityEpoch"`，表示这个实例的调用也属于开始时的安全代次。安全代次一变，结果为 `stale`，本实例的 `pending` 和它的 key 当帧不再计入，和新代次对所有调用的处理一样。登记的条目从 `(代次, key)` 改为 `(代次, 安全代次或 null, key)`；`useHostCommandPending` 读会话的安全代次。默认仍只按代次，`models.configuration` 不变（main 上 `executionBusy` 跨过安全代次失效）。
+- 考虑过、没采用的：
+  - 每次调用带一个中止信号，由功能在重置时触发：功能和原语都要多一套机制。
+  - 重置时让传给 `run` 的 Promise 提前结束：登记要过几个微任务才撤，和重置不一定在同一次渲染。
+  - 所有 key 都按安全代次记账：会改掉 `models.configuration` 的语义。
+- 依据：`useHostRead` 的受众本来就是 `(key, 代次, 安全代次)`（§5.4），命令按需加上安全代次，和它对齐。
+- 测试：`host-command` 新增 3 个（纯登记、按安全代次的调用、只按代次的调用跨过安全代次）；4 处变异都被拦住（不比较安全代次、观察方不带安全代次、选项被忽略、所有调用都按安全代次）。
+
+**共享登记的读方**（逐一核对 main `868fc3ba`，现在都用 `useHostCommandPending`，由 App 读出后照旧传给视图）：
+
+| key | 读方 | main 行号 | 现在 | §6 表 |
+|---|---|---|---|---|
+| `account` | 自动打开模型设置的 effect（条件和依赖） | 2202、2230 | 2118、2146 | 2280，有 |
+| `account` | 模型设置提示 `ModelSetupNotice` 的 `disabled` | 5774 | 5531 | 6031，有 |
+| `account` | 账号菜单 `AccountIdentity` 的 `disabled` | 6260 | 5986 | **漏了** |
+| `account` | 设置页 `accountDisabled` | 6682 | 6404 | 6932，有 |
+| `account` | 任务里的充值提示 `recharge.busy` | 6977 | 6693 | 7420，有 |
+| `account` | 模型设置对话框 `ModelSetupDialog` 的 `disabled` | 7067 | 6783 | 7510，有 |
+| `account.cancel` | 模型设置提示的 `disabled` | 5776 | 5533 | 6033，有 |
+| `account.cancel` | 账号菜单的 `cancelDisabled` | 6261 | 5987 | 6518，**写成了「设置页」** |
+| `account.cancel` | 设置页 `cancelDisabled` | 6684 | 6406 | 6934，有 |
+
+发起方自己的互斥（`runAccountCommand` 2844、`openAccountRecharge` 2949、`cancelAccountOperation` 3191）改由 `useHostCommand` 的 `exclusive` 按 key 判断：打开充值页和其他操作共用 `account`，取消单独用 `account.cancel`，所以登录进行中仍能取消。
+
+**快照接纳中枢里账号那一步**：
+- 原来是 `onSnapshot` 里 `snapshotWriter.accept(next)` 之后的 `observeAccountFeedback(next.account, observed)`、`observed = true`。现在是 `useAccountCommands` 在 `useLayoutEffect` 里订阅 `snapshotStore` 的监听，在 `accept` 里同步执行，位置不变：快照已经接纳（之后等已提交视图的命令读到的就是它），在中枢后面的步骤和渲染之前。其他监听只安排渲染，谁先谁后不影响结果。代码里写明了依赖的顺序。
+- 重置：原来在 `onGeneration`、`onSecurityInvalidated` 开头调 `resetAccountFeedback`。现在由同一个监听在 store 被清空时重置（序号加一，其余回到初值）。两个回调都会清空 store，位置从回调开头挪到 `snapshotWriter.clear()`，中间的代码都不读账号的请求状态。store 本来就为空时不会通知，这时也没有要重置的东西：命令要求会话可用，而会话要等下一份快照接纳之后才重新可用（推送的安全失效先 `onReady(false)`；读取里发现的安全失效和这份快照在同一次调用里接纳）；过期的续体在第一次检查时就返回，不写状态。
+- 测试：`account-host`「a snapshot is observed as it is accepted, before any render; the first one quietly」（在 `act` 里接纳，当场看反馈已经写入、还没有渲染）；`feedback-interaction`「the account observes a snapshot as it is accepted, before the commit that shows it」（整页 App：反馈写入时 store 已经是这份快照，而同一份快照带来的任务行还没出现在 DOM 里）。
+- 变异：监听换成渲染之后的 `useLayoutEffect` 或 `useEffect`，两个用例都失败。第一版整页用例用 `Profiler` 数提交，`useLayoutEffect` 的变异拦不住（`onRender` 在子组件的 layout effect 之后才调），改成在写入时看 DOM。
+
+**刷新规则**（逐个核对 main `868fc3ba`，新实现一致；`account-host` 每条都有测试，变异核对见「检查」）：
+
+| 命令 | main 的写法 | 规则 |
+|---|---|---|
+| 登录、重试确认、刷新用量、退出、取消：被接受 | `startCycle("received")`；`await refreshSnapshot()`，失败只在同一请求时清 `awaitingSync`；然后带播报观察最新快照 | 先显示「已收到」，再等已提交视图；等待失败归连接报告 |
+| 同上：被拒 | `await refreshSnapshot().catch()`；不播报地观察；新周期，settle「选项已更新」或「被拒」 | 先等已提交视图，再显示被拒 |
+| 同上：抛错（含超时） | settle「结果未知」并记下当时的观察；然后 `await refreshSnapshot().catch()` | 先显示「未知」，再等已提交视图 |
+| 同上：请求已不是最新（新的账号命令、新代次、安全代次失效） | 每次 await 之后 `current()` 为假就直接返回 | 不刷新，不写反馈 |
+| 打开充值页 | 只 settle 失败与否 | 不等已提交视图 |
+| 更新：检查、打开下载、准备安装、取消安装、重启安装 | 结果后 `await refreshSnapshot()`，不吞错误 | 等已提交视图；等待失败就是操作失败（视图显示「未知错误」） |
+| 更新：打开网站 | 直接返回 | 不等 |
+
+账号的命令不用 `useHostCommand` 的 `refresh` 选项：被接受时要在刷新之前先显示「已收到」，抛错时要在刷新之前先显示「未知」，选项做不到这个顺序。刷新照原样写在调用里。
+
+**视图形态**：
+- 账号：§10.8 第 3 条的两种都不贴。这些视图本来就不持有账号的忙闲，也不 await 结果，只收 `disabled` 和无返回值的回调；结果显示在命令栏和设置页的反馈里。所以视图不改：忙闲来自共享登记的 key（相当于 b 的「忙闲用命令的 pending」，只是跨了实例），回调仍是 `() => void`。不按代次 key 重挂：视图不持有属于某个代次的命令状态，登记本身按代次和安全代次记账。
+- 更新：纯搬动，`useUpdateActions` 保持原来的形态（回调返回 Promise，视图自己管进行中和错误，`generation` 或 `disabled` 一变就重置），也就是 a。
+- `settledValue`：账号没有 await 命令结果的视图，过期结果在功能自己的序号检查里丢掉，不会到视图；更新这次不走 `useHostCommand`（见下），所以没有要处理的过期结果。
+
+**代次语义差异**（D9）：**没有**，行为测试的断言一行没改。账号原来就是 §5.2 第 3 种写法：自己的序号加反馈 epoch，新代次和安全失效都重置，过期的续体在刷新之前就返回。新实现保留功能自己的序号（第 4 类：取消会让进行中的登录续体作废），忙闲改由登记按同样的边界记账。核对过的结构变化，都不改用户看到的行为：
+1. 重置从回调开头挪到 `snapshotWriter.clear()`（见上）。
+2. 观察在 `accept` 里随监听执行，原来紧跟在它后面（见上）。
+3. 命令结束时撤登记，比原来的 `finally` 晚几个微任务，和原来在同一批渲染里。
+4. 「会话不可用」看最近一次提交的会话，原来看渲染时的闭包；从事件处理器调用时相同（§10.7）。
+5. 取消前的「账号是否提供取消」用 `useStore(snapshotStore)` 读，原来读 App 渲染的快照。每次渲染两者相同：reducer 把 `account` 原样传过去，换代和安全失效后 App 用占位快照（`actions.cancel` 为 false），store 为空也按 false。
+
+**更新：纯搬动**。App 里的 `updateControls` 对象（`disabled`、`generation` 和 6 个命令）原样搬进 `useUpdateControls`，`bridgeUnavailable`、`bridgeGeneration`、`refreshSnapshot` 换成同一个会话的 `unavailable`、`generation`、`refresh`。规则一条没改，没有走 `useHostCommand`（会带来 D9 差异，见「留给后面 PR 的」）。`account-host` 新增 1 个用例钉住搬过来的规则，5 处变异都被拦住。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
+- 源码断言（§10.3 标给 PR 4 的）：
+  - `frontend-boundaries`「timed-out mutations resync…」：去掉 `cancelAccountOperation` 的两条，改成 `account-host` 的行为测试；超时那条守的是 App 里通用的 `reconcileCommandTimeout`（`47cc66bf` 加的），不属于账号，留在 App。
+  - `account-panel`：「opening Account settings has no hidden catalog mutation」（`client.refreshAccountCatalog` 已经不存在，原断言是空的）删掉，改成 `feedback-interaction` 的整页行为测试「opening Account settings sends no account command」；「Execution commands never enter the Account busy or error scope」的第一条随 `runAccountCommand` 改读 `features/account/hooks.ts`（否则搬走后它就是空的），第二条仍读 App、归 PR 5。
+- 接线：`feedback-interaction` 多加载 `stores/feedback.ts`、`stores/snapshot.ts`（新用例用）和 `services/requests/account.ts`；`feedback-interaction`、`model-setup` 的打桩循环把 `"account.<名字>"` 键打到 `AccountRequests.prototype`。
+- 调用名（D13）：
+  - `bridge-client` 4 处：`client.refreshAccountSummary`、`openAccountRecharge`、`beginLogin`、`retryAccountRefresh` → `client.account.refreshSummary`、`.openRecharge`、`.beginLogin`、`.retryRefresh`；
+  - `updates-contract` 6 处：`client.checkUpdates`、`openUpdateDownload`、`openUpdateWebsite`、`prepareUpdateInstall`、`cancelUpdateInstall`、`restartToInstallUpdate` → `client.updates.check`、`.openDownload`、`.openWebsite`、`.prepareInstall`、`.cancelInstall`、`.restartToInstall`；
+  - `feedback-interaction` 夹具键 2 处（`beginLogin`、`retryAccountRefresh` → `account.beginLogin`、`account.retryRefresh`）；
+  - `model-setup` 夹具键 2 处（`beginLogin`、`cancelAccountOperation` → `account.beginLogin`、`account.cancelOperation`），原型打桩 1 处（`BridgeClient.prototype.retryAccountRefresh` → `AccountRequests.prototype.retryRefresh`）。
+- 边界测试：R10 的 `App.tsx` 上限 70 → 58。
+- 新测试 16 个：`account-host`（新文件）11 个，`host-command` 3 个，`feedback-interaction` 2 个；删掉 `account-panel` 的源码断言用例 1 个。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −340 ~ −370 | −284（7,288 → 7,004） | 提交 2 −256，提交 3 −28。设置页里账号反馈的显示（约 40 行）是设置页的组合，归 PR 6；App 读两个 key 再传给视图的接线留着 |
+| R10 | 按实际调低 | `App.tsx` 70 → 58 | 6 个账号方法、6 个更新方法 |
+| §6 表的读方 | `account` 5 处、`account.cancel` 2 处 | `account` 6 处、`account.cancel` 3 处 | 表里漏了账号菜单的 `disabled`；`account.cancel` 的「设置页（6518）」其实是账号菜单 |
+| 共享登记 | 按代次 | 可选地按安全代次 | 见「共享原语的补充」 |
+| 反馈 | §5.3：经命令栏端口 begin/settle | 账号反馈经 App 传入的 `update` 端口 | 账号反馈是跨快照的周期，不是成对的 begin/settle |
+| 中枢里账号的重置 | 没写 | 随快照 store 清空 | 见「快照接纳中枢里账号那一步」 |
+| 更新 | 改用 `useHostCommand` | 纯搬动 | 主会话说明：这部分只做纯搬动，规则一条不改 |
+| §10.3 `frontend-boundaries:586` | 整条在 PR 4 | 取消的两条改行为测试，超时那条留在 App | 超时那条不是账号的 |
+
+**留给后面 PR 的**：
+- 更新命令改走 `useHostCommand` 和 `settledValue`。会带来两条 D9 差异，要随那个 PR 列出并配测试：会话不可用时不发出；换代后才回来的结果用具名错误拒绝，`useUpdateActions` 的 `catch` 要认出它。
+- 设置页里账号反馈的显示（`accountFeedbackEntries`、关掉、诊断）随 PR 6 交给账号功能导出的 section。
+- `AccountFeedbackWrite` 给的是整个反馈 store 的 `update`。反馈 store 以后如果按功能给写入口，可以收窄到账号自己的条目。
+- `account-panel:607` 的第二条（`runExecutionCommand(() => client.createCustomProvider`）仍归 PR 5。账号的端口只有 `account` 命名空间，类型上已经碰不到模型命令。
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。`tsc` 和边界测试每个提交都单独过。
+- 每个代码提交上跑的定向批次，都在看门狗下（每个进程堆上限 2 GB，整个进程树的工作集超过 12 GB 就杀）：
+  - 提交 1：8 个整页套件，加 `host-command`、`host-read`、`host-session`、`store-bindings`、`scheduled-tasks-host`、`mcp-host`、`skills-host`、`frontend-boundaries`、`new-task-model-selection`、`account-panel`：639/639，峰值 4.67 GB；
+  - 提交 2：8 个整页套件，加 `account-host`、`account-panel`、`account-menu`、`updates-contract`、`new-task-model-selection`、`app-connection`、`host-command`、`host-session`、`store-bindings`、两个边界套件、`scheduled-tasks-host`、`mcp-host`、`skills-host`：782/782，峰值 4.99 GB；
+  - 提交 3：8 个整页套件，加 `account-host`、`account-panel`、`account-menu`、`updates-contract`、`new-task-model-selection` 和两个边界套件：677/677，峰值 4.34 GB；之后加的更新用例单独跑 `account-host`，11/11；
+  - 提交 4：提交 2 的批次，加 `bridge-client`、`attachment-receive`、`host-read`：853/853，峰值 4.78 GB。
+- 变异核对 20 处，全部被拦住。每次只跑相关的一两个文件，每个进程堆上限 2 GB；这些文件不变异时在看门狗下峰值 0.2–0.6 GB。
+  - 共享原语 4 处：不比较安全代次、观察方不带安全代次、选项被忽略、所有调用都按安全代次。
+  - 账号 11 处：监听换成渲染后的 layout effect、换成 effect；清空 store 时不加序号、不重置 `observed`；取消改用 `account`；只按代次；取消不看账号是否提供；抛错时先刷新后显示「未知」；被拒时不刷新；打开充值页也刷新；被接受时先刷新后显示「已收到」。
+  - 更新 5 处：刷新失败被吞掉、准备安装不刷新、打开网站也刷新、`disabled` 不跟会话、下载带错版本。其中「打开网站也刷新」第一次是靠 30 秒超时才失败的，已把断言挪到 await 之前，现在 15 ms 失败。
+- 完整 `npm run test:node`（提交 4）：1,997 个用例，1,987 通过、10 跳过、0 失败。比 #545 合入后的 1,982 多 15 个：新增 16 个，删掉 1 个源码断言用例。在看门狗下跑，峰值 7.45 GB，用时 96 秒。另一个会话在循环跑 `zig build test-mcp-interop`，每次跑重型批次前都确认过它没在跑；完整运行开始时它恰好又启动了一次，两边重叠了一段，没有失败。
+- 完整运行在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删。
+- `git diff --stat 868fc3ba..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：视图和它们的 props 没改，App 渲染的 JSX 只是回调换成了功能 hook 的函数。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -1433,6 +1556,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - MCP 页面在会话不可用时禁用它的操作，但配置没有生效的横幅里的「Retry connection」和等待授权时的「Cancel」不看 `disabled`（PR 2 时发现）。PR 2 之后这两处在不可用时不再发出命令，点了显示失败（§10.9 差异 3）；按钮要不要在不可用时禁用，是页面的规则，PR 2 没改。
 - `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。PR 1 已做：`services/command-timeout.ts`（§10.8）。
 - 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。12-13 已做，见同一处。
+- `frontend-boundaries`「timed-out mutations resync from Host state without automatic replay」里读 App 的那条正则 `/instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/` 跨整个文件匹配：文件里只要有一处超时判断，后面随便哪里有一处刷新就通过，`reconcileCommandTimeout` 不再刷新也拦不住（PR 4 时发现，main 上就是这样）。它守的是任务命令的超时处理，建议在搬任务命令的 PR（10）里改成行为测试。PR 4 没改。
 
 ## 14. 决定（12-12 用户已批准）
 
