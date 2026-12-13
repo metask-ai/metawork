@@ -10535,6 +10535,172 @@ fn testModelIntentTask() task_state.Task {
     };
 }
 
+test "a rejected restore candidate is scrubbed of its credential, then loses it, before the close owner takes its Session" {
+    // PA §4.6: a rejected candidate is handed to the close owner only after
+    // its product facts are scrubbed and its Host credential copy cleared.
+    // The scrub sees the credential still the candidate's and the Session
+    // not yet handed over; the close owner gets the Session without it.
+    const Observer = struct {
+        task: *task_state.Task,
+        redactions: usize = 0,
+        saw_credential: bool = false,
+        saw_handover: bool = false,
+        fn redact(context: *anyopaque, credential: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.redactions += 1;
+            self.saw_credential = std.mem.eql(u8, credential, "candidate-secret");
+            self.saw_handover = self.task.runtime.attachment != .detached or self.task.runtime.close_requested;
+        }
+        fn prepareRelease(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn releaseBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn notify(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var observer: Observer = .{ .task = &task };
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var operation = projection.effects();
+    operation.release = .{ .context = &observer, .redact_all_fn = Observer.redact, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
+    const port = agent.RuntimePort.testUnreachableBorrow();
+    const leaves: Leaves = .{
+        .operation = operation,
+        .redaction = .{ .context = &observer, .redact_fn = Observer.ignoreRedaction, .release_projection_bytes_fn = Observer.releaseBytes },
+        .workspace_order = .{ .context = &observer, .manual = false, .recent_order = 0, .apply_fn = Observer.ignoreOrder, .rollback_fn = Observer.ignoreOrder },
+        .recovery = .{ .agent_runtime = port, .durable_budget = null },
+        .settle_restores = .{ .approval_executor = undefined, .approval_notifier = undefined, .persistence = .{} },
+    };
+    // A plain restore whose worker returned a candidate holding a credential.
+    var lease = try task.runtime.worker_leases.acquire();
+    const job = try std.testing.allocator.create(recovery_job.Job);
+    job.* = .{
+        .allocator = std.testing.allocator,
+        .runtime = port,
+        .store = null,
+        .notifier = .{ .notify_fn = Observer.notify },
+        .checkpoint_limits = std.mem.zeroes(agent.CheckpointLimits),
+        .attempt = .{
+            .attempt_id = 1,
+            .task_id = 1,
+            .binding_epoch = task.durable.binding_epoch,
+            .workspace_id = 1,
+            .workspace_epoch = 0,
+            .workspace_kind = .manual,
+            .checkpoint = null,
+            .run_id_floor = 0,
+            .compact_id_floor = 0,
+            .ui_request_id_floor = 0,
+            .workspace = try recovery_job.OwnedWorkspaceBinding.init(std.testing.allocator, "root", "", "", .explicitly_trusted),
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+            .source_execution_generation = 7,
+            .target_execution_generation = 8,
+            .task_model = try std.testing.allocator.dupe(u8, "installed-model"),
+            .protocol = .openai_responses,
+            .permission_mode = .default,
+            .shell_policy = .sandboxed,
+        },
+        .lease = lease.take(),
+        .outcome = .{ .candidate = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .report = null,
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+        } },
+    };
+    job.state.store(.completed, .release);
+    task.runtime.restore_job = job;
+    task.runtime.active_operation = .{ .restore = .{ .id = 1 } };
+    defer {
+        if (task.runtime.live()) |live| live.execution.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    // The owners answer that the Workspace moved: the candidate is rejected.
+    const ticket: protocol.Ticket = .{ .task_id = 1, .unit = .recovery, .binding_epoch = task.durable.binding_epoch, .serial = 1 };
+    runtime.attempt_awaiting = ticket;
+    const settled = recovery_runtime.attemptSettle(&runtime, ticket, .{ .restore_inputs = .{ .checked = .{
+        .shutting_down = false,
+        .workspace = .{ .canonical_root = "root", .kind = .manual, .identity_exact = false, .automatic_owner_exact = true },
+        .target_current = null,
+        .provider_authorized = true,
+        .filters = null,
+    } } }, leaves).?;
+    try std.testing.expect(settled.published);
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expectEqual(@as(usize, 1), observer.redactions);
+    try std.testing.expect(observer.saw_credential);
+    try std.testing.expect(!observer.saw_handover);
+    // The close owner has the Session, and no credential with it.
+    try std.testing.expect(task.runtime.hasClosingSession());
+    try std.testing.expect(task.runtime.close_requested);
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.secret.len);
+    try std.testing.expectEqual(task_attachment.AttachedHealth.session_poisoned, task.runtime.liveConst().?.health);
+}
+
+test "what a restore's stale outcome carries is released once" {
+    // A ticket no admission, command or attempt awaits any more: `settle`
+    // only releases the candidate and filters the outcome hands back. The
+    // testing allocator reports a leak or a second free.
+    const Harness = struct {
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var harness: u8 = 0;
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &harness, .redact_fn = Harness.ignoreRedaction, .release_projection_bytes_fn = Harness.ignoreBytes },
+        .workspace_order = .{ .context = &harness, .manual = false, .recent_order = 0, .apply_fn = Harness.ignoreOrder, .rollback_fn = Harness.ignoreOrder },
+    };
+    for ([_]protocol.Unit{ .input, .continuation, .recovery }) |unit| {
+        const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+            std.testing.allocator,
+            .metask,
+            .openai_responses,
+            try std.testing.allocator.dupe(u8, "installed-model"),
+            try std.testing.allocator.dupe(u8, "https://synthetic.invalid/v1"),
+            1,
+            try std.testing.allocator.dupe(u8, "stale-secret"),
+            "",
+        );
+        const settled = runtime.settle(.{ .task_id = 1, .unit = unit, .binding_epoch = 1, .serial = 99 }, .{ .restore_inputs = .{ .ready = .{
+            .candidate = candidate,
+            .capabilities = null,
+            .workspace = .{ .id = 1, .canonical_root = "root", .trust = .explicitly_trusted, .kind = .manual },
+            .canonical_user_home = "",
+            .execution_generation = 8,
+            .authority = .{ .source_id = models_contract.metask_source_id, .selection_revision = 1, .catalog_generation = 1 },
+        } } }, leaves);
+        try std.testing.expect(!settled.published and !settled.changes.durable);
+        try std.testing.expectEqual(@as(usize, 0), settled.effects.len);
+        try std.testing.expect(task.runtime.restore_job == null);
+    }
+}
+
 test "Task model retired credential waits for Compact return and the canonical event drain" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
