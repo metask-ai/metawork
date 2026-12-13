@@ -4,10 +4,7 @@ import { useHostClient } from "../../services/react/host.tsx";
 import type { GlobalInstructionsActions } from "./GlobalInstructionsSettings.tsx";
 
 /** The Host requests of the instructions: the narrow port this feature uses. */
-type InstructionsHost = Pick<
-  BridgeClient,
-  "readGlobalInstructions" | "saveGlobalInstructions"
->;
+type InstructionsHost = Pick<BridgeClient, "instructions">;
 
 /**
  * The global instructions file's read and save, for the editor. Stable for
@@ -17,9 +14,9 @@ export function useGlobalInstructions(): GlobalInstructionsActions {
   const client: InstructionsHost = useHostClient();
   return useMemo(
     () => ({
-      read: () => client.readGlobalInstructions(),
+      read: () => client.instructions.readGlobal(),
       save: (expectedRevision: string, text: string) =>
-        client.saveGlobalInstructions(expectedRevision, text),
+        client.instructions.saveGlobal(expectedRevision, text),
     }),
     [client],
   );

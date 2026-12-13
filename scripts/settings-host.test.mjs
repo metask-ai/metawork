@@ -173,8 +173,10 @@ function hostHarness(ctx) {
     chooseAutomaticWorkspaceRoot: request("chooseAutomaticWorkspaceRoot"),
     resetAutomaticWorkspaceRoot: request("resetAutomaticWorkspaceRoot"),
     retryAutomaticWorkspaceRoot: request("retryAutomaticWorkspaceRoot"),
-    readGlobalInstructions: request("readGlobalInstructions"),
-    saveGlobalInstructions: request("saveGlobalInstructions"),
+    instructions: {
+      readGlobal: request("instructions.readGlobal"),
+      saveGlobal: request("instructions.saveGlobal"),
+    },
     models: Object.fromEntries(
       modelRequests.map((name) => [name, request(`models.${name}`)]),
     ),
@@ -435,9 +437,9 @@ test("an automatic workspace root command stays in flight while another section 
 test("the Instructions section reads and saves the global instructions through the Host", async (ctx) => {
   const app = await renderSettings(ctx);
   openSection("settings.instructions");
-  assert.equal(app.named("readGlobalInstructions").length, 1);
+  assert.equal(app.named("instructions.readGlobal").length, 1);
   await act(async () =>
-    app.named("readGlobalInstructions")[0].reply.resolve({
+    app.named("instructions.readGlobal")[0].reply.resolve({
       path: "/home/person/AGENTS.md",
       state: "ready",
       text: "Be brief.",
@@ -454,13 +456,13 @@ test("the Instructions section reads and saves the global instructions through t
   fireEvent.click(
     screen.getByRole("button", { name: text("settings.instructions.save") }),
   );
-  assert.deepEqual(app.named("saveGlobalInstructions")[0].values, [
+  assert.deepEqual(app.named("instructions.saveGlobal")[0].values, [
     "r1",
     "Be brief. Cite sources.",
   ]);
   await act(async () =>
     app
-      .named("saveGlobalInstructions")[0]
+      .named("instructions.saveGlobal")[0]
       .reply.resolve({ outcome: "saved", revision: "r2" }),
   );
   assert.equal(shown(text("settings.instructions.saved")), true);
@@ -470,7 +472,7 @@ test("the Instructions editor waits while the session is unavailable", async (ct
   const app = await renderSettings(ctx);
   openSection("settings.instructions");
   await act(async () =>
-    app.named("readGlobalInstructions")[0].reply.resolve({
+    app.named("instructions.readGlobal")[0].reply.resolve({
       path: "/home/person/AGENTS.md",
       state: "ready",
       text: "Be brief.",
