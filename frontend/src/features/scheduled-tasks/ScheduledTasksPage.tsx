@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type {
   ApprovalMode,
@@ -363,6 +363,12 @@ export function ScheduledTasksPage({
   const selected =
     snapshot.scheduledTasks.find((task) => task.id === selectedId) ?? null;
   const editorOpen = creating || selected !== null;
+  // Whether a schedule's editor or history is open now, for what finishes
+  // after an await.
+  const editorShown = useRef(editorOpen);
+  useLayoutEffect(() => {
+    editorShown.current = editorOpen;
+  });
   const historyView = editorView === "history";
   const editorStale =
     !historyView &&
@@ -879,7 +885,9 @@ export function ScheduledTasksPage({
                                       task.id,
                                       task.epoch,
                                     );
-                                    onOpenTask(result.taskId);
+                                    // A schedule opened meanwhile stays open.
+                                    if (!editorShown.current)
+                                      onOpenTask(result.taskId);
                                   }, runNowErrorMessageId)
                                 }
                               >
