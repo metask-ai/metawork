@@ -1221,3 +1221,51 @@ test("only the page the search asked for shows and opens", async (ctx) => {
   );
   assert.equal(openedTask("5"), false);
 });
+
+test("a mark the Host fails brings the reminder back; showing the Task again tries again", async (ctx) => {
+  let replies = 0;
+  const app = await renderApp(ctx, {
+    tasks: [completedTask("7"), idleTask("5", "Second task")],
+    markSeen: async ({ taskId, runId }) => {
+      replies++;
+      if (replies === 1) throw new Error("the Host could not mark it");
+      return { taskId, runId, marked: true };
+    },
+  });
+  await openTask(app, "3");
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  await waitFor(() => assert.equal(completionShown("3"), true));
+  // Covered by Settings and shown again: marked again, hidden meanwhile.
+  await app.shortcut({ id: "settings.open" });
+  await waitFor(() => assert.ok(settingsDialog(), "Settings is shown"));
+  fireEvent.keyDown(settingsDialog(), { key: "Escape" });
+  await waitFor(() => assert.equal(app.sent.length, 2));
+  assert.deepEqual(app.sent[1], { taskId: "3", runId: "7" });
+  await waitFor(() => assert.equal(completionShown("3"), false));
+});
+
+test("an answer about an acknowledgement that ended changes nothing, even for the same completion", async (ctx) => {
+  const answers = [deferred(), deferred()];
+  const app = await renderApp(ctx, {
+    tasks: [completedTask("7"), idleTask("5", "Second task")],
+    markSeen: () => answers[app.sent.length - 1].promise,
+  });
+  await openTask(app, "3");
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  // Covered and shown again while the first is unanswered: asked again.
+  await app.shortcut({ id: "settings.open" });
+  await waitFor(() => assert.ok(settingsDialog(), "Settings is shown"));
+  fireEvent.keyDown(settingsDialog(), { key: "Escape" });
+  await waitFor(() => assert.equal(app.sent.length, 2));
+  // The first answer, about the acknowledgement that ended, says no.
+  await act(async () =>
+    answers[0].resolve({ taskId: "3", runId: "7", marked: false }),
+  );
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(completionShown("3"), false);
+  await act(async () =>
+    answers[1].resolve({ taskId: "3", runId: "7", marked: true }),
+  );
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(completionShown("3"), false);
+});

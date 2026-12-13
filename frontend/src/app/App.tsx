@@ -69,10 +69,7 @@ import {
   documentHasAttention,
   subscribeDocumentAttention,
 } from "./document-attention.ts";
-import {
-  completionAcknowledgementCandidate,
-  completionReminderSuppressionTaskId,
-} from "./completion-receipt.ts";
+import { useCompletionReceipt } from "../features/tasks/hooks.ts";
 import {
   attentionStatus,
   clearSecurityFeedback,
@@ -443,10 +440,6 @@ function AppContent() {
   const [documentAttention, setDocumentAttention] = useState(() =>
     typeof document === "undefined" ? false : documentHasAttention(document),
   );
-  const [
-    completionAcknowledgementFailure,
-    setCompletionAcknowledgementFailure,
-  ] = useState<string | null>(null);
 
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
@@ -1626,7 +1619,14 @@ function AppContent() {
     () => ({ failedLabel: t("link.open_failed"), onOpen: openExternalLink }),
     [openExternalLink, t],
   );
-  const completionAcknowledgement = completionAcknowledgementCandidate({
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined")
+      return;
+    return subscribeDocumentAttention(document, window, setDocumentAttention);
+  }, []);
+  // The completion receipt (features/tasks): the Task shown in the
+  // foreground, with nothing over it, has its completion marked seen.
+  const suppressedCompletionTaskId = useCompletionReceipt({
     task: newTaskDraftActive ? null : activeTask,
     workbenchRoute: route === "workbench",
     settingsOpen,
@@ -1636,34 +1636,6 @@ function AppContent() {
     documentAttention,
     bridgeAvailable: !bridgeUnavailable,
   });
-  const suppressedCompletionTaskId = completionReminderSuppressionTaskId(
-    completionAcknowledgement,
-    completionAcknowledgementFailure,
-  );
-  useEffect(() => {
-    if (typeof document === "undefined" || typeof window === "undefined")
-      return;
-    return subscribeDocumentAttention(document, window, setDocumentAttention);
-  }, []);
-  useEffect(() => {
-    if (completionAcknowledgement === null) return;
-    const { taskId, runId, key } = completionAcknowledgement;
-    let current = true;
-    setCompletionAcknowledgementFailure((failure) =>
-      failure === key ? null : failure,
-    );
-    void client
-      .markTaskCompletionSeen(taskId, runId)
-      .then(({ marked }) => {
-        if (current && !marked) setCompletionAcknowledgementFailure(key);
-      })
-      .catch(() => {
-        if (current) setCompletionAcknowledgementFailure(key);
-      });
-    return () => {
-      current = false;
-    };
-  }, [client, completionAcknowledgement?.key]);
   const appMutationDisabled = bridgeUnavailable;
   const currentTaskScope = activeTask ? `task:${activeTask.id}` : "new-task";
   const taskMutationPending =

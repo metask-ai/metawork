@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
   completionAcknowledgementCandidate,
   completionReminderSuppressionTaskId,
-} from "../frontend/src/app/completion-receipt.ts";
+} from "../frontend/src/features/tasks/completion-receipt.ts";
 import { documentHasAttention } from "../frontend/src/app/document-attention.ts";
 
 const task = { id: "3", unreadCompletionRunId: "7" };
@@ -68,14 +67,8 @@ test("a failed acknowledgement immediately restores the canonical reminder", () 
   );
 });
 
-test("App rejects stale receipts and never acknowledges behind the new Task surface", async () => {
-  const source = await readFile(
-    new URL("../frontend/src/app/App.tsx", import.meta.url),
-    "utf8",
-  );
-  assert.match(
-    source,
-    /if \(current && !marked\) setCompletionAcknowledgementFailure\(key\)/,
-  );
-  assert.match(source, /task: newTaskDraftActive \? null : activeTask/);
-});
+// That a stale answer changes nothing, and that the new task's draft
+// acknowledges no Task behind it, are navigation-host's behaviour tests
+// "an answer for an earlier completion leaves the later one's reminder
+// hidden" and "a completion is not marked while Settings or search covers
+// it, or the new task's draft shows" (the receipt is features/tasks/hooks.ts).

@@ -225,7 +225,7 @@ test("Task completion acknowledgement preserves exact Task and Run identity", as
     }),
   });
 
-  assert.deepEqual(await client.markTaskCompletionSeen("11", "17"), {
+  assert.deepEqual(await client.tasks.markCompletionSeen("11", "17"), {
     taskId: "11",
     runId: "17",
     marked: true,
@@ -244,7 +244,7 @@ test("Task completion acknowledgement preserves exact Task and Run identity", as
       marked: false,
     })),
   });
-  await assert.rejects(mismatched.markTaskCompletionSeen("11", "17"));
+  await assert.rejects(mismatched.tasks.markCompletionSeen("11", "17"));
 });
 
 test("attachment release carries only its opaque grant", async () => {
