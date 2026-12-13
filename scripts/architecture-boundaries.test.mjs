@@ -3042,9 +3042,15 @@ test("Product Task kernels have one physical home without taking the executor", 
     projection,
     /\.task_runtime\.(?:advanceWaitingInput|submitWaitingInput|inputContinuation|pendingInput)\(/,
   );
-  assert.match(
-    read("src/product/control/exec_resources.zig"),
-    /fn restoreForQueuedInput\([^\n]*\{\s*const self = [^\n]*\n\s*return self\.admitUserTaskConversationRestore\(/,
+  // A restore has one start, in Task's one admission (PR 2b): the compiler
+  // keeps `startRecovery` to recovery_runtime.zig while it is private, and
+  // Control reaches the admission only through the driver's protocol (G1).
+  const recoveryRuntime = read("src/product/task/recovery_runtime.zig");
+  assert.match(recoveryRuntime, /^fn startRecovery\(/m);
+  assert.doesNotMatch(recoveryRuntime, /pub fn startRecovery\(/);
+  assert.doesNotMatch(
+    read("src/product/task/runtime.zig"),
+    /fn startRecovery\(/,
   );
   const modelAuthority = projection.match(
     /fn taskModelIntentAuthority\([^\n]*\{([\s\S]*?)\n    \}/,
@@ -3056,7 +3062,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /\.task_runtime\.find\([^\n]*\.source_generation\s*=/,
   );
   const restoreCoordination = projection.match(
-    /fn prepareTaskRestoreFilters\([\s\S]*?\n    (?:pub )?fn beginTaskModelRebind\(/,
+    /fn prepareTaskRestoreFilters\([\s\S]*?\n    \}\n/,
   );
   assert.ok(restoreCoordination);
   assert.doesNotMatch(
@@ -3225,7 +3231,6 @@ test("Product Task kernels have one physical home without taking the executor", 
     "prepareModelIntent",
     "beginDetach",
     "applyEvent",
-    "startRecovery",
     "writeProjectionList",
     "prepareShutdown",
   ]) {
@@ -3386,7 +3391,12 @@ test("Product Task kernels have one physical home without taking the executor", 
   );
   assert.match(recoveryJob, /pub const CommitAuthority = struct/);
   assert.match(recoveryJob, /pub fn commitAllowed\(/);
-  assert.match(taskRuntime, /recovery_job\.commitAllowed\(/);
+  // Recovery settles its candidates in recovery_runtime.zig, Task's own
+  // module.
+  assert.match(
+    read("src/product/task/recovery_runtime.zig"),
+    /recovery_job\.commitAllowed\(/,
+  );
   assert.doesNotMatch(
     recoveryJob,
     /route: agent\.SessionRestoreRoute|candidate\.route/,

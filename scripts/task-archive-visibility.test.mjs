@@ -84,6 +84,9 @@ const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
 );
+const { WorkspaceRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/workspaces.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const initialSnapshot = JSON.parse(
@@ -174,7 +177,7 @@ async function renderApp(
       snapshot.tasks = snapshot.tasks.filter((task) => task.id !== taskId);
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     },
-    removeProject: async (workspaceId, expectedWorkspaceEpoch) => {
+    "workspaces.removeProject": async (workspaceId, expectedWorkspaceEpoch) => {
       projectRemovals.push({ workspaceId, expectedWorkspaceEpoch });
       snapshot.workspaces.find(
         (entry) => entry.id === workspaceId,
@@ -187,12 +190,12 @@ async function renderApp(
         reason: null,
       };
     },
-    addProject: async () => {
+    "workspaces.addProject": async () => {
       snapshot.workspaces[0].projectEntry = true;
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       return { selected: true, workspaceId: snapshot.workspaces[0].id };
     },
-    chooseWorkspace: async () => ({
+    "workspaces.choose": async () => ({
       selected: true,
       workspaceId: snapshot.workspaces[0].id,
     }),
@@ -241,7 +244,13 @@ async function renderApp(
       if (result.error) throw result.error;
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("workspaces."))
+      ctx.mock.method(
+        WorkspaceRequests.prototype,
+        name.slice("workspaces.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,
@@ -1529,8 +1538,12 @@ for (const emptyProject of [false, true])
     const { user, snapshot } = await renderApp(ctx, { emptyProject });
     const before = structuredClone(snapshot);
     let hostCalls = 0;
-    for (const command of ["chooseWorkspace", "createTask", "sendInput"])
-      ctx.mock.method(BridgeClient.prototype, command, async () => {
+    for (const [requests, command] of [
+      [WorkspaceRequests.prototype, "choose"],
+      [BridgeClient.prototype, "createTask"],
+      [BridgeClient.prototype, "sendInput"],
+    ])
+      ctx.mock.method(requests, command, async () => {
         hostCalls++;
       });
     assert.ok(
@@ -1636,14 +1649,10 @@ for (const emptyProject of [false, true])
     if (!emptyProject) await user.click(taskRows("3")[0]);
     const before = structuredClone(snapshot);
     const calls = [];
-    ctx.mock.method(
-      BridgeClient.prototype,
-      "openWorkspace",
-      async (...args) => {
-        calls.push(args);
-        return { opened: true };
-      },
-    );
+    ctx.mock.method(WorkspaceRequests.prototype, "open", async (...args) => {
+      calls.push(args);
+      return { opened: true };
+    });
     await user.click(
       screen.getByRole("button", { name: "Project actions for metawork-test" }),
     );
@@ -1665,7 +1674,7 @@ test("unavailable project directory cannot be opened but its entry can still be 
     workspace: { authorization: "reauthorization_required" },
   });
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "openWorkspace", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "open", async () => {
     calls++;
     return { opened: true };
   });
@@ -1703,11 +1712,11 @@ for (const [failure, message] of projectOpenFailures)
     const { user, snapshot } = await renderApp(ctx);
     const before = structuredClone(snapshot);
     let removals = 0;
-    for (const method of ["removeProject", "removeWorkspace"])
-      ctx.mock.method(BridgeClient.prototype, method, async () => {
+    for (const method of ["removeProject", "remove"])
+      ctx.mock.method(WorkspaceRequests.prototype, method, async () => {
         removals++;
       });
-    ctx.mock.method(BridgeClient.prototype, "openWorkspace", async () => {
+    ctx.mock.method(WorkspaceRequests.prototype, "open", async () => {
       if (failure === "rejected") throw new Error("Host unavailable");
       return { opened: false, reason: failure };
     });
@@ -1737,8 +1746,8 @@ test("project folder notice reappears on another failure and clears after a succ
   const { user } = await renderApp(ctx);
   let result = { opened: false, reason: "system_open_failed" };
   const open = ctx.mock.method(
-    BridgeClient.prototype,
-    "openWorkspace",
+    WorkspaceRequests.prototype,
+    "open",
     async () => result,
   );
   async function openFolder() {
@@ -1771,7 +1780,7 @@ test("project folder notice reappears on another failure and clears after a succ
 test("project removal requires confirmation and Cancel restores focus without a command", async (ctx) => {
   const { user } = await renderApp(ctx);
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "removeWorkspace", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "remove", async () => {
     calls++;
   });
   const dialog = await openProjectRemoval(user);
@@ -1802,7 +1811,7 @@ for (const emptyProject of [false, true])
     if (!emptyProject) await user.click(taskRows("3")[0]);
     const before = structuredClone(snapshot);
     const calls = [];
-    ctx.mock.method(BridgeClient.prototype, "removeWorkspace", async () =>
+    ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
     ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
@@ -1840,7 +1849,7 @@ for (const phase of ["queued", "running", "waiting_ui", "stopping"])
     const draft = editor?.value;
     const before = structuredClone(snapshot);
     const calls = [];
-    ctx.mock.method(BridgeClient.prototype, "removeWorkspace", async () =>
+    ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
     ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
@@ -1863,7 +1872,7 @@ test("project removal waits for Host acceptance and allows retry after rejection
   const { user, snapshot } = await renderApp(ctx);
   let resolveRemoval;
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "removeProject", () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "removeProject", () => {
     calls++;
     return new Promise((resolve) => {
       resolveRemoval = resolve;
@@ -1904,7 +1913,7 @@ test("project removal waits for Host acceptance and allows retry after rejection
 test("timed out project removal reconciles the Host state without resending", async (ctx) => {
   const { user, snapshot } = await renderApp(ctx);
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "removeProject", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "removeProject", async () => {
     calls++;
     snapshot.workspaces[0].projectEntry = false;
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
@@ -1947,8 +1956,8 @@ for (const outcome of ["selected", "cancelled", "superseded"])
     );
     let resolveChoice;
     ctx.mock.method(
-      BridgeClient.prototype,
-      "chooseWorkspace",
+      WorkspaceRequests.prototype,
+      "choose",
       () =>
         new Promise((resolve) => {
           resolveChoice = resolve;
@@ -2738,7 +2747,7 @@ test("working directories are selectable in a new task and have no settings sect
 
 test("Add project explains directory capacity in the sidebar", async (ctx) => {
   const { user } = await renderApp(ctx);
-  ctx.mock.method(BridgeClient.prototype, "addProject", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "addProject", async () => {
     throw new Error("WorkspaceDirectoryCapacity");
   });
   const projects = within(screen.getByRole("region", { name: "Projects" }));
@@ -2854,7 +2863,7 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
   const app = await renderApp(ctx);
   const pins = [];
   ctx.mock.method(
-    BridgeClient.prototype,
+    WorkspaceRequests.prototype,
     "setProjectPinned",
     async (workspaceId, expectedWorkspaceEpoch, pinned) => {
       pins.push({ workspaceId, expectedWorkspaceEpoch, pinned });

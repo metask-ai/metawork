@@ -61,13 +61,14 @@ export function Settings({
   onOpenExternalLink: (url: string) => Promise<boolean>;
   archive: Omit<ArchivedTaskSettingsProps, "tasks">;
 }) {
-  const { unavailable } = useHostSession();
+  const { unavailable, generation } = useHostSession();
   const automaticWorkspaceRootCommands = useAutomaticWorkspaceRootCommands();
   // The row's command state lives with the page, not its section: what the
   // person asked for stays in flight while they look at another section.
   const automaticWorkspaceRoot = useAutomaticWorkspaceRootSetting(
     snapshot.automaticWorkspaceRoot,
     automaticWorkspaceRootCommands,
+    generation,
   );
   return (
     <SettingsPage

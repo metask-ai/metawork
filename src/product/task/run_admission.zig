@@ -13,6 +13,7 @@ const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
 const owned_task_execution = @import("product_task_execution_binding");
 const input_queue = @import("input_queue.zig");
+const recovery_runtime = @import("recovery_runtime.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const product_instructions = runtime.product_instructions;
@@ -1176,7 +1177,7 @@ pub const Origin = union(enum) {
 };
 
 pub const Stage = enum {
-    /// A queued message's restore through today's entry.
+    /// A queued message's restore, through the restore's own admission.
     restore,
     /// A continuation's own preparation, before its batch is merged.
     continuation_binding,
@@ -1227,6 +1228,8 @@ pub const Admission = struct {
     command_skill: ?task_state.SkillReference = null,
     command_selection: ?task_state.SkillSelection = null,
     prepared: ?PreparedRun = null,
+    /// The restore or rebind this admission asked for, while it is admitted.
+    restore: ?recovery_runtime.RestoreAdmission = null,
 };
 
 fn unitOf(origin: Origin) protocol.Unit {
@@ -1255,6 +1258,7 @@ pub fn beginAdmission(self: *Runtime, task_id: u64, origin: Origin, binding_epoc
 fn endAdmission(self: *Runtime, admission: *Admission) void {
     std.debug.assert(admission.prepared == null);
     if (admission.candidate) |*candidate| candidate.deinit();
+    if (admission.restore) |*restore| restore.deinit();
     if (admission.text) |text| {
         std.crypto.secureZero(u8, text);
         self.allocator.free(text);
@@ -1272,6 +1276,15 @@ fn need(self: *Runtime, admission: *Admission, work: protocol.Work) protocol.Ste
     const ticket: protocol.Ticket = .{ .task_id = admission.task_id, .unit = unitOf(admission.origin), .binding_epoch = epoch, .serial = self.protocol_serial };
     admission.awaiting = ticket;
     return .{ .need = .{ .ticket = ticket, .work = work } };
+}
+
+/// Whether a queued message waited through a failed rebind to the Task's
+/// current intent.
+fn restoreFailedFor(self: *Runtime, admission: *const Admission) bool {
+    if (admission.origin != .queued) return false;
+    const index = queuedIndex(self, admission) orelse return false;
+    const task = find(self, admission.task_id) orelse return false;
+    return input_queue.restoreFailedFor(task, &task.input_submissions.items[index]);
 }
 
 /// Where a queued message is now, or null once it left the queue.
@@ -1326,7 +1339,7 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
                     input_queue.failWaitingInput(self, admission.task_id, index, .{
                         .reason = failure.reason,
                         .cause = err,
-                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionReleaseFailureTaskId() else null,
+                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionCloseBlockers().close_failed else null,
                     });
                     finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
                 },
@@ -1361,7 +1374,30 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
     std.debug.assert(admission.awaiting == null);
     const task_id = admission.task_id;
     while (true) switch (admission.stage) {
-        .restore => return need(self, admission, .{ .restore_legacy = .conversation }),
+        .restore, .continuation_rebind, .rebind => {
+            // As the restore and rebind entries were asked: at the Task's
+            // binding epoch now.
+            const epoch = if (find(self, task_id)) |task| task.durable.binding_epoch else 0;
+            if (admission.restore == null) admission.restore = recovery_runtime.RestoreAdmission.init(task_id, epoch, if (admission.stage == .restore) .queued else rebind: {
+                const candidate = admission.candidate.?;
+                admission.candidate = null;
+                break :rebind .{ .rebind = .{
+                    .candidate = candidate,
+                    .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
+                    .asks_mcp = admission.stage == .rebind,
+                } };
+            });
+            var published = false;
+            const result = recovery_runtime.restoreStep(self, &admission.restore.?, facts, leaves, &published);
+            out.published = out.published or published;
+            switch (result) {
+                .need => |work| return need(self, admission, work),
+                .ended => |end| {
+                    finishRestore(self, admission, end, out);
+                    return null;
+                },
+            }
+        },
         .continuation_binding, .binding => {
             const plan = self.bindingPlan(task_id, facts.binding orelse .{ .authorized = false });
             admission.plan = plan;
@@ -1375,16 +1411,17 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                     return null;
                 },
                 .keep => admission.stage = if (admission.stage == .binding) .gate else .continuation_skills,
-                .renew, .set_model, .rebind, .restore => return need(self, admission, .{ .resolve_binding = .{} }),
+                .rebind => if (restoreFailedFor(self, admission)) {
+                    // This message waited through a rebind to this intent
+                    // that failed before its target was confirmed. It fails
+                    // as a capped preparation does (`binding_unavailable`)
+                    // and keeps its retry; the user's retry, a new message
+                    // or another intent rebinds once more.
+                    refuse(self, admission, error.ExecutionUnavailable, out);
+                    return null;
+                } else return need(self, admission, .{ .resolve_binding = .{} }),
+                .renew, .set_model, .restore => return need(self, admission, .{ .resolve_binding = .{} }),
             }
-        },
-        .continuation_rebind, .rebind => {
-            const candidate = admission.candidate.?;
-            admission.candidate = null;
-            return need(self, admission, .{ .restore_legacy = .{ .rebind = .{
-                .candidate = candidate,
-                .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
-            } } });
         },
         .continuation_skills, .skills => {
             const action = admission.skill_action orelse self.advanceSkillPreparation(task_id, admission.binding_epoch, .inspect) catch |err| {
@@ -1502,15 +1539,11 @@ pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.
     admission.awaiting = null;
     const task_id = admission.task_id;
     switch (admission.stage) {
-        .restore => switch (outcome.restore_legacy) {
-            .started => {
-                // The restore entry published its start; the message waits for it.
-                out.published = true;
-                if (queuedIndex(self, admission)) |index| input_queue.recordInputWaiting(self, task_id, index, .session_recovering);
-                out.ended = true;
-                finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
-            },
-            .refused => |err| refuse(self, admission, err, out),
+        .restore, .continuation_rebind, .rebind => {
+            var published = false;
+            const end = recovery_runtime.restoreSettle(self, &admission.restore.?, outcome, leaves, &published);
+            out.published = out.published or published;
+            if (end) |value| finishRestore(self, admission, value, out);
         },
         .continuation_binding, .binding => switch (outcome.binding) {
             .refused => |err| refuse(self, admission, err, out),
@@ -1518,18 +1551,6 @@ pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.
                 admission.candidate = result.value;
                 settleBinding(self, admission, leaves, out);
             },
-        },
-        .continuation_rebind, .rebind => switch (outcome.restore_legacy) {
-            .started => {
-                out.published = true;
-                if (admission.stage == .rebind) {
-                    refuse(self, admission, error.RestoreBusy, out);
-                } else {
-                    out.ended = true;
-                    finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
-                }
-            },
-            .refused => |err| refuse(self, admission, err, out),
         },
         .continuation_skills, .skills => settleSkills(self, admission, outcome.skills, out),
         .continuation_mcp, .mcp => settleMcp(self, admission, outcome.mcp, out),
@@ -1552,8 +1573,37 @@ pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.
                 refuse(self, admission, err, out);
             },
             .committed => submitRun(self, admission, leaves, out),
+            // A Run's projection is an ordinary write: never captured for
+            // the approval lane, never refused as busy.
+            .writer_busy, .capture => unreachable,
         },
         .continuation_merge, .entry, .gate => unreachable,
+    }
+}
+
+/// A restore or rebind the admission asked for has ended.
+fn finishRestore(self: *Runtime, admission: *Admission, end: recovery_runtime.RestoreEnd, out: *Out) void {
+    switch (end) {
+        .refused => |err| refuse(self, admission, err, out),
+        .started => switch (admission.stage) {
+            .restore => {
+                // The restore started; the message waits for it.
+                out.published = true;
+                if (queuedIndex(self, admission)) |index| input_queue.recordInputWaiting(self, admission.task_id, index, .session_recovering);
+                out.ended = true;
+                finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
+            },
+            .rebind => {
+                out.published = true;
+                refuse(self, admission, error.RestoreBusy, out);
+            },
+            .continuation_rebind => {
+                out.published = true;
+                out.ended = true;
+                finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
+            },
+            else => unreachable,
+        },
     }
 }
 
@@ -1759,7 +1809,7 @@ fn submitRun(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Out) v
 }
 
 /// A ticket that no longer names a need: release what the outcome carries.
-pub fn releaseOutcome(outcome: protocol.Outcome, out: *Out) void {
+pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: *Out) void {
     switch (outcome) {
         .binding => |result| switch (result) {
             .candidate => |value| {
@@ -1770,6 +1820,8 @@ pub fn releaseOutcome(outcome: protocol.Outcome, out: *Out) void {
         },
         .mcp => |result| if (result == .replace) out.effect(.discard_mcp_reference),
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
-        .skills, .persist, .restore_legacy => {},
+        .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
+        .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
+        .skills => {},
     }
 }

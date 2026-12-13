@@ -67,6 +67,8 @@ export async function loadSettingsPage(vite) {
         reset: props.onResetAutomaticWorkspaceRoot,
         retry: props.onRetryAutomaticWorkspaceRoot,
       },
+      // One connection generation: these views have no Host session.
+      "1",
     );
     return createElement(SettingsPage, {
       focusTarget: props.focusTarget,

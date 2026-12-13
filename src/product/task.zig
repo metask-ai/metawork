@@ -78,7 +78,7 @@ pub const ProjectionAuthority = runtime.ProjectionAuthority;
 pub const ProjectionEffects = runtime.ProjectionEffects;
 pub const ProcessPage = runtime.ProcessPage;
 pub const ProcessPageState = runtime.ProcessPageState;
-pub const RecoveryAdmissionEffects = runtime.RecoveryAdmissionEffects;
+pub const RestoreOrigin = runtime.RestoreOrigin;
 pub const RecoveryWorkspaceTrust = runtime.RecoveryWorkspaceTrust;
 pub const ProjectedText = runtime.ProjectedText;
 pub const TextProjection = runtime.TextProjection;
@@ -96,11 +96,8 @@ pub const RunNotifier = runtime.RunNotifier;
 pub const EventDrainStatus = runtime.EventDrainStatus;
 pub const EventEffects = runtime.EventEffects;
 pub const ReleaseEffects = runtime.ReleaseEffects;
-pub const RecoveryAuthorityQuery = runtime.RecoveryAuthorityQuery;
 pub const RestoreCapabilities = runtime.RestoreCapabilities;
 pub const ModelIntentAuthority = runtime.ModelIntentAuthority;
-pub const RecoveryExternalAuthority = runtime.RecoveryExternalAuthority;
-pub const RecoveryEffects = runtime.RecoveryEffects;
 pub const LifecycleEffects = runtime.LifecycleEffects;
 
 /// The Task protocol (docs/plans/product-owner-architecture.md §1.2): the
@@ -156,6 +153,7 @@ pub const testing = if (builtin.is_test) struct {
     pub const attachment_module = attachment;
     pub const deletion_module = deletion;
     pub const view_module = view;
+    pub const recovery_runtime_module = runtime.recovery_runtime;
 } else struct {};
 
 pub const SendInputResult = runtime.SendInputResult;

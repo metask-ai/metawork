@@ -534,21 +534,22 @@ pub const Writer = struct {
         };
     }
 
-    /// A restore's binding asks for its confirmed write on the approval lane.
-    fn queueRecoveryBinding(self: *Writer, task_id: u64) !?task_runtime.DurableCommit {
+    /// A restore's confirmed write (`persist.restore_adoption`): the writer
+    /// captures what the Task's record now says, and Task queues it on its
+    /// approval lane. Its outcome when unknown stays frozen until a readback
+    /// decides it (§1.5).
+    pub fn captureRecoveryBinding(self: *Writer) product_task.protocol.PersistResult {
         const c = self.control();
         switch (self.gate(.recovery_binding)) {
             .not_configured => return .committed,
-            .unavailable => return .failed,
-            .busy => return error.TaskBusy,
+            .unavailable => return .{ .failed = error.TaskPersistenceUnavailable },
+            .busy => return .writer_busy,
             .open => {},
             .outcome_unknown => unreachable,
         }
-        if (!c.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
-        var input: task_runtime.HistoryInput = .{ .candidate = try self.captureCandidate(null) };
-        errdefer input.deinit();
-        try c.task_runtime.queueRecoveryHistory(task_id, input, c.task_persistence, c.approvalExecutor(), c.approvalNotifier());
-        return null;
+        if (!c.task_runtime.approvalJobCapacityAvailable()) return .writer_busy;
+        const candidate = self.captureCandidate(null) catch |err| return .{ .failed = err };
+        return .{ .capture = candidate };
     }
 
     /// A model selection's confirmed write. On an unknown outcome the
@@ -785,8 +786,4 @@ pub fn projectionFinishedFor(context: *anyopaque, completion: task_runtime.Runti
 
 pub fn laneHealthFor(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
     writerOf(context).noteLaneHealth(health, origin);
-}
-
-pub fn recoveryBindingFor(context: *anyopaque, task_id: u64) !?task_runtime.DurableCommit {
-    return writerOf(context).queueRecoveryBinding(task_id);
 }

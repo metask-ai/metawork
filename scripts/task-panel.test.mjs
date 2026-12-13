@@ -76,6 +76,9 @@ const vite = await createServer({
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
+const { WorkspaceRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/workspaces.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -4026,6 +4029,46 @@ test("budget refusal offers compaction and exact resend, and save pressure has a
       );
     }
   }
+});
+
+test("a message that waited through a failed model switch offers its resend on the failure card", () => {
+  // Product caps the preparation a message waited through: it fails with
+  // binding_unavailable and keeps its input for an explicit resend.
+  const record = {
+    submission: {
+      operationId: "waited",
+      receivedAtUnixMs: null,
+      presentationOrder: null,
+      anchorRunId: null,
+      afterOutputCount: 0,
+    },
+    input: {
+      kind: "text",
+      text: "Send this on the new model",
+      redacted: false,
+    },
+    state: "failed",
+    reason: "binding_unavailable",
+    retryAvailable: true,
+  };
+  const value = task({ inputSubmissions: [record] });
+  const retried = [];
+  render(
+    taskContentElement(value, "1", {
+      onRetryInput: (...args) => retried.push(args),
+      onDiscardInputRetry() {},
+    }),
+  );
+  assert.ok(screen.getByText("Not executed"));
+  assert.ok(
+    screen.getByText("This task's execution setup is no longer available."),
+  );
+  const resend = screen.getByRole("button", {
+    name: "Resend original message",
+  });
+  assert.equal(resend.disabled, false);
+  fireEvent.click(resend);
+  assert.deepEqual(retried, [[value.id, "waited"]]);
 });
 
 test("typed Agent failures render accurate recovery guidance", () => {
@@ -8431,6 +8474,12 @@ async function renderAppFixture(
         name.slice("skills.".length),
         fn,
       );
+    else if (name.startsWith("workspaces."))
+      ctx.mock.method(
+        WorkspaceRequests.prototype,
+        name.slice("workspaces.".length),
+        fn,
+      );
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -8533,7 +8582,7 @@ test("App Workspace selection failure stays by its draft with source diagnostics
     1440,
     {},
     {
-      chooseWorkspace: async () => {
+      "workspaces.choose": async () => {
         throw new Error("safe-picker-diagnostic <plain text>");
       },
     },
@@ -8578,7 +8627,7 @@ test("App compact errors stay local and their diagnostics survive dismissing the
       compact: async () => {
         throw new Error("safe-compact-diagnostic");
       },
-      refreshWorkspaceSkillCatalog: async () => ({
+      "workspaces.refreshSkillCatalog": async () => ({
         accepted: true,
         reason: null,
       }),
