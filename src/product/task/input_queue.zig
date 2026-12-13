@@ -278,6 +278,14 @@ pub fn borrowWaitingInput(self: *Runtime, task_id: u64, index: usize) ?WaitingIn
     return .{ .input = payload.input, .skill_selection = payload.skill_selection };
 }
 
+/// Whether a waiting message waited through a restore or rebind that failed
+/// for the Task's current intent: it does not ask for that restore again.
+pub fn restoreFailedFor(task: *const task_state.Task, record: *const InputSubmission) bool {
+    const revision = record.restore_failed_revision orelse return false;
+    const intent = if (task.durable.model_intent) |value| value.revision else 0;
+    return revision == intent;
+}
+
 pub fn beginInputPreparation(self: *Runtime, task_id: u64, index: usize) bool {
     const record = pendingInput(self, task_id, index) orelse return false;
     if (record.state != .waiting or record.preparation_attempted) return false;
@@ -418,8 +426,10 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
                 // D3 (§7 Q1): while MCP applies its configuration the
                 // Agent admits no restore. The message waits; MCP's apply
                 // ends with a wake, and the next pass restores.
-                if (authority.runtime_admission == .busy) return waitStep(self, task_id, index, .session_recovering);
-                if (beginInputPreparation(self, task_id, index)) {
+                if (runtime.runtimeAdmission(authority) == .busy) return waitStep(self, task_id, index, .session_recovering);
+                // A message that waited through a restore that failed for
+                // this intent fails as a capped preparation does.
+                if (!restoreFailedFor(task, &task.input_submissions.items[index]) and beginInputPreparation(self, task_id, index)) {
                     const key = run_admission.OperationKey.of(task.input_submissions.items[index].submission.operationId());
                     const admission = run_admission.beginAdmission(self, task_id, .{ .queued = key }, task.durable.binding_epoch, .restore);
                     return run_admission.admissionStep(self, admission, facts, leaves, out);
@@ -571,7 +581,10 @@ pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?
 
 pub fn inputRetryBlockedByClose(self: *const Runtime, task_id: u64) bool {
     const task = findConst(self, task_id) orelse return true;
-    return task.runtime.close_failed or task.runtime.close_requested or task.runtime.hasClosingSession();
+    return switch (runtime.sessionState(task)) {
+        .closing, .close_failed => true,
+        .none, .live => false,
+    };
 }
 
 pub fn finishRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, submission: Submission) void {

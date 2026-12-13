@@ -708,6 +708,10 @@ pub const InputSubmission = struct {
     /// The wait last logged for this message, so each wait and each change
     /// of reason is logged once. Runtime-only.
     waiting_reason: ?InputWaitReason = null,
+    /// The model intent revision a restore or rebind failed for while this
+    /// message waited: the message does not ask for that restore again
+    /// (PA §4.6, no implicit retry). Runtime-only.
+    restore_failed_revision: ?u64 = null,
 };
 
 /// Why an accepted message has neither started a Run nor joined one yet.

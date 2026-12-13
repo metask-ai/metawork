@@ -15257,10 +15257,178 @@ test "a credential the execution table registers is gone from every Task before 
     }
 }
 
-test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal, without today's entry (D3)" {
+/// An allocator that keeps the blocks it is asked to free, filled with
+/// `byte`, and frees them only at `deinit`: a read of freed memory reads
+/// `byte`s, a second free of a block fails, and the backing allocator still
+/// reports what was never freed.
+const PoisonedFrees = struct {
+    backing: std.mem.Allocator,
+    byte: u8 = 'Q',
+    mutex: std.Io.Mutex = .init,
+    kept: std.ArrayList(Block) = .empty,
+
+    const Block = struct { memory: []u8, alignment: std.mem.Alignment };
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        // A moved block would free the old one behind this allocator.
+        return null;
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        for (self.kept.items) |block| if (block.memory.ptr == memory.ptr) @panic("block freed twice");
+        @memset(memory, self.byte);
+        self.kept.append(self.backing, .{ .memory = memory, .alignment = alignment }) catch @panic("out of memory");
+    }
+    fn deinit(self: *@This()) void {
+        for (self.kept.items) |block| self.backing.rawFree(block.memory, block.alignment, @returnAddress());
+        self.kept.deinit(self.backing);
+    }
+};
+
+test "a credential an approval change's restore learns reaches Schedule before the restore's entry returns" {
+    // The approval sync asks the driver for its restore. Resolving the
+    // binding learns a credential nothing in Product knew; the Schedule
+    // change that scrubbing it made is published before the sync goes on.
+    const secret = "approval-restore-secret";
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+    defer automatic_root.deinit();
+    var schedule_support: TestScheduleSupport = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = root;
+    configuration.directories.testing_automatic_workspace_root = &automatic_root;
+    configuration.schedule_timer = schedule_support.timer();
+    configuration.schedule_persistence = schedule_support.persistence();
+    configuration.schedule_notifier = schedule_support.notifier();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_scheduled_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    try waitInitialTaskCatalog(&control, task_id);
+    const plan = try control.createScheduledTask(.{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+        .approval_mode = .manual,
+        .input = "Use " ++ secret,
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    control.syncLifecycle();
+    try std.testing.expect(!control.schedule.takeChanged());
+    const schedule_commits = schedule_support.commits;
+    // Models now resolves the Task's model with that credential, and the
+    // Task's binding is asked for again.
+    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    const task = control.testTask(task_id).?;
+    try std.testing.expect(task.durable.model_intent != null);
+    task.runtime.execution().?.model_intent_revision = 0;
+    _ = product_control.TestSupport.admitApprovalRestore(&control, task_id, task.durable.binding_epoch, 1);
+    // The plan's durable instructions were scrubbed, and that change was
+    // published before the entry returned.
+    try std.testing.expect(schedule_support.commits > schedule_commits);
+    try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
+    try std.testing.expect(!control.schedule.takeChanged());
+}
+
+test "a restore's inputs refused after their key is registered hand the Tasks' scrub no freed key" {
+    // The execution table registers the candidate's key and the driver hands
+    // what it learned to every Task after the table returns. A refusal frees
+    // the candidate on its way out, so the table may learn the key only once
+    // nothing else can refuse.
+    fake_core.reset();
+    // Declared first, released last: Control frees into it until its end.
+    var frees: PoisonedFrees = .{ .backing = std.testing.allocator };
+    defer frees.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(frees.allocator(), std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try waitInitialTaskCatalog(&control, task_id);
+    // Text a scrub with the freed key's bytes would remove.
+    const poisoned = "notes " ++ "Q" ** 64;
+    try control.renameTask(task_id, poisoned);
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    // The gather's last step fails: no execution generation is left.
+    control.execution_generations.last = std.math.maxInt(u64);
+    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+        frees.allocator(),
+        .metask,
+        .anthropic_messages,
+        try frees.allocator().dupe(u8, "fixture-model"),
+        try frees.allocator().dupe(u8, models_contract.metask_anthropic_messages_url),
+        1,
+        try frees.allocator().dupe(u8, "restore-candidate-secret"),
+        "",
+    );
+    try std.testing.expect(candidate.input().projectedKey().len != 0);
+    const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
+        .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
+        .work = .{ .gather_restore_inputs = .{ .admit = .{
+            .candidate = candidate,
+            .captured = null,
+            .workspace_id = task.durable.workspace_id,
+            .workspace_epoch = task.durable.workspace_epoch,
+            .source_execution_generation = task.durable.execution_generation,
+            .recheck_mcp = false,
+        } } },
+    });
+    try std.testing.expectEqual(@as(anyerror, error.ExecutionUnavailable), outcome.restore_inputs.refused);
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    // The pass handed every Task's scrub only keys it still held.
+    try std.testing.expectEqualStrings(poisoned, task.durable.title);
+}
+
+test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal (D3)" {
     // The facts said MCP admitted restores; the apply started before the
-    // execution table ran. The table asks again before today's restore
-    // entry, which would report it as unavailable and fail the message.
+    // execution table gathered the restore's inputs. The table asks again,
+    // and Task gets MCP's own refusal, which a queued message waits on.
     fake_core.reset();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15303,12 +15471,29 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
         runtime.sessions_mutex.unlock(std.testing.io);
     }
     const attempts_before = control.task_runtime.next_restore_attempt_id;
+    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+        std.testing.allocator,
+        .metask,
+        .anthropic_messages,
+        try std.testing.allocator.dupe(u8, "fixture-model"),
+        try std.testing.allocator.dupe(u8, models_contract.metask_anthropic_messages_url),
+        1,
+        try std.testing.allocator.dupe(u8, "fixture-secret"),
+        "",
+    );
     const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
         .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
-        .work = .{ .restore_legacy = .conversation },
+        .work = .{ .gather_restore_inputs = .{ .admit = .{
+            .candidate = candidate,
+            .captured = null,
+            .workspace_id = task.durable.workspace_id,
+            .workspace_epoch = task.durable.workspace_epoch,
+            .source_execution_generation = task.durable.execution_generation,
+            .recheck_mcp = true,
+        } } },
     });
-    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_legacy.refused);
-    // Today's entry was not called: no restore started.
+    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_inputs.refused);
+    // Nothing was gathered for a start: no restore started.
     try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
     // And Task's disposition for it is to wait, as `startWaitingInput` does
     // when the facts already say so.
@@ -16467,4 +16652,799 @@ test "a lost Session fails only that turn, a busy one defers it, and later turns
     try std.testing.expectEqual(task_state.product_instructions.State.applied, after_busy.instructions.?.global.state);
     const profile = instructionProfile();
     try std.testing.expect(std.mem.endsWith(u8, profile.sectionText(profile.find("host:user-instructions-global").?), "Global rule, revised."));
+}
+
+// ---------------------------------------------------------------- PA §4.6
+// Recovery as a transaction: one test for each transaction the owner plan
+// names for PR 2b (docs/plans/product-owner-architecture.md §4.2, the
+// recovery transactions), against `docs/product-architecture.md` §4.6. Each
+// pins what Product does today; where that departs from the contract the
+// test says so.
+
+/// The history store for these tests. A confirmation from the approval lane
+/// whose candidate carries `hold_epoch` for the Task waits until released,
+/// then answers `result`; readbacks answer `readbacks` in order.
+const HeldConfirmation = struct {
+    probe: *TaskPersistenceProbe,
+    main_thread: std.Thread.Id,
+    /// Woken when a confirmation is held, which no worker reports.
+    wake_loop: *fixture.LifecycleWakeLoop,
+    task_id: u64 = 0,
+    /// The binding epoch whose confirmation this holds: a restore's
+    /// adoption, whose candidate carries the Task's next epoch. Zero holds
+    /// none.
+    hold_epoch: u64 = 0,
+    result: product_task.history.Commit = .committed,
+    readbacks: [2]product_task.history.Commit = .{ .committed, .committed },
+    readback_count: std.atomic.Value(usize) = .init(0),
+    worker_confirmations: std.atomic.Value(usize) = .init(0),
+    entered: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    /// The held candidate's binding for the Task.
+    held_generation: u64 = 0,
+    held_anchor_epoch: ?u64 = null,
+
+    fn ordinary(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return TaskPersistenceProbe.commit(self.probe, input);
+    }
+
+    fn confirmed(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.main_thread) return TaskPersistenceProbe.commit(self.probe, input);
+        _ = self.worker_confirmations.fetchAdd(1, .acq_rel);
+        const task = for (input.value.tasks) |*task| {
+            if (task.id == self.task_id) break task;
+        } else return TaskPersistenceProbe.commit(self.probe, input);
+        if (self.hold_epoch == 0 or task.binding.epoch != self.hold_epoch)
+            return TaskPersistenceProbe.commit(self.probe, input);
+        self.held_generation = task.binding.execution_generation;
+        self.held_anchor_epoch = if (task.checkpoint) |checkpoint| checkpoint.anchor.binding_epoch else null;
+        self.entered.store(true, .release);
+        _ = fixture.LifecycleWakeLoop.wake(self.wake_loop);
+        while (!self.released.load(.acquire)) std.Thread.yield() catch {};
+        if (self.result == .committed) return TaskPersistenceProbe.commit(self.probe, input);
+        input.token = @splat(23);
+        return self.result;
+    }
+
+    fn resolve(context: ?*anyopaque, token: product_task.history.CommitToken) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        std.debug.assert(std.mem.eql(u8, &token, &(@as(product_task.history.CommitToken, @splat(23)))));
+        const index = self.readback_count.fetchAdd(1, .acq_rel);
+        return self.readbacks[@min(index, self.readbacks.len - 1)];
+    }
+
+    fn restore(context: ?*anyopaque) anyerror!?product_task.history.RecoveredState {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return TaskPersistenceProbe.restoreFixture(self.probe);
+    }
+
+    fn capability(self: *@This()) product_task.history.Capability {
+        return .{
+            .context = self,
+            .enabled = true,
+            .commit_fn = ordinary,
+            .confirmed_commit_fn = confirmed,
+            .resolve_commit_fn = resolve,
+            .recover_fn = ordinary,
+        };
+    }
+};
+
+/// A Task whose first Run left a checkpoint, on a Control whose Models has a
+/// second connection the Task's intent can move to. Every wait is on
+/// Control's own wakes.
+const RecoveryContract = struct {
+    tmp: std.testing.TmpDir,
+    home: [:0]u8,
+    checkpoints: product_task.checkpoint_store.FileStore,
+    storage: []u8,
+    persistence: TaskPersistenceProbe,
+    held: HeldConfirmation,
+    wake_loop: fixture.LifecycleWakeLoop,
+    runtime: *lifecycle.Runtime,
+    control: product_control.Runtime,
+    control_live: bool,
+    vault: TaskModelsVault,
+    target: models_contract.CustomModelTestCommand,
+    input: product_control.TaskCreateInput,
+    limits: product_control.Limits,
+    configuration: product_control.Configuration,
+    history: ?[]u8 = null,
+
+    const Options = struct { max_sessions: usize = 1, max_tasks: usize = 1 };
+
+    fn init(self: *RecoveryContract, options: Options) !void {
+        fake_core.reset();
+        fake_core.setCheckpointGeneration(1);
+        self.history = null;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.home = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        errdefer std.testing.allocator.free(self.home);
+        self.checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, self.home);
+        errdefer self.checkpoints.deinit();
+        self.storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+        errdefer std.testing.allocator.free(self.storage);
+        self.persistence = .{ .storage = self.storage };
+        self.held = .{ .probe = &self.persistence, .main_thread = std.Thread.getCurrentId(), .wake_loop = &self.wake_loop };
+        self.wake_loop = .{};
+        self.vault = .{};
+        self.configuration = productControlConfiguration();
+        self.configuration.change_notifier = .{ .context = &self.wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        self.configuration.directories.canonical_user_home = self.home;
+        self.configuration.task_persistence = self.held.capability();
+        self.configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        self.runtime = try createTestComposition(.{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_sessions = options.max_sessions,
+            .event_ready_notifier = .{ .context = &self.wake_loop, .notify_fn = fixture.LifecycleWakeLoop.agentWake },
+        });
+        errdefer {
+            shutdownTestComposition(self.runtime) catch unreachable;
+            deinitTestComposition(self.runtime);
+        }
+        self.limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = options.max_tasks, .max_runs_per_task = 3 };
+        self.input = productControlTaskInput();
+        self.input.workspace_root = self.home;
+        self.input.trust = .explicitly_trusted;
+        self.input.approval_mode = .manual;
+        try self.start();
+    }
+
+    fn start(self: *RecoveryContract) !void {
+        self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), self.limits, self.configuration);
+        self.control_live = true;
+        errdefer self.stop();
+        try self.control.startCustomProviders(self.home, self.vault.port());
+        try installControlExecution(&self.control);
+        installTwoModelCatalog(&self.control);
+        self.target = try configureTaskRebindTarget(&self.control);
+    }
+
+    fn stop(self: *RecoveryContract) void {
+        if (!self.control_live) return;
+        self.control_live = false;
+        self.control.stopCustomProviders();
+        self.control.deinit();
+    }
+
+    /// Stops this Control and starts another on the history it wrote, as a
+    /// relaunch does: every Task comes back detached.
+    fn restart(self: *RecoveryContract) !void {
+        self.history = try std.testing.allocator.dupe(u8, self.storage[0..self.persistence.len]);
+        self.control.shutdownExecutor();
+        self.stop();
+        self.persistence.fixture_restore = self.history;
+        self.configuration.task_persistence = self.held.capability();
+        self.configuration.task_persistence.restore_fn = HeldConfirmation.restore;
+        try self.start();
+        try self.waitWorkspaceSkills(try self.control.openWorkspace(self.input));
+    }
+
+    fn deinit(self: *RecoveryContract) void {
+        self.held.released.store(true, .release);
+        fake_core.releaseControlledRestore();
+        fake_core.releaseControlled();
+        fake_core.lock();
+        fake_core.session_destroy_probe = null;
+        fake_core.unlock();
+        self.stop();
+        TaskModelsVault.delete(&self.vault, TaskModelsVault.slot) catch unreachable;
+        shutdownTestComposition(self.runtime) catch unreachable;
+        deinitTestComposition(self.runtime);
+        if (self.history) |bytes| std.testing.allocator.free(bytes);
+        std.testing.allocator.free(self.storage);
+        self.checkpoints.deinit();
+        std.testing.allocator.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// One pass for each wake until `done` holds.
+    fn waitUntil(self: *RecoveryContract, context: anytype, comptime done: fn (@TypeOf(context)) bool) !void {
+        var wait = self.wake_loop.begin();
+        while (true) : (try wait.next()) {
+            try self.wake_loop.drain(&self.control);
+            if (done(context)) return;
+        }
+    }
+
+    /// A Task with one finished Run and its checkpoint, idle, whose Core
+    /// restore answers with that checkpoint's Conversation.
+    fn historyTask(self: *RecoveryContract) !*task_state.Task {
+        const id = try self.control.createTask(self.input, try product_control.TestSupport.fixtureModelSelection(&self.control));
+        self.held.task_id = id;
+        _ = try runPreparedTask(&self.control, id, .{ .text = "keep this original context" });
+        const task = self.control.testTask(id).?;
+        try self.waitUntil(task, struct {
+            fn done(t: *task_state.Task) bool {
+                return t.durable.checkpoint != null and t.durable.checkpoint_anchor == .available and
+                    t.runtime.active_operation == .none and !t.runtime.worker_leases.hasLive();
+            }
+        }.done);
+        try self.waitUntil(&self.persistence, struct {
+            fn done(p: *TaskPersistenceProbe) bool {
+                return p.len != 0 and std.mem.indexOf(u8, p.storage.?[0..p.len], "\"checkpoint_anchor\":\"available\"") != null;
+            }
+        }.done);
+        fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
+        fake_core.lock();
+        fake_core.restore_last_run_id = 1;
+        fake_core.unlock();
+        return task;
+    }
+
+    /// Moves the Task's intent to the other connection's model.
+    fn selectTarget(self: *RecoveryContract, task: *const task_state.Task) !u64 {
+        const ready = self.control.modelsView().custom_providers[0];
+        return self.control.selectTaskModel(task.durable.id, .{
+            .expected_selection_revision = task.durable.model_intent.?.revision,
+            .target = self.target.model,
+            .expected_source_generation = ready.source_generation,
+            .expected_catalog_generation = ready.catalog_generation,
+        });
+    }
+
+    fn settled(task: *task_state.Task) bool {
+        return task.runtime.restore_job == null;
+    }
+
+    fn firstInputLeftWaiting(task: *task_state.Task) bool {
+        return task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting;
+    }
+
+    /// Failed messages the Snapshot offers to send again, with `reason`.
+    fn retryableFailures(self: *RecoveryContract, task_id: u64, reason: []const u8) !usize {
+        const bytes = try std.testing.allocator.alloc(u8, 512 * 1024);
+        defer std.testing.allocator.free(bytes);
+        const snapshot = try self.control.writeAggregateFixture(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer parsed.deinit();
+        var id_buffer: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "{d}", .{task_id});
+        var count: usize = 0;
+        for (parsed.value.object.get("tasks").?.array.items) |item| {
+            if (!std.mem.eql(u8, item.object.get("id").?.string, id)) continue;
+            for (item.object.get("inputSubmissions").?.array.items) |record| {
+                const fields = record.object;
+                if (!std.mem.eql(u8, fields.get("state").?.string, "failed")) continue;
+                const value = fields.get("reason").?;
+                if (value != .string or !std.mem.eql(u8, value.string, reason)) continue;
+                const retry = fields.get("retryAvailable") orelse continue;
+                if (retry == .bool and retry.bool) count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Passes until the target's restore is queued, then waits for the
+    /// worker to enter the held Core restore, which wakes no one.
+    fn waitRestoreEntered(self: *RecoveryContract, task: *task_state.Task) !void {
+        try self.waitUntil(task, struct {
+            fn done(t: *task_state.Task) bool {
+                const job = t.runtime.restore_job orelse return false;
+                const rebind = job.rebind orelse return true;
+                return rebind.phase == .restoring_target;
+            }
+        }.done);
+        fake_core.waitUntilRestoreEntered();
+    }
+
+    fn confirmationHeld(self: *RecoveryContract) bool {
+        return self.held.entered.load(.acquire);
+    }
+
+    /// The Task's first Skill catalog has loaded or failed.
+    fn waitCatalog(self: *RecoveryContract, task_id: u64) !void {
+        const Wait = struct {
+            control: *product_control.Runtime,
+            id: u64,
+            fn done(w: *const @This()) bool {
+                const catalog = w.control.taskCatalog(w.id) catch return false;
+                return catalog.availability != .loading;
+            }
+        };
+        const wait: Wait = .{ .control = &self.control, .id = task_id };
+        try self.waitUntil(&wait, Wait.done);
+    }
+
+    /// The Workspace's Skill discovery and catalog jobs have finished.
+    fn waitWorkspaceSkills(self: *RecoveryContract, workspace_id: u64) !void {
+        const Wait = struct {
+            control: *product_control.Runtime,
+            id: u64,
+            fn done(w: *const @This()) bool {
+                const epoch = w.control.workspaceEpoch(w.id) catch return false;
+                const discovery = w.control.skill.workspaceSourceDiscovery(w.id, epoch);
+                return !w.control.skill.hasWorkspaceJob(w.id) and w.control.skill.personal_job == null and
+                    (discovery == null or !discovery.?.checking);
+            }
+        };
+        const wait: Wait = .{ .control = &self.control, .id = workspace_id };
+        try self.waitUntil(&wait, Wait.done);
+    }
+
+    /// Counts Core's Session destroys, the failed ones too.
+    const DestroyCalls = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn observe(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+        fn install(self: *@This()) void {
+            fake_core.lock();
+            defer fake_core.unlock();
+            fake_core.session_destroy_probe = .{ .context = self, .observe_fn = observe };
+        }
+    };
+
+    fn counter(comptime field: []const u8) usize {
+        fake_core.lock();
+        defer fake_core.unlock();
+        return @field(fake_core, field);
+    }
+
+    const Projected = struct { recovery_available: bool, continuation_available: bool };
+
+    /// What the Task projects about its Session continuing, from the
+    /// Snapshot the Renderer reads.
+    fn projected(self: *RecoveryContract, task_id: u64) !Projected {
+        const bytes = try std.testing.allocator.alloc(u8, 512 * 1024);
+        defer std.testing.allocator.free(bytes);
+        const snapshot = try self.control.writeAggregateFixture(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer parsed.deinit();
+        var id_buffer: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "{d}", .{task_id});
+        for (parsed.value.object.get("tasks").?.array.items) |item| {
+            const task = item.object;
+            if (!std.mem.eql(u8, task.get("id").?.string, id)) continue;
+            return .{
+                .recovery_available = task.get("continuationRecoveryAvailable").?.bool,
+                .continuation_available = task.get("continuationAvailable").?.bool,
+            };
+        }
+        return error.TaskNotProjected;
+    }
+};
+
+test "an explicit Run whose rebind meets MCP applying gets MCP's refusal and keeps its Session (D3)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const session = task.runtime.attachedConst().?.binding.route_id;
+    var destroys: RecoveryContract.DestroyCalls = .{};
+    destroys.install();
+    const exports = RecoveryContract.counter("checkpoint_exports");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    c.runtime.mcp_operation.phase = .apply;
+    c.runtime.sessions_mutex.unlock(std.testing.io);
+    defer {
+        c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
+        c.runtime.mcp_operation.phase = .idle;
+        c.runtime.sessions_mutex.unlock(std.testing.io);
+    }
+    // The Run needs the Task's intent rebound; MCP holds restores back. The
+    // command gets MCP's own refusal before anything of the rebind starts.
+    try std.testing.expectError(error.McpRestoreBusy, c.control.runTask(task.durable.id, .{ .text = "on the other model" }));
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
+    try std.testing.expectEqual(session, task.runtime.attachedConst().?.binding.route_id);
+    try std.testing.expectEqual(exports, RecoveryContract.counter("checkpoint_exports"));
+    try std.testing.expectEqual(restores, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqual(@as(usize, 0), destroys.count.load(.acquire));
+}
+
+test "recovery contract: a restore runs on the inputs it froze at admission (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const source_generation = task.durable.execution_generation;
+    fake_core.armControlledRestore();
+    _ = try c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch);
+    const job = task.runtime.restore_job.?;
+    // Admission froze the whole source and target authority as owned values.
+    try std.testing.expectEqualStrings(c.home, job.attempt.workspace.canonical_root);
+    try std.testing.expect(job.attempt.workspace.canonical_root.ptr != task.durable.workspace_root.ptr);
+    try std.testing.expectEqualStrings("other-model", job.attempt.task_model);
+    try std.testing.expectEqualStrings("other-secret", job.attempt.execution.secret);
+    try std.testing.expectEqual(source_generation, job.attempt.source_execution_generation);
+    try std.testing.expect(job.attempt.target_execution_generation > source_generation);
+    try std.testing.expectEqual(revision, job.attempt.execution.model_intent_revision);
+    try std.testing.expect(job.rebind.?.capabilities != null);
+    try c.waitRestoreEntered(task);
+    // While the worker restores, Product neither asks Skill for a catalog
+    // nor builds an MCP selection for it.
+    const queries = RecoveryContract.counter("catalog_queries");
+    const mcp_updates = RecoveryContract.counter("mcp_updates");
+    fake_core.releaseControlledRestore();
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expectEqual(queries, RecoveryContract.counter("catalog_queries"));
+    try std.testing.expectEqual(mcp_updates, RecoveryContract.counter("mcp_updates"));
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
+}
+
+test "recovery contract: one failed attempt ends the restore, never retried or replayed (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task_id = (try c.historyTask()).durable.id;
+    _ = try c.selectTarget(c.control.testTask(task_id).?);
+    try c.restart();
+    const task = c.control.testTask(task_id).?;
+    try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    const runs = RecoveryContract.counter("run_calls");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    // AgentCore fails the restore: that is the attempt's result.
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    fake_core.armControlledRestore();
+    _ = try c.control.restoreTaskConversation(task_id, epoch);
+    fake_core.waitUntilRestoreEntered();
+    // A message arrives while it restores; it waits for the Session.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("during-restore", task_id, .{ .text = "Send this once the Session is back." })).outcome);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    fake_core.releaseControlledRestore();
+    try c.waitUntil(task, RecoveryContract.settled);
+    try c.waitUntil(task, RecoveryContract.firstInputLeftWaiting);
+    try std.testing.expect(task.runtime.last_restore_failure != null);
+    // The message does not start a restore of its own: it fails as a
+    // capped preparation does, and the user can send it again.
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(usize, 1), try c.retryableFailures(task_id, "binding_unavailable"));
+    try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
+    // Later passes restart nothing and replay no input.
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    try std.testing.expect(task.runtime.restore_job == null);
+    const projection = try c.projected(task_id);
+    try std.testing.expect(projection.recovery_available);
+    try std.testing.expect(!projection.continuation_available);
+}
+
+test "recovery contract: a candidate is revalidated and adopted through one confirmed write (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    c.held.hold_epoch = epoch + 1;
+    _ = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    const target_generation = task.runtime.restore_job.?.attempt.target_execution_generation;
+    try c.waitUntil(&c, RecoveryContract.confirmationHeld);
+    // One transaction carries the next binding, its generation and the
+    // checkpoint anchor together.
+    try std.testing.expectEqual(target_generation, c.held.held_generation);
+    try std.testing.expectEqual(epoch + 1, c.held.held_anchor_epoch.?);
+    // While it is pending the old binding stands, the candidate and its
+    // lease are kept, and nothing executable is published.
+    for (0..4) |_| c.control.syncLifecycle();
+    const job = task.runtime.restore_job.?;
+    try std.testing.expectEqual(.pending, job.binding_commit);
+    try std.testing.expectEqual(.candidate, std.meta.activeTag(job.outcome));
+    try std.testing.expect(task.runtime.worker_leases.hasLive());
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expect(!task.runtime.hasAttachedSession());
+    try std.testing.expect(!(try c.projected(task.durable.id)).continuation_available);
+    c.held.released.store(true, .release);
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
+    try std.testing.expectEqual(target_generation, task.durable.execution_generation);
+    try std.testing.expectEqual(epoch + 1, task.durable.checkpoint.?.anchor.binding_epoch);
+    try std.testing.expect((try c.projected(task.durable.id)).continuation_available);
+}
+
+test "recovery contract: a candidate that fails revalidation is destroyed and never adopted (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    // An adoption's confirmed write carries the Task's next epoch: noted,
+    // never held.
+    c.held.hold_epoch = epoch + 1;
+    c.held.released.store(true, .release);
+    fake_core.armControlledRestore();
+    const attempt = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // Models changes the target connection's catalog while it restores: the
+    // candidate the worker returns no longer matches the target it froze.
+    _ = try configureTaskRebindModel(&c.control, "third-model");
+    fake_core.releaseControlledRestore();
+    const Ended = struct {
+        task: *task_state.Task,
+        attempt: u64,
+        fn done(e: *const @This()) bool {
+            const job = e.task.runtime.restore_job orelse return true;
+            return job.attempt.attempt_id != e.attempt;
+        }
+    };
+    const ended: Ended = .{ .task = task, .attempt = attempt };
+    try c.waitUntil(&ended, Ended.done);
+    try c.waitUntil(task, RecoveryContract.settled);
+    // The main thread's revalidation rejected it: no adoption was written,
+    // the binding and its generation stand, and the original configuration
+    // came back once.
+    try std.testing.expect(!c.held.entered.load(.acquire));
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expect(task.runtime.last_restore_failure != null);
+}
+
+test "recovery contract: an unknown adoption freezes history until a readback, never a retry (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    c.held.hold_epoch = epoch + 1;
+    c.held.result = .outcome_unknown;
+    // The writer's own readback finds nothing; the next one finds the
+    // candidate.
+    c.held.readbacks = .{ .outcome_unknown, .committed };
+    _ = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitUntil(&c, RecoveryContract.confirmationHeld);
+    c.held.released.store(true, .release);
+    // The writer reads the unknown adoption back once by itself, on the
+    // approval lane, and it stays unknown.
+    var readback_wait = c.wake_loop.begin();
+    while (true) : (try readback_wait.next()) {
+        try c.wake_loop.drain(&c.control);
+        if (c.held.readback_count.load(.acquire) == 1 and !c.control.task_runtime.approvalHistoryWorkerActive()) break;
+    }
+    while (c.wake_loop.pending.load(.acquire) != 0) try c.wake_loop.drain(&c.control);
+    const confirmations = c.held.worker_confirmations.load(.acquire);
+    const commits = c.persistence.commits;
+    for (0..4) |_| c.control.syncLifecycle();
+    const job = task.runtime.restore_job.?;
+    try std.testing.expectEqual(.outcome_unknown, job.binding_commit);
+    try std.testing.expectEqual(.candidate, std.meta.activeTag(job.outcome));
+    try std.testing.expect(task.runtime.worker_leases.hasLive());
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expect(!task.runtime.hasAttachedSession());
+    try std.testing.expectEqual(.outcome_unknown, c.control.history_writer.health);
+    // Frozen: no other write, no second adoption write, no guess.
+    try std.testing.expectEqual(confirmations, c.held.worker_confirmations.load(.acquire));
+    try std.testing.expectEqual(commits, c.persistence.commits);
+    try std.testing.expectEqual(@as(usize, 1), c.held.readback_count.load(.acquire));
+    // "Recover history" reads it back; only a readback settles it.
+    try std.testing.expectEqual(.outcome_unknown, c.control.recoverTaskHistory(c.control.currentRevision()));
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expectEqual(@as(usize, 2), c.held.readback_count.load(.acquire));
+    try std.testing.expectEqual(confirmations, c.held.worker_confirmations.load(.acquire));
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
+}
+
+test "recovery contract: a rejected candidate reaches the close owner without its credential and is never closed again unasked (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    var revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    fake_core.armControlledRestore();
+    _ = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // The intent moves while the target restores: the candidate loses its
+    // authority, and closing it fails.
+    const ready = c.control.modelsView().custom_providers[0];
+    revision = try c.control.selectTaskModel(task.durable.id, .{
+        .expected_selection_revision = revision,
+        .target = c.target.model,
+        .expected_source_generation = ready.source_generation,
+        .expected_catalog_generation = ready.catalog_generation,
+    });
+    fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
+    var destroys: RecoveryContract.DestroyCalls = .{};
+    destroys.install();
+    fake_core.releaseControlledRestore();
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expect(task.runtime.close_failed);
+    try std.testing.expect(task.runtime.hasClosingSession());
+    // The close owner holds the Session's binding and no credential.
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.secret.len);
+    try std.testing.expect(!(try c.projected(task.durable.id)).continuation_available);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    // Lifecycle passes never retry the failed close.
+    try std.testing.expectEqual(@as(usize, 1), destroys.count.load(.acquire));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(@as(usize, 1), destroys.count.load(.acquire));
+    try std.testing.expect(task.runtime.close_thread == null);
+}
+
+test "recovery contract: a rebind counts its own route, a detached restore needs a free slot, and nothing is reserved (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{ .max_sessions = 1, .max_tasks = 2 });
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    // The only slot is this Task's own idle Session, which a rebind releases.
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expect(c.runtime.restoreAdmission(null) != .available);
+    try std.testing.expect((try c.projected(task.durable.id)).recovery_available);
+    // The observation reserves nothing: a new Task takes the slot by
+    // releasing that idle Session.
+    try std.testing.expectError(error.SessionReleasing, c.control.createTask(c.input, try product_control.TestSupport.fixtureModelSelection(&c.control)));
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.attachment == .detached and t.runtime.close_thread == null;
+        }
+    }.done);
+    fake_core.setNextPlan(.controlled);
+    const other_id = try c.control.createTask(c.input, try product_control.TestSupport.fixtureModelSelection(&c.control));
+    try c.waitCatalog(other_id);
+    _ = try runPreparedTask(&c.control, other_id, .{ .text = "Occupy the only Session." });
+    fake_core.waitRunEntered();
+    const other = c.control.testTask(other_id).?;
+    // Detached, with the slot busy: no capacity, and nothing busy is cancelled.
+    try std.testing.expect(!(try c.projected(task.durable.id)).recovery_available);
+    try std.testing.expectError(error.SessionCapacity, c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch));
+    try std.testing.expect(!other.runtime.cancel_requested);
+    try std.testing.expect(task.runtime.restore_job == null);
+    fake_core.releaseControlled();
+    try c.waitUntil(other, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.active_operation == .none and !t.runtime.worker_leases.hasLive() and
+                t.durable.runs[0].?.execution == null;
+        }
+    }.done);
+    // Idle elsewhere: the detached restore releases that Session and asks
+    // again later; it does not take the slot now.
+    try std.testing.expect((try c.projected(task.durable.id)).recovery_available);
+    try std.testing.expectError(error.SessionReleasing, c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch));
+    try std.testing.expect(task.runtime.restore_job == null);
+    try c.waitUntil(other, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.attachment == .detached and t.runtime.close_thread == null;
+        }
+    }.done);
+    _ = try c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch);
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expect(task.runtime.hasAttachedSession());
+}
+
+test "recovery contract: a message's rebind that keeps failing is attempted once, the messages behind it do not try again, and the user's retry rebinds once more (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const runs = RecoveryContract.counter("run_calls");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    // Every restore on the target's protocol fails; the original's does not.
+    fake_core.failRestoresOfProtocol(wire.OPENAI_PROTOCOL_RESPONSES);
+    // The first message's admission rebinds; the second waits behind it.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("first", task.durable.id, .{ .text = "first" })).outcome);
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("second", task.durable.id, .{ .text = "second" })).outcome);
+    // A bounded wait: a rebind retried unasked would restore again, wake
+    // after wake.
+    var wait = c.wake_loop.begin();
+    var wakes: usize = 0;
+    while (true) : (try wait.next()) {
+        try c.wake_loop.drain(&c.control);
+        if (RecoveryContract.counter("checkpoint_restores") > restores + 2) return error.TestUnexpectedResult;
+        if (task.input_submissions.items[0].state != .waiting and task.input_submissions.items[1].state != .waiting) break;
+        wakes += 1;
+        if (wakes > 1_000) return error.TestUnexpectedResult;
+    }
+    // One attempt: the target once, the original once. Both messages are
+    // kept as failed ones the user can send again; the intent is kept.
+    try std.testing.expectEqual(restores + 2, RecoveryContract.counter("checkpoint_restores"));
+    for (task.input_submissions.items[0..2]) |record| {
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, record.reason.?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), try c.retryableFailures(task.durable.id, "binding_unavailable"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(restores + 2, RecoveryContract.counter("checkpoint_restores"));
+    // The user sends the first again, and the target restores now: one
+    // rebind more, and the message runs once, on the target.
+    fake_core.failRestoresOfProtocol(null);
+    try std.testing.expectEqual(.accepted, (try c.control.retryTaskInput(task.durable.id, "first", "first-again")).outcome);
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.restore_job == null and t.durable.runs[1] != null;
+        }
+    }.done);
+    try std.testing.expectEqual(restores + 3, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
+}
+
+test "recovery contract: a failure before the target is confirmed keeps the intent and the queued input for a retry, and restores the original once (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    const runs = RecoveryContract.counter("run_calls");
+    // The target's restore is held, then refused.
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    fake_core.armControlledRestore();
+    const attempt = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // A message arrives while the target restores; it waits.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("during-rebind", task.durable.id, .{ .text = "Send this once the Session is back." })).outcome);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    fake_core.releaseControlledRestore();
+    const Ended = struct {
+        task: *task_state.Task,
+        attempt: u64,
+        fn done(e: *const @This()) bool {
+            const job = e.task.runtime.restore_job orelse return true;
+            return job.attempt.attempt_id != e.attempt;
+        }
+    };
+    const ended: Ended = .{ .task = task, .attempt = attempt };
+    try c.waitUntil(&ended, Ended.done);
+    try c.waitUntil(task, RecoveryContract.firstInputLeftWaiting);
+    // That attempt is over: the original configuration came back once, and
+    // the intent is kept. The message waited through it: it does not ask for
+    // this rebind again, and is kept as a failed message the user can send
+    // again.
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(usize, 1), try c.retryableFailures(task.durable.id, "binding_unavailable"));
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    // The user's retry rebinds once more. That one succeeds, and the
+    // message runs once, on the target.
+    try std.testing.expectEqual(.accepted, (try c.control.retryTaskInput(task.durable.id, "during-rebind", "during-rebind-again")).outcome);
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.restore_job == null and t.durable.runs[1] != null;
+        }
+    }.done);
+    try std.testing.expectEqual(@as(usize, 3), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
+    try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
+    try std.testing.expect(task.durable.runs[2] == null);
 }

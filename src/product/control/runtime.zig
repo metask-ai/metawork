@@ -161,24 +161,6 @@ fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize
 
 /// What a restore refusal becomes when the user, or a queued message on the
 /// user's behalf, asked for the restore.
-fn userRestoreRefusal(err: Error) Error {
-    return switch (err) {
-        error.McpRestoreBusy => error.RecoveryUnavailable,
-        else => err,
-    };
-}
-
-/// What a restore refusal becomes for an approval change.
-fn approvalRestoreOutcome(err: anyerror, pending_close: ?u64) task_runtime.ApprovalRecoveryOutcome {
-    return switch (err) {
-        error.SessionReleasing => if (pending_close) |blocking_id|
-            .{ .waiting = .{ .session_close = blocking_id } }
-        else
-            .failed,
-        error.McpRestoreBusy => .{ .waiting = .mcp_apply },
-        else => .failed,
-    };
-}
 
 // Today's dispositions, pinned in S0 (docs/plans/product-owner-architecture.md
 // §4.2) and since PR 2a answered by Task's `dispose`. A row that changes is an
@@ -292,7 +274,11 @@ test "Product logs who refused an admission_failed message" {
 
 // The same pinning for restore refusals by caller: a queued message, an
 // approval change and the user's explicit restore. A continuation's rebind
-// cancels with `sendInputRejection` of the refusal itself.
+// cancels with `sendInputRejection` of the refusal itself. Since PR 2b the
+// restore's one admission is Task's, and so are these mappings.
+const task_recovery_testing = product_task.testing.recovery_runtime_module;
+const userRestoreRefusal = task_recovery_testing.userRestoreRefusal;
+const approvalRestoreOutcome = task_recovery_testing.approvalRestoreOutcome;
 const restore_dispositions = struct {
     const Outcome = task_runtime.ApprovalRecoveryOutcome;
     const Row = struct {
@@ -327,7 +313,7 @@ const restore_dispositions = struct {
 test "Product ownership: restore refusal dispositions by caller are pinned (S0 table b)" {
     for (restore_dispositions.rows) |row| {
         errdefer std.debug.print("restore row {s}\n", .{@errorName(row.err)});
-        try std.testing.expectEqual(row.user, userRestoreRefusal(row.err));
+        try std.testing.expectEqual(@as(anyerror, row.user), userRestoreRefusal(row.err));
         try std.testing.expectEqual(row.queued, task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(userRestoreRefusal(row.err))).fail.reason);
         try std.testing.expectEqualDeep(row.approval_closing, approvalRestoreOutcome(row.err, 7));
         try std.testing.expectEqualDeep(row.approval, approvalRestoreOutcome(row.err, null));
@@ -5280,7 +5266,7 @@ pub const Runtime = struct {
 
     /// Only a Task still owning a live/closing Session can block capacity.
     pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
-        return self.task_runtime.sessionReleaseFailureTaskId();
+        return self.task_runtime.sessionCloseBlockers().close_failed;
     }
 
     fn sessionPressureError(self: *Runtime, except_task_id: ?u64) Error {
@@ -5289,16 +5275,20 @@ pub const Runtime = struct {
             self.bumpRevision();
             return error.SessionReleasing;
         }
-        if (self.task_runtime.pendingSessionCloseTask() != null) return error.SessionReleasing;
-        if (self.sessionReleaseFailureTaskId() != null) return error.SessionReleaseFailed;
+        const blockers = self.task_runtime.sessionCloseBlockers();
+        if (blockers.closing != null) return error.SessionReleasing;
+        if (blockers.close_failed != null) return error.SessionReleaseFailed;
         return error.SessionCapacity;
     }
 
-    fn prepareTaskRestoreFilters(self: *Runtime, task_id: u64, original: *const lifecycle.SessionRestoreInputs) Error!task_runtime.Runtime.RestoreFilters {
+    /// The capability filters a restore takes from what its Session
+    /// captured: the Skill grants narrowed to the Workspace's restore ceiling,
+    /// and what MCP would select for a Task created now.
+    fn prepareTaskRestoreFilters(self: *Runtime, task_id: u64, captured_skill: ?*lifecycle.SkillRestoreInputs) Error!task_runtime.Runtime.RestoreFilters {
         const facts = self.task_runtime.restoreSkillFacts(task_id) orelse return error.UnknownTask;
         var skill: ?*lifecycle.SkillRestoreInputs = null;
         errdefer if (skill) |value| self.agent_runtime.releaseSkillRestoreInputs(value) catch {};
-        if (original.skill) |captured| {
+        if (captured_skill) |captured| {
             const catalog = facts.catalog orelse return error.CatalogUnavailable;
             try self.bindSkillWorkspace(facts.workspace_id);
             const ids = try self.skill.restoreCeiling(self.allocator, facts.workspace_id, facts.workspace_epoch, catalog);
@@ -5322,85 +5312,138 @@ pub const Runtime = struct {
         return .{ .skill = skill, .mcp = null, .mcp_catalog_generation = null };
     }
 
-    fn prepareModelRestoreFilters(context: *anyopaque, task_id: u64, original: *const lifecycle.SessionRestoreInputs) anyerror!task_runtime.Runtime.RestoreFilters {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.prepareTaskRestoreFilters(task_id, original);
-    }
+    /// What a running restore is checked against.
+    pub const RecheckScope = struct {
+        workspace_id: u64,
+        workspace_epoch: u64,
+        target: ?RecheckTarget,
+        metask_provider: bool,
+        /// Narrow the filters again; `copy_failed` says Task could not copy
+        /// what the job captured.
+        filters: bool,
+        copy_failed: bool,
+    };
 
-    fn modelRestoreAuthorized(context: *anyopaque, provider_id: []const u8) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.checkMetaskAuthorization(provider_id) catch return false;
-        return true;
-    }
+    pub const RecheckTarget = struct { source_generation: u64, catalog_generation: u64, protocol: models_contract.Protocol };
 
-    fn modelRestoreEffects(self: *Runtime) task_runtime.Runtime.RestoreCapabilityEffects {
-        return .{ .context = self, .prepare_fn = prepareModelRestoreFilters, .authorized_fn = modelRestoreAuthorized };
-    }
-
-    fn refreshModelRestoreCapabilities(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.refreshModelRestoreCapabilities(task_id, self.modelRestoreEffects());
-    }
-
-    pub fn beginTaskModelRebind(self: *Runtime, task_id: u64, expected_binding_epoch: u64, target: *const models_contract.OwnedSourceCandidate, continuation_source_id: ?u64, approval_revision: ?u64) Error!u64 {
-        const facts = try self.task_runtime.modelRebindFacts(task_id);
-        if (!facts.attached) _ = self.task_runtime.recoveryStartFacts(task_id, expected_binding_epoch, self.taskRuntimeRecoveryAdmissionEffects()) catch |err| switch (err) {
-            error.McpRestoreBusy => return if (approval_revision != null) err else error.RecoveryUnavailable,
-            else => return err,
+    /// What the owners say about a running restore now, before Task takes
+    /// its result (the execution table's `gather_restore_inputs.recheck`):
+    /// the Workspace binding, whether Account and Models still answer for the
+    /// intent's target as the job resolved it, whether Account admits the
+    /// job's provider, and the filters narrowed again from the copy of what
+    /// the job captured, which is released here. Unavailability is a fact,
+    /// not a refusal.
+    pub fn recheckTaskRestore(self: *Runtime, task_id: u64, scope: RecheckScope, owned_captured_skill: ?*lifecycle.SkillRestoreInputs) product_task.protocol.RestoreAuthority {
+        defer if (owned_captured_skill) |skill| self.agent_runtime.releaseSkillRestoreInputs(skill) catch {};
+        const workspace = self.workspace.recoveryAuthority(scope.workspace_id, scope.workspace_epoch, null, task_id);
+        const target_current: ?bool = if (scope.target) |target| current: {
+            const facts = self.task_runtime.modelFacts(task_id) orelse break :current false;
+            const intent = facts.intent orelse break :current false;
+            // Metask use requires a current Account authorization; `exact`
+            // answers for the generations.
+            if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id))
+                self.validateTaskMetaskAuthorization(task_id) catch break :current false;
+            const found = self.custom_providers.exact(intent.target, target.source_generation, target.catalog_generation) orelse break :current false;
+            break :current found.target.protocol == target.protocol;
+        } else null;
+        return .{
+            .shutting_down = self.shutting_down,
+            .workspace = .{
+                .canonical_root = workspace.canonical_root,
+                .kind = switch (workspace.kind) {
+                    .manual => .manual,
+                    .automatic => .automatic,
+                },
+                .identity_exact = workspace.identity_exact,
+                .automatic_owner_exact = workspace.automatic_owner_exact,
+            },
+            .target_current = target_current,
+            .provider_authorized = if (scope.metask_provider) authorized: {
+                self.checkMetaskAuthorization(models_contract.metask_source_id) catch break :authorized false;
+                break :authorized true;
+            } else true,
+            .filters = if (!scope.filters) null else if (scope.copy_failed) .unavailable else if (self.prepareTaskRestoreFilters(task_id, owned_captured_skill)) |current|
+                .{ .ready = current }
+            else |_|
+                .unavailable,
         };
-        if (facts.attached and (self.history_writer.gate(.checkpoint_detach) != .open or self.checkpoint_store == null or self.checkpoint_store_health.load(.acquire) != .ready))
-            return error.RecoveryUnavailable;
-        const workspace = try self.workspace.taskRunAuthority(facts.workspace_id, facts.workspace_epoch);
+    }
+
+    /// Where and from what a restore's inputs are gathered.
+    pub const RestoreScope = struct {
+        workspace_id: u64,
+        workspace_epoch: u64,
+        source_execution_generation: u64,
+        recheck_mcp: bool,
+    };
+
+    /// What a restore takes from other owners before Task starts it: the
+    /// Workspace binding and the user's home, the intent's authority in
+    /// Models and Account, the candidate's credential registered, the
+    /// capability filters narrowed from what Task captured, and an execution
+    /// generation. Control's half of the restore's one admission (the
+    /// execution table's `gather_restore_inputs`). On a refusal what the
+    /// request handed over is released here.
+    pub fn gatherTaskRestoreInputs(self: *Runtime, task_id: u64, owned_candidate: models_contract.OwnedSourceCandidate, owned_captured: ?lifecycle.SessionRestoreInputs, scope: RestoreScope, slot: *task_driver.RunSlot) Error!product_task.protocol.RestoreInputs {
+        var candidate = owned_candidate;
+        errdefer candidate.deinit();
+        var captured = owned_captured;
+        errdefer if (captured) |*value| value.release() catch {};
+        // A queued message's restore asks MCP again (D3).
+        if (scope.recheck_mcp and self.mcpHoldsRestores()) return error.McpRestoreBusy;
+        const workspace = try self.workspace.taskRunAuthority(scope.workspace_id, scope.workspace_epoch);
         const binding = self.workspace.recoveryBinding(workspace.id) orelse return error.RecoveryUnavailable;
         const home = self.canonical_user_home orelse return error.RecoveryUnavailable;
-        if (!facts.has_model_intent) return error.RecoveryUnavailable;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
         try self.validateTaskMetaskAuthorization(task_id);
-        try self.prepareTaskCredential(target.input().projectedKey());
         var capabilities: ?task_runtime.RestoreCapabilities = null;
-        defer if (capabilities) |*value| value.deinit() catch {};
-        if (try self.task_runtime.captureModelRebindInputs(task_id)) |captured| {
-            var original = captured;
-            errdefer original.release() catch {};
-            const filters = try self.prepareTaskRestoreFilters(task_id, &original);
+        errdefer if (capabilities) |*value| value.deinit() catch {};
+        if (captured) |value| {
+            captured = null;
+            var original = value;
+            const filters = self.prepareTaskRestoreFilters(task_id, original.skill) catch |err| {
+                original.release() catch {};
+                return err;
+            };
             capabilities = .{ .original = original, .skill = filters.skill, .mcp = filters.mcp, .mcp_catalog_generation = filters.mcp_catalog_generation };
         }
-        const execution = target.input();
         // A cold restore may reuse an already resolved immutable connection.
         // Only exact full authority permits reuse; an absent or unrelated
         // global default still resolves independently and gets a new identity.
-        const generation = self.nextExecutionGeneration(facts.execution_generation) catch return error.ExecutionUnavailable;
-        const config: models_contract.ConfigInput = .{ .execution_generation = generation, .target = execution.target, .api_key = execution.api_key };
-        const attempt = try self.task_runtime.startRecovery(task_id, .{
-            .expected_binding_epoch = expected_binding_epoch,
-            .workspace_id = workspace.id,
-            .workspace_epoch = facts.workspace_epoch,
-            .workspace_root = binding.canonical_root,
+        const generation = self.nextExecutionGeneration(scope.source_execution_generation) catch return error.ExecutionUnavailable;
+        // The pass hands what the slot learned to every Task after this
+        // returns, so the learned key must point at bytes that outlive the
+        // return: the candidate's, in the inputs handed over. Registered
+        // last, once nothing else can refuse the restore. A refusal learns
+        // nothing here and loses no scrub: `resolve_binding` registered this
+        // same candidate's key earlier in the admission and handed it to
+        // every Task then.
+        const key = candidate.input().projectedKey();
+        try self.registerTaskCredential(key);
+        slot.learn(key);
+        return .{
+            .candidate = candidate,
+            .capabilities = capabilities,
+            .workspace = .{
+                .id = workspace.id,
+                .canonical_root = binding.canonical_root,
+                .trust = switch (binding.trust) {
+                    .explicitly_trusted => .explicitly_trusted,
+                    .temporary => .temporary,
+                },
+                .kind = switch (binding.kind) {
+                    .manual => .manual,
+                    .automatic => .automatic,
+                },
+            },
             .canonical_user_home = home,
-            .workspace_trust = switch (binding.trust) {
-                .explicitly_trusted => .explicitly_trusted,
-                .temporary => .temporary,
+            .execution_generation = generation,
+            .authority = .{
+                .source_id = authority.source_id,
+                .selection_revision = authority.selection_revision,
+                .catalog_generation = authority.catalog_generation,
             },
-            .workspace_kind = switch (binding.kind) {
-                .manual => .manual,
-                .automatic => .automatic,
-            },
-            .execution = config,
-            .source_generation = execution.source_generation,
-            .credential_generation = execution.credential_generation,
-            .continuation_source_id = continuation_source_id,
-            .approval_revision = approval_revision,
-            .agent_runtime = self.agent_runtime.*,
-            .durable_budget = durable_budget,
-            .checkpoint_store = self.checkpoint_store,
-            .checkpoint_store_health = &self.checkpoint_store_health,
-            .checkpoint_limits = checkpoint_export_limits,
-            .notifier = .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake },
-            .executor = .{ .context = self, .enqueue_fn = enqueueTaskRuntimeExecutor, .cancel_fn = cancelTaskRuntimeExecutor },
-            .rebind = .{ .source_id = authority.source_id, .selection_revision = authority.selection_revision, .catalog_generation = authority.catalog_generation, .capabilities = if (capabilities != null) &capabilities else null, .text = self.taskRuntimeTextProjection() },
-        });
-        self.bumpRevision();
-        return attempt;
+        };
     }
 
     /// Admits an explicit attachment reconstruction. Success means only that
@@ -5412,40 +5455,12 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
     ) Error!u64 {
-        try self.checkTaskConversationRestore(task_id);
+        if (self.task_runtime.userRestoreBlocker(task_id, self.shutting_down)) |err| return err;
         self.syncLifecycle();
-        return self.admitUserTaskConversationRestore(task_id, expected_binding_epoch);
-    }
-
-    fn checkTaskConversationRestore(self: *Runtime, task_id: u64) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        if (self.task_runtime.modelFacts(task_id)) |facts| if (facts.intent_pending) return error.TaskPersistenceOutcomeUnknown;
-    }
-
-    pub fn admitUserTaskConversationRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64) Error!u64 {
-        try self.checkTaskConversationRestore(task_id);
-        return self.admitTaskConversationRestore(task_id, expected_binding_epoch, null) catch |err| userRestoreRefusal(err);
-    }
-
-    fn admitTaskConversationRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, approval_revision: ?u64) Error!u64 {
-        const detached = try self.task_runtime.restoreAdmissionDetached(task_id);
-        var binding = try self.prepareTaskBinding(task_id);
-        defer binding.deinit();
-        if (detached) {
-            _ = self.task_runtime.recoveryStartFacts(task_id, expected_binding_epoch, self.taskRuntimeRecoveryAdmissionEffects()) catch |err| switch (err) {
-                error.SessionCapacity => return self.sessionPressureError(task_id),
-                else => return err,
-            };
-            switch (self.agent_runtime.restoreAdmission(null)) {
-                .available => {},
-                .capacity_reached => return self.sessionPressureError(task_id),
-                .mcp_busy => return error.McpRestoreBusy,
-                .unavailable => return error.RecoveryUnavailable,
-            }
-        }
-        return switch (binding.plan) {
-            .rebind, .restore => self.beginTaskModelRebind(task_id, expected_binding_epoch, &binding.candidate.?, null, approval_revision),
-            .keep, .renew, .set_model, .blocked => error.RecoveryUnavailable,
+        return switch (task_driver.driveRestore(self, task_id, expected_binding_epoch, .user)) {
+            .started => |attempt| attempt,
+            .failed => |err| @errorCast(err),
+            .published_then_failed => unreachable,
         };
     }
 
@@ -5454,7 +5469,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
-        const revision = try self.task_runtime.beginApprovalChange(task_id, expected_binding_epoch, expected_revision, target, self.taskRuntimeRecoveryAdmissionEffects());
+        const revision = try self.task_runtime.beginApprovalChange(task_id, expected_binding_epoch, expected_revision, target, task_driver.taskFacts(self, task_id).authority);
         if (expected_revision == revision) return revision;
         // Invalidation happened at admission, before any queued reviewer result
         // could be accepted. Cancellation never waits for that independent job.
@@ -5483,11 +5498,11 @@ pub const Runtime = struct {
         return .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
     }
 
+    /// Transitional (PR 3 removes it with the approval callbacks): an
+    /// approval change's restore goes through Task's one admission.
     fn startApprovalRecovery(context: *anyopaque, task_id: u64, binding_epoch: u64, revision: u64) task_runtime.ApprovalRecoveryOutcome {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        _ = self.admitTaskConversationRestore(task_id, binding_epoch, revision) catch |err|
-            return approvalRestoreOutcome(err, if (err == error.SessionReleasing) self.task_runtime.pendingSessionCloseTask() else null);
-        return .started;
+        return self.task_runtime.approvalRecoveryOutcome(task_driver.admitApprovalRestore(self, task_id, binding_epoch, revision));
     }
 
     fn approvalMcpApplyPending(context: *anyopaque) bool {
@@ -6045,8 +6060,13 @@ pub const Runtime = struct {
             var binding = try self.prepareTaskBinding(task_id);
             defer binding.deinit();
             if (binding.plan == .rebind) {
-                _ = try self.beginTaskModelRebind(task_id, binding_epoch, &binding.candidate.?, null, null);
-                return error.RestoreBusy;
+                const candidate = binding.candidate.?;
+                binding.candidate = null;
+                return switch (task_driver.driveRestore(self, task_id, binding_epoch, .{ .rebind = .{ .candidate = candidate } })) {
+                    .started => error.RestoreBusy,
+                    .failed => |err| @errorCast(err),
+                    .published_then_failed => unreachable,
+                };
             }
         }
         if (!self.task_runtime.continuationAvailable(
@@ -6719,6 +6739,9 @@ pub const Runtime = struct {
         // it before Task reconciliation so this wake also installs/rejects the
         // candidate; snapshot reads never supply another lifecycle turn.
         changed = self.history_writer.syncApproval() or changed;
+        // Restore attempts whose jobs finished settle first, so this wake
+        // also installs or rejects their candidates.
+        var recovery = task_driver.driveRecovery(self);
         // One Account sample serves this pass's plan due times, reconcile
         // and timer alike.
         const schedule_authority = self.scheduleAuthority();
@@ -6731,7 +6754,6 @@ pub const Runtime = struct {
             .join_rebind_closes = self.shutting_down and self.executor_shutdown,
             .max_title_bytes = self.limits.max_task_title_bytes,
             .text = self.taskRuntimeTextProjection(),
-            .recovery = self.taskRuntimeRecoveryEffects(),
             .release = self.taskRuntimeReleaseEffects(),
             .checkpoint = self.taskRuntimeCheckpointEffects(),
             .notifier = .{
@@ -6739,14 +6761,16 @@ pub const Runtime = struct {
                 .notify_fn = self.change_notifier.wake,
             },
         });
-        changed = task_sync.changed or changed;
+        // A rebind's settled close lets its restore go on in this turn.
+        if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
+        changed = task_sync.changed or recovery.changed or changed;
         self.successor_due_tasks.clearRetainingCapacity();
         // A member only an ended Run kept can now be released.
         changed = self.syncMcpTaskRunsNoFail() or changed;
         changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
         // Reconciled Task facts can in turn unblock an approval transition.
         changed = self.history_writer.syncApproval() or changed;
-        var durable_changed = task_sync.durable_changed;
+        var durable_changed = task_sync.durable_changed or recovery.durable_changed;
         if (self.finalizeWorkspaceRemovalsNoFail()) {
             changed = true;
             durable_changed = true;
@@ -6796,7 +6820,7 @@ pub const Runtime = struct {
         }
         self.history_writer.flushProjection();
         if (changed) self.bumpRevision();
-        return task_sync.mcp_refresh_needed;
+        return task_sync.mcp_refresh_needed or recovery.mcp_refresh_needed;
     }
 
     fn scheduleOwnsTerminalNotification(context: *const anyopaque, task_id: u64) bool {
@@ -8468,14 +8492,6 @@ pub const Runtime = struct {
         return self.observeTaskRecoveryAuthority(query);
     }
 
-    fn taskRecoveryAdmissionAuthority(
-        context: *anyopaque,
-        query: task_runtime.ProjectionAuthorityQuery,
-    ) task_runtime.ProjectionAuthority {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.observeTaskRecoveryAuthority(query);
-    }
-
     /// MCP is applying its configuration, and no Session is restored or
     /// rebound meanwhile.
     pub fn mcpHoldsRestores(self: *Runtime) bool {
@@ -8505,18 +8521,21 @@ pub const Runtime = struct {
             .execution_admission = if (binding == .blocked) .unavailable else .available,
             .workspace_identity_exact = workspace.identity_exact,
             .automatic_owner_exact = workspace.automatic_owner_exact,
-            .runtime_admission = admission: {
-                if (self.shutting_down) break :admission .shutting_down;
+            // What the Agent answers. Whether a full Runtime with an idle
+            // Session to yield is enough is Task's to read.
+            .restore_capacity = capacity: {
+                if (self.shutting_down) break :capacity .{ .admission = .unavailable };
                 switch (self.agent_runtime.restoreAdmission(releasing_route_id)) {
-                    .available => break :admission .available,
-                    .mcp_busy => break :admission .busy,
-                    .unavailable => break :admission .unavailable,
+                    .available => break :capacity .{ .admission = .available },
+                    .mcp_busy => break :capacity .{ .admission = .mcp_busy },
+                    .unavailable => break :capacity .{ .admission = .unavailable },
                     .capacity_reached => {},
                 }
-                if (self.task_runtime.idleReleaseRouteId(query.task_id)) |route|
-                    if (self.agent_runtime.restoreAdmission(route) == .available)
-                        break :admission .available;
-                break :admission .capacity_reached;
+                const releasable = if (self.task_runtime.idleReleaseRouteId(query.task_id)) |route|
+                    self.agent_runtime.restoreAdmission(route) == .available
+                else
+                    false;
+                break :capacity .{ .admission = .capacity_reached, .releasable = releasable };
             },
             .authority_stable = !self.shutting_down and
                 self.canonical_user_home != null and workspace.exists,
@@ -8695,15 +8714,6 @@ pub const Runtime = struct {
                 .write_fn = writeTaskCatalogProjection,
             },
             .max_pending_ui_json_bytes = self.limits.max_pending_ui_json_bytes,
-        };
-    }
-
-    fn taskRuntimeRecoveryAdmissionEffects(
-        self: *Runtime,
-    ) task_runtime.RecoveryAdmissionEffects {
-        return .{
-            .context = self,
-            .authority_fn = taskRecoveryAdmissionAuthority,
         };
     }
 
@@ -9749,56 +9759,6 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         defer self.publishScheduleChangesNoFail();
         return self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
-    }
-
-    fn taskRuntimeRecoveryAuthority(
-        context: *anyopaque,
-        query: task_runtime.RecoveryAuthorityQuery,
-    ) task_runtime.RecoveryExternalAuthority {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const workspace = self.workspace.recoveryAuthority(
-            query.workspace_id,
-            query.workspace_epoch,
-            null,
-            query.task_id,
-        );
-        const target_execution: task_runtime.RecoveryExternalAuthority.Execution = if (query.model_intent) |authority| exact: {
-            const facts = self.task_runtime.modelFacts(query.task_id) orelse break :exact .changed;
-            const intent = facts.intent orelse break :exact .changed;
-            // Metask use requires a current Account authorization; `exact`
-            // answers for the generations.
-            if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id))
-                self.validateTaskMetaskAuthorization(query.task_id) catch break :exact .changed;
-            if (facts.intent_pending or intent.revision != authority.selection_revision or !std.mem.eql(u8, intent.target.source_id, authority.source_id) or
-                !std.mem.eql(u8, intent.target.model_id, query.task_model)) break :exact .changed;
-            const found = self.custom_providers.exact(intent.target, authority.source_generation, authority.catalog_generation) orelse break :exact .changed;
-            if (found.target.protocol != query.protocol) break :exact .changed;
-            break :exact self.task_runtime.modelRestoreAuthority(query.task_id, self.modelRestoreEffects());
-        } else if (query.original_restore) self.task_runtime.modelRestoreAuthority(query.task_id, self.modelRestoreEffects()) else .unavailable;
-        return .{
-            .workspace_root = workspace.canonical_root,
-            .workspace_kind = switch (workspace.kind) {
-                .manual => .manual,
-                .automatic => .automatic,
-            },
-            .target_execution_generation = query.target_execution_generation,
-            .shutting_down = self.shutting_down,
-            .workspace_authority_exact = workspace.identity_exact,
-            .automatic_owner_exact = workspace.automatic_owner_exact,
-            .target_execution = target_execution,
-        };
-    }
-
-    fn taskRuntimeRecoveryEffects(self: *Runtime) task_runtime.RecoveryEffects {
-        return .{
-            .context = self,
-            .authority_fn = taskRuntimeRecoveryAuthority,
-            .queue_binding_fn = history_writer.recoveryBindingFor,
-            .executor = .{ .context = self, .enqueue_fn = enqueueTaskRuntimeExecutor, .cancel_fn = cancelTaskRuntimeExecutor },
-            .refresh_capabilities_fn = refreshModelRestoreCapabilities,
-            .retire_checkpoint_fn = retireRecoveryCheckpoint,
-            .shutting_down = self.shutting_down,
-        };
     }
 
     fn retireRecoveryCheckpoint(context: *anyopaque, identity: checkpoint_store.Identity) void {
@@ -11411,6 +11371,12 @@ pub const TestSupport = if (builtin.is_test) struct {
         return task_driver.testExecute(control, need);
     }
 
+    /// An approval change's restore through the driver, as its callback asks
+    /// for it.
+    pub fn admitApprovalRestore(control: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
+        return task_driver.admitApprovalRestore(control, task_id, binding_epoch, revision);
+    }
+
     pub const RunLog = TestRunLog;
     pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const visionRelocatedRead = @import("file_readers.zig").testRelocatedRead;
@@ -12778,13 +12744,10 @@ test "queued input recovery does not run global lifecycle reconciliation" {
     defer control.deinit();
     const missing_task = std.math.maxInt(u64);
     const reads_before = clock.reads;
-    // The restore a queued message needs, through the driver's execution
-    // table and Task's disposition of what it reports.
-    const outcome = task_driver.testExecute(&control, .{
-        .ticket = .{ .task_id = missing_task, .unit = .input, .binding_epoch = 1, .serial = 1 },
-        .work = .{ .restore_legacy = .conversation },
-    });
-    const failure = task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(outcome.restore_legacy.refused)).fail;
+    // A queued message's restore, through Task's one admission as the
+    // driver steps it, and Task's disposition of how it ends.
+    const ended = task_driver.driveRestore(&control, missing_task, 1, .queued);
+    const failure = task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(ended.failed)).fail;
     try std.testing.expectEqual(.task_unavailable, failure.reason);
     try std.testing.expectEqual(reads_before, clock.reads);
 
