@@ -183,7 +183,11 @@ pub const PermissionReviewState = struct {
 
     pub fn settle(self: *PermissionReviewState, request_id: u64, explanation: Explanation) void {
         if (self.phase == .needs_user and self.settled_request_id == request_id) return;
-        var audit = self.audit orelse Audit{ .outcome = if (self.phase == .reviewing) .failed else .not_started };
+        // An audit belongs to the request it was made for: the one under
+        // review, or the one already settled. A later request that reaches
+        // a person without review starts with none of an earlier one's.
+        const own = self.phase == .reviewing or self.settled_request_id == request_id;
+        var audit = (if (own) self.audit else null) orelse Audit{ .outcome = if (self.phase == .reviewing) .failed else .not_started };
         audit.cause = explanation.cause;
         if (self.phase == .reviewing) {
             if (explanation.duration_ms) |value| audit.duration_ms = value;
@@ -506,6 +510,21 @@ test "a request answered while the reviewer holds it records the review as super
     idle.settle(2, .{ .cause = .sensitive_location, .duration_ms = 5 });
     try std.testing.expectEqual(Outcome.not_started, idle.audit.?.outcome);
     try std.testing.expect(idle.audit.?.duration_ms == null and idle.audit.?.usage == null);
+}
+
+test "a request handed to a person without review never takes an earlier request's audit" {
+    var state = PermissionReviewState{};
+    // Request 1 was reviewed and handed over, then answered: its audit stays
+    // behind with the settled phase.
+    state.settle(1, .{ .cause = .reviewer_concern, .reason = "Confirm.", .duration_ms = 3_000, .usage = .{ .input_tokens = 9 } });
+    try std.testing.expectEqual(PermissionReviewState.Outcome.needs_user, state.audit.?.outcome);
+    state.settle(1, .{});
+    // Request 2 goes straight to a person (a sensitive read).
+    state.settle(2, .{ .cause = .sensitive_location });
+    const audit = state.audit.?;
+    try std.testing.expectEqual(PermissionReviewState.Outcome.not_started, audit.outcome);
+    try std.testing.expectEqual(@as(?PermissionReviewState.Cause, .sensitive_location), audit.cause);
+    try std.testing.expect(audit.duration_ms == null and audit.usage == null and audit.reasonText() == null);
 }
 
 test "permission review projection is bound to the current request and live identity" {

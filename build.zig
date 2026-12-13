@@ -1278,6 +1278,10 @@ fn addLifecycleTests(
         "tests/integration/lifecycle/lifecycle_test.zig",
         "tests/integration/lifecycle/metask_credential_test.zig",
     };
+    // Every way Product writes a review audit, shared with the Renderer's
+    // contract test so both ends accept what Product writes.
+    const review_audit_fixture = b.addOptions();
+    review_audit_fixture.addOption([]const u8, "permission_review_audits", @embedFile("frontend/src/contracts/__fixtures__/permission-review-audits.fixture"));
     for (roots) |root| {
         const cases = b.createModule(.{
             .root_source_file = b.path(root),
@@ -1286,6 +1290,7 @@ fn addLifecycleTests(
             .link_libc = link_libc,
         });
         cases.addImport("lifecycle_fixture", fixture);
+        cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,
             .filters = if (test_filter) |filter| &.{filter} else &.{},

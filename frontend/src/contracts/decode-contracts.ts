@@ -4102,10 +4102,8 @@ function decodePermissionReview(
       (reason === null)
   )
     fail(path, "invalid permission review summary");
-  const durationMs = nullableDecimalString(
-    item.durationMs,
-    `${path}.durationMs`,
-  );
+  // Whole milliseconds, as the Host counts them.
+  const durationMs = nullableWireId(item.durationMs, `${path}.durationMs`);
   let usage: NonNullable<UiRecord["review"]>["usage"] = null;
   if (item.usage !== null) {
     const used = object(item.usage, `${path}.usage`, [
@@ -4205,7 +4203,10 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
       ? null
       : nonEmptyString(item.reviewReason, `${path}.reviewReason`);
   if (
-    (state === "cancelled") !== (answeredBy === null) ||
+    // Nobody answers a cancelled request, nor one an unattended run's wait
+    // ended unanswered; every other record has its answerer.
+    (state === "cancelled" || state === "unanswered") !==
+      (answeredBy === null) ||
     (answeredBy === "reviewer") !== (reviewReason !== null) ||
     ((answeredBy === "reviewer" || answeredBy === "policy") &&
       state !== "allowed_once" &&
@@ -4224,12 +4225,14 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
       review.reason !== reviewReason)
   )
     fail(path, "review summary must match reviewer decision");
+  // Something other than the reviewer ended the request first: a person's
+  // answer, or nobody's (a stop, a close, an unattended request released).
   if (
     review?.outcome === "superseded" &&
-    answeredBy !== "user" &&
-    state !== "cancelled"
+    answeredBy !== null &&
+    answeredBy !== "user"
   )
-    fail(path, "a superseded review belongs to a person's answer or a stop");
+    fail(path, "a superseded review belongs to a person's answer or nobody's");
   return {
     review,
     ...(hasAnchor

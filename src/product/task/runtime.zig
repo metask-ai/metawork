@@ -1689,11 +1689,22 @@ pub const Runtime = struct {
         self.applyMutationImpact(task_id, .{ .approval_mode = .{
             .profile_changes = task.durable.permission_profile != target.profile(),
         } });
-        task.runtime.permission_review.consecutive_denials = 0;
-        task.runtime.permission_review.invalidate();
-        if (target != .auto_review and task.runtime.pending_ui_request_id != 0) {
-            task.runtime.permission_review.phase = .needs_user;
-            task.runtime.permission_review.settled_request_id = task.runtime.pending_ui_request_id;
+        const review = &task.runtime.permission_review;
+        review.consecutive_denials = 0;
+        // What the review of the waiting request had come to. One under way
+        // is superseded by the switch, with the time it ran; one already
+        // handed to a person keeps its audit; none stays none.
+        const pending = task.runtime.pending_ui_request_id;
+        const kept: ?ReviewState.Audit = switch (review.phaseForRequest(task.runtime.active_run_id, pending)) {
+            .reviewing => .{ .outcome = .superseded, .duration_ms = self.log_clock.elapsed(review.observation.started_ms) },
+            .needs_user => review.audit,
+            .idle => null,
+        };
+        review.invalidate();
+        if (target != .auto_review and pending != 0) {
+            review.phase = .needs_user;
+            review.settled_request_id = pending;
+            review.audit = kept;
         }
         task.approval_result = null;
         task.approval_change = .{ .revision = revision, .target = target };

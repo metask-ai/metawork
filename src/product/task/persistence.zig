@@ -4670,8 +4670,11 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
         // The reviewer's own decisions and concerns are replies: they
         // report what they used whenever a duration is known (version 28 on).
         if ((outcome == .allow_once or outcome == .deny or outcome == .needs_user) and review.duration_ms != null and review.usage == null) return error.Invalid;
-        // Superseded only describes a person's answer, or the Run ending.
-        if (outcome == .superseded and !(std.mem.eql(u8, record.answered_by orelse "", "user") or std.mem.eql(u8, record.state, "cancelled"))) return error.Invalid;
+        // Superseded: something other than the reviewer ended the request
+        // first, a person's answer or nobody's (a stop, a close, or an
+        // unattended Run's request released unanswered). The reviewer's own
+        // answers carry its decision and policy answers carry no review,
+        // both checked here and below, so no attribution check of its own.
         if (record.answered_by != null and std.mem.eql(u8, record.answered_by.?, "reviewer")) {
             if (!std.mem.eql(u8, review.outcome, if (std.mem.eql(u8, record.state, "denied")) "deny" else "allow_once")) return error.Invalid;
             if (record.review_reason == null or review.reason == null or !std.mem.eql(u8, record.review_reason.?, review.reason.?)) return error.Invalid;
@@ -7540,19 +7543,26 @@ test "a review audit keeps its time and usage, and refuses combinations no revie
         record.review = review;
         try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
     }
-    // Never on a step nobody answered: a review was handed over first.
+    // An unattended request released unanswered while the reviewer held
+    // it (its plan came due again): nobody answered, the review is void.
     runs[0].permission_interaction = "noninteractive";
-    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm.", .duration_ms = 900, .usage = spent };
     record.state = "unanswered";
     record.answered_by = null;
-    try validateReviewAudit(record, task);
     record.review = .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 900 };
-    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    try validateReviewAudit(record, task);
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm.", .duration_ms = 900, .usage = spent };
+    try validateReviewAudit(record, task);
     runs[0].permission_interaction = "interactive";
     record.state = "allowed_once";
-    // Never on the reviewer's own answer.
+    // Never on the reviewer's own answer, nor on a policy answer.
+    record.review = .{ .outcome = "superseded", .cause = null, .reason = null };
     record.answered_by = "reviewer";
     record.review_reason = "Bounded.";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    record.answered_by = "policy";
+    record.review_reason = null;
+    record.policy_basis = "grant";
+    record.grant_id = 4;
     try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
 }
 

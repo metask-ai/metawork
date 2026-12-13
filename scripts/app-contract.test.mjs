@@ -5136,6 +5136,13 @@ test("a review audit carries its time and usage, and refuses spending no review 
     outcome: "needs_user",
     cause: "reviewer_concern",
     reason: "Confirm.",
+    durationMs: "1.5",
+    usage,
+  });
+  rejects({
+    outcome: "needs_user",
+    cause: "reviewer_concern",
+    reason: "Confirm.",
     durationMs: "3250",
     usage: { ...usage, input: "x" },
   });
@@ -5208,9 +5215,66 @@ test("a review audit carries its time and usage, and refuses spending no review 
   record.state = "cancelled";
   record.answeredBy = null;
   assert.doesNotThrow(() => decodeAppSnapshot(value));
+  // An unattended request released unanswered while under review.
+  record.state = "unanswered";
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.state = "allowed_once";
   record.answeredBy = "policy";
   assert.throws(() => decodeAppSnapshot(value), /superseded|review/);
+});
+
+test("every review audit Product writes decodes, for each way a request ends at each review phase", () => {
+  // The Zig lifecycle test drives each path and phase and checks Product
+  // wrote exactly these shapes; here the Renderer must accept every one.
+  const shapes = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/permission-review-audits.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(shapes.length >= 16);
+  const usage = {
+    input: "11",
+    output: "7",
+    cacheRead: "3",
+    cacheCreation: "2",
+  };
+  for (const shape of shapes) {
+    const value = clone(fixture);
+    const reason = shape.review?.reason ? "A reviewer's reason." : null;
+    value.tasks[0].uiHistory.push({
+      requestId: "18",
+      runId: "7",
+      order: "1",
+      kind: "permission",
+      state: shape.state,
+      detail: "",
+      itemCount: 0,
+      detailTruncated: false,
+      redacted: false,
+      answeredBy: shape.answeredBy,
+      reviewReason: shape.answeredBy === "reviewer" ? reason : null,
+      agentRequestId: "",
+      permission: null,
+      review:
+        shape.review === null
+          ? null
+          : {
+              outcome: shape.review.outcome,
+              cause: shape.review.cause,
+              reason,
+              durationMs: shape.review.durationMs ? "1500" : null,
+              usage: shape.review.usage ? usage : null,
+            },
+    });
+    assert.doesNotThrow(
+      () => decodeAppSnapshot(value),
+      `${shape.path} at ${shape.phase}`,
+    );
+  }
 });
 
 test("a review start is published only while the review is under way", () => {
