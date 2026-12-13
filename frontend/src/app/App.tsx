@@ -1,4 +1,3 @@
-import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
   localReadingAnchor,
@@ -138,7 +137,7 @@ import { useUiResponseStates } from "../features/approvals/useUiResponseStates.t
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
 import { useSkillScope } from "../features/skills/useSkillScope.ts";
 import { SkillsPage } from "../features/skills/SkillsPage.tsx";
-import { McpPage } from "../features/mcp/McpPage.tsx";
+import { McpManagement } from "../features/mcp/McpManagement.tsx";
 import {
   InboxMain,
   InboxSidebar,
@@ -146,7 +145,7 @@ import {
   inboxUnread,
   useInbox,
 } from "../features/inbox/MessageInbox.tsx";
-import { McpInstallationCard } from "../features/mcp/McpInstallationCard.tsx";
+import { McpRunInstallations } from "../features/mcp/McpRunInstallations.tsx";
 import { WorkspaceDirectoryFact } from "../features/workspaces/WorkspaceDirectoryFact.tsx";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
@@ -258,10 +257,6 @@ import type {
   TaskRestoreReason,
   RunInputView,
   RunInputSkillView,
-  McpMutationResult,
-  McpRefreshResult,
-  McpConfigurationApplyResult,
-  McpConnectionTestResult,
   SkillMutationResult,
   SkillEnablementResult,
   TaskRunReason,
@@ -525,21 +520,6 @@ function AppContent() {
 
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
-  const cancelMcpInstallation = useEventCallback(
-    (id: string, revision: string) =>
-      commitMcpMutation(() => client.cancelMcpInstallation(id, revision)),
-  );
-  const captureMcpInstallation = useEventCallback(
-    (generation: string, id: string, slot: string, secret: string) =>
-      commitMcpMutation(() =>
-        client.captureMcpSecret(
-          generation,
-          id,
-          { kind: "installation_credential", name: slot },
-          secret,
-        ),
-      ),
-  );
   const [renameEditor, setRenameEditor] = useState<{
     taskId: string;
     draft: string;
@@ -1098,36 +1078,16 @@ function AppContent() {
             runId: string;
             disabled: boolean;
           }) => (
-            <>
-              {installation.operations
-                .filter(
-                  (operation) =>
-                    operation.taskId === taskId && operation.runId === runId,
-                )
-                .map((operation) => (
-                  <McpInstallationCard
-                    key={operation.serverId}
-                    operation={operation}
-                    disabled={disabled}
-                    secretMaxBytes={secretMaxBytes}
-                    onCancelInstallation={cancelMcpInstallation}
-                    onCaptureInstallation={captureMcpInstallation}
-                  />
-                ))}
-              {installation.notice?.taskId === taskId &&
-                installation.notice.runId === runId && (
-                  <p role="status">{t("mcp.install.rejected")}</p>
-                )}
-            </>
+            <McpRunInstallations
+              installation={installation}
+              taskId={taskId}
+              runId={runId}
+              disabled={disabled}
+              secretMaxBytes={secretMaxBytes}
+            />
           )
         : undefined,
-    [
-      installation,
-      secretMaxBytes,
-      cancelMcpInstallation,
-      captureMcpInstallation,
-      t,
-    ],
+    [installation, secretMaxBytes],
   );
 
   const snapshotLoaded = appState.snapshotReceivedAt !== null;
@@ -4743,58 +4703,6 @@ function AppContent() {
     await refreshCommittedView();
     return result;
   }
-  async function commitMcpMutation<
-    T extends
-      McpMutationResult | { outcome: "failed" | "busy" | "unavailable" },
-  >(mutation: () => Promise<T>): Promise<T> {
-    try {
-      const result = await mutation();
-      if ("desiredGeneration" in result && result.outcome !== "unchanged")
-        await refreshCommittedView();
-      return result;
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      throw error;
-    }
-  }
-  async function refreshMcpCatalog(): Promise<McpRefreshResult> {
-    try {
-      const result = await client.refreshMcpCatalog();
-      await refreshCommittedView();
-      return result;
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      throw error;
-    }
-  }
-  async function applyMcpConfiguration(
-    serverId?: string,
-  ): Promise<McpConfigurationApplyResult> {
-    try {
-      const result = await client.applyMcpConfiguration(serverId);
-      await refreshCommittedView();
-      return result;
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      throw error;
-    }
-  }
-  async function testMcpConnection(
-    expectedGeneration: string,
-    serverId: string,
-  ): Promise<McpConnectionTestResult> {
-    try {
-      const result = await client.testMcpConnection(
-        expectedGeneration,
-        serverId,
-      );
-      await refreshCommittedView();
-      return result;
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      throw error;
-    }
-  }
   function runSlashCommand(command: SlashCommandName) {
     switch (command) {
       case "new":
@@ -7066,100 +6974,14 @@ function AppContent() {
           <PluginLoadingPage active="skills" onChange={openAppPage} />
         )
       ) : route === "mcp" ? (
-        snapshot.mcp ? (
-          <McpPage
-            pluginNavigation={
-              <PluginNavigation active="mcp" onChange={openAppPage} />
-            }
-            management={snapshot.mcp}
-            installationOperations={snapshot.mcpInstallation.operations}
-            onCancelInstallation={cancelMcpInstallation}
-            onCaptureInstallation={captureMcpInstallation}
-            capabilities={{
-              connectionApproval: snapshot.capabilities.mcpConnectionApproval,
-              secretCapture: snapshot.capabilities.mcpSecretCapture,
-              secretMaxBytes: snapshot.capabilities.mcpSecretMaxBytes,
-              oauth: snapshot.capabilities.mcpOAuth,
-            }}
-            query={pluginQuery}
-            disabled={bridgeUnavailable || !snapshot.capabilities.mcpManagement}
-            onQuery={setPluginQuery}
-            onProbeHttpDraft={(generation, displayName, endpoint) =>
-              client.probeMcpHttpDraft(generation, displayName, endpoint)
-            }
-            onVerifyAndAddHttpDraft={(
-              generation,
-              displayName,
-              endpoint,
-              headers,
-            ) =>
-              commitMcpMutation(() =>
-                client.verifyAndAddMcpHttpDraft(
-                  generation,
-                  displayName,
-                  endpoint,
-                  headers,
-                ),
-              )
-            }
-            onCreateOAuthHttp={(generation, input) =>
-              commitMcpMutation(() =>
-                client.createMcpHttpServer(generation, input),
-              )
-            }
-            onUpdateStdio={(generation, serverId, input) =>
-              commitMcpMutation(() =>
-                client.updateMcpStdioConnection(generation, serverId, input),
-              )
-            }
-            onUpdateHttp={(generation, serverId, input) =>
-              commitMcpMutation(() =>
-                client.updateMcpHttpConnection(generation, serverId, input),
-              )
-            }
-            onRename={(generation, serverId, displayName) =>
-              commitMcpMutation(() =>
-                client.renameMcpServer(generation, serverId, displayName),
-              )
-            }
-            onApprove={(generation, serverId) =>
-              commitMcpMutation(() =>
-                client.approveMcpConnection(generation, serverId),
-              )
-            }
-            onCaptureSecret={(generation, serverId, slot, secret) =>
-              commitMcpMutation(() =>
-                client.captureMcpSecret(generation, serverId, slot, secret),
-              )
-            }
-            onAuthorize={(generation, serverId) =>
-              client.authorizeMcpOAuth(generation, serverId)
-            }
-            onCancelAuthorization={(operationId) =>
-              client.cancelMcpAuthorization(operationId)
-            }
-            onSetEnabled={(generation, serverId, enabled) =>
-              commitMcpMutation(() =>
-                client.setMcpServerEnabled(generation, serverId, enabled),
-              )
-            }
-            onSetAllowedTools={(generation, serverId, toolNames) =>
-              commitMcpMutation(() =>
-                client.setMcpAllowedTools(generation, serverId, toolNames),
-              )
-            }
-            onRemove={(generation, serverId) =>
-              commitMcpMutation(() =>
-                client.removeMcpServer(generation, serverId),
-              )
-            }
-            onTest={testMcpConnection}
-            onApply={applyMcpConfiguration}
-            onRefresh={refreshMcpCatalog}
-          />
-        ) : (
-          <PluginLoadingPage active="mcp" onChange={openAppPage} />
-        )
+        <McpManagement
+          pluginNavigation={
+            <PluginNavigation active="mcp" onChange={openAppPage} />
+          }
+          loading={<PluginLoadingPage active="mcp" onChange={openAppPage} />}
+          query={pluginQuery}
+          onQuery={setPluginQuery}
+        />
       ) : route === "scheduled-tasks" ? (
         <ScheduledTasks />
       ) : (

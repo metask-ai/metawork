@@ -1359,7 +1359,13 @@ test("Primary tools and plugin categories reuse the Skills, MCP and Scheduled ta
   assert.match(plugins, /\["mcp", "mcp\.title"\]/);
   assert.doesNotMatch(navigation, /task\.new/);
   assert.doesNotMatch(navigation, /capabilities\.mcpManagement/);
-  assert.match(source, /<McpPage[\s\S]*?management=\{snapshot\.mcp\}/);
+  // The MCP route mounts the MCP feature, whose page shows the snapshot's.
+  assert.match(source, /route === "mcp" \? \(\s*<McpManagement\b/);
+  const mcp = readFileSync(
+    join(process.cwd(), "frontend/src/features/mcp/McpManagement.tsx"),
+    "utf8",
+  );
+  assert.match(mcp, /<McpPage[\s\S]*?management=\{snapshot\.mcp\}/);
   assert.doesNotMatch(
     source,
     /route === "mcp"\s*&&\s*!appState\.snapshot\.capabilities\.mcpManagement/,
