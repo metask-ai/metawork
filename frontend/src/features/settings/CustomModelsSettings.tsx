@@ -29,7 +29,12 @@ import {
   protocolFromEndpoint,
   suggestChatCompletionsEndpoint,
 } from "./model-connection.ts";
-import { declareImageInput } from "./model-declaration.ts";
+import { declareImageInput } from "../../stores/model-declaration.ts";
+import type {
+  CustomModelEditInput,
+  CustomModelEditResult,
+  ModelEditPart,
+} from "../../stores/custom-model-edit.ts";
 
 function ModelAction({
   label,
@@ -84,26 +89,6 @@ const examples: Record<Protocol, string> = {
   openai_chat_completions: "https://api.openai.com/v1/chat/completions",
   anthropic_messages: "https://api.anthropic.com/v1/messages",
   gemini_native: "https://generativelanguage.googleapis.com",
-};
-export type ModelEditPart = "address" | "api_key" | "model_id" | "image_input";
-export type CustomModelEditInput = {
-  providerId: string;
-  expectedProviderRevision: string;
-  expectedCatalogGeneration: string;
-  modelId: string;
-  nextModelId: string;
-  /** The model's image input as the user now declares it; null is unknown. */
-  imageInput: boolean | null;
-  protocol: Protocol;
-  endpoint: string;
-  apiKey: string;
-};
-export type CustomModelEditResult = {
-  accepted: boolean;
-  applied: ModelEditPart[];
-  source: CustomProviderView | null;
-  modelId: string;
-  reviewRequired: boolean;
 };
 export type CustomModelActions = {
   onCreateCustomProvider: (input: {

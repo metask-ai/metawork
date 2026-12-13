@@ -5,7 +5,7 @@ import { inspectModelEndpoint } from "../frontend/src/features/settings/model-co
 import {
   declareImageInput,
   emptyModelMetadata,
-} from "../frontend/src/features/settings/model-declaration.ts";
+} from "../frontend/src/stores/model-declaration.ts";
 // Declarations the edit form never shows, which a replace must still carry.
 function declaredMetadata() {
   const metadata = emptyModelMetadata();

@@ -7,7 +7,7 @@ import {
   BridgeCommandTimeoutError,
   RendererBridgeContractError,
 } from "../frontend/src/services/client.ts";
-import { declareImageInput } from "../frontend/src/features/settings/model-declaration.ts";
+import { declareImageInput } from "../frontend/src/stores/model-declaration.ts";
 
 function bridgeWith(invoke) {
   return {

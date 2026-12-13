@@ -4,8 +4,8 @@ import type {
   CustomModelEditInput,
   CustomModelEditResult,
   ModelEditPart,
-} from "../features/settings/CustomModelsSettings.tsx";
-import { declareImageInput } from "../features/settings/model-declaration.ts";
+} from "../stores/custom-model-edit.ts";
+import { declareImageInput } from "../stores/model-declaration.ts";
 
 type Client = Pick<
   BridgeClient,
