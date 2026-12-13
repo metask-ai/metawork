@@ -1,0 +1,730 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+import { JSDOM } from "jsdom";
+import { createElement } from "react";
+import { createServer } from "vite";
+
+import { productStateFixture } from "./test-support/product-view-fixture.mjs";
+
+// The approval commands as the whole App runs them: a Task's approval mode
+// change and the answer to a permission request (features/approvals). The
+// AppConnection never talks to a Host: the test raises its callbacks, so a
+// snapshot, a new generation and each wait for a committed view happen
+// where the test says. The two Host commands are answered at the client's
+// transport, by command name.
+
+const fixture = JSON.parse(
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+    "utf8",
+  ),
+);
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  pretendToBeVisual: true,
+  url: "http://localhost/",
+});
+dom.window.PointerEvent ??= dom.window.MouseEvent;
+Object.assign(
+  globalThis,
+  Object.fromEntries(
+    [
+      "window",
+      "document",
+      "Node",
+      "NodeFilter",
+      "DocumentFragment",
+      "Element",
+      "HTMLElement",
+      "HTMLButtonElement",
+      "HTMLInputElement",
+      "MutationObserver",
+      "CustomEvent",
+      "PointerEvent",
+    ].map((key) => [key, key === "window" ? dom.window : dom.window[key]]),
+  ),
+);
+Object.assign(globalThis, {
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+  requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+  cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+  ResizeObserver: class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  },
+});
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: dom.window.navigator,
+});
+window.matchMedia = (media) => ({
+  media,
+  matches: false,
+  addEventListener() {},
+  removeEventListener() {},
+});
+for (const method of [
+  "setPointerCapture",
+  "releasePointerCapture",
+  "scrollIntoView",
+])
+  HTMLElement.prototype[method] ??= () => {};
+HTMLElement.prototype.hasPointerCapture ??= () => false;
+HTMLButtonElement.prototype.getBoundingClientRect = () => ({
+  x: 16,
+  y: 16,
+  width: 320,
+  height: 44,
+  top: 16,
+  right: 336,
+  bottom: 60,
+  left: 16,
+  toJSON() {
+    return this;
+  },
+});
+globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
+
+const { act, cleanup, fireEvent, render, screen, waitFor } =
+  await import("./renderer-testing-library.mjs");
+const { default: userEvent } = await import("@testing-library/user-event");
+const vite = await createServer({
+  root: join(process.cwd(), "frontend"),
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true },
+});
+const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
+const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
+);
+const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
+const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
+const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+
+test.beforeEach(() => {
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+});
+test.afterEach(() => cleanup());
+test.after(async () => {
+  await vite.close();
+  dom.window.close();
+});
+
+const t = (id, values) => translate("en-US", id, values);
+const setModeCommand = "metawork.tasks.setApprovalMode";
+const respondCommand = "metawork.tasks.respondUi";
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * Asserts that nothing is shown, comparing presence and never the element:
+ * a failed assert.equal on a jsdom element builds its message by inspecting
+ * the element through its getters, the whole document and React's fibers
+ * included, which runs to gigabytes in a second.
+ */
+function assertNotShown(element, what) {
+  assert.ok(element === null, `${what} is still shown`);
+}
+
+/** A permission request of the Task's current Run, waiting for a person. */
+function permissionRequest(requestId = "11") {
+  return {
+    requestId,
+    runId: "7",
+    order: "90",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    args: "npm test",
+    presentation: null,
+    availableChoices: ["deny_once", "allow_once"],
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest",
+    candidate: null,
+    remember: null,
+    reason: null,
+    unattendedDeadlineUnixMs: null,
+  };
+}
+
+/**
+ * The whole App over an AppConnection the test drives. The session connects
+ * in generation "1" with one Task, "Approval task", opened. `refreshes`
+ * holds each wait for a committed view, which the test ends; `sent` records
+ * the approval commands the transport was given, answered by `replies`.
+ */
+async function renderApp(ctx, { task = {}, replies = {} } = {}) {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const refreshes = [];
+  ctx.mock.method(AppConnection.prototype, "refresh", () => {
+    const gate = deferred();
+    refreshes.push(gate);
+    return gate.promise;
+  });
+  for (const [name, fn] of Object.entries({
+    available: () => true,
+    onShortcut: () => () => {},
+    onHostSignal: () => () => {},
+    onTaskOpen: () => () => {},
+    onFileDrop: () => () => {},
+  }))
+    ctx.mock.method(BridgeClient.prototype, name, fn);
+  const sent = [];
+  const invoke = BridgeClient.prototype.invoke;
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "invoke",
+    function (command, payload, ...rest) {
+      if (command === setModeCommand || command === respondCommand) {
+        sent.push([command, payload]);
+        const reply = replies[command];
+        return reply ? reply(payload) : new Promise(() => {});
+      }
+      return invoke.call(this, command, payload, ...rest);
+    },
+  );
+
+  const snapshot = structuredClone(fixture);
+  const source = snapshot.tasks[0];
+  Object.assign(source, {
+    title: "Approval task",
+    availableApprovalModes: ["manual", "auto_review", "full_access"],
+    ...task,
+  });
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(App),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const connection = () => connections.at(-1);
+  const raise = (name, ...values) =>
+    act(() => connection().callbacks[name](...values));
+  const view = () => productStateFixture(snapshot, connection().scope);
+  let generation = "1";
+  /** The Host's snapshot, as the connection delivers its next revision. */
+  const publish = () => {
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return raise("onSnapshot", view(), generation);
+  };
+  /** A new connection generation, connected as AppConnection does it. */
+  const connect = async (next) => {
+    generation = next;
+    await raise("onGeneration", next);
+    await raise("onSecurityInvalidated", "1", next);
+    await publish();
+    await raise("onReady", true);
+    await raise("onStatus", { kind: "connected", recovered: false });
+  };
+  await connect("1");
+  const entry = await waitFor(() => {
+    const found = document.querySelector('[data-task-id="3"]');
+    assert.ok(found, "the Task is listed");
+    return found;
+  });
+  await act(async () =>
+    fireEvent.click(entry.querySelector("button") ?? entry),
+  );
+  await publish();
+  await waitFor(() =>
+    assert.match(
+      document.querySelector(".commandbar-task")?.textContent ?? "",
+      /Approval task/,
+    ),
+  );
+  return {
+    snapshot,
+    source,
+    sent,
+    refreshes,
+    raise,
+    publish,
+    connect,
+    /**
+     * The Host's next revision delivered inside the caller's act scope: it is
+     * accepted at once and rendered only when that scope ends.
+     */
+    accept: () => {
+      snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+      connection().callbacks.onSnapshot(view(), generation);
+    },
+    /** Waits until `count` waits for a committed view were asked for. */
+    refreshed: (count) => waitFor(() => assert.equal(refreshes.length, count)),
+  };
+}
+
+const modeTrigger = () =>
+  screen.getByRole("combobox", { name: t("permission.task.label") });
+
+async function chooseMode(label) {
+  const user = userEvent.setup({ document });
+  await user.click(modeTrigger());
+  await user.click(await screen.findByRole("option", { name: label }));
+}
+
+const modeStatus = () =>
+  document.querySelector(".task-approval-feedback")?.textContent ?? null;
+
+test("a mode change is sent once with the Task's CAS tokens and shows as pending", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: () => reply.promise },
+  });
+  await chooseMode(/Full access/);
+  assert.deepEqual(app.sent, [
+    [
+      setModeCommand,
+      {
+        taskId: "3",
+        targetMode: "full_access",
+        expectedBindingEpoch: app.source.binding.epoch,
+        expectedApprovalRevision: "1",
+      },
+    ],
+  ]);
+  assert.equal(modeTrigger().disabled, true);
+  assert.equal(modeStatus(), t("permission.change.pending"));
+  assert.equal(
+    feedbackStore.get().entries["permission:3"]?.id,
+    "feedback.pending",
+  );
+  assert.equal(app.refreshes.length, 0);
+});
+
+const notices = () =>
+  [...document.querySelectorAll(".feedback-notice")]
+    .map((notice) => notice.textContent)
+    .join("\n");
+
+const accepted = (approvalRevision = "2") => ({
+  accepted: true,
+  taskId: "3",
+  approvalRevision,
+  reason: null,
+});
+
+test("an accepted change updates its request before it waits for the committed view", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: async () => accepted() },
+  });
+  await chooseMode(/Full access/);
+  await app.refreshed(1);
+  // The view the command waits for already holds the Host's failure: only a
+  // request already waiting for its snapshot takes it as its own.
+  app.source.approvalResult = {
+    revision: "2",
+    outcome: "failed",
+    reason: "budget_required",
+  };
+  await app.publish();
+  assert.equal(modeStatus(), t("permission.change.failure.budget_required"));
+  assert.equal(modeTrigger().disabled, false);
+  // The menu shows the Host's failure; the command bar repeats nothing.
+  assert.equal(feedbackStore.get().entries["permission:3"], undefined);
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(app.refreshes.length, 1);
+});
+
+test("a rejected change shows the Host's reason, frees the menu and waits for the committed view", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: {
+      [setModeCommand]: async () => ({
+        accepted: false,
+        taskId: "3",
+        approvalRevision: null,
+        reason: "stale_revision",
+      }),
+    },
+  });
+  await chooseMode(/Full access/);
+  await app.refreshed(1);
+  await waitFor(() =>
+    assert.ok(
+      notices().includes(t("permission.change.rejection.stale_revision")),
+    ),
+  );
+  assert.equal(modeTrigger().disabled, false);
+  assert.equal(modeStatus(), null);
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(app.refreshes.length, 1);
+});
+
+test("a lost response asks to synchronize; Refresh releases a change the Host does not show", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: {
+      [setModeCommand]: async () => {
+        throw new Error("the response was lost");
+      },
+    },
+  });
+  await chooseMode(/Full access/);
+  await app.refreshed(1);
+  assert.equal(
+    modeStatus(),
+    `${t("permission.change.sync_required")}${t("permission.change.refresh")}`,
+  );
+  // That wait failing is the connection's to report.
+  await act(async () => app.refreshes[0].reject(new Error("no view")));
+  assert.equal(modeTrigger().disabled, true);
+  await app.publish();
+  // A snapshot with no trace of the change does not end it on its own.
+  assert.equal(modeTrigger().disabled, true);
+  fireEvent.click(
+    screen.getByRole("button", { name: t("permission.change.refresh") }),
+  );
+  await app.refreshed(2);
+  assert.equal(notices(), "");
+  await act(async () => app.refreshes[1].resolve());
+  await waitFor(() =>
+    assert.ok(notices().includes(t("permission.change.not_confirmed"))),
+  );
+  assert.equal(modeStatus(), null);
+  assert.equal(modeTrigger().disabled, false);
+  assert.equal(app.sent.length, 1);
+});
+
+test("a committed view that cannot be read after an acceptance asks to synchronize", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: async () => accepted() },
+  });
+  await chooseMode(/Full access/);
+  await app.refreshed(1);
+  assert.equal(modeStatus(), t("permission.change.pending"));
+  await act(async () => app.refreshes[0].reject(new Error("no view")));
+  await app.refreshed(2);
+  assert.equal(
+    modeStatus(),
+    `${t("permission.change.sync_required")}${t("permission.change.refresh")}`,
+  );
+  // The second wait is not this command's to report either.
+  await act(async () => app.refreshes[1].reject(new Error("no view")));
+  assert.equal(app.refreshes.length, 2);
+  assert.equal(app.sent.length, 1);
+});
+
+async function answeredInNewerGeneration(ctx, settle) {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: () => reply.promise },
+  });
+  await chooseMode(/Full access/);
+  assert.equal(modeTrigger().disabled, true);
+  await app.connect("2");
+  // The new generation starts with no request of the old one.
+  await waitFor(() => assert.equal(modeTrigger().disabled, false));
+  assert.equal(modeStatus(), null);
+  await act(async () => settle(reply));
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(modeStatus(), null);
+  assert.equal(modeTrigger().disabled, false);
+  assert.equal(feedbackStore.get().entries["permission:3"], undefined);
+  assert.equal(notices(), "");
+}
+
+test("a change accepted in a newer generation reads no committed view and shows nothing", (ctx) =>
+  answeredInNewerGeneration(ctx, (reply) => reply.resolve(accepted())));
+
+test("a change lost in a newer generation reads no committed view and shows nothing", (ctx) =>
+  answeredInNewerGeneration(ctx, (reply) =>
+    reply.reject(new Error("the old connection ended")),
+  ));
+
+// The approval step of snapshot acceptance (plan §7): it observes the
+// request as the snapshot is accepted, before the commit that shows that
+// snapshot, and after the account's step.
+
+test("a request is observed as its snapshot is accepted, before the commit that shows it", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: async () => accepted() },
+  });
+  await chooseMode(/Full access/);
+  await app.refreshed(1);
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(modeStatus(), t("permission.change.pending"));
+  const renamed = () =>
+    /Renamed approval task/.test(
+      document.querySelector(".commandbar-task")?.textContent ?? "",
+    );
+  let observed = null;
+  const stop = feedbackStore.subscribe(() => {
+    if (observed || feedbackStore.get().entries["permission:3"]) return;
+    observed = {
+      revision: snapshotStore.get()?.revision ?? null,
+      renamed: renamed(),
+      pending: modeStatus() === t("permission.change.pending"),
+    };
+  });
+  try {
+    Object.assign(app.source, {
+      title: "Renamed approval task",
+      approvalMode: "full_access",
+      approvalRevision: "2",
+      approvalResult: { revision: "2", outcome: "completed", reason: null },
+    });
+    await app.publish();
+    await waitFor(() => assert.equal(renamed(), true));
+  } finally {
+    stop();
+  }
+  // The completed change ended its pending feedback with that snapshot
+  // accepted and before any commit showed it: the change and the snapshot
+  // render together.
+  assert.deepEqual(observed, {
+    revision: app.snapshot.revision,
+    renamed: false,
+    pending: true,
+  });
+  assert.equal(modeStatus(), null);
+  assert.equal(modeTrigger().disabled, false);
+});
+
+test("the approval step follows the account's: its announcement is the one read", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: async () => accepted() },
+  });
+  await chooseMode(/Full access/);
+  await app.refreshed(1);
+  await act(async () => app.refreshes[0].resolve());
+  const order = [];
+  let last = feedbackStore.get().entries;
+  const stop = feedbackStore.subscribe(() => {
+    const next = feedbackStore.get().entries;
+    for (const key of ["account:operation", "permission:3"])
+      if (next[key] !== last[key]) order.push(key);
+    last = next;
+  });
+  try {
+    // One snapshot ends both: the account fails, and another change
+    // superseded this one.
+    app.snapshot.account.errorCode = "metask_rate_limited";
+    Object.assign(app.source, {
+      approvalMode: "auto_review",
+      approvalRevision: "3",
+      approvalResult: { revision: "3", outcome: "completed", reason: null },
+    });
+    await app.publish();
+  } finally {
+    stop();
+  }
+  assert.deepEqual(order, ["account:operation", "permission:3"]);
+  const announced = document.querySelector(
+    ".commandbar-alert-slot [role=status]",
+  );
+  assert.equal(announced?.textContent, t("permission.change.not_confirmed"));
+});
+
+test("an approval change holds the Task's other mutations while it is in flight", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    task: {
+      currentRunPhase: null,
+      activeOperation: null,
+      compactBlocker: null,
+    },
+    replies: { [setModeCommand]: () => reply.promise },
+  });
+  Object.assign(app.source.runs[0], {
+    phase: "completed",
+    activity: null,
+    terminal: {
+      outcome: "completed",
+      cause: null,
+      diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      feedback: {
+        guidance: "none",
+        reason: null,
+        offerInputPreparation: false,
+      },
+      environmentFault: null,
+      modelError: null,
+    },
+  });
+  app.source.currentRunId = null;
+  await app.publish();
+  const compact = async () => {
+    const input = screen.getByRole("combobox", { name: "" });
+    fireEvent.change(input, { target: { value: "/compact" } });
+    const option = await screen.findByRole("option", {
+      name: /Compact context/,
+    });
+    const disabled = option.getAttribute("aria-disabled") === "true";
+    fireEvent.change(input, { target: { value: "" } });
+    return disabled;
+  };
+  assert.equal(await compact(), false);
+  await chooseMode(/Full access/);
+  // The Renderer's own request holds the Task.
+  assert.equal(await compact(), true);
+  await act(async () => reply.resolve(accepted()));
+  // So does the Host's change, once its snapshot shows it. (Typing in the
+  // Composer waits for views of its own: this test ends them all.)
+  Object.assign(app.source, {
+    availableApprovalModes: [],
+    approvalChange: {
+      revision: "2",
+      targetMode: "full_access",
+      state: "pending",
+    },
+  });
+  await app.publish();
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+  });
+  assert.equal(await compact(), true);
+  Object.assign(app.source, {
+    approvalMode: "full_access",
+    approvalRevision: "2",
+    approvalChange: null,
+    approvalResult: { revision: "2", outcome: "completed", reason: null },
+    availableApprovalModes: ["manual", "auto_review", "full_access"],
+  });
+  await app.publish();
+  assert.equal(await compact(), false);
+});
+
+// The answer to a permission request (ApprovalPanel).
+
+async function renderRequest(ctx, replies) {
+  const app = await renderApp(ctx, {
+    task: { currentRunPhase: "waiting_ui", pendingUi: permissionRequest() },
+    replies,
+  });
+  Object.assign(app.source.runs[0], {
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+  });
+  await app.publish();
+  await screen.findByRole("button", { name: "Allow once" });
+  return app;
+}
+
+const allowOnce = () => screen.queryByRole("button", { name: "Allow once" });
+const responseStatus = () =>
+  document
+    .querySelector(".approval-frame [data-phase]")
+    ?.getAttribute("data-phase") ?? null;
+
+test("an answer is sent once and waits for the snapshot that settles the request", async (ctx) => {
+  const reply = deferred();
+  const app = await renderRequest(ctx, {
+    [respondCommand]: () => reply.promise,
+  });
+  fireEvent.click(allowOnce());
+  assert.deepEqual(app.sent, [
+    [
+      respondCommand,
+      {
+        taskId: "3",
+        runId: "7",
+        requestId: "11",
+        kind: "permission",
+        permission: "allow_once",
+      },
+    ],
+  ]);
+  await waitFor(() => assert.equal(responseStatus(), "sending"));
+  assert.equal(allowOnce().disabled, true);
+  fireEvent.click(allowOnce());
+  assert.equal(app.sent.length, 1);
+  await act(async () =>
+    reply.resolve({ taskId: "3", runId: "7", requestId: "11", answered: true }),
+  );
+  await app.refreshed(1);
+  assert.equal(responseStatus(), "awaiting_snapshot");
+  await act(async () => app.refreshes[0].resolve());
+  // A snapshot that still lists the request keeps it answered and locked.
+  await app.publish();
+  assert.equal(responseStatus(), "awaiting_snapshot");
+  assert.equal(allowOnce().disabled, true);
+  Object.assign(app.source, { pendingUi: null, currentRunPhase: "running" });
+  Object.assign(app.source.runs[0], {
+    phase: "running",
+    activity: { kind: "starting" },
+  });
+  await app.publish();
+  await waitFor(() => assertNotShown(allowOnce(), "the request"));
+  assert.equal(app.sent.length, 1);
+});
+
+test("a failed answer says so and can be given again", async (ctx) => {
+  let failing = true;
+  const app = await renderRequest(ctx, {
+    [respondCommand]: async () => {
+      if (failing) throw new Error("not delivered");
+      return { taskId: "3", runId: "7", requestId: "11", answered: true };
+    },
+  });
+  fireEvent.click(allowOnce());
+  await app.refreshed(1);
+  await waitFor(() => assert.equal(responseStatus(), "failed"));
+  assert.equal(
+    document
+      .querySelector(".approval-frame [data-phase]")
+      ?.getAttribute("role"),
+    "alert",
+  );
+  // The wait after a failure is the connection's to report.
+  await act(async () => app.refreshes[0].reject(new Error("no view")));
+  assert.equal(allowOnce().disabled, false);
+  failing = false;
+  fireEvent.click(allowOnce());
+  await app.refreshed(2);
+  assert.equal(app.sent.length, 2);
+  assert.equal(responseStatus(), "awaiting_snapshot");
+});
+
+test("an answer to a request the accepted snapshot no longer has is not sent, even before that snapshot renders", async (ctx) => {
+  const app = await renderRequest(ctx, {
+    [respondCommand]: async () => ({
+      taskId: "3",
+      runId: "7",
+      requestId: "11",
+      answered: true,
+    }),
+  });
+  const button = allowOnce();
+  // The Host settled the request without this person (an automatic review,
+  // or a scheduled run's deadline), and the person answers it on the panel
+  // still shown: the snapshot is accepted, not yet rendered.
+  Object.assign(app.source, { pendingUi: null, currentRunPhase: "running" });
+  Object.assign(app.source.runs[0], {
+    phase: "running",
+    activity: { kind: "starting" },
+  });
+  let clickedShown = null;
+  await act(() => {
+    app.accept();
+    clickedShown = button.isConnected && allowOnce() === button;
+    fireEvent.click(button);
+  });
+  // The click reached the panel of the commit before that snapshot.
+  assert.equal(clickedShown, true);
+  assert.deepEqual(app.sent, []);
+  await waitFor(() => assertNotShown(allowOnce(), "the request"));
+  assert.deepEqual(app.sent, []);
+});
