@@ -523,7 +523,8 @@ function AppContent() {
     return () => clearTimeout(timer);
   }, [searchHostQuery, searchOpen, searchQuery]);
 
-  const [skillsQuery, setSkillsQuery] = useState("");
+  // The search of the plugin pages, which Skills and MCP share.
+  const [pluginQuery, setPluginQuery] = useState("");
   const cancelMcpInstallation = useEventCallback(
     (id: string, revision: string) =>
       commitMcpMutation(() => client.cancelMcpInstallation(id, revision)),
@@ -539,7 +540,6 @@ function AppContent() {
         ),
       ),
   );
-  const [mcpQuery, setMcpQuery] = useState("");
   const [renameEditor, setRenameEditor] = useState<{
     taskId: string;
     draft: string;
@@ -6993,13 +6993,10 @@ function AppContent() {
             }
             sourceDiscovery={managementSkills.view?.sourceDiscovery ?? null}
             catalog={managementSkills.catalog}
-            query={skillsQuery}
+            query={pluginQuery}
             refreshRequest={skillRefreshRequest}
             disabled={bridgeUnavailable}
-            onQuery={(query) => {
-              setSkillsQuery(query);
-              setMcpQuery(query);
-            }}
+            onQuery={setPluginQuery}
             onRefresh={() => void refreshSkillsPageCatalog()}
             onSetEnabled={setPersonalSkillEnabled}
             onUseSkill={(asset) => {
@@ -7084,12 +7081,9 @@ function AppContent() {
               secretMaxBytes: snapshot.capabilities.mcpSecretMaxBytes,
               oauth: snapshot.capabilities.mcpOAuth,
             }}
-            query={mcpQuery}
+            query={pluginQuery}
             disabled={bridgeUnavailable || !snapshot.capabilities.mcpManagement}
-            onQuery={(query) => {
-              setSkillsQuery(query);
-              setMcpQuery(query);
-            }}
+            onQuery={setPluginQuery}
             onProbeHttpDraft={(generation, displayName, endpoint) =>
               client.probeMcpHttpDraft(generation, displayName, endpoint)
             }
