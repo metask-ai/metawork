@@ -32,6 +32,7 @@ import {
   type CustomModelActions,
 } from "./CustomModelsSettings.tsx";
 import { supportsCustomProviders } from "../../stores/model-setup.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import {
   GlobalInstructionsSettings,
   type GlobalInstructionsActions,
@@ -767,11 +768,17 @@ export function SettingsPage({
                   failureMessage={t("settings.models_reset_failed")}
                   actionAvailable
                   disabled={disabled || executionDisabled}
-                  onConfirm={async () =>
-                    (await onResetModels())
-                      ? null
-                      : t("settings.models_reset_failed")
-                  }
+                  onConfirm={async () => {
+                    try {
+                      return (await onResetModels())
+                        ? null
+                        : t("settings.models_reset_failed");
+                    } catch (error) {
+                      // A result of an older generation shows nothing.
+                      if (isStaleHostCommand(error)) return undefined;
+                      throw error;
+                    }
+                  }}
                 />
               )}
               {models.errorCode === "credentials_retained" && (

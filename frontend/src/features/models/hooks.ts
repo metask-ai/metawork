@@ -4,6 +4,7 @@ import type {
   ModelRef,
   ModelsView,
   ReasoningEffort,
+  ReasoningEffortResult,
 } from "../../contracts/contracts.ts";
 import type { BridgeClient } from "../../services/client.ts";
 import {
@@ -11,6 +12,7 @@ import {
   useHostCommandPending,
 } from "../../services/react/host-command.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
+import { settledValue } from "../../services/react/settled-value.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,
@@ -68,7 +70,13 @@ type ConfigurationHost = Pick<
   | "replaceCustomModel"
 >;
 
-/** The model configuration's commands, for the views that offer them. */
+/**
+ * The model configuration's commands, for the views that offer them. Each
+ * answers once the committed view is read. A command the Host refused
+ * answers `false`; one that failed, or that the session could not take,
+ * rejects; one whose answer arrives in a newer generation rejects with
+ * StaleHostCommandError, which the view shows nothing for.
+ */
 export type ModelConfiguration = {
   /** Asks for the catalog again, with its command bar feedback. */
   refreshCatalog(): void;
@@ -118,28 +126,36 @@ export function useModelConfiguration(
     refreshOnError: true,
   });
 
+  function run(
+    invoke: () => Promise<{ accepted: boolean; errorCode: string }>,
+  ) {
+    return command.run(invoke, { key: "models.configuration" });
+  }
+  /** A command whose answer a view awaits. */
   async function configure(
     invoke: () => Promise<{ accepted: boolean; errorCode: string }>,
   ) {
-    const outcome = await command.run(invoke, {
-      key: "models.configuration",
-    });
-    return outcome.kind === "settled" && outcome.value.accepted;
+    return (await settledValue(run(invoke))).accepted;
   }
 
   return {
     refreshCatalog() {
+      // The feedback begins before the command is asked for, so a refresh
+      // the session cannot take, or that another configuration command
+      // holds back, shows that it failed. One that ends in a newer
+      // generation settles nothing: the feedback was reset with it.
       const token = feedback.begin("models:catalog", { scope: "execution" });
-      void configure(() => client.refreshModelsCatalog()).then((accepted) =>
+      void run(() => client.refreshModelsCatalog()).then((outcome) => {
+        if (outcome.kind === "stale") return;
         feedback.settle(
           token,
-          accepted
+          outcome.kind === "settled" && outcome.value.accepted
             ? null
             : attentionStatus("model_setup.catalog_failed", {
                 scope: "execution",
               }),
-        ),
-      );
+        );
+      });
     },
     resetStore: (expectedRevision) =>
       configure(() => client.resetModelsStore(expectedRevision)),
@@ -155,21 +171,23 @@ export function useModelConfiguration(
         modelId: input.modelId,
         reviewRequired: true,
       };
-      await configure(async () => {
-        outcome = await editCustomModel(
-          client,
-          models,
-          async () => {
-            await refresh();
-            return snapshotStore.get()?.models ?? null;
-          },
-          input,
-        );
-        return {
-          accepted: outcome.accepted,
-          errorCode: outcome.accepted ? "none" : "invalid_provider",
-        };
-      });
+      await settledValue(
+        run(async () => {
+          outcome = await editCustomModel(
+            client,
+            models,
+            async () => {
+              await refresh();
+              return snapshotStore.get()?.models ?? null;
+            },
+            input,
+          );
+          return {
+            accepted: outcome.accepted,
+            errorCode: outcome.accepted ? "none" : "invalid_provider",
+          };
+        }),
+      );
       return outcome;
     },
     removeCustomModel: (
@@ -212,59 +230,48 @@ type EffortModel = Pick<
 
 /**
  * The reasoning effort of the model the composer shows: one choice at a
- * time, with its command bar feedback. A result or a failure awaits the
- * committed view before it shows.
+ * time in a generation, with its command bar feedback. A result or a
+ * failure awaits the committed view in its generation before it shows; one
+ * that ends in a newer generation shows nothing, and a choice can be made
+ * at once in the new one.
  */
-export function useReasoningEffort(feedback: ModelFeedback) {
+export function useReasoningEffort() {
   const client: Pick<BridgeClient, "setModelReasoningEffort"> = useHostClient();
-  const { unavailable, refresh } = useHostSession();
-  const [pending, setPending] = useState(false);
+  const command = useHostCommand<ReasoningEffortResult>({
+    exclusive: true,
+    refresh: true,
+    refreshOnError: true,
+  });
   async function select(
     option: EffortModel | undefined,
     effort: ReasoningEffort,
-    securityEpoch: string,
   ) {
-    if (!option?.reasoningEffort || unavailable || pending) return;
+    if (!option?.reasoningEffort) return;
     const audience = { scope: "execution" } as const;
-    const feedbackToken = feedback.begin(
-      `model-effort:${option.selectionId}`,
-      audience,
+    await command.run(
+      () => client.setModelReasoningEffort(option.modelRef, effort),
+      {
+        feedback: {
+          source: `model-effort:${option.selectionId}`,
+          audience,
+          settle: (result) =>
+            result.kind === "failed"
+              ? attentionStatus("model_picker.effort_not_saved", audience, {
+                  diagnostic: errorText(result.error),
+                })
+              : result.value.accepted
+                ? null
+                : attentionStatus(
+                    result.value.errorCode === "unavailable"
+                      ? "model_picker.effort_unavailable"
+                      : "model_picker.effort_not_saved",
+                    audience,
+                  ),
+        },
+      },
     );
-    setPending(true);
-    try {
-      const result = await client.setModelReasoningEffort(
-        option.modelRef,
-        effort,
-      );
-      // The Host result is already committed. A failed follow-up refresh is
-      // published by the connection owner, never reported as a failed
-      // operation.
-      await refresh().catch(() => undefined);
-      feedback.settle(
-        feedbackToken,
-        result.accepted
-          ? null
-          : attentionStatus(
-              result.errorCode === "unavailable"
-                ? "model_picker.effort_unavailable"
-                : "model_picker.effort_not_saved",
-              audience,
-            ),
-      );
-    } catch (error) {
-      await refresh().catch(() => undefined);
-      feedback.settle(
-        feedbackToken,
-        attentionStatus("model_picker.effort_not_saved", audience, {
-          diagnostic: errorText(error),
-        }),
-        securityEpoch,
-      );
-    } finally {
-      setPending(false);
-    }
   }
-  return { pending, select };
+  return { pending: command.pending, select };
 }
 
 /** What the model setup reads from where the person is and what they hold. */

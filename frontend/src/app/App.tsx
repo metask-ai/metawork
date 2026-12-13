@@ -595,7 +595,7 @@ function AppContent() {
     approvalRequestsRef.current.view(),
   );
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
-  const reasoningEffort = useReasoningEffort(feedbackWriter);
+  const reasoningEffort = useReasoningEffort();
   const {
     generation: bridgeGeneration,
     ready: bridgeReady,
@@ -5419,11 +5419,7 @@ function AppContent() {
         reasoningEffort={composerModelOption?.reasoningEffort ?? null}
         reasoningEffortPending={reasoningEffort.pending}
         onSelectReasoningEffort={(effort) =>
-          void reasoningEffort.select(
-            composerModelOption,
-            effort,
-            snapshot.securityEpoch,
-          )
+          void reasoningEffort.select(composerModelOption, effort)
         }
       />
     </>

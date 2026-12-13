@@ -29,6 +29,7 @@ import {
   protocolFromEndpoint,
   suggestChatCompletionsEndpoint,
 } from "./model-connection.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { declareImageInput } from "../../stores/model-declaration.ts";
 import type {
   CustomModelEditInput,
@@ -357,7 +358,9 @@ export function CustomModelsSettings({
           setFailed(true);
         }
       }
-    } catch {
+    } catch (error) {
+      // A result of an older generation is not this form's to show.
+      if (isStaleHostCommand(error)) return;
       if (version === dialogVersion.current) {
         setDraft((current) => (current ? { ...current, apiKey: "" } : null));
         setFailed(true);
@@ -422,7 +425,8 @@ export function CustomModelsSettings({
           setFailed(true);
           setSavedParts(outcome.applied);
         }
-      } catch {
+      } catch (error) {
+        if (isStaleHostCommand(error)) return;
         if (version === dialogVersion.current) {
           close();
           setReviewNotice(true);
@@ -485,8 +489,8 @@ export function CustomModelsSettings({
       );
       if (success) setRemoval(null);
       else setFailed(true);
-    } catch {
-      setFailed(true);
+    } catch (error) {
+      if (!isStaleHostCommand(error)) setFailed(true);
     } finally {
       setPending(false);
     }
@@ -580,7 +584,8 @@ export function CustomModelsSettings({
                         modelId: model.id,
                         name: model.displayName || model.id,
                       });
-                  } catch {
+                  } catch (error) {
+                    if (isStaleHostCommand(error)) return;
                     setTestFailure({
                       sourceId: source.id,
                       modelId: model.id,
