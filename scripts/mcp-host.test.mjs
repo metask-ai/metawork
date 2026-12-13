@@ -196,23 +196,23 @@ function mcpSnapshot(change = () => undefined) {
 }
 
 const requestNames = [
-  "cancelMcpInstallation",
-  "probeMcpHttpDraft",
-  "verifyAndAddMcpHttpDraft",
-  "createMcpHttpServer",
-  "updateMcpStdioConnection",
-  "updateMcpHttpConnection",
-  "renameMcpServer",
-  "approveMcpConnection",
-  "captureMcpSecret",
-  "authorizeMcpOAuth",
-  "cancelMcpAuthorization",
-  "setMcpServerEnabled",
-  "setMcpAllowedTools",
-  "removeMcpServer",
-  "testMcpConnection",
-  "applyMcpConfiguration",
-  "refreshMcpCatalog",
+  "cancelInstallation",
+  "probeHttpDraft",
+  "verifyAndAddHttpDraft",
+  "createHttpServer",
+  "updateStdioConnection",
+  "updateHttpConnection",
+  "renameServer",
+  "approveConnection",
+  "captureSecret",
+  "authorizeOAuth",
+  "cancelAuthorization",
+  "setServerEnabled",
+  "setAllowedTools",
+  "removeServer",
+  "testConnection",
+  "applyConfiguration",
+  "refreshCatalog",
 ];
 
 /**
@@ -235,15 +235,17 @@ async function renderHosted(ctx, view, replies = {}) {
     return gate.promise;
   });
   const sent = [];
-  const client = Object.fromEntries(
-    requestNames.map((name) => [
-      name,
-      (...values) => {
-        sent.push([name, ...values]);
-        return replies[name]?.(...values) ?? Promise.resolve(undefined);
-      },
-    ]),
-  );
+  const client = {
+    mcp: Object.fromEntries(
+      requestNames.map((name) => [
+        name,
+        (...values) => {
+          sent.push([name, ...values]);
+          return replies[name]?.(...values) ?? Promise.resolve(undefined);
+        },
+      ]),
+    ),
+  };
   render(
     createElement(
       I18nContext.Provider,
@@ -318,15 +320,13 @@ test("the page shows the committed snapshot's MCP view, and loads until it has o
 
 test("a change the Host saved waits for the committed view in its generation, then shows", async (ctx) => {
   const { refreshes, sent } = await renderMcp(ctx, mcpSnapshot(), {
-    setMcpServerEnabled: async () => ({
+    setServerEnabled: async () => ({
       outcome: "saved",
       desiredGeneration: "8",
     }),
   });
   fireEvent.click(toggle());
-  assert.deepEqual(sent, [
-    ["setMcpServerEnabled", "7", "github-binding", false],
-  ]);
+  assert.deepEqual(sent, [["setServerEnabled", "7", "github-binding", false]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(locked(toggle()), true);
   assert.equal(shown(disabledNotice), false);
@@ -337,7 +337,7 @@ test("a change the Host saved waits for the committed view in its generation, th
 
 test("a change the Host did not make reads no committed view", async (ctx) => {
   const { refreshes } = await renderMcp(ctx, mcpSnapshot(), {
-    setMcpServerEnabled: async () => ({
+    setServerEnabled: async () => ({
       outcome: "unchanged",
       desiredGeneration: "7",
     }),
@@ -351,7 +351,7 @@ test("a change the Host did not make reads no committed view", async (ctx) => {
 
 test("a failed change reads the committed view too, then shows the failure", async (ctx) => {
   const { refreshes } = await renderMcp(ctx, mcpSnapshot(), {
-    setMcpServerEnabled: async () => {
+    setServerEnabled: async () => {
       throw new Error("rejected");
     },
   });
@@ -364,10 +364,10 @@ test("a failed change reads the committed view too, then shows the failure", asy
 
 test("the catalog refresh reads the committed view after any result", async (ctx) => {
   const { refreshes, sent } = await renderMcp(ctx, mcpSnapshot(), {
-    refreshMcpCatalog: async () => ({ outcome: "rejected" }),
+    refreshCatalog: async () => ({ outcome: "rejected" }),
   });
   fireEvent.click(screen.getByRole("button", { name: "Refresh tools" }));
-  assert.deepEqual(sent, [["refreshMcpCatalog"]]);
+  assert.deepEqual(sent, [["refreshCatalog"]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(shown("The catalog refresh was rejected."), false);
   await act(async () => refreshes[0].resolve());
@@ -384,14 +384,14 @@ test("cancelling an authorization reads no committed view", async (ctx) => {
     };
   });
   const { refreshes, sent } = await renderMcp(ctx, snapshot, {
-    cancelMcpAuthorization: async () => ({ outcome: "cancelled" }),
+    cancelAuthorization: async () => ({ outcome: "cancelled" }),
   });
   fireEvent.click(screen.getByRole("button", { name: /Notion/ }));
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await waitFor(() =>
     assert.equal(shown("Local authorization wait cancelled."), true),
   );
-  assert.deepEqual(sent, [["cancelMcpAuthorization", "oauth-op-7"]]);
+  assert.deepEqual(sent, [["cancelAuthorization", "oauth-op-7"]]);
   assert.equal(refreshes.length, 0);
 });
 
@@ -400,7 +400,7 @@ test("cancelling an authorization reads no committed view", async (ctx) => {
 test("a result that arrives in a newer generation is dropped: no refresh, nothing in flight", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderMcp(ctx, mcpSnapshot(), {
-    setMcpServerEnabled: () => reply.promise,
+    setServerEnabled: () => reply.promise,
   });
   fireEvent.click(toggle());
   await waitFor(() => assert.equal(locked(toggle()), true));
@@ -418,7 +418,7 @@ test("a result that arrives in a newer generation is dropped: no refresh, nothin
 test("a failure that arrives in a newer generation shows nothing", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderMcp(ctx, mcpSnapshot(), {
-    setMcpServerEnabled: () => reply.promise,
+    setServerEnabled: () => reply.promise,
   });
   fireEvent.click(toggle());
   await raise("onGeneration", "2");
@@ -448,7 +448,7 @@ test("a retry asked after the session became unavailable is not sent", async (ct
     state.mcp.runtimeAlignment = "restart_required";
   });
   const { raise, sent } = await renderMcp(ctx, snapshot, {
-    applyMcpConfiguration: async () => ({ outcome: "started" }),
+    applyConfiguration: async () => ({ outcome: "started" }),
   });
   await raise("onReady", false);
   fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
@@ -478,13 +478,13 @@ const cancelInstallation = () =>
 
 test("an installation card's change waits for the committed view in its generation", async (ctx) => {
   const { refreshes, sent } = await renderRunInstallations(ctx, {
-    cancelMcpInstallation: async () => ({
+    cancelInstallation: async () => ({
       outcome: "saved",
       desiredGeneration: "10",
     }),
   });
   fireEvent.click(cancelInstallation());
-  assert.deepEqual(sent, [["cancelMcpInstallation", "installed-server", "2"]]);
+  assert.deepEqual(sent, [["cancelInstallation", "installed-server", "2"]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(cancelInstallation().disabled, true);
   await act(async () => refreshes[0].resolve());
@@ -494,7 +494,7 @@ test("an installation card's change waits for the committed view in its generati
 test("an installation card in a newer generation has nothing in flight, and the old result shows nothing", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderRunInstallations(ctx, {
-    cancelMcpInstallation: () => reply.promise,
+    cancelInstallation: () => reply.promise,
   });
   fireEvent.click(cancelInstallation());
   assert.equal(cancelInstallation().disabled, true);

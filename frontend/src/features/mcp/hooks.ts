@@ -14,26 +14,7 @@ import {
 import { useHostClient } from "../../services/react/host.tsx";
 
 /** The Host requests of MCP: the narrow port this feature uses. */
-type McpHost = Pick<
-  BridgeClient,
-  | "cancelMcpInstallation"
-  | "probeMcpHttpDraft"
-  | "verifyAndAddMcpHttpDraft"
-  | "createMcpHttpServer"
-  | "updateMcpStdioConnection"
-  | "updateMcpHttpConnection"
-  | "renameMcpServer"
-  | "approveMcpConnection"
-  | "captureMcpSecret"
-  | "authorizeMcpOAuth"
-  | "cancelMcpAuthorization"
-  | "setMcpServerEnabled"
-  | "setMcpAllowedTools"
-  | "removeMcpServer"
-  | "testMcpConnection"
-  | "applyMcpConfiguration"
-  | "refreshMcpCatalog"
->;
+type McpHost = Pick<BridgeClient, "mcp">;
 
 /** What a command that may change the desired configuration returns. */
 type McpChange =
@@ -91,7 +72,7 @@ function useSend<T>(options: HostCommandOptions<T>): Send<T> {
 function installationCommands(client: McpHost, send: Send<McpChange>) {
   return {
     cancelInstallation: (id: string, revision: string) =>
-      send(() => client.cancelMcpInstallation(id, revision)),
+      send(() => client.mcp.cancelInstallation(id, revision)),
     captureInstallation: (
       generation: string,
       id: string,
@@ -99,7 +80,7 @@ function installationCommands(client: McpHost, send: Send<McpChange>) {
       secret: string,
     ) =>
       send(() =>
-        client.captureMcpSecret(
+        client.mcp.captureSecret(
           generation,
           id,
           { kind: "installation_credential", name: slot },
@@ -133,7 +114,7 @@ export function useMcpCommands() {
       endpoint: string,
     ) =>
       requested(() =>
-        client.probeMcpHttpDraft(generation, displayName, endpoint),
+        client.mcp.probeHttpDraft(generation, displayName, endpoint),
       ),
     verifyAndAddHttpDraft: (
       generation: string,
@@ -142,7 +123,7 @@ export function useMcpCommands() {
       headers: McpHttpDraftHeader[],
     ) =>
       changed(() =>
-        client.verifyAndAddMcpHttpDraft(
+        client.mcp.verifyAndAddHttpDraft(
           generation,
           displayName,
           endpoint,
@@ -150,14 +131,14 @@ export function useMcpCommands() {
         ),
       ),
     createOAuthHttp: (generation: string, input: McpHttpConnectionInput) =>
-      changed(() => client.createMcpHttpServer(generation, input)),
+      changed(() => client.mcp.createHttpServer(generation, input)),
     updateStdio: (
       generation: string,
       serverId: string,
       input: McpStdioConnectionInput,
     ) =>
       changed(() =>
-        client.updateMcpStdioConnection(generation, serverId, input),
+        client.mcp.updateStdioConnection(generation, serverId, input),
       ),
     updateHttp: (
       generation: string,
@@ -165,12 +146,12 @@ export function useMcpCommands() {
       input: McpHttpConnectionInput,
     ) =>
       changed(() =>
-        client.updateMcpHttpConnection(generation, serverId, input),
+        client.mcp.updateHttpConnection(generation, serverId, input),
       ),
     rename: (generation: string, serverId: string, displayName: string) =>
-      changed(() => client.renameMcpServer(generation, serverId, displayName)),
+      changed(() => client.mcp.renameServer(generation, serverId, displayName)),
     approve: (generation: string, serverId: string) =>
-      changed(() => client.approveMcpConnection(generation, serverId)),
+      changed(() => client.mcp.approveConnection(generation, serverId)),
     captureSecret: (
       generation: string,
       serverId: string,
@@ -178,26 +159,28 @@ export function useMcpCommands() {
       secret: string,
     ) =>
       changed(() =>
-        client.captureMcpSecret(generation, serverId, slot, secret),
+        client.mcp.captureSecret(generation, serverId, slot, secret),
       ),
     authorize: (generation: string, serverId: string) =>
-      requested(() => client.authorizeMcpOAuth(generation, serverId)),
+      requested(() => client.mcp.authorizeOAuth(generation, serverId)),
     cancelAuthorization: (operationId: string) =>
-      requested(() => client.cancelMcpAuthorization(operationId)),
+      requested(() => client.mcp.cancelAuthorization(operationId)),
     setEnabled: (generation: string, serverId: string, enabled: boolean) =>
-      changed(() => client.setMcpServerEnabled(generation, serverId, enabled)),
+      changed(() => client.mcp.setServerEnabled(generation, serverId, enabled)),
     setAllowedTools: (
       generation: string,
       serverId: string,
       toolNames: string[],
     ) =>
-      changed(() => client.setMcpAllowedTools(generation, serverId, toolNames)),
+      changed(() =>
+        client.mcp.setAllowedTools(generation, serverId, toolNames),
+      ),
     remove: (generation: string, serverId: string) =>
-      changed(() => client.removeMcpServer(generation, serverId)),
+      changed(() => client.mcp.removeServer(generation, serverId)),
     test: (generation: string, serverId: string) =>
-      published(() => client.testMcpConnection(generation, serverId)),
+      published(() => client.mcp.testConnection(generation, serverId)),
     apply: (serverId?: string) =>
-      published(() => client.applyMcpConfiguration(serverId)),
-    refresh: () => published(() => client.refreshMcpCatalog()),
+      published(() => client.mcp.applyConfiguration(serverId)),
+    refresh: () => published(() => client.mcp.refreshCatalog()),
   };
 }

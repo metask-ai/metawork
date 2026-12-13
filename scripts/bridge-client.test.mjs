@@ -600,7 +600,7 @@ test("MCP native approval remains user-controlled instead of command-timed", asy
     ),
     commandTimeoutMs: 5,
   });
-  assert.deepEqual(await client.approveMcpConnection("7", "server-1"), {
+  assert.deepEqual(await client.mcp.approveConnection("7", "server-1"), {
     outcome: "cancelled",
     desiredGeneration: null,
   });
@@ -663,7 +663,7 @@ test("MCP management uses only typed revision 1 commands", async () => {
     headerNames: [],
     registration: { kind: "automatic" },
   };
-  await client.createMcpStdioServer("7", {
+  await client.mcp.createStdioServer("7", {
     displayName: "Files",
     negotiation: "modern_only",
     timeoutMs: 5000,
@@ -673,12 +673,12 @@ test("MCP management uses only typed revision 1 commands", async () => {
     environmentNames: ["TOKEN"],
   });
   assert.deepEqual(
-    await client.probeMcpHttpDraft("7", http.displayName, http.endpoint),
+    await client.mcp.probeHttpDraft("7", http.displayName, http.endpoint),
     { outcome: "redirected", endpoint: "https://mcp.example.test/connect" },
   );
   const headers = [{ name: "Authorization", value: "Bearer fixture-draft" }];
   assert.deepEqual(
-    await client.verifyAndAddMcpHttpDraft(
+    await client.mcp.verifyAndAddHttpDraft(
       "7",
       http.displayName,
       http.endpoint,
@@ -686,11 +686,11 @@ test("MCP management uses only typed revision 1 commands", async () => {
     ),
     { outcome: "failed" },
   );
-  await client.createMcpHttpServer("7", http);
-  await client.updateMcpHttpConnection("7", "server-1", http);
-  await client.renameMcpServer("7", "server-1", "Search API");
-  await client.approveMcpConnection("7", "server-1");
-  await client.captureMcpSecret(
+  await client.mcp.createHttpServer("7", http);
+  await client.mcp.updateHttpConnection("7", "server-1", http);
+  await client.mcp.renameServer("7", "server-1", "Search API");
+  await client.mcp.approveConnection("7", "server-1");
+  await client.mcp.captureSecret(
     "7",
     "server-1",
     {
@@ -698,15 +698,15 @@ test("MCP management uses only typed revision 1 commands", async () => {
     },
     "fixture-client-secret",
   );
-  await client.authorizeMcpOAuth("7", "server-1");
-  await client.cancelMcpAuthorization("oauth-op");
-  await client.setMcpServerEnabled("7", "server-1", true);
-  await client.setMcpAllowedTools("7", "server-1", ["search", "fetch"]);
-  await client.removeMcpServer("7", "server-1");
-  await client.testMcpConnection("7", "server-1");
-  await client.applyMcpConfiguration();
-  await client.applyMcpConfiguration("server-1");
-  await client.refreshMcpCatalog();
+  await client.mcp.authorizeOAuth("7", "server-1");
+  await client.mcp.cancelAuthorization("oauth-op");
+  await client.mcp.setServerEnabled("7", "server-1", true);
+  await client.mcp.setAllowedTools("7", "server-1", ["search", "fetch"]);
+  await client.mcp.removeServer("7", "server-1");
+  await client.mcp.testConnection("7", "server-1");
+  await client.mcp.applyConfiguration();
+  await client.mcp.applyConfiguration("server-1");
+  await client.mcp.refreshCatalog();
 
   assert.deepEqual(calls, [
     {
@@ -1508,14 +1508,17 @@ test("MCP installation cancellation carries exact identity and strict results", 
       return result;
     }),
   });
-  assert.deepEqual(await client.cancelMcpInstallation("server-1", "7"), result);
+  assert.deepEqual(
+    await client.mcp.cancelInstallation("server-1", "7"),
+    result,
+  );
   assert.deepEqual(calls[0], {
     command: "metawork.mcp.cancelInstallation",
     payload: { serverId: "server-1", installationRevision: "7" },
   });
   result = { outcome: "saved", desiredGeneration: "9", secret: "unexpected" };
   await assert.rejects(
-    client.cancelMcpInstallation("server-1", "7"),
+    client.mcp.cancelInstallation("server-1", "7"),
     /Invalid Host contract/,
   );
 });
