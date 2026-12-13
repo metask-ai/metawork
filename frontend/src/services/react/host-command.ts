@@ -62,6 +62,15 @@ export type HostCommandOptions<T> = {
   refresh?: boolean | ((result: T) => boolean);
   /** After a failure, wait for the next committed view too. */
   refreshOnError?: boolean;
+  /**
+   * What this instance's calls belong to. Every call belongs to the
+   * generation it began in; with "securityEpoch", to the security epoch it
+   * began in as well, for commands about the Host content one epoch shows
+   * (the account's own). When either moves, the call's result is `stale`
+   * and what it holds in flight (`pending`, its key) stops counting at once,
+   * as a new generation does for every call.
+   */
+  fence?: "generation" | "securityEpoch";
 };
 
 /** A result the caller may show: the command's own, in its generation. */
@@ -120,15 +129,37 @@ function wantsRefresh<T>(
   return typeof refresh === "function" ? refresh(value) : refresh === true;
 }
 
-/** The outcome of one call, judged against the generation it began in. */
+/**
+ * Where a call counts as in flight: its generation, and the security epoch
+ * when its instance is fenced by it (null otherwise).
+ */
+type CallFence = { generation: string; securityEpoch: string | null };
+
+function callFence<T>(options: HostCommandOptions<T>, now: HostFence) {
+  return {
+    generation: now.generation,
+    securityEpoch: options.fence === "securityEpoch" ? now.securityEpoch : null,
+  };
+}
+
+/** Whether a call that began at `call` still belongs to the fence `now`. */
+function stillCurrent(call: CallFence, now: HostFence): boolean {
+  return (
+    call.generation === now.generation &&
+    (call.securityEpoch === null || call.securityEpoch === now.securityEpoch)
+  );
+}
+
+/** The outcome of one call, judged against the fence it began in. */
 async function outcomeOf<T>(
   call: () => Promise<T>,
   began: HostFence,
+  fenced: CallFence,
   options: HostCommandOptions<T>,
   runtime: HostRuntime,
   refresh: HostSession["refresh"],
 ): Promise<HostCommandOutcome<T>> {
-  const current = () => runtime.fence().generation === began.generation;
+  const current = () => stillCurrent(fenced, runtime.fence());
   let value: T;
   try {
     value = await call();
@@ -158,9 +189,10 @@ async function outcomeOf<T>(
 /**
  * Runs Host commands for a UI, owning what every one of them needs
  * (plan §5.3): the continuation after an await belongs to the generation it
- * began in, and an older one's result never reaches the caller (`stale`);
- * in-flight state is counted by generation, so a new generation starts with
- * none; the committed view is awaited in the same generation; command bar
+ * began in (and, `fence: "securityEpoch"`, its security epoch), and an
+ * older one's result never reaches the caller (`stale`); in-flight state is
+ * counted by that fence, so a new generation starts with none; the
+ * committed view is awaited in the same generation; command bar
  * feedback begins and settles in pairs. It does not retry and passes the
  * Host's rejection on as `failed`.
  *
@@ -179,9 +211,9 @@ export function useHostCommand<T>(
     latest.current = { options, session };
   });
   // This instance's calls in flight: counted now for `exclusive`, and as
-  // state, by the generation each began in, for `pending`.
-  const inFlight = useRef(new Map<string, number>());
-  const [began, setBegan] = useState<readonly string[]>([]);
+  // state, by the fence each began in, for `pending`.
+  const inFlight = useRef(new Set<CallFence>());
+  const [began, setBegan] = useState<readonly CallFence[]>([]);
 
   const run = useCallback(
     async <R extends T>(
@@ -195,17 +227,16 @@ export function useHostCommand<T>(
       if (
         options.exclusive &&
         (key
-          ? runtime.isPending(fence.generation, key)
-          : (inFlight.current.get(fence.generation) ?? 0) > 0)
+          ? runtime.isPending(fence, key)
+          : [...inFlight.current].some((entry) => stillCurrent(entry, fence)))
       )
         return { kind: "busy" };
 
-      inFlight.current.set(
-        fence.generation,
-        (inFlight.current.get(fence.generation) ?? 0) + 1,
-      );
-      setBegan((current) => [...current, fence.generation]);
-      if (key) runtime.beginPending(fence.generation, key);
+      const fenced: CallFence = callFence(options, fence);
+      inFlight.current.add(fenced);
+      setBegan((current) => [...current, fenced]);
+      if (key)
+        runtime.beginPending(fenced.generation, key, fenced.securityEpoch);
       const port = feedback ? runtime.feedback() : null;
       const settle =
         port && feedback
@@ -215,6 +246,7 @@ export function useHostCommand<T>(
         const outcome = await outcomeOf(
           call,
           fence,
+          fenced,
           options,
           runtime,
           session.refresh,
@@ -227,30 +259,28 @@ export function useHostCommand<T>(
           settle(feedback.settle(outcome), fence.securityEpoch);
         return outcome;
       } finally {
-        const count = inFlight.current.get(fence.generation) ?? 0;
-        if (count > 1) inFlight.current.set(fence.generation, count - 1);
-        else inFlight.current.delete(fence.generation);
-        setBegan((current) => {
-          const index = current.indexOf(fence.generation);
-          return index < 0
-            ? current
-            : [...current.slice(0, index), ...current.slice(index + 1)];
-        });
-        if (key) runtime.endPending(fence.generation, key);
+        inFlight.current.delete(fenced);
+        setBegan((current) => current.filter((entry) => entry !== fenced));
+        if (key)
+          runtime.endPending(fenced.generation, key, fenced.securityEpoch);
       }
     },
     [runtime],
   );
 
-  return { run, pending: began.includes(session.generation) };
+  return {
+    run,
+    pending: began.some((entry) => stillCurrent(entry, session)),
+  };
 }
 
 /**
- * Whether a registered command is in flight in the current generation, for
- * any feature to observe (TanStack's `useIsMutating({ mutationKey })`). Only
+ * Whether a registered command is in flight now, for any feature to observe
+ * (TanStack's `useIsMutating({ mutationKey })`): in the current generation,
+ * and for a call fenced by the security epoch, in the current one. Only
  * `run` with that `key` enters it.
  */
 export function useHostCommandPending(key: HostCommandKey): boolean {
-  const { generation } = useHostSession();
-  return isPending(useHostPendingEntries(), generation, key);
+  const { generation, securityEpoch } = useHostSession();
+  return isPending(useHostPendingEntries(), generation, key, securityEpoch);
 }
