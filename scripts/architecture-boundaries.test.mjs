@@ -3385,7 +3385,12 @@ test("Product Task kernels have one physical home without taking the executor", 
   );
   assert.match(recoveryJob, /pub const CommitAuthority = struct/);
   assert.match(recoveryJob, /pub fn commitAllowed\(/);
-  assert.match(taskRuntime, /recovery_job\.commitAllowed\(/);
+  // Recovery settles its candidates in recovery_runtime.zig, Task's own
+  // module.
+  assert.match(
+    read("src/product/task/recovery_runtime.zig"),
+    /recovery_job\.commitAllowed\(/,
+  );
   assert.doesNotMatch(
     recoveryJob,
     /route: agent\.SessionRestoreRoute|candidate\.route/,
