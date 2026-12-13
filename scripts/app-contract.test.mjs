@@ -1954,6 +1954,39 @@ test("a terminal that shows no environment fault accepts the Host fixture", () =
   }
 });
 
+test("a terminal whose fault sits at the bounds history accepts decodes from the Host fixture", () => {
+  // The longest tool and code a Run keeps, and an empty code: Task's
+  // acceptance, history validation and this decoder hold the same bounds.
+  const cases = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/control/environment_fault_bounds.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(cases.length, 2);
+  for (const expected of cases) {
+    assert.equal(
+      new TextEncoder().encode(expected.environmentFault.tool).length,
+      64,
+    );
+    const value = clone(fixture);
+    const task = value.tasks[0];
+    task.activeOperation = null;
+    task.currentRunId = "0";
+    task.currentRunPhase = null;
+    task.runs[0].phase = expected.outcome;
+    task.runs[0].activity = null;
+    task.runs[0].terminal = expected;
+    assert.deepEqual(
+      decodeAppSnapshot(value).tasks[0].runs[0].terminal,
+      expected,
+    );
+  }
+});
+
 test("an environment-breaker terminal names its fault and matching guidance", () => {
   const base = clone(fixture);
   const task = base.tasks[0];

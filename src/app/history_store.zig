@@ -37,14 +37,14 @@ test "SQLite history retains more than 128 credentials without truncating securi
     for (&buffers, &values, 0..) |*buffer, *value, index| {
         value.* = try std.fmt.bufPrint(buffer, "renewal-fixture-{d}", .{index});
     }
-    try std.testing.expect(store.syncCredentials(&values, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&values, true, .{}).ready.?);
     try std.testing.expectEqual(@as(usize, 140), store.credentials.items.len);
     try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
     const loaded = try product.loadHistory(arena.allocator(), a, store.database.?.capability(), store.limits);
     try std.testing.expect(!try wire.security.contains(a, loaded.value, values[139]));
-    try std.testing.expect(!store.syncCredentials(values[0..1], false, .{}).ready);
+    try std.testing.expect(!store.syncCredentials(values[0..1], false, .{}).ready.?);
     try std.testing.expectEqual(@as(usize, 140), store.credentials.items.len);
-    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
     try std.testing.expectEqual(@as(usize, 0), store.credentials.items.len);
 }
 
@@ -85,15 +85,15 @@ test "SQLite history pending maintenance owns a credential after its execution c
     defer a.free(execution_copy);
     // Failure to prepare the SQL maintenance transaction leaves it pending.
     store.random_fault = true;
-    try std.testing.expect(!store.syncCredentials(&.{execution_copy}, true, .{}).ready);
+    try std.testing.expect(!store.syncCredentials(&.{execution_copy}, true, .{}).ready.?);
     std.crypto.secureZero(u8, execution_copy);
-    try std.testing.expect(!store.syncCredentials(&.{}, true, .{}).ready);
+    try std.testing.expect(!store.syncCredentials(&.{}, true, .{}).ready.?);
     try std.testing.expectEqual(@as(usize, 1), store.credentials.items.len);
     const held = store.credentials.items[0];
     try std.testing.expect(!held.retained and held.pending);
     try std.testing.expectEqualStrings(secret, held.bytes[0..held.length]);
     store.random_fault = false;
-    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
     try std.testing.expectEqual(@as(usize, 0), store.credentials.items.len);
     const loaded = try product.loadHistory(arena.allocator(), a, store.database.?.capability(), store.limits);
     try std.testing.expect(!try wire.security.contains(a, loaded.value, secret));
@@ -105,7 +105,18 @@ pub const Store = struct {
     legacy: wire.FileStore,
     path: []u8,
     limits: wire.Limits,
+    /// The database, its repository and every commit or readback in flight.
+    /// Held for disk I/O, sometimes by the approval lane.
     mutex: std.Io.Mutex = .init,
+    /// The known credentials, their capacity fact and the security epoch.
+    /// Never held for disk I/O. Whoever holds `mutex` may take this lock to
+    /// read them; the reverse order is never taken.
+    credential_mutex: std.Io.Mutex = .init,
+    /// A credential change found `mutex` held: its holder runs the disk
+    /// maintenance before it releases the lock. Set before the change tries
+    /// the lock a second time; the holder looks again after it releases, so
+    /// a request made while it let go is never lost.
+    maintenance_due: std.atomic.Value(bool) = .init(false),
     database: ?*sqlite.Database = null,
     initial_migrations_applied: u32 = 0,
     repository: ?product.HistoryRepository = null,
@@ -390,39 +401,119 @@ pub const Store = struct {
     }
 
     pub fn commit(self: *Store, candidate: *wire.Candidate, confirmed: bool) wire.Commit {
-        return self.commitGeneration(candidate, self.security_epoch, confirmed);
+        return self.commitGeneration(candidate, self.currentEpoch(), confirmed);
     }
 
+    /// A confirmed commit returns the same outcomes as an ordinary one: an
+    /// unknown outcome is read back by the writer's background job through
+    /// `resolve`, never here.
     pub fn commitGeneration(self: *Store, candidate: *wire.Candidate, epoch: u64, confirmed: bool) wire.Commit {
+        _ = confirmed;
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.security_epoch == 0 or epoch != self.security_epoch) return .failed;
-        return self.commitLocked(candidate, confirmed);
+        defer self.unlockDatabase();
+        const current = self.currentEpoch();
+        if (current == 0 or epoch != current) return .failed;
+        return self.commitLocked(candidate);
     }
 
-    fn commitLocked(self: *Store, candidate: *wire.Candidate, confirmed: bool) wire.Commit {
+    fn currentEpoch(self: *Store) u64 {
+        self.credential_mutex.lockUncancelable(self.io);
+        defer self.credential_mutex.unlock(self.io);
+        return self.security_epoch;
+    }
+
+    /// Releases the database, first running the maintenance a credential
+    /// change asked for while the lock was held. A change that asked just as
+    /// the check found nothing set its request before it tried the lock
+    /// again, so the look after the release sees it: then this thread takes
+    /// the lock back if it is free, and whoever holds it otherwise runs it.
+    fn unlockDatabase(self: *Store) void {
+        while (true) {
+            if (self.maintenance_due.swap(false, .seq_cst)) _ = self.maintenanceReady();
+            self.mutex.unlock(self.io);
+            if (!self.maintenance_due.load(.seq_cst) or !self.mutex.tryLock()) return;
+        }
+    }
+
+    /// Asks for maintenance without waiting for the database. Whether this
+    /// thread then holds `mutex`: if not, its holder runs the maintenance.
+    fn requestMaintenance(self: *Store) bool {
+        if (self.mutex.tryLock()) return true;
+        self.maintenance_due.store(true, .seq_cst);
+        return self.mutex.tryLock();
+    }
+
+    /// Whether every known credential is scrubbed from disk and memory and
+    /// the store takes writes. Runs the scrub; the caller holds `mutex`.
+    fn maintenanceReady(self: *Store) bool {
+        if (self.incompatible or self.pending != null or self.pending_publication != null or self.database == null) return false;
+        return self.sanitizePending() and self.credentialsSettled();
+    }
+
+    /// Owned copies of the known credentials, taken under their lock so a
+    /// scan over a whole candidate never holds it.
+    const KnownCredentials = struct {
+        allocator: std.mem.Allocator,
+        bytes: []u8,
+        values: [][]const u8,
+
+        fn deinit(self: KnownCredentials) void {
+            std.crypto.secureZero(u8, self.bytes);
+            self.allocator.free(self.bytes);
+            self.allocator.free(self.values);
+        }
+    };
+
+    fn copyCredentials(self: *Store, only_pending: bool) !KnownCredentials {
+        self.credential_mutex.lockUncancelable(self.io);
+        defer self.credential_mutex.unlock(self.io);
+        if (self.credential_capacity_failed or self.security_epoch == 0) return error.CredentialsUnavailable;
+        var total: usize = 0;
+        var count: usize = 0;
+        for (self.credentials.items) |slot| if (slot.length != 0 and (!only_pending or slot.pending)) {
+            total += slot.length;
+            count += 1;
+        };
+        const bytes = try self.allocator.alloc(u8, total);
+        errdefer self.allocator.free(bytes);
+        const values = try self.allocator.alloc([]const u8, count);
+        var offset: usize = 0;
+        var index: usize = 0;
+        for (self.credentials.items) |slot| if (slot.length != 0 and (!only_pending or slot.pending)) {
+            @memcpy(bytes[offset..][0..slot.length], slot.bytes[0..slot.length]);
+            values[index] = bytes[offset..][0..slot.length];
+            offset += slot.length;
+            index += 1;
+        };
+        return .{ .allocator = self.allocator, .bytes = bytes, .values = values };
+    }
+
+    fn commitLocked(self: *Store, candidate: *wire.Candidate) wire.Commit {
         candidate.token = null;
         candidate.failure = null;
         // A scoped request refused before prepare has not written any rows.
         const blocked: wire.Commit = if (candidate.header_scope != null) .failed else .outcome_unknown;
         if (self.pending_publication != null) return blocked;
         if (self.incompatible or self.restore_failed) return .failed;
-        if (self.pending != null and self.resolvePending() == .outcome_unknown) return blocked;
+        // An unknown write is read back only through `resolve`, by the
+        // writer's background job; a commit never does it on the way.
+        if (self.pending != null) return blocked;
         if (self.database == null or self.requires_reopen) self.refreshConfirmedWithCause() catch |err| {
             candidate.failure_origin = log.storageFailureOrigin(err);
             return .failed;
         };
-        if (self.credential_capacity_failed) return .failed;
-        for (self.credentials.items) |slot| if (slot.length != 0) {
-            if ((wire.security.contains(self.allocator, candidate.value, slot.bytes[0..slot.length]) catch true) or
-                (wire.security.contains(self.allocator, candidate.preserved, slot.bytes[0..slot.length]) catch true))
+        const known = self.copyCredentials(false) catch return .failed;
+        defer known.deinit();
+        for (known.values) |value| {
+            if ((wire.security.contains(self.allocator, candidate.value, value) catch true) or
+                (wire.security.contains(self.allocator, candidate.preserved, value) catch true))
             {
                 // Product projections redact every known credential, so one
                 // left in a candidate is MetaWork's own defect.
                 candidate.failure_origin = .internal;
                 return .failed;
             }
-        };
+        }
         const token = self.newToken() catch return .failed;
         var prepared = self.repository.?.prepareHeaders(candidate.value, candidate.preserved, token, candidate.header_scope) catch |err| {
             candidate.failure_origin = log.storageFailureOrigin(err);
@@ -435,7 +526,7 @@ pub const Store = struct {
         if (prepared.failure_cause) |err| candidate.failure_origin = log.storageFailureOrigin(err);
         if (outcome == .outcome_unknown or (outcome == .committed and !self.sanitizePending())) {
             self.pending = prepared;
-            return if (confirmed) self.resolveLocked(token) else .outcome_unknown;
+            return .outcome_unknown;
         }
         prepared.deinit();
         if (outcome != .committed) self.requires_reopen = true;
@@ -444,7 +535,7 @@ pub const Store = struct {
 
     pub fn resolve(self: *Store, token: wire.CommitToken) wire.Commit {
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        defer self.unlockDatabase();
         return self.resolveLocked(token);
     }
 
@@ -483,15 +574,15 @@ pub const Store = struct {
     pub fn recover(self: *Store, candidate: *wire.Candidate) wire.Commit {
         candidate.token = null;
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        defer self.unlockDatabase();
         if (self.incompatible) return .failed;
         if (self.pending_publication != null) {
             if (!self.resolvePublication()) return .outcome_unknown;
-            return self.commitLocked(candidate, true);
+            return self.commitLocked(candidate);
         }
         if (self.pending != null) {
             if (self.resolvePending() == .outcome_unknown) return .outcome_unknown;
-            return self.commitLocked(candidate, true);
+            return self.commitLocked(candidate);
         }
         const token = self.newToken() catch return .failed;
         candidate.token = token;
@@ -520,31 +611,49 @@ pub const Store = struct {
         return true;
     }
 
+    /// Learns one credential. Never waits for the database: when a commit or
+    /// readback holds it, that holder scrubs the history before releasing.
     pub fn credential(self: *Store, value: []const u8, retained: bool) void {
         if (value.len == 0) return;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.registerCredential(value, retained);
+        {
+            self.credential_mutex.lockUncancelable(self.io);
+            defer self.credential_mutex.unlock(self.io);
+            self.registerCredential(value, retained);
+        }
+        if (!self.requestMaintenance()) return;
+        defer self.unlockDatabase();
         if (!self.incompatible and self.pending == null and self.pending_publication == null and self.database != null) _ = self.sanitizePending();
     }
 
+    /// Replaces the set of credentials Product holds. Never waits for the
+    /// database: when a commit or readback holds it, whether the store is
+    /// ready is not known now (`ready` is null), and that holder runs this
+    /// maintenance before it releases the lock; the next sync reads it.
     pub fn syncCredentials(self: *Store, values: []const []const u8, complete: bool, scrub: wire.CredentialScrub) wire.CredentialStatus {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.credential_capacity_failed = !complete;
-        if (!complete) return .{ .epoch = self.security_epoch, .ready = false };
-        for (self.credentials.items) |slot| {
-            if (slot.length == 0) continue;
-            slot.retained = for (values) |value| {
-                if (std.mem.eql(u8, value, slot.bytes[0..slot.length])) break true;
-            } else false;
-            if (!slot.retained and !slot.pending and !slot.memory_pending) self.clearCredential(slot);
-        }
-        for (values) |value| if (value.len != 0) self.registerCredential(value, true);
-        for (self.credentials.items) |slot| if (slot.length != 0) {
-            slot.memory_pending = !scrub.apply(slot.bytes[0..slot.length]);
+        const epoch = epoch: {
+            self.credential_mutex.lockUncancelable(self.io);
+            defer self.credential_mutex.unlock(self.io);
+            self.credential_capacity_failed = !complete;
+            if (!complete) return .{ .epoch = self.security_epoch, .ready = false };
+            for (self.credentials.items) |slot| {
+                if (slot.length == 0) continue;
+                slot.retained = for (values) |value| {
+                    if (std.mem.eql(u8, value, slot.bytes[0..slot.length])) break true;
+                } else false;
+                if (!slot.retained and !slot.pending and !slot.memory_pending) self.clearCredential(slot);
+            }
+            for (values) |value| if (value.len != 0) self.registerCredential(value, true);
+            for (self.credentials.items) |slot| if (slot.length != 0) {
+                slot.memory_pending = !scrub.apply(slot.bytes[0..slot.length]);
+            };
+            break :epoch self.security_epoch;
         };
-        return .{ .epoch = self.security_epoch, .restore_failed = self.restore_failed, .ready = !self.incompatible and self.pending == null and self.pending_publication == null and self.database != null and self.sanitizePending() };
+        if (!self.requestMaintenance()) return .{ .epoch = epoch, .ready = null };
+        defer self.unlockDatabase();
+        // This pass is the maintenance; the release need not run it again.
+        _ = self.maintenance_due.swap(false, .seq_cst);
+        const ready = self.maintenanceReady();
+        return .{ .epoch = epoch, .restore_failed = self.restore_failed, .ready = ready };
     }
 
     fn registerCredential(self: *Store, value: []const u8, retained: bool) void {
@@ -582,35 +691,43 @@ pub const Store = struct {
         slot.* = .{};
     }
 
+    /// Scrubs every credential learned since the last pass from the whole
+    /// history in one pass: a start that learns several at once costs what
+    /// one did. The caller holds `mutex`; the credential lock is taken only
+    /// to copy and to record, never across the disk write. Whether the
+    /// values this pass copied are gone from disk: one learned during the
+    /// disk write is not this pass's, and the maintenance its learning asked
+    /// for scrubs it before the lock is released (`unlockDatabase`).
     fn sanitizePending(self: *Store) bool {
-        if (self.incompatible or self.pending_publication != null or self.credential_capacity_failed or self.security_epoch == 0) return false;
+        if (self.incompatible or self.pending_publication != null) return false;
+        const pending = self.copyCredentials(true) catch return false;
+        defer pending.deinit();
         if (self.requires_reopen and !self.refreshConfirmed()) return false;
-        // Every value discovered since the last pass is scrubbed in one pass
-        // over the whole history: a start that learns several keys at once
-        // costs what one did.
-        var pending: std.ArrayList([]const u8) = .empty;
-        defer pending.deinit(self.allocator);
-        for (self.credentials.items) |slot| {
-            if (slot.length != 0 and slot.pending)
-                pending.append(self.allocator, slot.bytes[0..slot.length]) catch return false;
-        }
-        if (pending.items.len != 0) {
+        if (pending.values.len != 0) {
             const token = self.newToken() catch return false;
-            self.repository.?.sanitize(pending.items, token) catch {
+            self.repository.?.sanitize(pending.values, token) catch {
                 self.requires_reopen = true;
                 return false;
             };
-            for (self.credentials.items) |slot| slot.pending = false;
+        }
+        self.credential_mutex.lockUncancelable(self.io);
+        defer self.credential_mutex.unlock(self.io);
+        for (self.credentials.items) |slot| {
+            if (slot.length == 0 or !slot.pending) continue;
+            // A value learned during the disk write stays pending for the
+            // next pass.
+            for (pending.values) |value| if (std.mem.eql(u8, value, slot.bytes[0..slot.length])) {
+                slot.pending = false;
+                break;
+            };
         }
         for (self.credentials.items) |slot| {
             if (slot.length == 0) continue;
-            if (!slot.retained and !slot.memory_pending) self.clearCredential(slot);
+            if (!slot.retained and !slot.memory_pending and !slot.pending) self.clearCredential(slot);
         }
         var index: usize = 0;
         while (index < self.credentials.items.len) {
-            const slot = self.credentials.items[index];
-            if (slot.length != 0) {
-                if (slot.memory_pending) return false;
+            if (self.credentials.items[index].length != 0) {
                 index += 1;
             } else {
                 self.allocator.destroy(self.credentials.swapRemove(index));
@@ -619,9 +736,19 @@ pub const Store = struct {
         return true;
     }
 
+    /// Whether no known credential still waits for a disk or memory scrub.
+    fn credentialsSettled(self: *Store) bool {
+        self.credential_mutex.lockUncancelable(self.io);
+        defer self.credential_mutex.unlock(self.io);
+        for (self.credentials.items) |slot| {
+            if (slot.length != 0 and (slot.pending or slot.memory_pending)) return false;
+        }
+        return true;
+    }
+
     pub fn instance(self: *Store) ?[32]u8 {
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        defer self.unlockDatabase();
         if (self.pending != null or self.pending_publication != null or self.restore_failed or self.incompatible) return null;
         if ((self.database == null or self.requires_reopen) and !self.refreshConfirmed()) return null;
         return self.repository.?.instance();
@@ -1050,11 +1177,54 @@ test "SQLite history confirms unknown without replay and backfills failed unrela
     state.tasks[1].title = "unrelated change";
     store.database.?.test_hooks.lose_ack_after_commit = true;
     bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
-    try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    var recovered = try wire.decodeRecovering(a, bytes, store.limits);
+    defer recovered.deinit();
+    var candidate: wire.Candidate = .{ .value = recovered.value, .preserved = recovered.preserved };
+    // A confirmed commit returns its unknown outcome; the writer's readback,
+    // not the commit, decides it.
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&candidate, true));
+    try std.testing.expect(store.pending != null);
+    try std.testing.expectEqual(wire.Commit.committed, store.resolve(candidate.token.?));
     const loaded = try product.loadHistory(arena.allocator(), std.testing.allocator, store.database.?.capability(), store.limits);
     try std.testing.expectEqualStrings("pending change", loaded.value.tasks[0].title);
     try std.testing.expectEqualStrings("unrelated change", loaded.value.tasks[1].title);
     try std.testing.expect(store.pending == null);
+}
+
+test "SQLite history never reads back a pending write on the way to another commit" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
+    var unknown: wire.Candidate = .{ .value = try testHistory(arena.allocator(), 1, 1, "landed without an answer") };
+    store.database.?.test_hooks.lose_ack_after_commit = true;
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&unknown, false));
+    const token = unknown.token.?;
+    const witness = store.repository.?.witness;
+
+    // The write did land, so a readback would decide it at once. Neither an
+    // ordinary nor a confirmed commit performs one: both wait, the pending
+    // write stays as it is, and a scoped handoff is refused before any row.
+    var newer: wire.Candidate = .{ .value = try testHistory(arena.allocator(), 1, 1, "newer memory") };
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&newer, false));
+    try std.testing.expectEqual(wire.Commit.outcome_unknown, store.commit(&newer, true));
+    newer.header_scope = .{ .task_ids = &.{1} };
+    try std.testing.expectEqual(wire.Commit.failed, store.commit(&newer, true));
+    newer.header_scope = null;
+    try std.testing.expect(store.pending != null);
+    try std.testing.expect(std.meta.eql(witness, store.repository.?.witness));
+
+    try std.testing.expectEqual(wire.Commit.committed, store.resolve(token));
+    try std.testing.expect(store.pending == null);
+    try std.testing.expectEqual(wire.Commit.committed, store.commit(&newer, false));
+    const loaded = try product.loadHistory(arena.allocator(), a, store.database.?.capability(), store.limits);
+    try std.testing.expectEqualStrings("newer memory", loaded.value.tasks[0].runs[0].assistant);
 }
 
 test "SQLite history slot reuse restores Task and Workspace identity order" {
@@ -1149,6 +1319,112 @@ test "SQLite history newly learned credential is removed and repeated borrows do
     try std.testing.expectEqual(wire.Commit.failed, commitFixtureGeneration(&store, bytes, 1, true));
 }
 
+test "SQLite history learns a credential without waiting for the commit or readback that holds the database" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const state = try testHistory(arena.allocator(), 1, 1, "learned-while-held");
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
+    const bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
+    try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
+
+    // A background readback holds the database. Waiting for it here would
+    // never return: this thread is the holder.
+    store.mutex.lockUncancelable(std.testing.io);
+    store.credential("learned-while-held", true);
+    const status = store.syncCredentials(&.{"learned-while-held"}, true, .{});
+    // Whether the store is ready is not known while a holder works on it.
+    try std.testing.expect(status.ready == null);
+    try std.testing.expect(store.maintenance_due.load(.acquire));
+    try std.testing.expect(store.credentials.items[0].pending);
+
+    // The holder scrubs the history before it lets go.
+    store.unlockDatabase();
+    try std.testing.expect(!store.maintenance_due.load(.acquire));
+    try std.testing.expect(!store.credentials.items[0].pending);
+    // The next sync reads what that maintenance found.
+    try std.testing.expect(store.syncCredentials(&.{"learned-while-held"}, true, .{}).ready.?);
+    const loaded = try product.loadHistory(arena.allocator(), a, store.database.?.capability(), store.limits);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.value.tasks[0].runs[0].assistant, "learned-while-held") == null);
+    try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
+}
+
+test "SQLite history learns a credential while another thread holds the database, and that thread scrubs it" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const state = try testHistory(arena.allocator(), 1, 1, "learned-across-threads");
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
+    const bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
+    try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
+
+    // The approval lane's worker holds the database, as a readback does.
+    const Holder = struct {
+        store: *Store,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn run(self: *@This()) void {
+            self.store.mutex.lockUncancelable(std.testing.io);
+            self.held.set(std.testing.io);
+            self.release.wait(std.testing.io) catch {};
+            self.store.unlockDatabase();
+        }
+    };
+    var holder: Holder = .{ .store = &store };
+    const thread = try std.Thread.spawn(.{}, Holder.run, .{&holder});
+    try holder.held.wait(std.testing.io);
+    // Neither call waits for the worker.
+    store.credential("learned-across-threads", true);
+    try std.testing.expect(store.syncCredentials(&.{"learned-across-threads"}, true, .{}).ready == null);
+    try std.testing.expect(store.credentials.items[0].pending);
+    holder.release.set(std.testing.io);
+    thread.join();
+
+    // The worker scrubbed the history before it let go.
+    try std.testing.expect(!store.maintenance_due.load(.acquire));
+    try std.testing.expect(!store.credentials.items[0].pending);
+    try std.testing.expect(store.syncCredentials(&.{"learned-across-threads"}, true, .{}).ready.?);
+    const loaded = try product.loadHistory(arena.allocator(), a, store.database.?.capability(), store.limits);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.value.tasks[0].runs[0].assistant, "learned-across-threads") == null);
+}
+
+test "SQLite history commits a clean write while a credential still waits for another scrub" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const state = try testHistory(arena.allocator(), 1, 1, "nothing secret here");
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
+    const bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
+    try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    store.credential("held-in-memory", true);
+    // Product could not scrub its own copy yet. That is not this write's:
+    // its candidate was checked and the disk is clean, so it committed.
+    store.credentials.items[0].memory_pending = true;
+    try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    try std.testing.expect(store.pending == null);
+    try std.testing.expect(!store.credentialsSettled());
+}
+
 test "SQLite history scrubs credentials learned together in one maintenance commit" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
@@ -1164,7 +1440,7 @@ test "SQLite history scrubs credentials learned together in one maintenance comm
     const bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
     const generation = store.repository.?.witness.generation;
-    try std.testing.expect(store.syncCredentials(&.{ "first-batched-secret", "second-batched-secret" }, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{ "first-batched-secret", "second-batched-secret" }, true, .{}).ready.?);
     // One history pass for both, not one each.
     try std.testing.expectEqual(generation + 1, store.repository.?.witness.generation);
     const loaded = try product.loadHistory(arena.allocator(), std.testing.allocator, store.database.?.capability(), store.limits);
@@ -1219,8 +1495,8 @@ test "SQLite history credential cleanup covers readonly retained memory and SQL 
             try store.legacy.commit(source);
             if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
             memory.fail = true;
-            try std.testing.expect(!store.syncCredentials(&.{secret}, true, observer).ready);
-            try std.testing.expect(!store.syncCredentials(&.{}, true, observer).ready);
+            try std.testing.expect(!store.syncCredentials(&.{secret}, true, observer).ready.?);
+            try std.testing.expect(!store.syncCredentials(&.{}, true, observer).ready.?);
             var held = false;
             for (store.credentials.items) |slot| if (slot.memory_pending) {
                 held = true;
@@ -1228,7 +1504,7 @@ test "SQLite history credential cleanup covers readonly retained memory and SQL 
             };
             try std.testing.expect(held);
             memory.fail = false;
-            try std.testing.expect(store.syncCredentials(&.{secret}, true, observer).ready);
+            try std.testing.expect(store.syncCredentials(&.{secret}, true, observer).ready.?);
             for (0..2) |_| {
                 const bytes = try wire.encodeAlloc(aa, memory.value, memory.preserved, store.limits);
                 try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
@@ -1240,7 +1516,7 @@ test "SQLite history credential cleanup covers readonly retained memory and SQL 
         var store = try Store.init(std.testing.io, a, directory);
         defer store.deinit();
         if (try store.loadFixtureAlloc(a)) |bytes| a.free(bytes);
-        try std.testing.expect(store.syncCredentials(&.{secret}, true, observer).ready);
+        try std.testing.expect(store.syncCredentials(&.{secret}, true, observer).ready.?);
         const loaded = try product.loadHistory(aa, std.testing.allocator, store.database.?.capability(), store.limits);
         try std.testing.expectEqual(@as(usize, 1), loaded.preserved.read_only_tasks.len);
         try std.testing.expectEqual(@as(usize, 1), loaded.preserved.retained.len);
@@ -1599,14 +1875,14 @@ test "SQLite history credential rotation releases retired owned copies" {
     for (0..140) |generation| {
         var buffer: [64]u8 = undefined;
         const value = try std.fmt.bufPrint(&buffer, "rotating-owned-credential-{d}", .{generation});
-        try std.testing.expect(store.syncCredentials(&.{value}, true, .{}).ready);
+        try std.testing.expect(store.syncCredentials(&.{value}, true, .{}).ready.?);
         var retained: usize = 0;
         for (store.credentials.items) |slot| if (slot.length != 0) {
             retained += 1;
         };
         try std.testing.expectEqual(@as(usize, 1), retained);
     }
-    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
     for (store.credentials.items) |slot| try std.testing.expectEqual(@as(usize, 0), slot.length);
 }
 
@@ -1715,7 +1991,7 @@ test "SQLite history reopens a poisoned maintenance connection before retry" {
     var bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
     store.database.?.test_hooks.fail_maintenance_sync = true;
-    try std.testing.expect(!store.syncCredentials(&.{"late-known-value"}, true, .{}).ready);
+    try std.testing.expect(!store.syncCredentials(&.{"late-known-value"}, true, .{}).ready.?);
     try std.testing.expect(store.requires_reopen);
     state.tasks[0].runs[0].assistant = "***";
     state.tasks[0].runs[0].input.text = "***";
@@ -1846,7 +2122,7 @@ test "SQLite history ignores a changed or corrupt retired source and releases SQ
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, try wire.encodeAlloc(aa, state, .{}, store.limits), true));
     const retired_source = "corrupted import source: late-known-value";
     try store.legacy.dir.writeFile(std.testing.io, .{ .sub_path = wire.file_name, .data = retired_source });
-    try std.testing.expect(store.syncCredentials(&.{"late-known-value"}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{"late-known-value"}, true, .{}).ready.?);
     const clean = try product.loadHistory(aa, std.testing.allocator, store.database.?.capability(), store.limits);
     try std.testing.expect(std.mem.indexOf(u8, clean.value.tasks[0].runs[0].assistant, "late-known-value") == null);
     state.tasks[0].runs[0].input.text = "safe input";
@@ -1855,12 +2131,12 @@ test "SQLite history ignores a changed or corrupt retired source and releases SQ
     const bytes = try wire.encodeAlloc(aa, state, .{}, store.limits);
     for (0..3) |_| try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
     try std.testing.expect(store.pending == null);
-    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
     try std.testing.expectEqual(@as(usize, 0), store.credentials.items.len);
     try std.testing.expectEqual(wire.Commit.committed, recoverFixture(&store, bytes));
     try std.testing.expect(try store.exists(wire.file_name));
     if (try store.loadFixtureAlloc(a)) |reloaded| a.free(reloaded);
-    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{}, true, .{}).ready.?);
     const unchanged = (try store.legacy.loadAlloc(a)).?;
     defer a.free(unchanged);
     try std.testing.expectEqualSlices(u8, retired_source, unchanged);
@@ -1894,7 +2170,7 @@ test "SQLite history restarts without opening an unreadable retired source" {
     var restored = try wire.decodeRecovering(a, loaded, store.limits);
     defer restored.deinit();
     try std.testing.expectEqualStrings("SQL survives retired source", restored.value.tasks[0].runs[0].assistant);
-    try std.testing.expect(store.syncCredentials(&.{"new-credential"}, true, .{}).ready);
+    try std.testing.expect(store.syncCredentials(&.{"new-credential"}, true, .{}).ready.?);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, loaded, true));
 }
 

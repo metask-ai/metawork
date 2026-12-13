@@ -1407,6 +1407,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.history_readback_timer_id) {
+                    if (self.control) |control| {
+                        control.onHistoryReadbackTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.mcp_catalog_timer_id) {
                     if (self.control) |control| {
                         control.onMcpRefreshTimer();
@@ -2003,6 +2011,12 @@ pub fn run(init: std.process.Init) !void {
             .enabled = true,
             .arm_at = app_platform.Adapter.armUnattendedWaitTimer,
             .cancel = app_platform.Adapter.cancelUnattendedWaitTimer,
+        },
+        .history_readback_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_after = app_platform.Adapter.armHistoryReadbackTimer,
+            .cancel = app_platform.Adapter.cancelHistoryReadbackTimer,
         },
         .run_clock = .{
             .context = &app.platform,

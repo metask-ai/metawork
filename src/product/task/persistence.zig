@@ -9,6 +9,7 @@ const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const task_state = @import("product_task_state");
+const terminal_rules = @import("product_task_terminal");
 pub const security = @import("history_security.zig");
 pub const relocation = @import("history_relocation.zig");
 test {
@@ -153,7 +154,10 @@ test "owned history job input does not alias its source" {
     try std.testing.expectEqualStrings("source field", owned.candidate.value.failures[0].reason);
 }
 
-pub const CredentialStatus = struct { epoch: u64, ready: bool, restore_failed: bool = false };
+/// What a credential sync found. `ready` is null when a write or readback
+/// holds the store: whether it is ready is not known now; the holder scrubs
+/// before it releases, and the next sync reads what it found.
+pub const CredentialStatus = struct { epoch: u64, ready: ?bool, restore_failed: bool = false };
 pub const CredentialScrub = struct {
     context: ?*anyopaque = null,
     apply_fn: ?*const fn (?*anyopaque, []const u8) bool = null,
@@ -1019,10 +1023,7 @@ pub const EnvironmentFaultWire = struct {
     }
 
     fn toRecord(self: EnvironmentFaultWire) error{Invalid}!agent.EnvironmentFault {
-        const limit = agent.EnvironmentFault.text_bytes;
-        if (self.tool.len == 0 or self.tool.len > limit or self.code.len > limit or
-            !std.unicode.utf8ValidateSlice(self.tool) or !std.unicode.utf8ValidateSlice(self.code))
-            return error.Invalid;
+        if (!terminal_rules.faultTextsLegal(self.tool, self.code)) return error.Invalid;
         // Restored as AgentCore's own breaker observation: it ended the Run.
         return .init(self.tool, self.code, 1, 1);
     }
@@ -4329,7 +4330,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
                 !std.mem.eql(u8, run.permission_interaction, "interactive")) or
             ((!terminalRunPhase(run.phase) or run.execution_generation == task.binding.execution_generation) and !std.mem.eql(u8, run.execution_protocol, task.binding.protocol)) or
             !validText(run.assistant, limits.max_assistant_message_bytes, true) or
-            !validText(run.diagnostic, limits.max_terminal_diagnostic_bytes, true) or
+            !terminal_rules.diagnosticLegal(run.diagnostic, limits.max_terminal_diagnostic_bytes) or
             run.next_activity_order == 0)
             return error.Invalid;
         if (run.additional_inputs.len > agent.max_submitted_inputs) return error.Invalid;
@@ -4338,7 +4339,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             _ = value.toRecord() catch return error.Invalid;
         }
         if (run.environment_fault) |value| {
-            if (run.cause == null or !std.mem.eql(u8, run.cause.?, "environment_unavailable")) return error.Invalid;
+            const cause = if (run.cause) |name| parseEnum(task_state.RunCause, name) else null;
+            if (!terminal_rules.faultBelongsTo(cause)) return error.Invalid;
             _ = try value.toRecord();
         }
         var previous_input_id: u64 = 0;
@@ -4538,7 +4540,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
     for (task.compacts, 0..) |compact, index| {
         if (compact.id == 0 or compact.after_run_id == 0 or
             !oneOf(compact.coverage, &.{ "pending", "covered", "excluded" }) or
-            !validText(compact.diagnostic, limits.max_terminal_diagnostic_bytes, true))
+            !terminal_rules.diagnosticLegal(compact.diagnostic, limits.max_terminal_diagnostic_bytes))
             return error.Invalid;
         for (task.compacts[0..index]) |previous|
             if (previous.id == compact.id) return error.Invalid;
@@ -4704,12 +4706,9 @@ fn validPermissionInteraction(value: []const u8) bool {
 }
 
 fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
-    const value = outcome orelse return false;
-    if (std.mem.eql(u8, phase, "failed"))
-        return oneOf(value, &.{ "failed", "dependency_contract_failure" });
-    return std.mem.eql(u8, phase, value) and oneOf(phase, &.{
-        "completed", "stopped", "cancelled", "interrupted",
-    });
+    const run_phase = parseEnum(task_state.RunPhase, phase) orelse return false;
+    const run_outcome = parseEnum(task_state.RunOutcome, outcome orelse return false) orelse return false;
+    return terminal_rules.phaseOutcomeLegal(run_phase, run_outcome);
 }
 
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {
@@ -7403,6 +7402,52 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     // The breaker's cause without a fault is a valid record.
     runs[0].environment_fault = null;
     try validateTask(tasks[0], testLimits());
+}
+
+// Which terminal values of a Run history accepts. Task's acceptance must only
+// ever store what passes here: these rows are the bound it is held to.
+test "terminal values history accepts are pinned (S2 table)" {
+    const Row = struct {
+        name: []const u8,
+        cause: []const u8 = "environment_unavailable",
+        fault: ?EnvironmentFaultWire = null,
+        diagnostic: []const u8 = "",
+        valid: bool,
+    };
+    const limits = testLimits();
+    const over_limit = "x" ** (agent.EnvironmentFault.text_bytes + 1);
+    const at_limit = "x" ** agent.EnvironmentFault.text_bytes;
+    const long_diagnostic = try std.testing.allocator.alloc(u8, limits.max_terminal_diagnostic_bytes + 1);
+    defer std.testing.allocator.free(long_diagnostic);
+    @memset(long_diagnostic, 'd');
+    for ([_]Row{
+        .{ .name = "fault", .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" }, .valid = true },
+        .{ .name = "fault at the text bound", .fault = .{ .tool = at_limit, .code = at_limit }, .valid = true },
+        .{ .name = "fault without a code", .fault = .{ .tool = "Bash", .code = "" }, .valid = true },
+        .{ .name = "fault without a tool", .fault = .{ .tool = "", .code = "working_dir_unavailable" }, .valid = false },
+        .{ .name = "fault tool over the bound", .fault = .{ .tool = over_limit, .code = "x" }, .valid = false },
+        .{ .name = "fault code over the bound", .fault = .{ .tool = "Bash", .code = over_limit }, .valid = false },
+        .{ .name = "fault tool that is not UTF-8", .fault = .{ .tool = "Ba\xffsh", .code = "x" }, .valid = false },
+        .{ .name = "fault of another cause", .cause = "tool_failure", .fault = .{ .tool = "Bash", .code = "x" }, .valid = false },
+        .{ .name = "breaker cause without a fault", .valid = true },
+        .{ .name = "diagnostic", .diagnostic = "plain", .valid = true },
+        .{ .name = "diagnostic ending in part of a character", .diagnostic = "abc\xc3", .valid = false },
+        .{ .name = "diagnostic holding a byte that is not UTF-8", .diagnostic = "abc\xffdef", .valid = false },
+        .{ .name = "diagnostic over its bound", .diagnostic = long_diagnostic, .valid = false },
+    }) |row| {
+        errdefer std.debug.print("history terminal row {s}\n", .{row.name});
+        var runs = [_]RunWire{reviewTestRun()};
+        runs[0].phase = "failed";
+        runs[0].outcome = "failed";
+        runs[0].cause = row.cause;
+        runs[0].environment_fault = row.fault;
+        runs[0].diagnostic = row.diagnostic;
+        var tasks = [_]TaskWire{reviewTestTask()};
+        tasks[0].runs = &runs;
+        tasks[0].completion_seen_run_id = null;
+        tasks[0].next_run_generation = runs[0].generation;
+        if (row.valid) try validateTask(tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(tasks[0], limits));
+    }
 }
 
 test "restored history allocates actual contents without Run execution and preserves wire facts under OOM" {

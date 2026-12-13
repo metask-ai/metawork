@@ -2483,7 +2483,12 @@ test("Product Workspace owns the bounded registry without owning the shared comm
     control,
     /const WorkspaceView = struct|workspaces: \[\]\?Workspace|automatic_workspaces:|AutomaticAllocator|next_workspace_id:|next_workspace_recent_order:|fn upsertWorkspace\(|fn rollbackWorkspaceUpsert\(|fn finishWorkspaceUpsert\(|fn findWorkspace\(|fn findWorkspaceByRoot\(|fn writeWorkspace\(/,
   );
-  assert.match(control, /commitTaskStateWithCheckpoint/);
+  // The shared commit stays with Control's history writer.
+  assert.match(control, /history_writer: history_writer\.Writer/);
+  assert.match(
+    read("src/product/control/history_writer.zig"),
+    /pub fn commitWith\(/,
+  );
   assert.match(control, /workspace\.prepareOpen/);
   assert.match(control, /workspace\.prepareRemoval/);
   assert.match(control, /workspace\.prepareOrder/);
@@ -3246,7 +3251,10 @@ test("Product Task kernels have one physical home without taking the executor", 
   );
   assert.match(projection, /fn taskRestoreProjection\(/);
   assert.match(projection, /fn buildTaskStateWireWithCheckpoint\(/);
-  assert.match(projection, /fn commitTaskStateWithCheckpoint\(/);
+  assert.match(
+    read("src/product/control/history_writer.zig"),
+    /pub fn commitWith\(/,
+  );
   assert.doesNotMatch(
     taskPersistence,
     /Workbench|product_control_executor|std\.Thread|commitTaskState|bumpRevision|writeSnapshot|@import\("(?:metawork_app|metawork_bridge|native_sdk|metask_agentcore)"\)/,

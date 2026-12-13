@@ -393,7 +393,7 @@ test "SQLite history records applied migrations and attributes a failed commit t
         defer control.deinit();
         stores.task.?.database.?.test_hooks.commit_failure = error.StorageFull;
         _ = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
-        try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+        try std.testing.expectEqual(.write_failed, control.history_writer.health);
         try changes.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "environment" });
         _ = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
         try changes.expect(1, .@"storage.health_changed", .info, .{ .store = "history", .from = "write_failed", .to = "ready", .origin = "unknown" });
@@ -438,12 +438,12 @@ test "SQLite history refuses a Product candidate holding a known credential as M
     const leaky = try temporary.dir.realPathFileAlloc(std.testing.io, "unredacted-history-key", a);
     defer a.free(leaky);
     _ = try control.openWorkspace(.{ .workspace_root = leaky, .trust = .explicitly_trusted });
-    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual(.ready, control.history_writer.health);
     var owner: u8 = 0;
     control.setAccountProjectionCredentials(.{ .context = &owner, .visit_fn = Account.visit });
     defer control.clearAccountProjectionCredentials();
     for (0..8) |_| try std.testing.expectError(error.TaskPersistenceFailed, product_control.TestSupport.commitTaskHistory(control));
-    try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+    try std.testing.expectEqual(.write_failed, control.history_writer.health);
     try std.testing.expectEqual(1, changes.count);
     try changes.expect(0, .@"storage.health_changed", .@"error", .{ .store = "history", .from = "ready", .to = "write_failed", .origin = "internal" });
 }
@@ -583,7 +583,7 @@ test "SQLite history recovery leaves the set-aside history's blobs through the n
     defer stores.deinit();
     defer control.deinit();
     try std.testing.expect(!stores.task_restore_failed);
-    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual(.ready, control.history_writer.health);
     // The recovered history owns from 2 up; 1 stays with the history set aside.
     try std.testing.expectEqual(@as(u64, 2), control.task_runtime.owned_task_floor);
     try std.testing.expectEqual([3]bool{ true, true, true }, try RecoveryFixture.kept(&stores, set_aside));
@@ -647,7 +647,7 @@ test "SQLite history recovered while a blob store is unread owns no Task number"
     try fixture.launch(&stores, control);
     defer stores.deinit();
     defer control.deinit();
-    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual(.ready, control.history_writer.health);
     try std.testing.expectEqual(product_task.history.no_owned_tasks, control.task_runtime.owned_task_floor);
     try std.testing.expectEqual([3]bool{ true, true, true }, try RecoveryFixture.kept(&stores, set_aside));
 }
@@ -709,7 +709,7 @@ test "SQLite history startup keeps the blobs of Tasks it holds but cannot restor
     try fixture.launch(&stores, control);
     defer stores.deinit();
     defer control.deinit();
-    try std.testing.expectEqual(.ready, control.task_persistence_health);
+    try std.testing.expectEqual(.ready, control.history_writer.health);
     try std.testing.expectEqual([2][3]bool{ .{ true, true, true }, .{ true, true, true } }, [2][3]bool{
         try RecoveryFixture.kept(&stores, unreadable),
         try RecoveryFixture.kept(&stores, failed),

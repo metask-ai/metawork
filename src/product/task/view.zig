@@ -9,6 +9,7 @@ const product_skill = @import("metawork_product_skill");
 const task_state = @import("product_task_state");
 const permission_decision = @import("product_permission_decision");
 const task_policy = @import("product_task_policy");
+const terminal_rules = @import("product_task_terminal");
 const task_recovery = @import("product_task_recovery");
 const view_contract = @import("product_task_view_contract");
 const product_instructions = @import("metawork_product_instructions").source;
@@ -406,8 +407,7 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
 /// credential.
 fn shownEnvironmentFault(text: TextProjection, payload: *const task_state.TerminalPayload) ?*const agent.EnvironmentFault {
     const value = if (payload.environment_fault) |*fault| fault else return null;
-    if (text.containsSensitive(value.toolName()) or text.containsSensitive(value.codeName())) return null;
-    return value;
+    return terminal_rules.shownFault(value, text.containsSensitive(value.toolName()) or text.containsSensitive(value.codeName()));
 }
 
 /// The breaker fault as AgentCore named it, plus what it is about. A

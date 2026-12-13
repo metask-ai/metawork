@@ -1060,7 +1060,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             } else return error.CredentialRetirementDidNotQuiesce;
             try std.testing.expectEqualStrings(access_b, old.runtime.executionConst().?.secret);
             try std.testing.expectEqual(@as(usize, 0), old.runtime.executionConst().?.retired_credentials.items.len);
-            try std.testing.expectEqual(.write_failed, control.task_persistence_health);
+            try std.testing.expectEqual(.write_failed, control.history_writer.health);
             const security_epoch = control.projectionSecurityEpoch();
             for (0..3) |_| try control.drainAgentEvents();
             try std.testing.expectEqual(security_epoch, control.projectionSecurityEpoch());
