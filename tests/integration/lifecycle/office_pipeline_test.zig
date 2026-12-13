@@ -272,12 +272,14 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
             } else try std.testing.expect(cancelled);
             return;
         }
-        var access = try task.runtime.acquireAccess();
-        defer access.deinit();
-        if (access.pendingUiObservation()) |request| if (answered != request.request_id) {
-            try control.respondUi(task_id, id, request.request_id, .{ .permission = if (std.mem.eql(u8, mode, "deny")) .deny_once else .allow_once });
-            answered = request.request_id;
-        };
+        // Only a request Product adopted and left to a person: one raised
+        // since the pass may be a routine read Product answers itself when
+        // it adopts it, and then nobody is asked.
+        const request_id = task.runtime.pending_ui_request_id;
+        if (request_id != 0 and answered != request_id) {
+            try control.respondUi(task_id, id, request_id, .{ .permission = if (std.mem.eql(u8, mode, "deny")) .deny_once else .allow_once });
+            answered = request_id;
+        }
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     return error.OfficePipelineTimeout;
