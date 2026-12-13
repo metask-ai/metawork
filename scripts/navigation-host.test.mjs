@@ -282,6 +282,8 @@ async function renderApp(ctx, { tasks, markSeen, onCommit } = {}) {
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       connection().callbacks.onSnapshot(view(), generation);
     },
+    /** `view` delivered as is, inside the caller's act scope. */
+    deliver: (view) => connection().callbacks.onSnapshot(view, generation),
     shortcut: (detail) => act(async () => shortcut(detail)),
     notify: (target) => act(async () => notification(target)),
     notifyUnavailable: () => act(async () => notificationUnavailable()),
@@ -524,6 +526,12 @@ test("a result the latest view no longer lists says so and opens nothing", async
   );
   assert.ok(searchDialog(), "search stays open");
   assert.equal(openedTask("5"), false);
+  // A new query is no longer about that result.
+  fireEvent.change(input, { target: { value: "second task" } });
+  assertNotShown(
+    screen.queryByText(t("search.result_unavailable")),
+    "the earlier result's failure",
+  );
 });
 
 test("Cmd+N opens the new task's draft and focuses the composer", async (ctx) => {
@@ -1052,4 +1060,164 @@ test("a notification closes search without giving focus back to what opened it",
   await waitFor(() => assertNotShown(searchDialog(), "Search"));
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
   assert.ok(document.activeElement !== opener, "focus went back to the opener");
+});
+
+/** A page of the Host's search, with `taskIds` hits and maybe more. */
+function searchPage(taskIds, nextCursor = null, stale = false) {
+  return {
+    stale,
+    results: taskIds.map((taskId) => ({
+      taskId,
+      runId: null,
+      part: "title",
+      kind: "task",
+      detail: `Hit ${taskId}`,
+    })),
+    nextCursor,
+  };
+}
+const cursor = (offset) => ({
+  revision: "1",
+  securityEpoch: "1",
+  task: "3",
+  run: "0",
+  part: "title",
+  offset,
+});
+
+test("search pages through the Host's results and starts over on a stale page or a new security epoch", async (ctx) => {
+  const app = await renderApp(ctx);
+  await keyboard("k");
+  fireEvent.change(
+    await screen.findByRole("combobox", { name: t("search.title") }),
+    { target: { value: "task" } },
+  );
+  await waitFor(() => assert.equal(app.scope().searchQuery, "task"));
+  // A page with more after it.
+  app.snapshot.searchIndex = searchPage(["5"], cursor("1"));
+  await app.publish();
+  await act(async () =>
+    fireEvent.click(
+      await screen.findByRole("button", { name: t("search.more") }),
+    ),
+  );
+  assert.deepEqual(app.scope().searchCursor, cursor("1"));
+  // The next page, and back to the first.
+  app.snapshot.searchIndex = searchPage(["3"]);
+  await app.publish();
+  await act(async () =>
+    fireEvent.click(
+      await screen.findByRole("button", { name: t("search.first") }),
+    ),
+  );
+  assert.equal(app.scope().searchCursor, null);
+  // A page with no hit of its own goes on to the next by itself.
+  app.snapshot.searchIndex = searchPage([], cursor("2"));
+  await app.publish();
+  await waitFor(() => assert.deepEqual(app.scope().searchCursor, cursor("2")));
+  // A stale page starts over.
+  app.snapshot.searchIndex = searchPage([], null, true);
+  await app.publish();
+  await waitFor(() => assert.equal(app.scope().searchCursor, null));
+  // So does a new security epoch.
+  app.snapshot.searchIndex = searchPage(["5"], cursor("3"));
+  await app.publish();
+  await act(async () =>
+    fireEvent.click(
+      await screen.findByRole("button", { name: t("search.more") }),
+    ),
+  );
+  assert.deepEqual(app.scope().searchCursor, cursor("3"));
+  await app.raise("onSecurityInvalidated", "2", "1");
+  await waitFor(() => assert.equal(app.scope().searchCursor, null));
+  assert.equal(app.scope().searchQuery, "task", "the query stays");
+});
+
+test("the query goes to the Host only after a pause in the typing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await keyboard("k");
+  const input = await screen.findByRole("combobox", {
+    name: t("search.title"),
+  });
+  fireEvent.change(input, { target: { value: "sec" } });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+  // Typing on within the pause starts it again.
+  fireEvent.change(input, { target: { value: "second" } });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+  assert.equal(app.scope().searchQuery, "", "sent before the pause");
+  await waitFor(() => assert.equal(app.scope().searchQuery, "second"));
+});
+
+test("a result whose Task the next view drops, as it is chosen, says so", async (ctx) => {
+  const app = await renderApp(ctx);
+  app.snapshot.searchIndex = searchPage(["5"]);
+  await keyboard("k");
+  fireEvent.change(
+    await screen.findByRole("combobox", { name: t("search.title") }),
+    { target: { value: "second" } },
+  );
+  await waitFor(() => assert.equal(app.scope().searchQuery, "second"));
+  await app.publish();
+  const result = await screen.findByRole("option", { name: /Second task/ });
+  // Chosen while still listed; the view accepted right after drops it.
+  await act(async () => {
+    fireEvent.click(result);
+    app.snapshot.tasks = app.snapshot.tasks.filter((task) => task.id !== "5");
+    app.snapshot.searchIndex = searchPage([]);
+    app.accept();
+  });
+  await waitFor(() =>
+    assert.ok(screen.getByText(t("search.result_unavailable"))),
+  );
+  assert.ok(searchDialog(), "search stays open");
+  assert.equal(openedTask("5"), false);
+});
+
+test("only the page the search asked for shows and opens", async (ctx) => {
+  const app = await renderApp(ctx);
+  app.snapshot.searchIndex = searchPage(["5"], cursor("1"));
+  await keyboard("k");
+  fireEvent.change(
+    await screen.findByRole("combobox", { name: t("search.title") }),
+    { target: { value: "task" } },
+  );
+  await waitFor(() => assert.equal(app.scope().searchQuery, "task"));
+  await app.publish();
+  await screen.findByRole("option", { name: /Second task/ });
+  // On to the next page: the first page's results go while it loads.
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: t("search.more") })),
+  );
+  assert.equal(
+    screen.queryAllByRole("option").length,
+    0,
+    "the earlier page's results still show",
+  );
+  assert.ok(screen.getByText(t("search.loading")));
+  // Back to the first page; a result of it chosen just as a view for
+  // another page is accepted is not opened.
+  app.snapshot.searchIndex = searchPage(["3"]);
+  await app.publish();
+  await act(async () =>
+    fireEvent.click(
+      await screen.findByRole("button", { name: t("search.first") }),
+    ),
+  );
+  app.snapshot.searchIndex = searchPage(["5"], cursor("1"));
+  await app.publish();
+  const result = await screen.findByRole("option", { name: /Second task/ });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: t("search.more") }));
+    const view = productStateFixture(app.snapshot, {
+      ...app.scope(),
+      searchCursor: cursor("1"),
+    });
+    app.snapshot.revision = String(BigInt(app.snapshot.revision) + 1n);
+    app.deliver(view);
+    fireEvent.click(result);
+  });
+  await waitFor(() =>
+    assert.ok(screen.getByText(t("search.result_unavailable"))),
+  );
+  assert.equal(openedTask("5"), false);
 });

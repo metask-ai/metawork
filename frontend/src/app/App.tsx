@@ -124,6 +124,7 @@ import { automaticWorkspaceOptionId } from "../features/composer/WorkspaceContex
 import { createTaskInputHistoryReader } from "../features/composer/input-history.ts";
 import { ApprovalPanel } from "../features/approvals/ApprovalPanel.tsx";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
+import { useGlobalSearch } from "../features/search/useGlobalSearch.ts";
 import {
   useSkillCatalogRefresh,
   useSkillScope,
@@ -267,13 +268,10 @@ import type {
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
 import {
-  searchApp,
-  boundedSearchQuery,
   selectActiveTask,
   orderedProjects,
   pendingInputContinuation,
   taskDisplayState,
-  type SearchResult,
 } from "../stores/selectors.ts";
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
@@ -439,9 +437,6 @@ function AppContent() {
   const inboxOpen = route === "inbox";
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
-  const [searchSelection, setSearchSelection] = useState<string | null>(null);
-  const [searchSelectionUnavailable, setSearchSelectionUnavailable] =
-    useState(false);
   const searchButton = useRef<HTMLButtonElement>(null);
   const taskStage = useRef<HTMLElement>(null);
   const [taskStageExposed, setTaskStageExposed] = useState(false);
@@ -452,19 +447,6 @@ function AppContent() {
     completionAcknowledgementFailure,
     setCompletionAcknowledgementFailure,
   ] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchHostQuery, setSearchHostQuery] = useState("");
-  const [searchCursor, setSearchCursor] = useState<
-    import("../contracts/contracts.ts").SearchCursor | null
-  >(null);
-  useEffect(() => {
-    if (!searchOpen || searchQuery.trim() === searchHostQuery) return;
-    const timer = setTimeout(() => {
-      setSearchHostQuery(searchQuery.trim());
-      setSearchCursor(null);
-    }, 180);
-    return () => clearTimeout(timer);
-  }, [searchHostQuery, searchOpen, searchQuery]);
 
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
@@ -1493,34 +1475,6 @@ function AppContent() {
     () => navigableTasks(snapshot),
     [snapshot],
   );
-  useEffect(() => {
-    setSearchCursor(null);
-  }, [snapshot.securityEpoch, bridgeGeneration]);
-  const searchQueryReady = searchOpen && searchQuery.trim() === searchHostQuery;
-  function matchesSearchPage(view: AppSnapshot) {
-    return (
-      searchQueryReady &&
-      view.scope.search &&
-      view.scope.searchQuery === searchHostQuery &&
-      JSON.stringify(view.scope.searchCursor) === JSON.stringify(searchCursor)
-    );
-  }
-  const searchCurrent = matchesSearchPage(snapshot);
-  const searchPage = searchCurrent ? snapshot.searchIndex : null;
-  const nextSearchCursor = searchPage?.stale
-    ? null
-    : (searchPage?.nextCursor ?? null);
-  const searchResults = useMemo(
-    () => (searchCurrent ? searchApp(snapshot, searchHostQuery) : []),
-    [searchHostQuery, snapshot, searchCurrent],
-  );
-  useEffect(() => {
-    if (searchPage?.stale) setSearchCursor(null);
-  }, [searchPage]);
-  useEffect(() => {
-    if (nextSearchCursor && searchResults.length === 0)
-      setSearchCursor(nextSearchCursor);
-  }, [nextSearchCursor, searchResults.length]);
   const taskDrafts = useTaskDrafts(draftStore, appState.activeTaskId);
   const handoffDrafts = useMemo(
     () =>
@@ -1999,40 +1953,24 @@ function AppContent() {
       setHandoffNotice(null);
     },
     prepareNewTaskDraft,
+    // Search's own, below; called only once this render is done.
     search: {
-      opening: () => setSearchSelectionUnavailable(false),
-      closed: () => {
-        setSearchSelection(null);
-        setSearchQuery("");
-        setSearchHostQuery("");
-        setSearchCursor(null);
-      },
+      opening: () => search.opening(),
+      closed: () => search.closed(),
     },
     searchButton,
     taskStage,
   });
-  useLayoutEffect(() => {
-    if (searchSelection === null) return;
-    const latest = snapshotStore.get();
-    if (
-      !searchOpen ||
-      route !== "workbench" ||
-      appState.activeTaskId !== searchSelection ||
-      !latest ||
-      !selectableTask(latest, searchSelection)
-    ) {
-      setSearchSelection(null);
-      if (searchOpen) setSearchSelectionUnavailable(true);
-      return;
-    }
-    navigation.showSearchResult(searchSelection);
-  }, [
-    navigation.showSearchResult,
+  // What global search shows (features/search).
+  const search = useGlobalSearch({
+    open: searchOpen,
+    snapshot,
+    generation: bridgeGeneration,
     route,
-    searchOpen,
-    searchSelection,
-    appState.activeTaskId,
-  ]);
+    activeTaskId: appState.activeTaskId,
+    openTask: navigation.openTask,
+    showResult: navigation.showSearchResult,
+  });
   function runModelSetupAction(action: ModelSetupAction) {
     switch (action) {
       case "start":
@@ -2263,8 +2201,8 @@ function AppContent() {
         runLimit: 4,
         management,
         search: searchOpen,
-        searchQuery: searchOpen ? searchHostQuery : "",
-        searchCursor: searchOpen ? searchCursor : null,
+        searchQuery: searchOpen ? search.hostQuery : "",
+        searchCursor: searchOpen ? search.cursor : null,
         receipts: localSubmissions.flatMap((entry) =>
           entry.taskId &&
           (entry.state === "submitting" ||
@@ -2283,8 +2221,8 @@ function AppContent() {
     searchOpen,
     localSubmissions,
     historyCursor,
-    searchHostQuery,
-    searchCursor,
+    search.hostQuery,
+    search.cursor,
   ]);
   // A record that turns unknown owns its own reconciliation: the snapshot that
   // reveals it may already have been read, and an idle Host publishes no other.
@@ -4030,22 +3968,6 @@ function AppContent() {
     } finally {
       endTaskPendingOperation(scope, generation);
     }
-  }
-  function selectSearchResult(result: SearchResult) {
-    if (!searchOpen || searchSelection !== null) return;
-    const latest = snapshotStore.get();
-    if (
-      !latest ||
-      !matchesSearchPage(latest) ||
-      !searchApp(latest, searchHostQuery).some(
-        (candidate) => candidate.key === result.key,
-      )
-    ) {
-      setSearchSelectionUnavailable(true);
-      return;
-    }
-    setSearchSelection(result.taskId);
-    navigation.openTask(result.taskId);
   }
   function handleTaskAction(task: TaskSummary, action: TaskMenuAction) {
     if (action === "rename") {
@@ -5853,30 +5775,8 @@ function AppContent() {
       <GlobalSearch
         open={searchOpen}
         onClosed={navigation.restoreSearchFocus}
-        selectionUnavailable={searchSelectionUnavailable}
-        query={searchQuery}
-        results={searchResults}
-        loading={
-          Boolean(searchQuery.trim()) &&
-          (!searchPage ||
-            searchPage.stale ||
-            (searchResults.length === 0 && nextSearchCursor !== null))
-        }
-        hasMore={searchResults.length > 0 && nextSearchCursor !== null}
-        onMore={
-          nextSearchCursor ? () => setSearchCursor(nextSearchCursor) : undefined
-        }
-        onFirst={
-          searchQueryReady && searchCursor
-            ? () => setSearchCursor(null)
-            : undefined
-        }
-        onQuery={(query) => {
-          setSearchSelectionUnavailable(false);
-          setSearchQuery(boundedSearchQuery(query));
-        }}
+        {...search.dialog}
         onClose={() => navigation.closeSearch("opener")}
-        onSelect={selectSearchResult}
       />
       <ModelSetupDialog
         open={modelSetup.dialogOpen}

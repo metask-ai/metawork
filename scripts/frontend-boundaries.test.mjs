@@ -993,14 +993,20 @@ test("degraded Task history does not create a permanent sidebar alert", async ()
 });
 
 test("draft Workspace selection stays local until Task creation", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
+  const [app, search] = await Promise.all([
+    readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "search", "useGlobalSearch.ts"),
+      "utf8",
+    ),
+  ]);
   assert.match(
     app,
     /function setDraftWorkspaceById\(workspaceId: string\) \{[\s\S]*?newTaskDrafts\.setDirectory\(\{[\s\S]*?kind: "explicit"/,
   );
   assert.doesNotMatch(app, /client\.selectWorkspace|WorkspaceSelectionIntents/);
   assert.match(app, /onSelectTask=\{\(id\) => \{\s*navigation\.openTask\(id\)/);
-  assert.match(app, /openTask\(result\.taskId\)/);
+  assert.match(search, /openTask\(result\.taskId\)/);
 });
 
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
