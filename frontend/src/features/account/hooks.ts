@@ -12,6 +12,7 @@ import { useHostClient, useHostSession } from "../../services/react/host.tsx";
 import {
   attentionStatus,
   beginFeedback,
+  dismissFeedback,
   observeFeedback,
   quietStatus,
   settleFeedback,
@@ -72,6 +73,8 @@ export type AccountCommands = {
   logout(): void;
   cancel(): void;
   openRecharge(): void;
+  /** Dismisses the account's feedback entry `key` in the cycle shown. */
+  dismissFeedback(key: string, cycle: number): void;
 };
 
 /**
@@ -327,6 +330,8 @@ export function useAccountCommands(
     logout: () => runAccountCommand(() => client.account.logout()),
     cancel: cancelAccountOperation,
     openRecharge: openAccountRecharge,
+    dismissFeedback: (key, cycle) =>
+      write.current((state) => dismissFeedback(state, key, cycle)),
   };
 }
 

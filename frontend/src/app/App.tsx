@@ -101,7 +101,6 @@ import { Dialog } from "../components/ui/dialog.tsx";
 import { Input } from "../components/ui/input.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
-import { AboutSettingsContent } from "../features/account/AboutSettingsContent.tsx";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
 import {
@@ -109,7 +108,7 @@ import {
   useUpdateControls,
 } from "../features/account/hooks.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
-import { SettingsPage } from "./settings/SettingsPage.tsx";
+import { Settings } from "./settings/Settings.tsx";
 import {
   LegacyImportNotice,
   LegacyImportSettingsRow,
@@ -543,7 +542,6 @@ function AppContent() {
   // refresh, the reset. The models feature runs them under the shared key
   // `models.configuration`, which the Settings page observes.
   const modelConfiguration = useModelConfiguration(feedbackWriter);
-  const executionBusy = useHostCommandPending("models.configuration");
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
     useState<ApprovalMode | null>(null);
@@ -625,15 +623,6 @@ function AppContent() {
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // Transition T4: old credentials the identity migration left for the user.
   const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
-  // Stable for the life of the client, so the editor loads once per visit.
-  const globalInstructions = useMemo(
-    () => ({
-      read: () => client.readGlobalInstructions(),
-      save: (expectedRevision: string, text: string) =>
-        client.saveGlobalInstructions(expectedRevision, text),
-    }),
-    [client],
-  );
   const [notificationTarget, setNotificationTarget] = useState<{
     generation: string;
     taskId: string;
@@ -2608,21 +2597,6 @@ function AppContent() {
       else delete next[taskId];
       return next;
     });
-  }
-  async function mutateAutomaticWorkspaceRoot(
-    invoke: () => Promise<{
-      outcome: "applied" | "cancelled";
-    }>,
-  ): Promise<"applied" | "cancelled" | false> {
-    if (bridgeUnavailable) return false;
-    try {
-      const result = await invoke();
-      if (result.outcome === "applied") await refreshCommittedView();
-      return result.outcome;
-    } catch {
-      await refreshSnapshot().catch(() => undefined);
-      return false;
-    }
   }
   function publishApprovalObservations(results: ApprovalObservation[]) {
     for (const result of results) {
@@ -4782,12 +4756,6 @@ function AppContent() {
   )
     commandBarFeedback.unshift(connectionShellStatus);
   const commandBarStatus = commandBarFeedback[0] ?? null;
-  const accountFeedbackEntries = Object.values(statuses.entries).flatMap(
-    (entry) =>
-      entry && entry.audience.scope === "account" && !entry.dismissed
-        ? [entry]
-        : [],
-  );
   const visibleSubmissions = localSubmissions.filter(
     (entry) =>
       (newTaskDraftActive
@@ -6089,140 +6057,33 @@ function AppContent() {
       }
       overlay={
         settingsOpen ? (
-          <SettingsPage
+          <Settings
+            snapshot={snapshot}
+            focusTarget={settingsFocus}
+            onBack={closeSettings}
             legacyImport={
               <LegacyImportSettingsRow
                 control={legacyImport}
                 disabled={bridgeUnavailable}
               />
             }
-            aboutContent={
-              <AboutSettingsContent
-                updates={snapshot.updates}
-                updateControls={updateControls}
-                onOpenExternalLink={openExternalLink}
-              />
-            }
             automaticErrorReports={{
               enabled: feedback.automaticErrorReports,
               set: feedback.setAutomaticErrorReports,
             }}
-            globalInstructions={globalInstructions}
-            // The model settings hold only what the person typed; a security
-            // epoch replaces the Host facts they are shown with, not the form.
-            modelContext={bridgeGeneration}
+            account={account}
+            modelConfiguration={modelConfiguration}
+            updateControls={updateControls}
             webLink={markdownWebLink}
-            archiveManagement={{
-              tasks: snapshot.taskIndex,
+            onOpenExternalLink={openExternalLink}
+            archive={{
               query: archivedQuery,
               pending: taskPending,
               errors: taskArchiveErrors,
-              diagnostics: Object.fromEntries(
-                snapshot.taskIndex
-                  .map((task) => [
-                    task.id,
-                    Object.values(statuses.entries)
-                      .filter(
-                        (entry) =>
-                          entry?.local &&
-                          entry.audience.scope === "task" &&
-                          entry.audience.taskId === task.id &&
-                          entry.diagnostic,
-                      )
-                      .map((entry) => entry?.diagnostic)
-                      .join("\n\n"),
-                  ])
-                  .filter(([, diagnostic]) => diagnostic),
-              ),
-              synchronized: !bridgeUnavailable,
               onQuery: setArchivedQuery,
               onRestore: (task) => void setArchived(false, task),
               onDelete: requestTaskDeletion,
             }}
-            account={snapshot.account}
-            metaskStopTargets={snapshot.metaskStopTargets}
-            accountFeedback={accountFeedbackEntries.map((entry) => (
-              <FeedbackNotice
-                key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
-                title={t(entry.id, entry.values)}
-                detailsLabel={t("feedback.details")}
-                dismissLabel={t("feedback.dismiss")}
-                pending={entry.tone === "quiet"}
-                onDismiss={() => {
-                  updateFeedbackState((current) =>
-                    dismissFeedback(current, entry.key, entry.cycle),
-                  );
-                  window.requestAnimationFrame(() =>
-                    document
-                      .querySelector<HTMLElement>("#settings-account h2")
-                      ?.focus(),
-                  );
-                }}
-              />
-            ))}
-            accountDiagnostics={
-              Object.values(statuses.entries).some(
-                (entry) =>
-                  entry?.audience.scope === "account" && entry.diagnostic,
-              ) ? (
-                <DiagnosticDisclosure
-                  label={t("account.diagnostics")}
-                  key={`${statuses.epoch}:${snapshot.account.accountId}`}
-                >
-                  {Object.values(statuses.entries).map((entry) =>
-                    entry?.audience.scope === "account" && entry.diagnostic ? (
-                      <pre className="feedback-notice-details" key={entry.key}>
-                        {entry.diagnostic}
-                      </pre>
-                    ) : null,
-                  )}
-                </DiagnosticDisclosure>
-              ) : null
-            }
-            models={snapshot.models}
-            automaticWorkspaceRoot={snapshot.automaticWorkspaceRoot}
-            customProviderCapabilities={{
-              management: snapshot.capabilities.customProviderManagement,
-              secretCapture: snapshot.capabilities.customProviderSecretCapture,
-              modelTest: snapshot.capabilities.customModelTest,
-            }}
-            focusTarget={settingsFocus}
-            disabled={bridgeUnavailable}
-            accountDisabled={accountBusy}
-            executionDisabled={executionBusy}
-            cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
-            onBack={closeSettings}
-            onResetModels={() =>
-              modelConfiguration.resetStore(snapshot.revision)
-            }
-            onChooseAutomaticWorkspaceRoot={(expectedGeneration) =>
-              mutateAutomaticWorkspaceRoot(() =>
-                client.chooseAutomaticWorkspaceRoot(expectedGeneration),
-              )
-            }
-            onResetAutomaticWorkspaceRoot={(expectedGeneration) =>
-              mutateAutomaticWorkspaceRoot(() =>
-                client.resetAutomaticWorkspaceRoot(expectedGeneration),
-              )
-            }
-            onRetryAutomaticWorkspaceRoot={(expectedGeneration) =>
-              mutateAutomaticWorkspaceRoot(() =>
-                client.retryAutomaticWorkspaceRoot(expectedGeneration),
-              )
-            }
-            onCancel={account.cancel}
-            onCreateCustomProvider={modelConfiguration.createCustomProvider}
-            onCreateBuiltinProvider={modelConfiguration.createBuiltinProvider}
-            onSaveCustomModel={(input) =>
-              modelConfiguration.saveCustomModel(snapshot.models, input)
-            }
-            onRemoveCustomModel={modelConfiguration.removeCustomModel}
-            onTestCustomModel={modelConfiguration.testCustomModel}
-            onBeginLogin={account.beginLogin}
-            onRetryRefresh={account.retryRefresh}
-            onRefreshAccountSummary={account.refreshSummary}
-            onOpenRecharge={account.openRecharge}
-            onLogout={account.logout}
           />
         ) : null
       }

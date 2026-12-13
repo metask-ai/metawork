@@ -7,6 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement, createRef, useLayoutEffect, useState } from "react";
 import { createServer } from "vite";
 import { emptyModelMetadata } from "../frontend/src/features/models/model-declaration.ts";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -128,9 +129,7 @@ const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(
   "/src/features/models/ModelSetup.tsx",
 );
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/app/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { suggestChatCompletionsEndpoint } = await vite.ssrLoadModule(
   "/src/features/models/model-connection.ts",
 );

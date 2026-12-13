@@ -8,6 +8,7 @@ import { createElement } from "react";
 import { createServer } from "vite";
 
 import { readNativePackageManifest } from "./package-metadata.mjs";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -56,9 +57,7 @@ const vite = await createServer({
 const { AccountIdentity } = await vite.ssrLoadModule(
   "/src/features/account/AccountIdentity.tsx",
 );
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/app/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { AboutSettingsContent } = await vite.ssrLoadModule(
   "/src/features/account/AboutSettingsContent.tsx",
 );

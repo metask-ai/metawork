@@ -7,6 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -14,9 +15,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/app/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { ConnectionFailureScreen } = await vite.ssrLoadModule(
   "/src/features/connection/ConnectionFailureScreen.tsx",
 );

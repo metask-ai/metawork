@@ -6,6 +6,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 // The model configuration commands and the reasoning effort as the app runs
 // them (features/models/hooks.ts), under a HostProvider whose connection
@@ -69,9 +70,7 @@ const { snapshotWriter } = await vite.ssrLoadModule(
 const { isStaleHostCommand } = await vite.ssrLoadModule(
   "/src/services/react/settled-value.ts",
 );
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/app/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
