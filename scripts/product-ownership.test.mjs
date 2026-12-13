@@ -28,19 +28,19 @@ const tool = "build_support/product_ownership.zig";
 const fixtures = "build_support/product_ownership";
 
 const RATCHET = {
-  // G3: function types in Task code outside registered capabilities. The
-  // input queue's move to input_queue.zig counts its four parameter
-  // callbacks twice, once more on their forwarders in runtime.zig, until
-  // the protocol replaces them (PR 2a).
-  taskCallbacks: 61,
+  // G3: function types in Task code outside registered capabilities. PR 2a
+  // removed the input queue's seven callback fields and its four parameter
+  // callbacks (57 -> 46).
+  taskCallbacks: 46,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 209,
+  taskMethodsCalledByControl: 200,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned.
   controlInternalReads: 63,
   // G8: fields of the Control Runtime. Each is registered with its category
-  // in src/product/control/ownership.zig (G6).
-  controlFields: 77,
+  // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
+  // (a component: its reentry tripwire and end-of-pass publication).
+  controlFields: 78,
 };
 
 // G3: the only containers a Task file may declare a function type in. Each is
@@ -202,7 +202,11 @@ const TASK_EXPORTS = [
   "testing",
   "SendInputResult",
   "InputAcceptance",
-  "SendInputReason",
+  "protocol",
+  "Leaves",
+  "CommandResult",
+  "RedactionEffects",
+  "RunAcceptanceEffect",
 ];
 
 // G5: Control's fields that hold an aggregate, and where that aggregate's

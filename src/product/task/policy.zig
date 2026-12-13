@@ -559,6 +559,225 @@ fn providerReason(detail: *const task_state.RunModelError) ?RunProviderReason {
     return null;
 }
 
+// ---------------------------------------------------------------- input dispositions
+
+const SendInputReason = task_state.SendInputReason;
+const InputWaitReason = task_state.InputWaitReason;
+
+/// An owner's refusal of a queued message's, a continuation's or a command's
+/// Run, as Task's dispositions know it (docs/plans/product-owner-architecture.md
+/// §1.2). Naming an error is not a decision: one no row names is
+/// `Unclassified`, and each disposition decides about that explicitly.
+pub const AdmissionError = error{
+    RunChanged,
+    RunNotReady,
+    InvalidInput,
+    RunStopping,
+    UnsupportedInput,
+    BindingEpochMismatch,
+    ExecutionUnavailable,
+    ExecutionGenerationMismatch,
+    UnknownTask,
+    TaskClosing,
+    TaskBusy,
+    SessionReleasing,
+    SessionCapacity,
+    SessionReleaseFailed,
+    UnknownWorkspace,
+    WorkspaceUnavailable,
+    WorkspaceIdentityUntrusted,
+    WorkspaceEpochMismatch,
+    WorkspaceRemovalInProgress,
+    CatalogLoading,
+    CatalogUnavailable,
+    StaleCatalog,
+    SkillNotFound,
+    SkillUnavailable,
+    InvalidSkillArguments,
+    RunInputTooLarge,
+    MissingInstruction,
+    RewindCompacted,
+    RewindPositionRejected,
+    RewindFailed,
+    RunCapacity,
+    RunGenerationExhausted,
+    QueueFull,
+    ProjectionCapacity,
+    OutOfMemory,
+    ExecutorShuttingDown,
+    RestoreBusy,
+    TaskPersistenceOutcomeUnknown,
+    McpRestoreBusy,
+    RecoveryUnavailable,
+    TaskPersistenceUnavailable,
+    TaskPersistenceFailed,
+    Unclassified,
+};
+
+/// Names an owner's error for the dispositions below.
+pub fn admissionError(err: anyerror) AdmissionError {
+    inline for (@typeInfo(AdmissionError).error_set.?) |known| {
+        const named = @field(AdmissionError, known.name);
+        if (err == @as(anyerror, named)) return named;
+    }
+    return error.Unclassified;
+}
+
+/// The reason a message, a continuation or a resend reports for a refusal.
+// guard: disposition
+pub fn refusalReason(err: AdmissionError) SendInputReason {
+    return switch (err) {
+        error.RunChanged => .run_changed,
+        error.RunNotReady => .run_not_ready,
+        error.InvalidInput => .invalid_input,
+        error.RunStopping => .run_stopping,
+        error.UnsupportedInput => .unsupported_input,
+        error.BindingEpochMismatch => .binding_changed,
+        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => .binding_unavailable,
+        error.UnknownTask, error.TaskClosing => .task_unavailable,
+        error.TaskBusy => .task_busy,
+        error.SessionReleasing => .session_releasing,
+        error.SessionCapacity => .session_capacity,
+        error.SessionReleaseFailed => .session_close_failed,
+        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => .workspace_unavailable,
+        error.WorkspaceEpochMismatch => .workspace_changed,
+        error.WorkspaceRemovalInProgress => .workspace_removing,
+        error.CatalogLoading => .catalog_loading,
+        error.CatalogUnavailable => .catalog_unavailable,
+        error.StaleCatalog => .stale_catalog,
+        error.SkillNotFound => .skill_not_found,
+        error.SkillUnavailable => .skill_unavailable,
+        error.InvalidSkillArguments => .invalid_skill_arguments,
+        error.RunInputTooLarge => .combined_input_too_large,
+        error.MissingInstruction => .missing_instruction,
+        error.RewindCompacted => .rewind_compacted,
+        error.RewindPositionRejected => .rewind_position_rejected,
+        error.RewindFailed => .rewind_failed,
+        error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory => .capacity_reached,
+        error.ExecutorShuttingDown => .shutting_down,
+        // No reason of their own on the wire (the Bridge contract has none):
+        // a refusal here fails as `admission_failed`, logged by its cause.
+        error.RestoreBusy,
+        error.TaskPersistenceOutcomeUnknown,
+        error.McpRestoreBusy,
+        error.RecoveryUnavailable,
+        error.TaskPersistenceUnavailable,
+        error.TaskPersistenceFailed,
+        error.Unclassified,
+        => .admission_failed,
+    };
+}
+
+/// Which input unit, and which of its steps, a refusal reached.
+pub const InputUnit = enum {
+    /// A queued message's Run admission.
+    queued_run,
+    /// The restore a queued message asked for.
+    queued_restore,
+    /// A continuation's binding or rebind.
+    continuation_binding,
+    /// A continuation's Skill or MCP preparation.
+    continuation_preparation,
+    /// A continuation's Run admission.
+    continuation_run,
+    /// An explicit command's Run admission: the command reports the error.
+    command_run,
+};
+
+pub const InputFailure = struct {
+    reason: SendInputReason,
+    /// Preserve allocation failures behind the product's capacity_reached
+    /// result, and log by what actually refused.
+    cause: ?anyerror = null,
+};
+
+pub const InputDisposition = union(enum) {
+    /// The unit waits; a continuation's wait names no reason.
+    wait: ?InputWaitReason,
+    fail: InputFailure,
+};
+
+/// What a refusal means for the unit it reached. Every row is explicit.
+// guard: disposition
+pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
+    const fail: InputDisposition = .{ .fail = .{ .reason = refusalReason(err), .cause = err } };
+    return switch (unit) {
+        .queued_run => switch (err) {
+            error.TaskBusy => .{ .wait = .task_busy },
+            error.CatalogLoading => .{ .wait = .catalog_loading },
+            error.RestoreBusy => .{ .wait = .session_recovering },
+            error.TaskPersistenceOutcomeUnknown => .{ .wait = .history_blocked },
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.McpRestoreBusy, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+        },
+        // The restore entry already reported the refusal as the user would
+        // see it; every refusal fails the message (renderer-bridge-contract).
+        .queued_restore => fail,
+        .continuation_binding, .continuation_run, .command_run => fail,
+        .continuation_preparation => switch (err) {
+            error.CatalogLoading, error.TaskBusy => .{ .wait = null },
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+        },
+    };
+}
+
+/// Who ends a wait, and how the wake reaches the driver
+/// (docs/plans/product-owner-architecture.md §1.2, the wait table).
+pub const Wake = enum {
+    /// Run adoption and terminal events: the event pump wakes the drain.
+    agent_events,
+    /// A Task worker lease's release notifies.
+    worker_lease,
+    /// The Session close worker notifies when it finishes.
+    close_worker,
+    /// The restore job notifies when it finishes.
+    restore_job,
+    /// An MCP configuration apply notifies when it settles.
+    mcp_apply,
+    /// The approval job, or a transition in the same pass.
+    approval_job,
+    /// The history writer's job notifies when it finishes.
+    history_writer,
+    /// The Skill catalog job notifies when it finishes.
+    skill_catalog_job,
+    /// The Models coordinator's drain, in the same wake.
+    models_catalog,
+    /// Account's tick in the same wake.
+    account,
+};
+
+/// Every input wait names who ends it. Exhaustive: a new reason has no
+/// default wake.
+// guard: disposition
+pub fn wakeOf(reason: InputWaitReason) []const Wake {
+    return switch (reason) {
+        .run_active, .run_not_ready, .run_stopping, .run_finishing, .run_changed, .compacting => &.{.agent_events},
+        .task_busy => &.{.worker_lease},
+        .session_closing => &.{.close_worker},
+        // A restore this message started, or one MCP's apply holds back.
+        .session_recovering => &.{ .restore_job, .mcp_apply },
+        .approval_mode_change => &.{.approval_job},
+        .model_selection_preparing, .history_blocked => &.{.history_writer},
+        .catalog_loading => &.{.skill_catalog_job},
+        .models_catalog_loading => &.{.models_catalog},
+        .metask_authorization_recovering => &.{.account},
+    };
+}
+
+test "every input wait names who ends it, and every refusal row is a decision" {
+    for (std.enums.values(InputWaitReason)) |reason| try std.testing.expect(wakeOf(reason).len != 0);
+    // A message that waits on a restore is ended by the restore job, or by
+    // MCP's apply when that is what holds the restore back (D3).
+    try std.testing.expectEqualSlices(Wake, &.{ .restore_job, .mcp_apply }, wakeOf(.session_recovering));
+    // Naming an error is total: one no row names is Unclassified, which the
+    // dispositions decide about like any other.
+    try std.testing.expectEqual(error.Unclassified, admissionError(error.NotAnAdmissionError));
+    try std.testing.expectEqual(SendInputReason.admission_failed, refusalReason(error.Unclassified));
+    for (std.enums.values(InputUnit)) |unit| switch (dispose(unit, error.Unclassified)) {
+        .fail => |failure| try std.testing.expectEqual(SendInputReason.admission_failed, failure.reason),
+        .wait => return error.TestUnexpectedResult,
+    };
+}
+
 test "Metask first-party reason requires the exact Metask code on the primary provider failure" {
     var detail: task_state.RunModelError = .{ .source = .metask, .detail = try agent.ModelError.init(.{
         .run_id = 1,

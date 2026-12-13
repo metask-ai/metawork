@@ -66,6 +66,8 @@ const control_fields = [_]Field{
     .{ .name = "task_persistence", .type_name = "persistence.Capability", .category = .component },
     .{ .name = "drafts_port", .type_name = "?runtime.DraftsPort", .category = .component },
     .{ .name = "history_writer", .type_name = "history_writer.Writer", .category = .component },
+    // The Task driver's tripwire and its end-of-pass Schedule publication.
+    .{ .name = "task_driver", .type_name = "task_driver.Driver", .category = .component },
     .{ .name = "checkpoint_store", .type_name = "?*checkpoint_store.FileStore", .category = .component },
     .{ .name = "checkpoint_store_health", .type_name = "atomic.Value(checkpoint_store.Health)", .category = .component },
     .{ .name = "schedule", .type_name = "runtime.Runtime", .category = .facade },

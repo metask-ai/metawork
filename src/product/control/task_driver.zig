@@ -1,0 +1,372 @@
+//! The Task driver and its execution table
+//! (docs/plans/product-owner-architecture.md §1.2, §5.2).
+//!
+//! `drive` is the only caller of Task's `step` and `settle`. Before each
+//! step it computes the Task's facts by value; for a need it runs the
+//! execution table, which holds Control only as an opaque handle and does
+//! only work that does not change Task's state; it hands the facts back
+//! with `settle` and then executes the leaf effects Task returns.
+//!
+//! An admission begins and ends inside one Task's pass: what Control lends
+//! a Run (the Workspace order, a borrowed attachment batch, image, video,
+//! delivery and instruction preparations) lives in that pass's `RunSlot`
+//! until Task commits or releases it.
+
+const std = @import("std");
+const control = @import("runtime.zig");
+const Runtime = control.Runtime;
+const Error = control.Error;
+const TaskRunInput = control.TaskRunInput;
+const exec_resources = @import("exec_resources.zig");
+const history_writer = @import("history_writer.zig");
+const product_task = @import("metawork_product_task");
+const protocol = product_task.protocol;
+const product_workspace = @import("metawork_product_workspace");
+const product_attachment = @import("metawork_product_attachment");
+const skill_runtime = @import("metawork_product_skill").runtime;
+const product_instructions = @import("metawork_product_instructions").source;
+
+/// The driver's own state, a Control component.
+pub const Driver = struct {
+    /// A tripwire, not the mechanism: Schedule effects and Application's
+    /// ports reach Control through function pointers no guard can follow.
+    driving: bool = false,
+    /// A credential registered for a need changed Schedule's projections;
+    /// they publish once the pass ends, outside the execution table.
+    schedule_changed: bool = false,
+};
+
+/// What Control lends one Task's admission for the pass, until Task commits
+/// or releases it. Lives on the pass's stack; nothing points into it after.
+pub const RunSlot = struct {
+    lent: bool = false,
+    order: product_workspace.OrderPreparation = .inactive(),
+    order_context: control.TaskWorkspaceOrderContext = undefined,
+    workspace_order: ?product_task.WorkspaceOrderEffect = null,
+    image: ?product_task.OwnedImageExecution = null,
+    video: ?product_task.OwnedVideoExecution = null,
+    delivery: ?product_task.OwnedFileDelivery = null,
+    instructions: ?product_instructions.Preparation = null,
+    file_readers: ?product_task.FileReaderPreparation = null,
+    staged: Runtime.StagedTaskInput = .{},
+    acceptance: control.AttachmentRunAcceptanceContext = undefined,
+    run_acceptance: product_task.RunAcceptanceEffect = .{},
+    /// Credentials registered for this need, for Task's own scrub.
+    learned: [3][]const u8 = undefined,
+    learned_count: usize = 0,
+    mcp_prepared: ?Runtime.McpTaskReference = null,
+    catalog: ?Runtime.CatalogInstallPlan = null,
+    catalog_bytes: usize = 0,
+
+    pub fn learn(self: *RunSlot, credential: []const u8) void {
+        self.learned[self.learned_count] = credential;
+        self.learned_count += 1;
+    }
+
+    fn learnedSlice(self: *const RunSlot) []const []const u8 {
+        return self.learned[0..self.learned_count];
+    }
+};
+
+/// What the execution table may touch: other owners, the slot and Control
+/// as an opaque handle. Holding neither Control's Runtime nor a mutable
+/// Task Runtime, it cannot reach `step`, `settle`, the driver or a command
+/// (G4, checked by type in ownership.zig).
+pub const ExecContext = struct {
+    control: exec_resources.Handle,
+    skill: *skill_runtime.Runtime,
+    command_input: ?*const TaskRunInput,
+    slot: *RunSlot,
+};
+
+// guard: reentry-root
+pub fn drive(self: *Runtime) void {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    // No need is asynchronous yet: a persist before submit commits on this
+    // thread. The writer's completions come back here first once one is.
+    var units = self.task_runtime.unitsWithWork();
+    while (units.next()) |task_id| {
+        // A Task the budget stopped has more to do: the next wake goes on.
+        if (driveTask(self, task_id, self.limits.max_task_steps_per_pass, null))
+            _ = self.change_notifier.notify();
+    }
+    publishScheduleChanges(self);
+}
+
+/// An explicit command's Run: Task admits it in this one pass, and the
+/// command reports what came of it.
+// guard: reentry-root
+pub fn driveCommand(self: *Runtime, task_id: u64, expected_binding_epoch: u64, input: *const TaskRunInput) Error!product_task.CommandResult {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    defer publishScheduleChanges(self);
+    try self.task_runtime.requestRun(task_id, expected_binding_epoch, input.skillReference());
+    _ = driveTask(self, task_id, 1, input);
+    return self.task_runtime.takeCommandResult().?;
+}
+
+/// Test seam: the MCP step of a Run's admission, without the Run.
+pub fn testMcpStep(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    self.task_runtime.requestMcpStep(task_id, binding_epoch);
+    _ = driveTask(self, task_id, 1, null);
+    return switch (self.task_runtime.takeCommandResult().?) {
+        .failed => |err| @errorCast(err),
+        .started, .published_then_failed => {},
+    };
+}
+
+/// Test seam: one need through the execution table, outside a pass.
+pub fn testExecute(self: *Runtime, need: protocol.Need) protocol.Outcome {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, need.ticket.task_id, &slot);
+    var context: ExecContext = .{
+        .control = exec_resources.handle(self),
+        .skill = &self.skill,
+        .command_input = null,
+        .slot = &slot,
+    };
+    return execute(&context, need);
+}
+
+fn publishScheduleChanges(self: *Runtime) void {
+    if (!self.task_driver.schedule_changed) return;
+    self.task_driver.schedule_changed = false;
+    self.publishScheduleChangesNoFail();
+}
+
+/// One Task's pass. True when its budget ran out with work left. An
+/// admission under way is stepped to its end before another transition
+/// counts against the budget.
+fn driveTask(self: *Runtime, task_id: u64, budget_limit: usize, command_input: ?*const TaskRunInput) bool {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    var budget = budget_limit;
+    while (true) {
+        if (!self.task_runtime.admissionInFlight(task_id)) {
+            if (budget == 0) return self.task_runtime.hasInputWork(task_id);
+            budget -= 1;
+        }
+        const facts = taskFacts(self, task_id);
+        switch (self.task_runtime.step(task_id, &facts, taskLeaves(self, &slot))) {
+            .idle => return false,
+            .progressed => |progress| {
+                if (progress.changes.durable) self.history_writer.noteDurableChange();
+                self.bumpRevision();
+                if (progress.pass_done) return false;
+            },
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = command_input,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                const settled = self.task_runtime.settle(need.ticket, outcome, taskLeaves(self, &slot));
+                applySettled(self, task_id, settled, &slot);
+                if (settled.pass_done) return false;
+            },
+        }
+    }
+}
+
+/// What Control observes for one Task, by value, before each step.
+pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
+    const query = self.task_runtime.authorityQuery(task_id) orelse return .{
+        .shutting_down = self.shutting_down,
+        .authority = .{
+            .shutting_down = self.shutting_down,
+            .task_persistence_ready = false,
+            .checkpoint_store_ready = false,
+            .execution_admission = .unavailable,
+            .workspace_identity_exact = false,
+            .automatic_owner_exact = false,
+            .runtime_admission = .unavailable,
+            .authority_stable = false,
+            .model_selection_availability = .task_unavailable,
+        },
+        .binding = null,
+        .workspace = .{ .refused = error.UnknownTask },
+        .history_blocked = history_writer.blockedFor(self),
+        .workspace_catalog = .{ .refused = error.UnknownTask },
+    };
+    return .{
+        .shutting_down = self.shutting_down,
+        .authority = self.observeTaskRecoveryAuthority(query),
+        .binding = self.taskBindingFacts(task_id, self.metaskUse()),
+        .workspace = if (self.workspace.taskRunAuthority(query.workspace_id, query.workspace_epoch)) |_|
+            .available
+        else |err|
+            .{ .refused = err },
+        .history_blocked = history_writer.blockedFor(self),
+        .workspace_catalog = if (self.workspaceCatalog(query.workspace_id)) |catalog|
+            .{ .projection = catalog }
+        else |err|
+            .{ .refused = err },
+    };
+}
+
+/// The leaf capabilities a step or a settle is lent.
+fn taskLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var operation = self.taskRuntimeOperationEffects();
+    operation.file_readers = slot.file_readers;
+    operation.run_acceptance = slot.run_acceptance;
+    return .{
+        .operation = operation,
+        .redaction = self.taskRedactionEffects(),
+        .workspace_order = slot.workspace_order orelse self.ignoredWorkspaceOrder(),
+    };
+}
+
+// ---------------------------------------------------------------- execution table
+
+/// Does what a need asks of other owners and reports only what happened.
+/// What it means for the unit is Task's to decide in `settle`.
+// guard: exec-table
+fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
+    const task_id = need.ticket.task_id;
+    return switch (need.work) {
+        .prepare_skills => |skill_step| .{ .skills = prepareSkills(context, task_id, need.ticket.binding_epoch, skill_step) },
+        .prepare_mcp_reference => |membership| .{ .mcp = prepareMcp(context, task_id, membership) },
+        .resolve_binding => .{ .binding = resolveBinding(context, task_id) },
+        .gather_run_resources => |request| .{ .run_resources = if (exec_resources.gatherRunResources(context.control, task_id, request, context.command_input, context.slot)) |resources|
+            .{ .ready = resources }
+        else |err|
+            .{ .refused = err } },
+        .persist => |purpose| switch (purpose) {
+            .projection_before_submit => .{ .persist = if (exec_resources.commitBeforeSubmit(context.control)) |_|
+                .committed
+            else |err|
+                .{ .failed = err } },
+        },
+        .restore_legacy => |restore| .{ .restore_legacy = restoreLegacy(context, need.ticket, restore) },
+    };
+}
+
+// guard: exec-table
+fn prepareSkills(context: *ExecContext, task_id: u64, binding_epoch: u64, skill_step: protocol.SkillStep) protocol.SkillStepResult {
+    switch (skill_step) {
+        .start => |scope| {
+            exec_resources.bindSkillWorkspace(context.control, scope.workspace_id) catch |err| return .{ .refused = err };
+            const generation = context.skill.prepareWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch) catch |err| return switch (err) {
+                error.CatalogUnavailable => .unavailable,
+                else => .{ .refused = err },
+            };
+            return .{ .started = generation };
+        },
+        .restart => |scope| {
+            const generation = context.skill.prepareWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch) catch |err| return .{ .refused = err };
+            return .{ .restarted = generation };
+        },
+        .poll => |poll| {
+            const result = context.skill.workspacePreparation(poll.scope.workspace_id, poll.scope.workspace_epoch, poll.generation) catch |err| return .{ .refused = err };
+            return switch (result) {
+                .pending => .pending,
+                .stale => .stale,
+                .ready => .ready,
+                .unavailable => .unavailable,
+            };
+        },
+        .install => {
+            context.slot.catalog = exec_resources.prepareCatalogInstall(context.control, task_id, binding_epoch) catch |err| return .{ .refused = err };
+            const plan = &context.slot.catalog.?;
+            return switch (plan.*) {
+                .current => .{ .install = .current },
+                .replacement => |*replacement| blk: {
+                    context.slot.catalog_bytes = replacement.snapshot.?.projected_bytes;
+                    break :blk .{ .install = .{ .replacement = .{
+                        .lease = replacement.lease,
+                        .granted_skill_ids = replacement.granted_skill_ids.items,
+                        .snapshot = &replacement.snapshot,
+                    } } };
+                },
+            };
+        },
+    }
+}
+
+// guard: exec-table
+fn prepareMcp(context: *ExecContext, task_id: u64, membership: protocol.McpMembership) protocol.McpReferenceResult {
+    const preparation = exec_resources.prepareMcpReference(context.control, task_id, membership.held_digest) catch |err| return .{ .refused = err };
+    return switch (preparation) {
+        .unchanged => |authority| .{ .unchanged = authority },
+        .replace => |replacement| blk: {
+            context.slot.mcp_prepared = replacement.prepared;
+            break :blk .{ .replace = .{
+                .selection = replacement.selection,
+                .digest = replacement.digest,
+                .authority = replacement.authority,
+                .removes = replacement.removes,
+                .empty_digest = Runtime.emptyMcpDigest(),
+            } };
+        },
+    };
+}
+
+// guard: exec-table
+fn resolveBinding(context: *ExecContext, task_id: u64) protocol.BindingResult {
+    const candidate = exec_resources.resolveCandidate(context.control, task_id) catch |err| return .{ .refused = err };
+    context.slot.learn(candidate.input().projectedKey());
+    return .{ .candidate = .{ .value = candidate, .learned = context.slot.learnedSlice() } };
+}
+
+// guard: exec-table
+fn restoreLegacy(context: *ExecContext, ticket: protocol.Ticket, restore: protocol.RestoreLegacy) protocol.RestoreLegacyResult {
+    switch (restore) {
+        .conversation => {
+            _ = exec_resources.restoreForQueuedInput(context.control, ticket.task_id, ticket.binding_epoch) catch |err| return .{ .refused = err };
+            return .started;
+        },
+        .rebind => |rebind| {
+            var candidate = rebind.candidate;
+            defer candidate.deinit();
+            _ = exec_resources.rebindForInput(context.control, ticket.task_id, ticket.binding_epoch, &candidate, rebind.continuation_source_id) catch |err| return .{ .refused = err };
+            return .started;
+        },
+    }
+}
+
+// ---------------------------------------------------------------- leaf effects
+
+fn applySettled(self: *Runtime, task_id: u64, settled: protocol.Settled, slot: *RunSlot) void {
+    for (settled.effects) |effect| switch (effect) {
+        .install_mcp_reference => {
+            self.installTaskMcpReference(task_id, slot.mcp_prepared);
+            slot.mcp_prepared = null;
+        },
+        .install_no_mcp_reference => self.installTaskMcpReference(task_id, null),
+        .discard_mcp_reference => {
+            if (slot.mcp_prepared) |*prepared| prepared.deinit();
+            slot.mcp_prepared = null;
+        },
+        .mark_mcp_run_starting => self.markTaskMcpRunStartingFor(task_id),
+        .recover_expired_mcp_catalog => self.recoverExpiredMcpCatalogNoFail(),
+        .catalog_installed => |installed| {
+            self.projection_bytes -= installed.released_bytes;
+            self.projection_bytes += slot.catalog_bytes;
+        },
+        .commit_run_resources => self.releaseRunSlot(slot, .commit),
+        .release_run_resources => self.releaseRunSlot(slot, .rollback),
+        .history_write_failed => self.history_writer.markWriteFailed(.unknown),
+        .commit_history_now => self.history_writer.commitProjection(),
+    };
+    if (settled.changes.durable) self.history_writer.noteDurableChange();
+    if (settled.published) self.bumpRevision();
+}
+
+/// Whatever the pass left in the slot goes back: nothing outlives it.
+fn releaseLeftovers(self: *Runtime, task_id: u64, slot: *RunSlot) void {
+    _ = task_id;
+    if (slot.mcp_prepared) |*prepared| prepared.deinit();
+    slot.mcp_prepared = null;
+    if (slot.catalog) |*plan| plan.deinit(self.allocator);
+    slot.catalog = null;
+    if (slot.lent) self.releaseRunSlot(slot, .rollback);
+}

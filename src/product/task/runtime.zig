@@ -6,6 +6,8 @@
 const task_events = @import("events.zig");
 const input_queue = @import("input_queue.zig");
 const run_admission = @import("run_admission.zig");
+pub const protocol = @import("protocol.zig");
+pub const CommandResult = run_admission.CommandResult;
 const std = @import("std");
 const credential_match = @import("product_credential_match");
 const search_casefold = @import("search_casefold.zig");
@@ -551,6 +553,15 @@ pub const OperationEffects = struct {
     limits: OperationLimits,
     run_acceptance: RunAcceptanceEffect = .{},
     run_clock: RunClock = .{},
+};
+
+/// The leaf capabilities Task is lent for one `step` or `settle`. Task
+/// keeps none of them after the call returns, except what a prepared Run
+/// holds until it is submitted or rolled back in the same pass.
+pub const Leaves = struct {
+    operation: OperationEffects,
+    redaction: RedactionEffects,
+    workspace_order: WorkspaceOrderEffect,
 };
 
 pub const RunError = agent.Error || std.mem.Allocator.Error || error{
@@ -1339,32 +1350,8 @@ pub const LifecycleEffects = struct {
     notifier: task_execution.Notifier,
 };
 
-pub const ProjectionAuthorityQuery = struct {
-    task_id: u64,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    workspace_root: []const u8,
-    execution_generation: u64,
-    execution_protocol: task_state.Protocol,
-    execution_model: []const u8,
-    runtime_attached: bool,
-};
-
-pub const ProjectionAuthority = struct {
-    shutting_down: bool,
-    task_persistence_ready: bool,
-    checkpoint_store_ready: bool,
-    execution_admission: task_recovery.ExecutionAdmission,
-    workspace_identity_exact: bool,
-    automatic_owner_exact: bool,
-    runtime_admission: task_recovery.RuntimeAdmission,
-    authority_stable: bool,
-    model_selection_availability: task_view.ModelSelectionAvailability,
-    model_rebind_required: bool = false,
-    model_input_blocker: ?SendInputReason = null,
-    /// Account's renewal epoch when the blocker is a Metask renewal.
-    metask_recovery_epoch: ?u64 = null,
-};
+pub const ProjectionAuthorityQuery = protocol.ProjectionAuthorityQuery;
+pub const ProjectionAuthority = protocol.ProjectionAuthority;
 
 /// Command admission uses its own typed observation port. It deliberately
 /// cannot see projection writers, budgets, visibility or optional capability
@@ -1547,7 +1534,13 @@ pub const Runtime = struct {
     pending_input_bytes: usize = 0,
     retry_input_bytes: usize = 0,
     input_failure_changed: bool = false,
-    advancing_inputs: bool = false,
+    /// The admissions a driver pass has under way, at most one a Task. None
+    /// outlives the pass that began it.
+    admissions: std.ArrayList(run_admission.Admission) = .empty,
+    protocol_serial: u64 = 0,
+    /// What the explicit command's admission came to, for the command.
+    command_result: ?run_admission.CommandResult = null,
+    settled_effects: [8]protocol.LeafEffect = undefined,
     late_terminal_event_count: u64 = 0,
     recovery_poisoned: bool = false,
     /// Deterministic caller-path coverage without exhausting OS thread limits.
@@ -2471,8 +2464,11 @@ pub const Runtime = struct {
     ) std.mem.Allocator.Error!Runtime {
         std.debug.assert(capacity != 0);
         const tasks = try allocator.alloc(?*task_state.Task, capacity);
+        errdefer allocator.free(tasks);
         @memset(tasks, null);
-        return .{ .allocator = allocator, .tasks = tasks };
+        // One admission a Task, held by its own pass.
+        const admissions = try std.ArrayList(run_admission.Admission).initCapacity(allocator, capacity + 1);
+        return .{ .allocator = allocator, .tasks = tasks, .admissions = admissions };
     }
 
     /// Composition must first drain/deinitialize every Task record because
@@ -2482,6 +2478,8 @@ pub const Runtime = struct {
         std.debug.assert(!self.approval_cleanup_leases.hasLive());
         for (self.tasks) |entry| std.debug.assert(entry == null);
         std.debug.assert(self.pending_input_bytes == 0);
+        std.debug.assert(self.admissions.items.len == 0);
+        self.admissions.deinit(self.allocator);
         self.allocator.free(self.tasks);
         for (self.failures.items) |failure| self.allocator.free(failure.reason);
         self.failures.deinit(self.allocator);
@@ -2867,41 +2865,196 @@ pub const Runtime = struct {
         return input_queue.inputAction(self, task_id);
     }
 
+    // ------------------------------------------------------------ protocol
+    // docs/plans/product-owner-architecture.md §1.2. Control's driver is the
+    // only caller of `step` and `settle`.
+
+    /// Every Task with input work that has not ended, waiting work
+    /// included: its facts may have changed.
+    pub fn unitsWithWork(self: *const Runtime) TaskIdIterator {
+        return .{ .runtime = self };
+    }
+
+    pub const TaskIdIterator = struct {
+        runtime: *const Runtime,
+        slot: usize = 0,
+
+        pub fn next(self: *TaskIdIterator) ?u64 {
+            while (self.slot < self.runtime.tasks.len) {
+                const entry = self.runtime.tasks[self.slot];
+                self.slot += 1;
+                const task = entry orelse continue;
+                if (input_queue.hasInputWork(self.runtime, task)) return task.durable.id;
+            }
+            return null;
+        }
+    };
+
+    /// The Task still has input work, waiting work included.
+    pub fn hasInputWork(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return input_queue.hasInputWork(self, task);
+    }
+
+    /// An admission is under way: the driver steps it to its end before it
+    /// counts another transition against the Task's budget.
+    pub fn admissionInFlight(self: *const Runtime, task_id: u64) bool {
+        return run_admission.admissionInFlight(self, task_id);
+    }
+
+    /// The one way Task's input units advance.
+    pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
+        var out: run_admission.Out = .{};
+        const result = input_queue.queueStep(self, task_id, facts, leaves, &out);
+        std.debug.assert(out.effect_count == 0);
+        const durable = out.changes.durable or input_queue.takeInputFailureChanges(self);
+        if (result) |value| return switch (value) {
+            .progressed => |progress| .{ .progressed = .{ .changes = .{ .durable = durable or progress.changes.durable }, .pass_done = progress.pass_done } },
+            .idle => if (durable) .{ .progressed = .{ .changes = .{ .durable = true } } } else .idle,
+            .need => value,
+        };
+        if (!out.published and !durable and out.pass_done) return .idle;
+        return .{ .progressed = .{ .changes = .{ .durable = durable }, .pass_done = out.pass_done } };
+    }
+
+    /// The one way what Control did for a need comes back. A ticket that no
+    /// longer names the unit's need only releases what the outcome carries.
+    pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: Leaves) protocol.Settled {
+        var out: run_admission.Out = .{};
+        const admission = run_admission.admissionFor(self, ticket.task_id);
+        if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
+            run_admission.releaseOutcome(outcome, &out);
+        } else run_admission.admissionSettle(self, admission.?, outcome, leaves, &out);
+        @memcpy(self.settled_effects[0..out.effect_count], out.effects[0..out.effect_count]);
+        return .{
+            .changes = .{ .durable = out.changes.durable or input_queue.takeInputFailureChanges(self) },
+            .published = out.published,
+            .pass_done = out.pass_done,
+            .effects = self.settled_effects[0..out.effect_count],
+        };
+    }
+
+    /// An explicit command asks for a Run; the driver's pass for this Task
+    /// admits it and `takeCommandResult` reports how.
+    pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) error{TaskBusy}!void {
+        return input_queue.requestRun(self, task_id, expected_binding_epoch, skill);
+    }
+
+    /// Test seam: only the MCP step of a Run's admission, which ends there.
+    pub fn requestMcpStep(self: *Runtime, task_id: u64, expected_binding_epoch: u64) void {
+        self.command_result = null;
+        _ = run_admission.beginAdmission(self, task_id, .mcp_step, expected_binding_epoch, .mcp);
+    }
+
+    /// Test seam for an immediate input target: the Task must be idle after
+    /// the Run the caller last saw.
+    pub fn checkIdleRunTarget(self: *const Runtime, task_id: u64, binding_epoch: u64, expected_last_run: ?u64) RunError!void {
+        const task = self.findConst(task_id) orelse return error.UnknownTask;
+        if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
+        if (task_policy.runHistoryHighWater(task) != (expected_last_run orelse 0)) return error.RunChanged;
+        if (task.runtime.active_operation != .none) return error.TaskBusy;
+    }
+
+    /// Test seam for an immediate input target at the Run in progress.
+    pub fn checkInputTarget(self: *const Runtime, task_id: u64, binding_epoch: u64) RunError!void {
+        const task = self.findConst(task_id) orelse return error.UnknownTask;
+        if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
+    }
+
+    pub const SendInputOutcome = union(enum) {
+        /// An idle target started this Run.
+        started: u64,
+        /// The Run in progress answered for the input.
+        targeted,
+        rejected: anyerror,
+    };
+
+    /// Test seam: what an immediate input operation came to.
+    pub fn finishSendInputOperation(self: *Runtime, task_id: u64, outcome: SendInputOutcome) SendInputResult {
+        const task = self.find(task_id).?;
+        const result = &task.send_input_result.?;
+        switch (outcome) {
+            .started => |run_id| {
+                result.outcome = .started;
+                result.run_id = run_id;
+            },
+            .targeted => {},
+            .rejected => |err| result.reason = task_policy.refusalReason(task_policy.admissionError(err)),
+        }
+        return result.*;
+    }
+
+    /// Why a Task's next message would wait or fail for Metask now.
+    pub fn modelInputBlocker(self: *const Runtime, task_id: u64, authority: ProjectionAuthority) ?SendInputReason {
+        const task = self.findConst(task_id) orelse return null;
+        return metaskInput(task, authority).blocker;
+    }
+
+    /// The query Control answers a Task's facts for.
+    pub fn authorityQuery(self: *const Runtime, task_id: u64) ?ProjectionAuthorityQuery {
+        const task = self.findConst(task_id) orelse return null;
+        return projectionAuthorityQuery(task);
+    }
+
+    pub const InputCommand = input_queue.InputCommand;
+    pub const RetryPlan = input_queue.RetryPlan;
+
+    pub fn rejectInput(self: *Runtime, task_id: u64, action: InputCommand, result: *task_state.InputAcceptance, cause: anyerror) void {
+        input_queue.rejectInput(self, task_id, action, result, cause);
+    }
+
+    pub fn noteInputRejected(self: *Runtime, task_id: u64, action: InputCommand, cause: anyerror) void {
+        input_queue.noteInputRejected(self, task_id, action, cause);
+    }
+
+    pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *const protocol.TaskFacts, result: *task_state.InputAcceptance) RetryPlan {
+        return input_queue.planRetry(self, task_id, original, facts, result);
+    }
+
+    pub const InputResourceSettlement = input_queue.InputResourceSettlement;
+    pub const RetryCursor = input_queue.RetryCursor;
+    pub const RetryAttachment = input_queue.RetryAttachment;
+    pub const ContinuationIterator = input_queue.ContinuationIterator;
+
+    pub fn takeInputResourceSettlement(self: *Runtime) ?InputResourceSettlement {
+        return input_queue.takeInputResourceSettlement(self);
+    }
+
+    pub fn nextRetryAttachment(self: *const Runtime, cursor: *RetryCursor) ?RetryAttachment {
+        return input_queue.nextRetryAttachment(self, cursor);
+    }
+
+    pub fn dropRetryInput(self: *Runtime, task_id: u64, resource_id: u64, effects: ReleaseEffects) bool {
+        return input_queue.dropRetryInput(self, task_id, resource_id, effects);
+    }
+
+    /// Tasks with a continuation pending; with `gated`, only the ones a
+    /// scheduled occurrence holds back.
+    pub fn continuations(self: *Runtime, gated: bool) ContinuationIterator {
+        return .{ .runtime = self, .gated = gated };
+    }
+
+    pub fn gateScheduledContinuation(self: *Runtime, task_id: u64) void {
+        input_queue.gateScheduledContinuation(self, task_id);
+    }
+
+    pub fn settleScheduledContinuation(self: *Runtime, task_id: u64, confirmation: ScheduleConfirmation) bool {
+        return input_queue.settleScheduledContinuation(self, task_id, confirmation);
+    }
+
+    pub fn takeCommandResult(self: *Runtime) ?run_admission.CommandResult {
+        const result = self.command_result;
+        self.command_result = null;
+        return result;
+    }
+
     fn pendingInput(self: *Runtime, task_id: u64, index: usize) ?*InputSubmission {
         return input_queue.pendingInput(self, task_id, index);
     }
 
     pub const WaitingInput = input_queue.WaitingInput;
 
-    pub fn borrowWaitingInput(self: *Runtime, task_id: u64, index: usize) ?WaitingInput {
-        return input_queue.borrowWaitingInput(self, task_id, index);
-    }
-
-    pub fn beginInputPreparation(self: *Runtime, task_id: u64, index: usize) bool {
-        return input_queue.beginInputPreparation(self, task_id, index);
-    }
-
-    pub const WaitingInputEffects = input_queue.WaitingInputEffects;
-
-    pub const InputQueueEffects = input_queue.InputQueueEffects;
-
-    pub fn advanceInputQueue(self: *Runtime, shutting_down: bool, effects: InputQueueEffects) void {
-        return input_queue.advanceInputQueue(self, shutting_down, effects);
-    }
-
-    pub fn advanceWaitingInput(self: *Runtime, task_id: u64, index: usize, projection: ProjectionEffects, effects: WaitingInputEffects) bool {
-        return input_queue.advanceWaitingInput(self, task_id, index, projection, effects);
-    }
-
-    pub fn cancelInputPreparation(self: *Runtime, task_id: u64, effects: OperationEffects) void {
-        return input_queue.cancelInputPreparation(self, task_id, effects);
-    }
-
     pub const InputResourceDisposition = input_queue.InputResourceDisposition;
-
-    pub fn settleInputResources(self: *Runtime, context: *anyopaque, settle: *const fn (*anyopaque, u64, u64, InputResourceDisposition) void) void {
-        return input_queue.settleInputResources(self, context, settle);
-    }
 
     pub fn takeInputResourceAction(self: *Runtime, task_id: u64) @typeInfo(@TypeOf(input_queue.takeInputResourceAction)).@"fn".return_type.? {
         return input_queue.takeInputResourceAction(self, task_id);
@@ -2943,10 +3096,6 @@ pub const Runtime = struct {
         return input_queue.discardRetrySubmission(self, task_id, operation_id, effects);
     }
 
-    pub fn pruneRetryInputs(self: *Runtime, effects: ReleaseEffects, available: *const fn (*anyopaque, u64, u64) bool) bool {
-        return input_queue.pruneRetryInputs(self, effects, available);
-    }
-
     pub fn cancelWaitingInputsForShutdown(self: *Runtime) void {
         return input_queue.cancelWaitingInputsForShutdown(self);
     }
@@ -2981,28 +3130,20 @@ pub const Runtime = struct {
         return input_queue.recordInputWaiting(self, task_id, index, reason);
     }
 
-    pub fn keepInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) bool {
-        return input_queue.keepInputWaiting(self, task_id, index, reason);
-    }
-
-    pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure, terminal_run: ?*const task_state.RunRecord) void {
+    pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: input_queue.InputFailure, terminal_run: ?*const task_state.RunRecord) void {
         return input_queue.recordInputFailed(self, task_id, failure, terminal_run);
     }
 
-    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: WaitingInputEffects.Failure) void {
+    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: input_queue.InputFailure) void {
         return input_queue.failWaitingInput(self, task_id, index, failure);
-    }
-
-    pub fn takeInputFailureChanges(self: *Runtime) bool {
-        return input_queue.takeInputFailureChanges(self);
     }
 
     pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, input_id: ?u64, effects: ReleaseEffects) void {
         return input_queue.finishWaitingInput(self, task_id, index, run_id, input_id, effects);
     }
 
-    pub fn beginSendInputOperation(self: *Runtime, task_id: u64, operation_id: []const u8) RunError!*task_state.SendInputResult {
-        return input_queue.beginSendInputOperation(self, task_id, operation_id);
+    pub fn beginSendInputOperation(self: *Runtime, task_id: u64, operation_id: []const u8) RunError!void {
+        _ = try input_queue.beginSendInputOperation(self, task_id, operation_id);
     }
 
     pub fn submitInput(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects) RunError!void {
@@ -3039,14 +3180,6 @@ pub const Runtime = struct {
 
     pub const ScheduleConfirmation = input_queue.ScheduleConfirmation;
 
-    pub fn gateScheduledContinuations(self: *Runtime, context: *const anyopaque, has_pending: *const fn (*const anyopaque, u64) bool) void {
-        return input_queue.gateScheduledContinuations(self, context, has_pending);
-    }
-
-    pub fn settleScheduledContinuations(self: *Runtime, context: *const anyopaque, observe: *const fn (*const anyopaque, u64) ScheduleConfirmation) bool {
-        return input_queue.settleScheduledContinuations(self, context, observe);
-    }
-
     pub fn applyMutationImpact(self: *Runtime, task_id: u64, mutation: task_policy.TaskMutation) void {
         return input_queue.applyMutationImpact(self, task_id, mutation);
     }
@@ -3081,36 +3214,22 @@ pub const Runtime = struct {
         return input_queue.mergeInputContinuation(self, run, max);
     }
 
-    pub fn inspectInputContinuation(self: *Runtime, task_id: u64) @typeInfo(@TypeOf(input_queue.inspectInputContinuation)).@"fn".return_type.? {
-        return input_queue.inspectInputContinuation(self, task_id);
-    }
-
-    pub fn prepareInputContinuation(self: *Runtime, task_id: u64, max_bytes: usize) @typeInfo(@TypeOf(input_queue.prepareInputContinuation)).@"fn".return_type.? {
-        return input_queue.prepareInputContinuation(self, task_id, max_bytes);
-    }
-
-    pub fn finishInputContinuation(self: *Runtime, task_id: u64, source_id: u64, reason: ?SendInputReason) void {
-        return input_queue.finishInputContinuation(self, task_id, source_id, reason);
-    }
-
-    pub fn markInputTransferred(self: *Runtime, task_id: u64, source_id: u64, target_id: ?u64) void {
-        return input_queue.markInputTransferred(self, task_id, source_id, target_id);
-    }
-
-    pub fn startRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, input: RunInput, trigger: RunTrigger, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
-        return run_admission.startRun(self, task_id, expected_binding_epoch, input, trigger, workspace, effects);
-    }
-
-    pub fn startOccurrenceRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, input: RunInput, trigger: RunTrigger, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
+    /// A scheduled occurrence's Task takes its title and starts its Run in
+    /// one Task command. Registered exception (§4.2, PR 2a): Schedule's
+    /// launch still reaches it synchronously until PR 5 makes it two steps.
+    pub fn startOccurrence(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        title: []const u8,
+        max_title_bytes: usize,
+        input: RunInput,
+        trigger: RunTrigger,
+        workspace: WorkspaceOrderEffect,
+        effects: OperationEffects,
+    ) (MutationError || RunError)!PreparedRun {
+        try self.renameTask(task_id, title, max_title_bytes, effects.text);
         return run_admission.startOccurrenceRun(self, task_id, expected_binding_epoch, input, trigger, workspace, effects);
-    }
-
-    pub fn startWaitingRun(self: *Runtime, task_id: u64, index: usize, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
-        return run_admission.startWaitingRun(self, task_id, index, workspace, effects);
-    }
-
-    pub fn startInputContinuation(self: *Runtime, task_id: u64, binding_epoch: u64, source_id: u64, input: RunInput, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
-        return run_admission.startInputContinuation(self, task_id, binding_epoch, source_id, input, workspace, effects);
     }
 
     const RunTrigger = run_admission.RunTrigger;
@@ -3165,7 +3284,7 @@ pub const Runtime = struct {
         switch (task.runtime.active_operation) {
             .run => |id| _ = try self.cancelRun(task_id, id, .user_cancel, effects),
             .compact => |id| _ = try self.cancelCompact(task_id, id, .user_cancel, effects),
-            .restore => self.cancelInputPreparation(task_id, effects),
+            .restore => input_queue.cancelInputPreparation(self, task_id, effects),
             .none => {},
         }
     }
@@ -4208,14 +4327,7 @@ pub const Runtime = struct {
     pub const CredentialOrigin = enum { delivery, admission };
 
     /// What Control observed for one plan. None of it is a credential.
-    pub const BindingFacts = struct {
-        authorized: bool = true,
-        /// Account's current generation; zero when no Account governs the use.
-        credential_generation: u64 = 0,
-        target: ?models_contract.TargetFacts = null,
-        /// The installed binding may go on without resolving its target.
-        installed_available: bool = false,
-    };
+    pub const BindingFacts = protocol.BindingFacts;
 
     pub const BindingPlan = union(enum) {
         keep,
@@ -5082,10 +5194,6 @@ pub const Runtime = struct {
         return !task.durable.archived and
             task.deletion == .idle and
             task.read_only_history == null;
-    }
-
-    pub fn isAdvancingInputs(self: *const Runtime) bool {
-        return self.advancing_inputs;
     }
 
     pub const DeletionStart = union(enum) { unchanged, requested, stop_failed: ControlError };
@@ -6912,7 +7020,7 @@ pub const Runtime = struct {
                 .available_approval_modes = modes,
                 .shutting_down = external.shutting_down,
                 .input_acceptance_reason = acceptance_reason,
-                .model_input_blocker = external.model_input_blocker,
+                .model_input_blocker = metaskInput(task, external).blocker,
                 .session_close_retry_available = !external.shutting_down and canRetryFailedSessionClose(task),
                 .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
                 .text = effects.text,
@@ -7220,7 +7328,7 @@ pub const Runtime = struct {
             .available_approval_modes = self.availableApprovalModes(task, external, &available_modes),
             .shutting_down = external.shutting_down,
             .input_acceptance_reason = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task),
-            .model_input_blocker = external.model_input_blocker,
+            .model_input_blocker = metaskInput(task, external).blocker,
             .session_close_retry_available = !external.shutting_down and canRetryFailedSessionClose(task),
             .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
             .text = effects.text,
@@ -7624,7 +7732,7 @@ pub const Runtime = struct {
         return continuationAdmitted(task, external.shutting_down, self.recoveryProjectionWithAuthority(task, external));
     }
 
-    fn continuationAdmitted(task: *const task_state.Task, shutting_down: bool, recovery: task_recovery.Projection) bool {
+    pub fn continuationAdmitted(task: *const task_state.Task, shutting_down: bool, recovery: task_recovery.Projection) bool {
         return !shutting_down and
             task_policy.taskLifecycle(task) == .open and
             task_policy.continuationAvailable(recovery.continuation);
@@ -8983,6 +9091,32 @@ fn markAutomaticTitleUserOverride(task: *task_state.Task) void {
             .none, .settled => {},
         }
     }
+}
+
+/// What a Metask use means for this Task's next message: a reason it waits
+/// or fails, and the renewal epoch a wait is for. Only a Task that uses
+/// Metask is held by it.
+pub const MetaskInput = struct {
+    blocker: ?SendInputReason = null,
+    /// The renewal epoch a message waits out while Account connects.
+    recovery_epoch: ?u64 = null,
+};
+
+pub fn metaskInput(task: *const task_state.Task, authority: ProjectionAuthority) MetaskInput {
+    const uses_metask = if (task.durable.model_intent) |intent|
+        std.mem.eql(u8, intent.modelRef().source_id, models_contract.metask_source_id)
+    else if (task.runtime.executionConst()) |execution|
+        execution.isMetask()
+    else
+        false;
+    if (!uses_metask) return .{};
+    return switch (authority.metask_gate orelse return .{}) {
+        .account_wait => |epoch| .{ .blocker = .metask_authorization_recovering, .recovery_epoch = epoch },
+        .stop, .absent => .{ .blocker = .metask_authorization_required },
+        .ready => .{},
+        .catalog_loading => .{ .blocker = .models_catalog_loading },
+        .catalog_failed => .{ .blocker = .models_catalog_failed },
+    };
 }
 
 pub fn projectionAuthorityQuery(
@@ -12792,45 +12926,64 @@ test "Task logs every wait reason of a message once and stops when it leaves the
 }
 
 test "Task queue logs a message's waits as they change and nothing after its Run starts" {
+    // Drives the queue through the protocol as Control's driver does, with
+    // scripted outcomes in place of the other owners.
     const Harness = struct {
         authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .runtime_admission = .available, .authority_stable = true, .model_selection_availability = .available },
         history_blocked: bool = false,
-        admission: Runtime.WaitingInputEffects.RunAdmission = .{ .retry = .task_busy },
+        admission: union(enum) { retry: anyerror, admitted: u64 } = .{ .retry = error.TaskBusy },
         restores: usize = 0,
         // Admission installs the restore or the real Run before it answers.
         task: ?*task_state.Task = null,
         runs: []?task_state.RunRecord = &.{},
+        runtime: ?*Runtime = null,
+        release: ?ReleaseEffects = null,
 
-        fn from(context: *anyopaque) *@This() {
-            return @ptrCast(@alignCast(context));
+        fn facts(self: *const @This()) protocol.TaskFacts {
+            return .{
+                .shutting_down = false,
+                .authority = self.authority,
+                .binding = .{ .installed_available = true },
+                .workspace = .available,
+                .history_blocked = self.history_blocked,
+                .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+            };
         }
-        fn authorityOf(context: *anyopaque, _: ProjectionAuthorityQuery) ProjectionAuthority {
-            return from(context).authority;
+        fn answer(self: *@This(), work: protocol.Work) protocol.Outcome {
+            switch (work) {
+                .restore_legacy => {
+                    self.restores += 1;
+                    self.task.?.runtime.active_operation = .{ .restore = .{ .id = 8 } };
+                    return .{ .restore_legacy = .started };
+                },
+                .prepare_skills => switch (self.admission) {
+                    .retry => |err| return .{ .skills = .{ .refused = err } },
+                    .admitted => |id| {
+                        self.task.?.durable.runs = self.runs;
+                        self.runtime.?.finishWaitingInput(1, 0, id, null, self.release.?);
+                        return .{ .skills = .{ .refused = error.RunChanged } };
+                    },
+                },
+                else => unreachable,
+            }
         }
-        fn restore(context: *anyopaque, _: u64, _: u64) ?Runtime.WaitingInputEffects.Failure {
-            const self = from(context);
-            self.restores += 1;
-            self.task.?.runtime.active_operation = .{ .restore = .{ .id = 8 } };
-            return null;
+        fn pass(self: *@This(), leaves: Leaves) void {
+            const runtime_ = self.runtime.?;
+            var units = runtime_.unitsWithWork();
+            while (units.next()) |task_id| while (true) {
+                const observed = self.facts();
+                switch (runtime_.step(task_id, &observed, leaves)) {
+                    .idle => break,
+                    .progressed => |progress| if (progress.pass_done) break,
+                    .need => |need| if (runtime_.settle(need.ticket, self.answer(need.work), leaves).pass_done) break,
+                }
+            };
         }
-        fn run(context: *anyopaque, _: u64, _: u64, _: usize) Runtime.WaitingInputEffects.RunAdmission {
-            const self = from(context);
-            if (self.admission == .admitted) self.task.?.durable.runs = self.runs;
-            return self.admission;
-        }
-        fn historyBlocked(context: *anyopaque) bool {
-            return from(context).history_blocked;
-        }
-        fn workspace(_: *anyopaque, _: u64, _: u64) ?SendInputReason {
-            return null;
-        }
-        fn proceed(_: *anyopaque, _: u64) bool {
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
             return false;
         }
-        fn rejection(_: anyerror) SendInputReason {
-            return .admission_failed;
-        }
-        fn changed(_: *anyopaque) void {}
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
     };
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -12842,23 +12995,30 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     runtime.log_sink = records.sink();
     _ = try runtime.receiveInput(1, "queued", .{ .text = "private-log-sentinel" }, projection.effects());
     const task = runtime.find(1).?;
-    task.runtime.attachment = .{ .attached = .{ .binding = task_agent_session.Binding.testFixture(1), .execution = undefined, .pinned_catalog = null } };
-    defer task.runtime.attachment = .{ .detached = .cold_start };
-    var harness: Harness = .{ .task = task };
-    const effects: Runtime.InputQueueEffects = .{
-        .waiting = .{ .context = &harness, .restore_fn = Harness.restore, .run_fn = Harness.run, .history_blocked_fn = Harness.historyBlocked, .release = projection.effects().release },
-        .projection = .{ .context = &harness, .authority_fn = Harness.authorityOf, .text = undefined, .catalog = undefined, .max_pending_ui_json_bytes = 0 },
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = models_contract.metask_source_id, .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+            .api_key = "synthetic-key",
+        }),
+    } };
+    defer {
+        task.runtime.execution().?.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    var harness: Harness = .{ .task = task, .runtime = &runtime, .release = projection.effects().release };
+    const leaves: Leaves = .{
         .operation = projection.effects(),
-        .check_workspace_fn = Harness.workspace,
-        .continue_fn = Harness.proceed,
-        .rejection_reason_fn = Harness.rejection,
-        .changed_fn = Harness.changed,
+        .redaction = .{ .context = &harness, .redact_fn = Harness.ignoreRedaction, .release_projection_bytes_fn = Harness.ignoreBytes },
+        .workspace_order = .{ .context = &harness, .manual = false, .recent_order = 0, .apply_fn = Harness.ignoreOrder, .rollback_fn = Harness.ignoreOrder },
     };
     const Check = struct {
-        fn logged(runtime_: *Runtime, records_: *log.testing.Records, effects_: Runtime.InputQueueEffects, reason: ?[]const u8) !void {
+        fn logged(harness_: *Harness, records_: *log.testing.Records, leaves_: Leaves, reason: ?[]const u8) !void {
             records_.count = 0;
             // The queue rechecks on every wake; a reason it already logged is quiet.
-            for (0..3) |_| runtime_.advanceInputQueue(false, effects_);
+            for (0..3) |_| harness_.pass(leaves_);
             if (reason) |name| {
                 try std.testing.expectEqual(1, records_.count);
                 try records_.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = name });
@@ -12867,30 +13027,29 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     };
 
     harness.history_blocked = true;
-    try Check.logged(&runtime, &records, effects, "history_blocked");
+    try Check.logged(&harness, &records, leaves, "history_blocked");
     harness.history_blocked = false;
     task.model_intent_prepared = true;
-    try Check.logged(&runtime, &records, effects, "model_selection_preparing");
+    try Check.logged(&harness, &records, leaves, "model_selection_preparing");
     task.model_intent_prepared = false;
-    harness.authority.model_input_blocker = .models_catalog_loading;
-    try Check.logged(&runtime, &records, effects, "models_catalog_loading");
-    harness.authority.model_input_blocker = .metask_authorization_recovering;
-    harness.authority.metask_recovery_epoch = 4;
-    try Check.logged(&runtime, &records, effects, "metask_authorization_recovering");
-    harness.authority.model_input_blocker = null;
-    harness.admission = .{ .retry = .catalog_loading };
-    try Check.logged(&runtime, &records, effects, "catalog_loading");
-    harness.admission = .{ .retry = .task_busy };
-    try Check.logged(&runtime, &records, effects, "task_busy");
+    harness.authority.metask_gate = .catalog_loading;
+    try Check.logged(&harness, &records, leaves, "models_catalog_loading");
+    harness.authority.metask_gate = .{ .account_wait = 4 };
+    try Check.logged(&harness, &records, leaves, "metask_authorization_recovering");
+    harness.authority.metask_gate = null;
+    harness.admission = .{ .retry = error.CatalogLoading };
+    try Check.logged(&harness, &records, leaves, "catalog_loading");
+    harness.admission = .{ .retry = error.TaskBusy };
+    try Check.logged(&harness, &records, leaves, "task_busy");
     task.runtime.active_operation = .{ .compact = 3 };
-    try Check.logged(&runtime, &records, effects, "compacting");
+    try Check.logged(&harness, &records, leaves, "compacting");
     task.runtime.active_operation = .none;
     // Back to an earlier reason is a change too.
-    try Check.logged(&runtime, &records, effects, "task_busy");
+    try Check.logged(&harness, &records, leaves, "task_busy");
 
     // The message starts a Session restore once and then waits for it.
     harness.authority.model_rebind_required = true;
-    try Check.logged(&runtime, &records, effects, "session_recovering");
+    try Check.logged(&harness, &records, leaves, "session_recovering");
     try std.testing.expectEqual(1, harness.restores);
     task.runtime.active_operation = .none;
     harness.authority.model_rebind_required = false;
@@ -12899,10 +13058,10 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     defer task.durable.runs = &.{};
     harness.runs = &runs;
     harness.admission = .{ .admitted = 9 };
-    try Check.logged(&runtime, &records, effects, null);
+    try Check.logged(&harness, &records, leaves, null);
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
     harness.history_blocked = true;
-    try Check.logged(&runtime, &records, effects, null);
+    try Check.logged(&harness, &records, leaves, null);
 }
 
 test "Task names why the queue head waits behind other work" {

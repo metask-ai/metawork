@@ -103,6 +103,15 @@ pub const RecoveryExternalAuthority = runtime.RecoveryExternalAuthority;
 pub const RecoveryEffects = runtime.RecoveryEffects;
 pub const LifecycleEffects = runtime.LifecycleEffects;
 
+/// The Task protocol (docs/plans/product-owner-architecture.md §1.2): the
+/// needs Task returns, the facts Control hands back, and the leaf
+/// capabilities Task is lent for a `step` or a `settle`.
+pub const protocol = runtime.protocol;
+pub const Leaves = runtime.Leaves;
+pub const CommandResult = runtime.CommandResult;
+pub const RedactionEffects = runtime.RedactionEffects;
+pub const RunAcceptanceEffect = runtime.RunAcceptanceEffect;
+
 pub const Protocol = state.Protocol;
 pub const PermissionProfile = state.PermissionProfile;
 pub const ApprovalMode = state.ApprovalMode;
@@ -151,4 +160,3 @@ pub const testing = if (builtin.is_test) struct {
 
 pub const SendInputResult = runtime.SendInputResult;
 pub const InputAcceptance = state.InputAcceptance;
-pub const SendInputReason = runtime.SendInputReason;

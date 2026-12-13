@@ -1136,3 +1136,654 @@ pub fn applyModelIntent(
     installed.model = owned_model;
     installed.model_intent_revision = intent.revision;
 }
+
+// ---------------------------------------------------------------- protocol
+
+// How a queued message, a continuation or an explicit command gets its Run
+// (docs/plans/product-owner-architecture.md §1.2, S3). Control executes the
+// needs; every transition of Task's state happens here, in `step` or
+// `settle`. An admission begins and ends inside one pass of the driver: it
+// holds nothing of another owner's between passes.
+
+const protocol = @import("protocol.zig");
+const Leaves = runtime.Leaves;
+const InputFailure = input_queue.InputFailure;
+
+/// A queued message by its operation id: its index moves as records leave.
+pub const OperationKey = struct {
+    len: u8 = 0,
+    bytes: [64]u8 = undefined,
+
+    pub fn of(id: []const u8) OperationKey {
+        var key: OperationKey = .{ .len = @intCast(id.len) };
+        @memcpy(key.bytes[0..id.len], id);
+        return key;
+    }
+
+    pub fn slice(self: *const OperationKey) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub const Origin = union(enum) {
+    queued: OperationKey,
+    /// A continuation, by its source Run.
+    continuation: u64,
+    /// An explicit command, which reads the result when the pass ends.
+    command,
+    /// Test seam: the MCP step alone.
+    mcp_step,
+};
+
+pub const Stage = enum {
+    /// A queued message's restore through today's entry.
+    restore,
+    /// A continuation's own preparation, before its batch is merged.
+    continuation_binding,
+    continuation_rebind,
+    continuation_skills,
+    continuation_mcp,
+    continuation_merge,
+    /// Run admission, for every origin.
+    entry,
+    binding,
+    rebind,
+    gate,
+    skills,
+    mcp,
+    resources,
+    persist,
+};
+
+/// What an explicit command's Run admission came to.
+pub const CommandResult = union(enum) {
+    started: u64,
+    failed: anyerror,
+    /// The Run's record was published and it could not be queued: the
+    /// record is terminal, the command's input was not taken.
+    published_then_failed: struct { run_id: u64, err: anyerror },
+};
+
+pub const Admission = struct {
+    task_id: u64,
+    origin: Origin,
+    /// The binding epoch the admission was asked for.
+    binding_epoch: u64,
+    stage: Stage,
+    awaiting: ?protocol.Ticket = null,
+    plan: Runtime.BindingPlan = .keep,
+    candidate: ?models_contract.OwnedSourceCandidate = null,
+    /// Skill preparation completed: the ticket is released when the
+    /// admission ends, whatever it ends with.
+    skill_scope: bool = false,
+    /// Control lent this admission Run resources.
+    resources_lent: bool = false,
+    /// The Skill step the last outcome asked for, taken by the next step.
+    skill_action: ?Runtime.SkillPreparationAction = null,
+    /// A continuation's merged batch, owned.
+    text: ?[]u8 = null,
+    /// The Skill an explicit command names, borrowed for the command, and
+    /// what it selects in the Workspace catalog.
+    command_skill: ?task_state.SkillReference = null,
+    command_selection: ?task_state.SkillSelection = null,
+    prepared: ?PreparedRun = null,
+};
+
+fn unitOf(origin: Origin) protocol.Unit {
+    return switch (origin) {
+        .queued, .command, .mcp_step => .input,
+        .continuation => .continuation,
+    };
+}
+
+pub fn admissionFor(self: *Runtime, task_id: u64) ?*Admission {
+    for (self.admissions.items) |*admission| if (admission.task_id == task_id) return admission;
+    return null;
+}
+
+pub fn admissionInFlight(self: *const Runtime, task_id: u64) bool {
+    for (self.admissions.items) |admission| if (admission.task_id == task_id) return true;
+    return false;
+}
+
+pub fn beginAdmission(self: *Runtime, task_id: u64, origin: Origin, binding_epoch: u64, stage: Stage) *Admission {
+    std.debug.assert(!admissionInFlight(self, task_id));
+    self.admissions.appendAssumeCapacity(.{ .task_id = task_id, .origin = origin, .binding_epoch = binding_epoch, .stage = stage });
+    return &self.admissions.items[self.admissions.items.len - 1];
+}
+
+fn endAdmission(self: *Runtime, admission: *Admission) void {
+    std.debug.assert(admission.prepared == null);
+    if (admission.candidate) |*candidate| candidate.deinit();
+    if (admission.text) |text| {
+        std.crypto.secureZero(u8, text);
+        self.allocator.free(text);
+    }
+    if (admission.skill_scope) if (find(self, admission.task_id)) |task| {
+        task.skill_preparation = null;
+    };
+    const index = (@intFromPtr(admission) - @intFromPtr(self.admissions.items.ptr)) / @sizeOf(Admission);
+    _ = self.admissions.swapRemove(index);
+}
+
+fn need(self: *Runtime, admission: *Admission, work: protocol.Work) protocol.Step {
+    self.protocol_serial +%= 1;
+    const epoch = if (find(self, admission.task_id)) |task| task.durable.binding_epoch else 0;
+    const ticket: protocol.Ticket = .{ .task_id = admission.task_id, .unit = unitOf(admission.origin), .binding_epoch = epoch, .serial = self.protocol_serial };
+    admission.awaiting = ticket;
+    return .{ .need = .{ .ticket = ticket, .work = work } };
+}
+
+/// Where a queued message is now, or null once it left the queue.
+fn queuedIndex(self: *Runtime, admission: *const Admission) ?usize {
+    const task = find(self, admission.task_id) orelse return null;
+    for (task.input_submissions.items, 0..) |record, index| {
+        if (record.state == .waiting and std.mem.eql(u8, record.submission.operationId(), admission.origin.queued.slice())) return index;
+    }
+    return null;
+}
+
+/// How an admission ends, for the driver: whether it published and whether
+/// this Task's pass is done.
+const Ending = struct { published: bool, pass_done: bool };
+
+fn finishEnding(self: *Runtime, admission: *Admission, ending: Ending, out: *Out) void {
+    endAdmission(self, admission);
+    out.published = out.published or ending.published;
+    out.pass_done = ending.pass_done;
+    out.changes.durable = out.changes.durable or input_queue.takeInputFailureChanges(self);
+}
+
+/// What a step or a settle reports while an admission advances.
+pub const Out = struct {
+    changes: protocol.DurableChanges = .{},
+    published: bool = false,
+    pass_done: bool = false,
+    ended: bool = false,
+    effects: [8]protocol.LeafEffect = undefined,
+    effect_count: usize = 0,
+
+    fn effect(self: *Out, value: protocol.LeafEffect) void {
+        self.effects[self.effect_count] = value;
+        self.effect_count += 1;
+    }
+};
+
+/// An admission refused: what that means for its unit (Task's policy).
+fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void {
+    const refusal = task_policy.admissionError(err);
+    out.ended = true;
+    switch (admission.origin) {
+        .queued => {
+            const index = queuedIndex(self, admission) orelse return finishEnding(self, admission, .{ .published = false, .pass_done = false }, out);
+            const unit: task_policy.InputUnit = if (admission.stage == .restore) .queued_restore else .queued_run;
+            switch (task_policy.dispose(unit, refusal)) {
+                .wait => |reason| {
+                    input_queue.recordInputWaiting(self, admission.task_id, index, reason.?);
+                    finishEnding(self, admission, .{ .published = false, .pass_done = true }, out);
+                },
+                .fail => |failure| {
+                    input_queue.failWaitingInput(self, admission.task_id, index, .{
+                        .reason = failure.reason,
+                        .cause = err,
+                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionReleaseFailureTaskId() else null,
+                    });
+                    finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
+                },
+            }
+        },
+        .continuation => |source_id| {
+            const unit: task_policy.InputUnit = switch (admission.stage) {
+                .continuation_binding, .continuation_rebind => .continuation_binding,
+                .continuation_skills, .continuation_mcp => .continuation_preparation,
+                else => .continuation_run,
+            };
+            switch (task_policy.dispose(unit, refusal)) {
+                .wait => finishEnding(self, admission, .{ .published = false, .pass_done = true }, out),
+                .fail => |failure| {
+                    if (unit == .continuation_run)
+                        input_queue.finishInputContinuation(self, admission.task_id, source_id, failure.reason)
+                    else
+                        _ = input_queue.cancelInputContinuation(self, admission.task_id, source_id, failure.reason);
+                    finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
+                },
+            }
+        },
+        .command, .mcp_step => {
+            self.command_result = .{ .failed = err };
+            finishEnding(self, admission, .{ .published = false, .pass_done = true }, out);
+        },
+    }
+}
+
+fn redactLearned(self: *Runtime, learned: []const []const u8, leaves: Leaves, out: *Out) void {
+    for (learned) |credential| {
+        if (credential.len == 0) continue;
+        self.redactPreservedHistory(credential) catch out.effect(.history_write_failed);
+        if (self.redactProjectionsNoFail(credential, leaves.redaction)) out.published = true;
+    }
+}
+
+/// The next need of an admission, or how it ends.
+pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protocol.TaskFacts, leaves: Leaves, out: *Out) ?protocol.Step {
+    std.debug.assert(admission.awaiting == null);
+    const task_id = admission.task_id;
+    while (true) switch (admission.stage) {
+        .restore => return need(self, admission, .{ .restore_legacy = .conversation }),
+        .continuation_binding, .binding => {
+            const plan = self.bindingPlan(task_id, facts.binding orelse .{ .authorized = false });
+            admission.plan = plan;
+            switch (plan) {
+                .blocked => |reason| {
+                    refuse(self, admission, switch (reason) {
+                        .unknown_task => error.UnknownTask,
+                        .intent_unconfirmed => error.TaskPersistenceOutcomeUnknown,
+                        .authorization, .model_unavailable => error.ExecutionUnavailable,
+                    }, out);
+                    return null;
+                },
+                .keep => admission.stage = if (admission.stage == .binding) .gate else .continuation_skills,
+                .renew, .set_model, .rebind, .restore => return need(self, admission, .{ .resolve_binding = .{} }),
+            }
+        },
+        .continuation_rebind, .rebind => {
+            const candidate = admission.candidate.?;
+            admission.candidate = null;
+            return need(self, admission, .{ .restore_legacy = .{ .rebind = .{
+                .candidate = candidate,
+                .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
+            } } });
+        },
+        .continuation_skills, .skills => {
+            const action = admission.skill_action orelse self.advanceSkillPreparation(task_id, admission.binding_epoch, .inspect) catch |err| {
+                refuse(self, admission, err, out);
+                return null;
+            };
+            admission.skill_action = null;
+            if (skillNeed(self, admission, action)) |step| return step;
+        },
+        .continuation_mcp, .mcp => {
+            const held = self.mcpUpdateFacts(task_id, admission.binding_epoch) catch |err| {
+                refuse(self, admission, err, out);
+                return null;
+            };
+            return need(self, admission, .{ .prepare_mcp_reference = .{ .held_digest = held.digest } });
+        },
+        .continuation_merge => {
+            switch (input_queue.prepareInputContinuation(self, task_id, leaves.operation.limits.max_user_message_bytes)) {
+                .wait => {
+                    finishEnding(self, admission, .{ .published = false, .pass_done = true }, out);
+                    out.ended = true;
+                    return null;
+                },
+                .ended => {
+                    finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
+                    out.ended = true;
+                    return null;
+                },
+                .ready => |batch| {
+                    admission.text = batch.text;
+                    admission.binding_epoch = batch.binding_epoch;
+                    admission.stage = .entry;
+                },
+            }
+        },
+        .entry => {
+            if (facts.shutting_down) return refused(self, admission, error.ExecutorShuttingDown, out);
+            if (inputContinuation(self, task_id) != null) return refused(self, admission, error.TaskBusy, out);
+            const task = find(self, task_id) orelse return refused(self, admission, error.UnknownTask, out);
+            if (admission.binding_epoch == 0 or admission.binding_epoch != task.durable.binding_epoch)
+                return refused(self, admission, error.BindingEpochMismatch, out);
+            const run_facts = self.runAdmissionFacts(task_id) catch |err| return refused(self, admission, err, out);
+            if (facts.workspace == .refused) return refused(self, admission, error.TaskClosing, out);
+            if (run_facts.validate_binding) self.validateExecutionBinding(task_id) catch |err| return refused(self, admission, err, out);
+            admission.stage = .binding;
+        },
+        .gate => {
+            const task = find(self, task_id) orelse return refused(self, admission, error.UnknownTask, out);
+            if (!Runtime.continuationAdmitted(task, facts.authority.shutting_down, self.recoveryProjectionWithAuthority(task, facts.authority)))
+                return refused(self, admission, error.TaskClosing, out);
+            switch (facts.workspace) {
+                .available => {},
+                .refused => |err| return refused(self, admission, err, out),
+            }
+            if (admission.command_skill) |reference| {
+                const catalog = switch (facts.workspace_catalog) {
+                    .projection => |value| value,
+                    .refused => |err| return refused(self, admission, err, out),
+                };
+                admission.command_selection = selectSkillReference(reference, catalog) catch |err| return refused(self, admission, err, out);
+            }
+            admission.stage = .skills;
+        },
+        .resources => {
+            const task = find(self, task_id) orelse return refused(self, admission, error.UnknownTask, out);
+            admission.resources_lent = true;
+            return need(self, admission, .{ .gather_run_resources = .{
+                .workspace_id = task.durable.workspace_id,
+                .workspace_epoch = task.durable.workspace_epoch,
+                .video = task.durable.permission_interaction == .interactive,
+                .command_input = admission.origin == .command,
+            } });
+        },
+        .persist => return need(self, admission, .{ .persist = .projection_before_submit }),
+    };
+}
+
+fn refused(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) ?protocol.Step {
+    refuse(self, admission, err, out);
+    return null;
+}
+
+/// The Skill step an action asks for, or null when preparation is done and
+/// the admission moved on.
+fn skillNeed(self: *Runtime, admission: *Admission, action: Runtime.SkillPreparationAction) ?protocol.Step {
+    switch (action) {
+        .done => {
+            finishSkills(admission);
+            return null;
+        },
+        .install => {
+            const task = find(self, admission.task_id).?;
+            return need(self, admission, .{ .prepare_skills = .{ .install = .{ .workspace_id = task.durable.workspace_id, .workspace_epoch = task.durable.workspace_epoch } } });
+        },
+        .start => |scope| return need(self, admission, .{ .prepare_skills = .{ .start = .{ .workspace_id = scope.workspace_id, .workspace_epoch = scope.workspace_epoch } } }),
+        .restart => |scope| return need(self, admission, .{ .prepare_skills = .{ .restart = .{ .workspace_id = scope.workspace_id, .workspace_epoch = scope.workspace_epoch } } }),
+        .poll => |poll| return need(self, admission, .{ .prepare_skills = .{ .poll = .{
+            .scope = .{ .workspace_id = poll.workspace.workspace_id, .workspace_epoch = poll.workspace.workspace_epoch },
+            .generation = poll.generation,
+        } } }),
+    }
+}
+
+/// Skill preparation is done. Only a Run's own admission releases its
+/// ticket when it ends; a continuation's preparation leaves it for the Run.
+fn finishSkills(admission: *Admission) void {
+    if (admission.stage == .skills) {
+        admission.skill_scope = true;
+        admission.stage = .mcp;
+    } else admission.stage = .continuation_mcp;
+}
+
+/// Takes what Control did for the admission's need.
+pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.Outcome, leaves: Leaves, out: *Out) void {
+    admission.awaiting = null;
+    const task_id = admission.task_id;
+    switch (admission.stage) {
+        .restore => switch (outcome.restore_legacy) {
+            .started => {
+                // The restore entry published its start; the message waits for it.
+                out.published = true;
+                if (queuedIndex(self, admission)) |index| input_queue.recordInputWaiting(self, task_id, index, .session_recovering);
+                out.ended = true;
+                finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
+            },
+            .refused => |err| refuse(self, admission, err, out),
+        },
+        .continuation_binding, .binding => switch (outcome.binding) {
+            .refused => |err| refuse(self, admission, err, out),
+            .candidate => |result| {
+                admission.candidate = result.value;
+                redactLearned(self, result.learned, leaves, out);
+                settleBinding(self, admission, leaves, out);
+            },
+        },
+        .continuation_rebind, .rebind => switch (outcome.restore_legacy) {
+            .started => {
+                out.published = true;
+                if (admission.stage == .rebind) {
+                    refuse(self, admission, error.RestoreBusy, out);
+                } else {
+                    out.ended = true;
+                    finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
+                }
+            },
+            .refused => |err| refuse(self, admission, err, out),
+        },
+        .continuation_skills, .skills => settleSkills(self, admission, outcome.skills, out),
+        .continuation_mcp, .mcp => settleMcp(self, admission, outcome.mcp, out),
+        .resources => switch (outcome.run_resources) {
+            .refused => |err| {
+                out.effect(.release_run_resources);
+                admission.resources_lent = false;
+                refuse(self, admission, err, out);
+            },
+            .ready => |resources| openRun(self, admission, resources, leaves, out),
+        },
+        .persist => switch (outcome.persist) {
+            .failed => |err| {
+                var prepared = admission.prepared.?;
+                admission.prepared = null;
+                if (admission.origin == .continuation) input_queue.markInputTransferred(self, task_id, admission.origin.continuation, null);
+                prepared.rollback();
+                out.effect(.release_run_resources);
+                admission.resources_lent = false;
+                refuse(self, admission, err, out);
+            },
+            .committed => submitRun(self, admission, leaves, out),
+        },
+        .continuation_merge, .entry, .gate => unreachable,
+    }
+}
+
+fn settleBinding(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Out) void {
+    const task_id = admission.task_id;
+    const renew = switch (admission.plan) {
+        .renew => true,
+        .set_model => |change| change.renew,
+        .rebind, .restore => false,
+        .keep, .blocked => unreachable,
+    };
+    if (renew) {
+        const input = admission.candidate.?.input();
+        const renewal = self.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
+            self.failMetaskCredentialUpdate(task_id, input.credential_generation, err, leaves.operation);
+            return refuse(self, admission, if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable, out);
+        };
+        switch (renewal) {
+            .unrelated => return refuse(self, admission, error.ExecutionUnavailable, out),
+            .deferred => return refuse(self, admission, error.TaskBusy, out),
+            .updated, .unchanged => {},
+        }
+    }
+    if (admission.plan == .renew) {
+        admission.candidate.?.deinit();
+        admission.candidate = null;
+        admission.plan = .keep;
+    }
+    const continuation = admission.stage == .continuation_binding;
+    if (admission.plan == .rebind) {
+        if (admission.origin == .queued) {
+            const index = queuedIndex(self, admission) orelse return refuse(self, admission, error.InvalidInput, out);
+            if (!input_queue.beginInputPreparation(self, task_id, index)) return refuse(self, admission, error.ExecutionUnavailable, out);
+        }
+        admission.stage = if (continuation) .continuation_rebind else .rebind;
+        return;
+    }
+    admission.stage = if (continuation) .continuation_skills else .gate;
+}
+
+fn settleSkills(self: *Runtime, admission: *Admission, result: protocol.SkillStepResult, out: *Out) void {
+    const task_id = admission.task_id;
+    const epoch = admission.binding_epoch;
+    const next: Runtime.SkillPreparationResult = switch (result) {
+        .refused => |err| return refuse(self, admission, err, out),
+        .started => |generation| blk: {
+            out.published = true;
+            break :blk .{ .started = generation };
+        },
+        .restarted => |generation| .{ .restarted = generation },
+        .pending => .pending,
+        .stale => .stale,
+        .ready => .ready,
+        .unavailable => .unavailable,
+        .install => |install| {
+            switch (install) {
+                .current => {},
+                .replacement => |replacement| {
+                    const released = self.installCatalogRefresh(task_id, epoch, replacement.lease, replacement.granted_skill_ids, &replacement.snapshot.*.?) catch |err|
+                        return refuse(self, admission, err, out);
+                    replacement.snapshot.* = null;
+                    out.effect(.{ .catalog_installed = .{ .released_bytes = released } });
+                    out.published = true;
+                },
+            }
+            finishSkills(admission);
+            return;
+        },
+    };
+    const action = self.advanceSkillPreparation(task_id, epoch, next) catch |err| return refuse(self, admission, err, out);
+    switch (action) {
+        .done => finishSkills(admission),
+        // A further Skill step: the next `step` asks for it.
+        .start, .restart, .poll, .install => admission.skill_action = action,
+    }
+}
+
+fn settleMcp(self: *Runtime, admission: *Admission, result: protocol.McpReferenceResult, out: *Out) void {
+    const task_id = admission.task_id;
+    const epoch = admission.binding_epoch;
+    const next_stage: Stage = if (admission.stage == .mcp) .resources else .continuation_merge;
+    switch (result) {
+        .refused => |err| return refuse(self, admission, err, out),
+        .unchanged => |authority| {
+            const held = self.mcpUpdateFacts(task_id, epoch) catch |err| return refuse(self, admission, err, out);
+            if (held.authority != authority) {
+                self.noteTaskMcp(task_id, held.digest.?, authority);
+                out.published = true;
+            }
+        },
+        .replace => |replacement| {
+            self.updateTaskMcp(task_id, epoch, replacement.selection, replacement.digest, replacement.authority) catch |err| {
+                out.effect(.discard_mcp_reference);
+                switch (err) {
+                    // A refresh or apply is in flight, or published a
+                    // generation this admission has not installed yet.
+                    error.McpRefreshInProgress, error.StaleMcpSelection => {
+                        if (replacement.removes) return refuse(self, admission, error.CatalogLoading, out);
+                    },
+                    // Core refused this selection and kept the previous one.
+                    error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
+                        if (err == error.InvalidMcpSelection or err == error.McpNotRefreshed)
+                            out.effect(.recover_expired_mcp_catalog);
+                        if (replacement.removes) {
+                            self.updateTaskMcp(task_id, epoch, null, replacement.empty_digest, .unavailable) catch |fallback| return refuse(self, admission, switch (fallback) {
+                                error.McpRefreshInProgress, error.StaleMcpSelection => error.CatalogLoading,
+                                error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => error.McpSelectionUpdateFailed,
+                                error.SessionNotIdle => error.TaskBusy,
+                                else => fallback,
+                            }, out);
+                            out.effect(.install_no_mcp_reference);
+                            out.published = true;
+                        }
+                    },
+                    error.SessionNotIdle => return refuse(self, admission, error.TaskBusy, out),
+                    else => return refuse(self, admission, err, out),
+                }
+                return mcpDone(self, admission, next_stage, out);
+            };
+            out.effect(.install_mcp_reference);
+            out.published = true;
+        },
+    }
+    mcpDone(self, admission, next_stage, out);
+}
+
+fn mcpDone(self: *Runtime, admission: *Admission, next_stage: Stage, out: *Out) void {
+    out.effect(.mark_mcp_run_starting);
+    admission.stage = next_stage;
+    if (admission.origin == .mcp_step) {
+        self.command_result = .{ .started = 0 };
+        out.ended = true;
+        finishEnding(self, admission, .{ .published = out.published, .pass_done = true }, out);
+    }
+}
+
+fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResources, leaves: Leaves, out: *Out) void {
+    const task_id = admission.task_id;
+    redactLearned(self, resources.learned, leaves, out);
+    const input: input_queue.WaitingInput = switch (admission.origin) {
+        .queued => blk: {
+            const index = queuedIndex(self, admission) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);
+            break :blk input_queue.borrowWaitingInput(self, task_id, index) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);
+        },
+        .continuation => .{ .input = .{ .text = admission.text.? }, .skill_selection = null },
+        .command => .{ .input = resources.command_input.?, .skill_selection = admission.command_selection },
+        .mcp_step => unreachable,
+    };
+    const catalog = self.catalogProjection(task_id) orelse return releaseAndRefuse(self, admission, error.UnknownTask, out);
+    const task_input = compileSkillInput(input.input, input.skill_selection, catalog) catch |err| return releaseAndRefuse(self, admission, err, out);
+    var effects = leaves.operation;
+    effects.prepared_input = task_input;
+    effects.image_execution = resources.image;
+    effects.video_execution = resources.video;
+    effects.file_delivery = resources.delivery;
+    effects.model_target = if (admission.candidate) |*candidate| candidate.input() else null;
+    effects.reasoning_effort = resources.reasoning_effort;
+    effects.instructions = resources.instructions;
+    const prepared = switch (admission.origin) {
+        .queued => startWaitingRun(self, task_id, queuedIndex(self, admission).?, leaves.workspace_order, effects),
+        .continuation => |source_id| startInputContinuation(self, task_id, admission.binding_epoch, source_id, task_input, leaves.workspace_order, effects),
+        .command => startRun(self, task_id, admission.binding_epoch, task_input, .user, leaves.workspace_order, effects),
+        .mcp_step => unreachable,
+    } catch |err| return releaseAndRefuse(self, admission, err, out);
+    admission.prepared = prepared;
+    if (admission.origin == .continuation) input_queue.markInputTransferred(self, task_id, admission.origin.continuation, prepared.id());
+    admission.stage = .persist;
+}
+
+fn releaseAndRefuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void {
+    out.effect(.release_run_resources);
+    admission.resources_lent = false;
+    refuse(self, admission, err, out);
+}
+
+fn submitRun(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Out) void {
+    const task_id = admission.task_id;
+    var prepared = admission.prepared.?;
+    admission.prepared = null;
+    const irreversible = prepared.effects.run_acceptance.irreversible;
+    const submitted = prepared.submit();
+    // Published either way: a Run that could not be queued still has its
+    // reserved record, now terminal (published_then_failed).
+    out.effect(.commit_run_resources);
+    admission.resources_lent = false;
+    out.published = true;
+    const run_id = submitted catch |err| blk: {
+        out.effect(.commit_history_now);
+        switch (admission.origin) {
+            .queued, .continuation => break :blk prepared.id(),
+            .mcp_step => unreachable,
+            .command => if (irreversible) break :blk prepared.id() else {
+                self.command_result = .{ .published_then_failed = .{ .run_id = prepared.id(), .err = err } };
+                out.ended = true;
+                return finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
+            },
+        }
+    };
+    switch (admission.origin) {
+        .queued => if (queuedIndex(self, admission)) |index|
+            input_queue.finishWaitingInput(self, task_id, index, run_id, null, leaves.operation.release),
+        .continuation => |source_id| input_queue.finishInputContinuation(self, task_id, source_id, null),
+        .command => self.command_result = .{ .started = run_id },
+        .mcp_step => unreachable,
+    }
+    out.ended = true;
+    finishEnding(self, admission, .{ .published = true, .pass_done = admission.origin == .command }, out);
+}
+
+/// A ticket that no longer names a need: release what the outcome carries.
+pub fn releaseOutcome(outcome: protocol.Outcome, out: *Out) void {
+    switch (outcome) {
+        .binding => |result| switch (result) {
+            .candidate => |value| {
+                var candidate = value.value;
+                candidate.deinit();
+            },
+            .refused => {},
+        },
+        .mcp => |result| if (result == .replace) out.effect(.discard_mcp_reference),
+        .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
+        .skills, .persist, .restore_legacy => {},
+    }
+}
