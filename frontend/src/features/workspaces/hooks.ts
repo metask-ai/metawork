@@ -1,4 +1,5 @@
 import type {
+  AutomaticWorkspaceRootMutationResult,
   WorkspaceChoice,
   WorkspaceOpenResult,
   WorkspaceView,
@@ -10,7 +11,10 @@ import {
   useHostCommand,
   type HostCommandCall,
 } from "../../services/react/host-command.ts";
-import { settledValue } from "../../services/react/settled-value.ts";
+import {
+  isStaleHostCommand,
+  settledValue,
+} from "../../services/react/settled-value.ts";
 import { attentionStatus } from "../../stores/feedback-state.ts";
 import { snapshotStore } from "../../stores/snapshot.ts";
 import type {
@@ -199,26 +203,24 @@ export function useProjectCommands(): ProjectCommands {
  * sent while the session is unavailable: it answers `false`. A change the
  * Host applied awaits the committed view before it answers; a cancelled
  * choice answers at once; a failure awaits the committed view too, then
- * answers `false`.
+ * answers `false`. An answer of an older generation reads no view and
+ * rejects with StaleHostCommandError: the row shows nothing for it.
  */
 export function useAutomaticWorkspaceRootCommands(): AutomaticWorkspaceRootActions {
   const client: WorkspaceHost = useHostClient();
-  const { unavailable, refresh } = useHostSession();
-  // The Host result is already committed. A failed follow-up refresh is
-  // published by the connection owner, never reported as a failed operation.
-  async function refreshCommittedView() {
-    await refresh().catch(() => undefined);
-  }
+  // A failed read of the view is the connection's to report, never the
+  // command's.
+  const command = useHostCommand<AutomaticWorkspaceRootMutationResult>({
+    refresh: (result) => result.outcome === "applied",
+    refreshOnError: true,
+  });
   async function mutate(
-    invoke: () => Promise<{ outcome: "applied" | "cancelled" }>,
+    call: () => Promise<AutomaticWorkspaceRootMutationResult>,
   ): Promise<AutomaticWorkspaceRootMutationOutcome> {
-    if (unavailable) return false;
     try {
-      const result = await invoke();
-      if (result.outcome === "applied") await refreshCommittedView();
-      return result.outcome;
-    } catch {
-      await refresh().catch(() => undefined);
+      return (await settledValue(command.run(call))).outcome;
+    } catch (error) {
+      if (isStaleHostCommand(error)) throw error;
       return false;
     }
   }
