@@ -5455,7 +5455,7 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
     ) Error!u64 {
-        if (self.task_runtime.userRestoreBlocker(task_id, self.shutting_down)) |err| return @errorCast(err);
+        if (self.task_runtime.userRestoreBlocker(task_id, self.shutting_down)) |err| return err;
         self.syncLifecycle();
         return switch (task_driver.driveRestore(self, task_id, expected_binding_epoch, .user)) {
             .started => |attempt| attempt,

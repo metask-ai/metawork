@@ -316,7 +316,9 @@ pub fn recoveryStartFacts(
 
 /// Enqueues attachment reconstruction from a checkpoint or an empty
 /// Conversation. Excluded Product history supplies only allocation floors.
-pub fn startRecovery(
+/// Private to this file: a restore's one admission (`restoreSettle`) is the
+/// only start.
+fn startRecovery(
     self: *Runtime,
     task_id: u64,
     input: RecoveryStartInput,
@@ -1324,6 +1326,21 @@ fn refreshCapabilities(job: *recovery_job.Job, settling: *Settling) bool {
     return true;
 }
 
+/// Whether this step of a rebind reads freshly narrowed filters: where it
+/// checks the job's authority (`Settling.authority` compares the job's
+/// filters with them) or begins the original restore with them. Exporting
+/// the baseline, writing it and the failures that only finish read none.
+fn readsFilters(task: *const task_state.Task, job: *const recovery_job.Job) bool {
+    const rebind = job.rebind orelse return false;
+    return switch (rebind.phase) {
+        .exporting_baseline => false,
+        .confirming_baseline => job.binding_commit == .committed,
+        .closing_original, .closing_candidate => !task.runtime.close_failed,
+        .restoring_target => true,
+        .restoring_original => job.outcome == .candidate,
+    };
+}
+
 /// What a step of an attempt asks the owners.
 fn recheckRequest(task: *const task_state.Task, job: *recovery_job.Job) protocol.RestoreRecheck {
     const execution = if (job.outcome == .candidate) &job.outcome.candidate.execution else &job.attempt.execution;
@@ -1339,7 +1356,8 @@ fn recheckRequest(task: *const task_state.Task, job: *recovery_job.Job) protocol
         request.target_catalog_generation = rebind.catalog_generation;
         request.target_protocol = job.attempt.protocol;
     }
-    if (rebind.capabilities) |*capabilities| {
+    if (rebind.capabilities != null and readsFilters(task, job)) {
+        const capabilities = &rebind.capabilities.?;
         request.filters = true;
         if (capabilities.original.skill) |skill| {
             request.captured_skill = capabilities.original.agent.cloneSkillRestoreInputs(skill) catch copy: {
@@ -1615,9 +1633,12 @@ pub fn approvalRestoreOutcome(err: anyerror, pending_close: ?u64) Runtime.Approv
     };
 }
 
+/// Why the user's restore is refused before any lifecycle pass.
+pub const UserRestoreBlock = error{ ExecutorShuttingDown, TaskPersistenceOutcomeUnknown };
+
 /// The user's restore is refused before any lifecycle pass when Product
 /// is shutting down or the Task's intent is not yet confirmed.
-pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?anyerror {
+pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?UserRestoreBlock {
     if (shutting_down) return error.ExecutorShuttingDown;
     const task = findConst(self, task_id) orelse return null;
     if (task.model_intent_prepared) return error.TaskPersistenceOutcomeUnknown;

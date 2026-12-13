@@ -2846,7 +2846,7 @@ pub const Runtime = struct {
     }
 
     /// What refuses the user's restore before any lifecycle pass.
-    pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?anyerror {
+    pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?recovery_runtime.UserRestoreBlock {
         return recovery_runtime.userRestoreBlocker(self, task_id, shutting_down);
     }
 
@@ -7317,10 +7317,6 @@ pub const Runtime = struct {
 
     pub fn captureModelRebindInputs(self: *Runtime, task_id: u64) !?agent.SessionRestoreInputs {
         return recovery_runtime.captureModelRebindInputs(self, task_id);
-    }
-
-    pub fn startRecovery(self: *Runtime, task_id: u64, input: RecoveryStartInput) RecoveryStartError!u64 {
-        return recovery_runtime.startRecovery(self, task_id, input);
     }
 
     pub fn continuationAvailable(

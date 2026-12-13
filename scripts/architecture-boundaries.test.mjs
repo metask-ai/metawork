@@ -3041,15 +3041,15 @@ test("Product Task kernels have one physical home without taking the executor", 
     projection,
     /\.task_runtime\.(?:advanceWaitingInput|submitWaitingInput|inputContinuation|pendingInput)\(/,
   );
-  // A queued message's restore and the user's go through Task's one
-  // admission (PR 2b).
-  assert.match(
-    read("src/product/task/run_admission.zig"),
-    /recovery_runtime\.restoreStep\(/,
-  );
-  assert.match(
-    projection,
-    /fn restoreTaskConversation\([\s\S]*?task_driver\.driveRestore\(self, task_id, expected_binding_epoch, \.user\)/,
+  // A restore has one start, in Task's one admission (PR 2b): the compiler
+  // keeps `startRecovery` to recovery_runtime.zig while it is private, and
+  // Control reaches the admission only through the driver's protocol (G1).
+  const recoveryRuntime = read("src/product/task/recovery_runtime.zig");
+  assert.match(recoveryRuntime, /^fn startRecovery\(/m);
+  assert.doesNotMatch(recoveryRuntime, /pub fn startRecovery\(/);
+  assert.doesNotMatch(
+    read("src/product/task/runtime.zig"),
+    /fn startRecovery\(/,
   );
   const modelAuthority = projection.match(
     /fn taskModelIntentAuthority\([^\n]*\{([\s\S]*?)\n    \}/,
@@ -3230,7 +3230,6 @@ test("Product Task kernels have one physical home without taking the executor", 
     "prepareModelIntent",
     "beginDetach",
     "applyEvent",
-    "startRecovery",
     "writeProjectionList",
     "prepareShutdown",
   ]) {
