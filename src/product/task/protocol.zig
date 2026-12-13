@@ -102,8 +102,6 @@ pub const LeafEffect = union(enum) {
     /// prepared, a borrowed attachment batch is returned, and the rest
     /// is released.
     release_run_resources,
-    /// Preserved history could not be redacted with a new credential.
-    history_write_failed,
     /// A Run that could not be queued left its reserved record terminal:
     /// history takes it now, as the failed submission it is.
     commit_history_now,

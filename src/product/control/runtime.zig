@@ -9998,13 +9998,13 @@ pub const Runtime = struct {
         const Scrub = struct {
             control: *Runtime,
             rewrote: bool = false,
-            fn visit(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
+            fn scrubAccountToken(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
                 const scrub: *@This() = @ptrCast(@alignCast(context));
                 scrub.rewrote = scrub.control.redactAllProductProjectionsNoFail(token) or scrub.rewrote;
             }
         };
         var scrub: Scrub = .{ .control = self };
-        source.visit(&scrub, Scrub.visit) catch unreachable;
+        source.visit(&scrub, Scrub.scrubAccountToken) catch unreachable;
         return scrub.rewrote;
     }
 
@@ -10031,13 +10031,15 @@ pub const Runtime = struct {
             admitted: bool = false,
             unknown: bool = false,
 
-            fn admit(context: *anyopaque, value: []const u8) bool {
+            // The same steps as any credential learned
+            // (`registerProjectionCredential`), with what was shown revoked
+            // and the history store told once for the batch.
+            fn admitProviderKey(context: *anyopaque, value: []const u8) bool {
                 const batch: *@This() = @ptrCast(@alignCast(context));
                 const control = batch.control;
                 _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch return false;
-                if (!control.retainsProjectionCredential(value)) batch.unknown = true;
-                control.reconcileMcpInstallation(value);
-                _ = control.redactAllProductProjectionsNoFail(value);
+                if (control.registerProjectionCredential(value)) batch.unknown = true;
+                _ = control.scrubTasksOfCredentials(&.{value});
                 batch.admitted = true;
                 return true;
             }
@@ -10053,7 +10055,7 @@ pub const Runtime = struct {
             }
         };
         var batch: Batch = .{ .control = self };
-        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admit, .retire_fn = Batch.retire });
+        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retire });
         if (!batch.admitted) return;
         if (batch.unknown) self.invalidateProjectionSecurity();
         self.syncHistoryCredentials(&.{}, null);
@@ -10104,7 +10106,7 @@ pub const Runtime = struct {
     /// revokes nothing.
     fn learnProjectionCredential(self: *Runtime, credential: []const u8) void {
         if (credential.len == 0) return;
-        self.registerProjectionCredential(credential);
+        if (self.registerProjectionCredential(credential)) self.invalidateProjectionSecurity();
         _ = self.finishLearningCredentials(&.{credential});
     }
 
@@ -10120,12 +10122,14 @@ pub const Runtime = struct {
     // outcome is settled (`learnTaskCredentials`), so the order and what
     // is scrubbed stay the same, and only the driver calls into Task.
 
-    /// Step 1: a value not known until now may have been shown in the
-    /// clear, so it revokes what was shown.
-    fn registerProjectionCredential(self: *Runtime, credential: []const u8) void {
-        if (!self.retainsProjectionCredential(credential)) self.invalidateProjectionSecurity();
+    /// Step 1. True when the value was not known until now: what was shown
+    /// may hold it in the clear, so the caller revokes what was shown (once
+    /// for a batch).
+    fn registerProjectionCredential(self: *Runtime, credential: []const u8) bool {
+        const unknown = !self.retainsProjectionCredential(credential);
         self.reconcileMcpInstallation(credential);
         _ = self.redactProductProjectionsOutsideTaskNoFail(credential);
+        return unknown;
     }
 
     /// Step 2: every Task. True when a projection was rewritten.
@@ -10152,7 +10156,7 @@ pub const Runtime = struct {
     pub fn registerTaskCredential(self: *Runtime, credential: []const u8) Error!void {
         _ = try self.schedule.prepareCredentialRedaction(credential, self.scheduleRedaction());
         if (credential.len == 0) return;
-        self.registerProjectionCredential(credential);
+        if (self.registerProjectionCredential(credential)) self.invalidateProjectionSecurity();
     }
 
     /// What the execution table registered for one need, handed on by the

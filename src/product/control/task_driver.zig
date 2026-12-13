@@ -381,7 +381,6 @@ fn applySettled(self: *Runtime, task_id: u64, settled: protocol.Settled, slot: *
         },
         .commit_run_resources => self.releaseRunSlot(slot, .commit),
         .release_run_resources => self.releaseRunSlot(slot, .rollback),
-        .history_write_failed => self.history_writer.markWriteFailed(.unknown),
         .commit_history_now => self.history_writer.commitProjection(),
     };
     if (settled.changes.durable) self.history_writer.noteDurableChange();

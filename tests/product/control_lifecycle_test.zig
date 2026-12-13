@@ -15023,14 +15023,57 @@ const CapturedHistory = struct {
     }
 };
 
+/// Fails the main thread's next allocation once it is armed, and no other.
+const OneFailure = struct {
+    backing: std.mem.Allocator,
+    main: std.Thread.Id,
+    armed: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (std.Thread.getCurrentId() == self.main and self.armed.swap(false, .acq_rel)) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// A file delivery preparation that offers none and arms the allocation
+/// failure: the Run preparation's next step (its instructions) cannot
+/// allocate, so `gather_run_resources` is refused after the image's
+/// credential was registered.
+const RefuseAfterImage = struct {
+    allocation: *OneFailure,
+    fn prepare(context: *anyopaque, _: fixture.product_workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.allocation.armed.store(true, .release);
+        return null;
+    }
+};
+
 test "a credential the execution table registers is gone from every Task before the pass writes history or publishes" {
-    // Two ways the execution table learns a credential for one Task's Run:
-    // an image preparation, and the binding candidate Models resolves.
-    const Path = enum { image, binding };
-    inline for ([_]Path{ .image, .binding }) |path| {
+    // Three ways the execution table learns a credential for one Task's
+    // Run: an image preparation; the binding candidate Models resolves; and
+    // an image preparation after which the Run's resources are refused.
+    const Path = enum { image, binding, image_refused };
+    inline for ([_]Path{ .image, .binding, .image_refused }) |path| {
         const secret = switch (path) {
             .image => "late-image-secret",
             .binding => "late-binding-secret",
+            .image_refused => "late-refused-secret",
         };
         fake_core.reset();
         const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
@@ -15048,11 +15091,15 @@ test "a credential the execution table registers is gone from every Task before 
         var schedule_support: TestScheduleSupport = .{};
         var configuration = productControlConfiguration();
         configuration.task_persistence = history.capability();
+        // A user home: a Run's instructions read its global file, so their
+        // preparation allocates (the refused path fails it).
+        configuration.directories.canonical_user_home = root;
         configuration.directories.testing_automatic_workspace_root = &automatic_root;
         configuration.schedule_timer = schedule_support.timer();
         configuration.schedule_persistence = schedule_support.persistence();
         configuration.schedule_notifier = schedule_support.notifier();
-        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        var allocation: OneFailure = .{ .backing = std.testing.allocator, .main = std.Thread.getCurrentId() };
+        var control = try product_control.Runtime.init(allocation.allocator(), std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 2,
@@ -15068,8 +15115,13 @@ test "a credential the execution table registers is gone from every Task before 
         try waitInitialTaskCatalog(&control, other);
 
         var image: ImageAdmissionProbe = .{ .secret = secret };
+        var refusal: RefuseAfterImage = .{ .allocation = &allocation };
         switch (path) {
             .image => control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare }),
+            .image_refused => {
+                control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
+                control.setFileDeliveryPreparation(.{ .context = &refusal, .prepare_fn = RefuseAfterImage.prepare });
+            },
             .binding => {
                 // Models now resolves the Task's model with a credential
                 // nothing in Product knows yet; the Task's next Run binds it.
@@ -15079,6 +15131,7 @@ test "a credential the execution table registers is gone from every Task before 
             },
         }
         defer control.setImageRunPreparation(null);
+        defer control.setFileDeliveryPreparation(null);
         // Shown in the clear before anyone knew it was a credential: the
         // other Task's title, a record of history Product keeps for a Task
         // it no longer holds, and a scheduled plan's instructions.
@@ -15098,7 +15151,21 @@ test "a credential the execution table registers is gone from every Task before 
 
         const commits = history.commits;
         const exposed = history.exposed;
-        _ = try runPreparedTask(&control, first, .{ .text = "use the new credential" });
+        switch (path) {
+            .image, .binding => _ = try runPreparedTask(&control, first, .{ .text = "use the new credential" }),
+            .image_refused => for (0..5000) |_| {
+                if (control.runTask(first, .{ .text = "use the new credential" })) |_|
+                    return error.TestUnexpectedResult
+                else |err| switch (err) {
+                    error.CatalogLoading => {
+                        try control.drainAgentEvents();
+                        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                    },
+                    error.OutOfMemory => break,
+                    else => return err,
+                }
+            } else return error.TestUnexpectedResult,
+        }
         switch (path) {
             .image => try std.testing.expectEqual(@as(usize, 1), image.calls),
             .binding => {
@@ -15106,9 +15173,19 @@ test "a credential the execution table registers is gone from every Task before 
                 const task = control.testTask(first).?;
                 try std.testing.expectEqual(task.durable.model_intent.?.revision, task.runtime.execution().?.model_intent_revision);
             },
+            .image_refused => {
+                // The image was prepared and its credential registered;
+                // then the Run's resources were refused and went back.
+                try std.testing.expectEqual(@as(usize, 1), image.calls);
+                try std.testing.expectEqual(@as(usize, 1), image.released);
+                try std.testing.expect(control.testTask(first).?.durable.runs[0] == null);
+                // The next history write is the first after the pass.
+                try control.renameTask(first, "after the refusal");
+            },
         }
-        // The Run's history was written in the same pass, after the
-        // credential was registered: without it, everywhere.
+        // The history written after the credential was registered (in the
+        // same pass for a Run that started, at the next write otherwise):
+        // without it, everywhere.
         try std.testing.expect(history.commits > commits);
         try std.testing.expectEqual(exposed, history.exposed);
         try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) == null);
@@ -15123,7 +15200,7 @@ test "a credential the execution table registers is gone from every Task before 
         try std.testing.expect(schedule_support.commits > schedule_commits);
         try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
         try std.testing.expect(!control.schedule.takeChanged());
-        try waitTaskRunSettled(&control, first, 0);
+        if (path != .image_refused) try waitTaskRunSettled(&control, first, 0);
     }
 }
 
