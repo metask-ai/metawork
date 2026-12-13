@@ -460,6 +460,44 @@ test("a Task history persistence failure holds neither the draft's directory nor
   assert.equal(send().disabled, true);
 });
 
+async function openSettings(user) {
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  await waitFor(() => assert.ok(document.querySelector(".settings-page")));
+}
+
+async function closeSettings(user) {
+  await user.click(screen.getByRole("button", { name: "Back to main view" }));
+  await waitFor(() =>
+    assert.equal(document.querySelector(".settings-page") === null, true),
+  );
+}
+
+for (const outcome of ["chosen", "failed"])
+  test(`a choice answered after its draft left view is neither applied nor explained when the draft returns; ${outcome}`, async (ctx) => {
+    const reply = deferred();
+    const app = await renderApp(ctx, {
+      replies: { [command.choose]: () => reply.promise },
+    });
+    await draftNewTask(app.user);
+    const before = directorySelector().textContent;
+    await chooseLocalFolder(app.user);
+    await openSettings(app.user);
+    if (outcome === "chosen") {
+      await act(async () =>
+        reply.resolve({ selected: true, workspaceId: app.workspace.id }),
+      );
+      await app.refreshed(1);
+      await act(async () => app.refreshes[0].resolve());
+    } else await act(async () => reply.reject(new Error("DialogFailed")));
+    await closeSettings(app.user);
+    await waitFor(() => assert.equal(send().disabled, false));
+    assert.equal(directorySelector().textContent, before);
+    assert.equal(workspaceNotice(), null);
+  });
+
 // A project's pin, folder and removal.
 
 const pinNotice = () =>
@@ -557,6 +595,35 @@ test("no pin is sent while the session is unavailable", async (ctx) => {
   await openProjectMenuItem(app.user, "Pin project");
   assert.equal(app.named(command.setProjectPinned).length, 0);
   assert.equal(feedbackStore.get().entries["workspace:pin:1"], undefined);
+});
+
+test("a project's folder, new task and removal wait for the session", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.raise("onReady", false);
+  assert.equal(
+    screen.getByRole("button", {
+      name: "New conversation in “metawork-test”",
+    }).disabled,
+    true,
+  );
+  fireEvent.contextMenu(projectHeading());
+  const open = await screen.findByRole("menuitem", {
+    name: "Open project folder",
+  });
+  assert.equal(open.getAttribute("aria-disabled"), "true");
+  await app.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Remove project",
+      exact: true,
+    }),
+  );
+  const dialog = await screen.findByRole("alertdialog");
+  assert.equal(
+    within(dialog).getByRole("button", { name: "Remove project", exact: true })
+      .disabled,
+    true,
+  );
+  assert.equal(app.sent.length, 0);
 });
 
 test("opening a project folder reads no view and explains a failure", async (ctx) => {
@@ -767,7 +834,7 @@ async function renderUnderHost(ctx, element, workspaces) {
     await raise("onReady", true);
   };
   await connect("1");
-  return { refreshes, connect };
+  return { refreshes, connect, raise };
 }
 
 test("without the Task list's generation key, a removal answered in a newer generation shows no failure and frees its confirmation", async (ctx) => {
@@ -815,4 +882,21 @@ test("without a remount, a folder opened from Task information and answered in a
   await waitFor(() => assert.equal(open.disabled, false));
   assertNotShown(screen.queryByRole("alert"), "An open failure");
   assert.equal(host.refreshes.length, 0);
+});
+
+test("Task information's folder waits for the session", async (ctx) => {
+  const workspace = structuredClone(fixture.workspaces[0]);
+  const host = await renderUnderHost(
+    ctx,
+    createElement(
+      "dl",
+      null,
+      createElement(TaskWorkspaceDirectory, { workspace }),
+    ),
+    { open: async () => ({ opened: true }) },
+  );
+  const open = screen.getByRole("button", { name: "Open project folder" });
+  assert.equal(open.disabled, false);
+  await host.raise("onReady", false);
+  assert.equal(open.disabled, true);
 });

@@ -438,11 +438,16 @@ test("an automatic workspace root failure answered in a newer generation shows n
   await newGeneration(app);
   // The new generation has nothing of the old one in flight.
   assert.equal(automaticRootButton("choose").disabled, false);
+  const elsewhere = automaticRootButton("reset");
+  elsewhere.focus();
   await act(async () =>
     app
       .named("workspaces.chooseAutomaticRoot")[0]
       .reply.reject(new Error("the old connection ended")),
   );
+  await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  // Nothing of it moves focus either.
+  assert.equal(document.activeElement === elsewhere, true);
   assert.equal(app.refreshes.length, 0);
   assert.equal(
     shown(text("settings.automatic_workspace.command_failed")),
