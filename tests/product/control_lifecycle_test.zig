@@ -2071,6 +2071,8 @@ const TaskPersistenceProbe = struct {
     fixture_restore: ?[]const u8 = null,
     result: product_task.history.Commit = .committed,
     store_on_outcome_unknown: bool = false,
+    /// Readbacks that reached the store, from any thread.
+    readbacks: std.atomic.Value(usize) = .init(0),
     storage: ?[]u8 = null,
     len: usize = 0,
     commits: usize = 0,
@@ -2079,6 +2081,7 @@ const TaskPersistenceProbe = struct {
 
     fn resolve(context: ?*anyopaque, token: product_task.history.CommitToken) product_task.history.Commit {
         const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.readbacks.fetchAdd(1, .acq_rel);
         if (!std.mem.eql(u8, &token, &(@as(product_task.history.CommitToken, @splat(23))))) return .outcome_unknown;
         if (self.result == .outcome_unknown) return .outcome_unknown;
         return if (self.store_on_outcome_unknown) .committed else .failed;
@@ -3367,6 +3370,7 @@ test "Task model rebind confirms a full target connection and restores the origi
             fn resolve(context: ?*anyopaque, token: product_task.history.CommitToken) product_task.history.Commit {
                 std.debug.assert(std.mem.eql(u8, &token, &(@as(product_task.history.CommitToken, @splat(23)))));
                 const probe: *TaskPersistenceProbe = @ptrCast(@alignCast(context.?));
+                _ = probe.readbacks.fetchAdd(1, .acq_rel);
                 if (probe.result == .outcome_unknown) return .outcome_unknown;
                 return if (probe.store_on_outcome_unknown) .committed else .failed;
             }
@@ -3527,7 +3531,18 @@ test "Task model rebind confirms a full target connection and restores the origi
             const baseline_blob = task.runtime.restore_job.?.rebind.?.baseline.?.blob;
             if (failure == .baseline_unknown_old) rejected_unknown_blob = baseline_blob;
             try std.testing.expect(!std.meta.eql(original_blob, baseline_blob));
-            for (0..10) |_| try wake_loop.drain(&control);
+            // The writer reads the unknown binding back once by itself, on
+            // the approval lane. Wait until that readback is reaped, so no
+            // finished job is left for a later pass to change the revision
+            // with: it stays unknown, and nothing it froze moves.
+            for (0..5000) |_| {
+                try wake_loop.drain(&control);
+                if (persistence.readbacks.load(.acquire) == 1 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            } else return error.AutomaticReadbackDidNotFinish;
+            while (wake_loop.pending.load(.acquire) != 0) try wake_loop.drain(&control);
+            try std.testing.expectEqual(@as(usize, 1), persistence.readbacks.load(.acquire));
+            try std.testing.expectEqual(.outcome_unknown, task.runtime.restore_job.?.binding_commit);
             try checkpoint_store.verify(original_blob);
             try checkpoint_store.verify(baseline_blob);
             try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
