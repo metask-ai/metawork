@@ -2936,7 +2936,7 @@ pub const Runtime = struct {
 
     /// An explicit command asks for a Run; the driver's pass for this Task
     /// admits it and `takeCommandResult` reports how.
-    pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) error{TaskBusy}!void {
+    pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) void {
         return input_queue.requestRun(self, task_id, expected_binding_epoch, skill);
     }
 

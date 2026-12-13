@@ -447,10 +447,12 @@ fn waitStep(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason)
     return .idle;
 }
 
-/// An explicit command's Run joins no queue: it is refused while the queue
-/// head has work, and its admission ends in the pass that drives it.
-pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) error{TaskBusy}!void {
-    if (inputAction(self, task_id) != .none) return error.TaskBusy;
+/// An explicit command's Run joins no queue, and its admission ends in the
+/// pass that drives it. It never overtakes a waiting message: its own Run
+/// preparation refuses it then (`TaskBusy`), after what its admission meets
+/// first (a rebind under way, a catalog still loading), as before the
+/// protocol.
+pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) void {
     self.command_result = null;
     const admission = run_admission.beginAdmission(self, task_id, .command, expected_binding_epoch, .entry);
     admission.command_skill = skill;

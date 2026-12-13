@@ -102,7 +102,7 @@ pub fn driveCommand(self: *Runtime, task_id: u64, expected_binding_epoch: u64, i
     self.task_driver.driving = true;
     defer self.task_driver.driving = false;
     defer publishScheduleChanges(self);
-    try self.task_runtime.requestRun(task_id, expected_binding_epoch, input.skillReference());
+    self.task_runtime.requestRun(task_id, expected_binding_epoch, input.skillReference());
     _ = driveTask(self, task_id, 1, input);
     return self.task_runtime.takeCommandResult().?;
 }

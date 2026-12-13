@@ -8084,6 +8084,51 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     try std.testing.expect(fake_core.selected_skill_block == null);
 }
 
+test "an explicit Run behind a waiting message reports what its own admission meets first" {
+    // A message waits for the Workspace's Skill catalog. An explicit Run
+    // asked for meanwhile meets that same catalog first and reports it, as
+    // before the protocol; it never overtakes the message.
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer skill_enablement_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 3,
+    }, .{
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+    });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&control);
+    probe.hold_queries.store(true, .release);
+    defer probe.hold_queries.store(false, .release);
+    const accepted = try control.sendInput("behind-the-catalog", task_id, .{ .text = "waits for the catalog" });
+    try std.testing.expectEqual(.accepted, accepted.outcome);
+    const task = control.testTask(task_id).?;
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.InputWaitReason.catalog_loading, task.input_submissions.items[0].waiting_reason.?);
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "explicit Run" }));
+    try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+    probe.hold_queries.store(false, .release);
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    // The message ran; the explicit Run did not.
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+}
+
 test "Skill input is accepted once while fresh preparation waits and failed freshness withdraws grants" {
     fake_core.reset();
     fake_core.setCatalogPlan(.degraded);
