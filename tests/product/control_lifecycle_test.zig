@@ -15185,6 +15185,53 @@ test "image Run admission freezes per-Run input and retains scrub ownership thro
     try std.testing.expect(fake_core.image_tool_seen);
 }
 
+test "a follow-up's Skill step and the Run admission after it each give back their catalog offer" {
+    // An interactive Task in a Workspace with Skills prepares its catalog
+    // for the follow-up and again for the Run that follows in the same
+    // pass: each offer is lent for its own `settle` and goes back after it.
+    // The testing allocator fails the test on a leak.
+    fake_core.reset();
+    fake_core.input_enabled = true;
+    fake_core.setNextPlan(.controlled);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer skill_enablement_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 3,
+    }, .{
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+    });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "source for follow-up" });
+    try waitControlSnapshot(&control, "\"inputReady\":true");
+    const sent = try control.sendInput("skill-follow-up", task_id, .{ .text = "follow up" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    fake_core.releaseControlled();
+    const task = control.testTask(task_id).?;
+    for (0..10_000) |_| {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[1]) |*run| if (task_state.terminalPayload(run) != null and
+            task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), task.durable.runs[0].?.additional_inputs[0].?.transferred_to_run_id);
+}
+
 test "image Run follow-up resolves the next configuration and admission rollback releases its owner" {
     const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 4, .controlled, true);
     defer scenario.deinit();

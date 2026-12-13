@@ -189,6 +189,9 @@ fn driveTask(self: *Runtime, task_id: u64, budget_limit: usize, command_input: ?
                 const outcome = execute(&context, need);
                 finishExecution(self, &slot, outcome);
                 const settled = self.task_runtime.settle(need.ticket, outcome, taskLeaves(self, &slot));
+                // A catalog offer is lent for `settle` only: Task keeps its
+                // own copy. The next Skill need of the pass makes a new one.
+                releaseCatalogOffer(self, &slot);
                 applySettled(self, task_id, settled, &slot);
                 if (settled.pass_done) return false;
             },
@@ -294,6 +297,8 @@ fn prepareSkills(context: *ExecContext, task_id: u64, binding_epoch: u64, skill_
             };
         },
         .install => {
+            // The driver takes each offer back after its `settle`.
+            std.debug.assert(context.slot.catalog == null);
             context.slot.catalog = exec_resources.prepareCatalogInstall(context.control, task_id, binding_epoch) catch |err| return .{ .refused = err };
             return .{ .install = context.slot.catalog.?.offer() };
         },
@@ -369,12 +374,16 @@ fn applySettled(self: *Runtime, task_id: u64, settled: protocol.Settled, slot: *
     if (settled.published) self.bumpRevision();
 }
 
+fn releaseCatalogOffer(self: *Runtime, slot: *RunSlot) void {
+    if (slot.catalog) |*offer| offer.deinit(self.allocator);
+    slot.catalog = null;
+}
+
 /// Whatever the pass left in the slot goes back: nothing outlives it.
 fn releaseLeftovers(self: *Runtime, task_id: u64, slot: *RunSlot) void {
     _ = task_id;
     if (slot.mcp_prepared) |*prepared| prepared.deinit();
     slot.mcp_prepared = null;
-    if (slot.catalog) |*plan| plan.deinit(self.allocator);
-    slot.catalog = null;
+    releaseCatalogOffer(self, slot);
     if (slot.lent) self.releaseRunSlot(slot, .rollback);
 }
