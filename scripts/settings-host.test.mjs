@@ -57,6 +57,12 @@ const { useModelConfiguration } = await vite.ssrLoadModule(
 const { useAutomaticWorkspaceRootCommands } = await vite.ssrLoadModule(
   "/src/features/workspaces/hooks.ts",
 );
+const { useGlobalInstructions } = await vite.ssrLoadModule(
+  "/src/features/instructions/hooks.ts",
+);
+const { GlobalInstructionsSettings } = await vite.ssrLoadModule(
+  "/src/features/instructions/GlobalInstructionsSettings.tsx",
+);
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
@@ -436,6 +442,8 @@ test("an automatic workspace root command stays in flight while another section 
 
 test("the Instructions section reads and saves the global instructions through the Host", async (ctx) => {
   const app = await renderSettings(ctx);
+  // Nothing is read until the section opens.
+  assert.equal(app.named("instructions.readGlobal").length, 0);
   openSection("settings.instructions");
   assert.equal(app.named("instructions.readGlobal").length, 1);
   await act(async () =>
@@ -466,6 +474,227 @@ test("the Instructions section reads and saves the global instructions through t
       .reply.resolve({ outcome: "saved", revision: "r2" }),
   );
   assert.equal(shown(text("settings.instructions.saved")), true);
+  // The file is outside the snapshot: neither the read nor the save waits
+  // for a committed view.
+  assert.equal(app.refreshes.length, 0);
+});
+
+/** The global instructions file as the Host reads it, holding `words`. */
+function instructionsFile(words, revision) {
+  return {
+    path: "/home/person/AGENTS.md",
+    state: "ready",
+    text: words,
+    revision,
+    byteLength: String(words.length),
+    reason: null,
+    limitBytes: 1000,
+  };
+}
+const instructionsEditor = () =>
+  screen.queryByRole("textbox", {
+    name: text("settings.instructions.global"),
+  });
+const instructionsShown = () => instructionsEditor() !== null;
+/** Answers the `index`th read of the global instructions. */
+async function answerRead(app, index, answer) {
+  await act(async () =>
+    app.named("instructions.readGlobal")[index].reply.resolve(answer),
+  );
+}
+function saveInstructions() {
+  fireEvent.click(
+    screen.getByRole("button", { name: text("settings.instructions.save") }),
+  );
+}
+
+test("a failed read of the global instructions says so, and Reload reads the file again", async (ctx) => {
+  const app = await renderSettings(ctx);
+  openSection("settings.instructions");
+  await act(async () =>
+    app.named("instructions.readGlobal")[0].reply.reject(new Error("lost")),
+  );
+  assert.equal(shown(text("settings.instructions.load_failed")), true);
+  fireEvent.click(
+    screen.getByRole("button", { name: text("settings.instructions.reload") }),
+  );
+  assert.equal(app.named("instructions.readGlobal").length, 2);
+  assert.equal(shown(text("settings.instructions.loading")), true);
+  assert.equal(shown(text("settings.instructions.load_failed")), false);
+  await answerRead(app, 1, instructionsFile("Be brief.", "r1"));
+  assert.equal(instructionsEditor().value, "Be brief.");
+});
+
+test("a reload of the global instructions waits for the Host, then shows the file as it is now", async (ctx) => {
+  const app = await renderSettings(ctx);
+  openSection("settings.instructions");
+  await answerRead(app, 0, instructionsFile("Be brief.", "r1"));
+  fireEvent.change(instructionsEditor(), { target: { value: "Mine." } });
+  saveInstructions();
+  await act(async () =>
+    app
+      .named("instructions.saveGlobal")[0]
+      .reply.resolve({ outcome: "conflict", revision: "r9" }),
+  );
+  assert.equal(shown(text("settings.instructions.conflict")), true);
+  fireEvent.click(
+    screen.getByRole("button", { name: text("settings.instructions.reload") }),
+  );
+  assert.equal(app.named("instructions.readGlobal").length, 2);
+  // Until the Host answers, the editor waits and shows no text.
+  assert.equal(shown(text("settings.instructions.loading")), true);
+  assert.equal(instructionsShown(), false);
+  await answerRead(app, 1, instructionsFile("Outside.", "r9"));
+  assert.equal(instructionsEditor().value, "Outside.");
+  assert.equal(shown(text("settings.instructions.loading")), false);
+  assert.equal(shown(text("settings.instructions.conflict")), false);
+});
+
+test("a new generation reads the global instructions again; the old text, draft and notice go at once", async (ctx) => {
+  const app = await renderSettings(ctx);
+  openSection("settings.instructions");
+  await answerRead(app, 0, instructionsFile("Be brief.", "r1"));
+  fireEvent.change(instructionsEditor(), { target: { value: "Mine." } });
+  saveInstructions();
+  await act(async () =>
+    app
+      .named("instructions.saveGlobal")[0]
+      .reply.resolve({ outcome: "saved", revision: "r2" }),
+  );
+  assert.equal(shown(text("settings.instructions.saved")), true);
+  await app.raise("onGeneration", "2");
+  assert.equal(shown(text("settings.instructions.saved")), false);
+  assert.equal(instructionsShown(), false);
+  assert.equal(shown(text("settings.instructions.loading")), true);
+  await app.raise("onSecurityInvalidated", "2", "2");
+  await app.raise("onReady", true);
+  assert.equal(app.named("instructions.readGlobal").length, 2);
+  await answerRead(app, 1, instructionsFile("Outside.", "r3"));
+  assert.equal(instructionsEditor().value, "Outside.");
+});
+
+test("a new security epoch reads the global instructions again; the old draft and notice go at once", async (ctx) => {
+  const app = await renderSettings(ctx);
+  openSection("settings.instructions");
+  await answerRead(app, 0, instructionsFile("Be brief.", "r1"));
+  fireEvent.change(instructionsEditor(), { target: { value: "Mine." } });
+  saveInstructions();
+  await act(async () =>
+    app
+      .named("instructions.saveGlobal")[0]
+      .reply.resolve({ outcome: "conflict", revision: "r9" }),
+  );
+  assert.equal(shown(text("settings.instructions.conflict")), true);
+  await app.raise("onSecurityInvalidated", "2", "1");
+  assert.equal(shown(text("settings.instructions.conflict")), false);
+  assert.equal(instructionsShown(), false);
+  assert.equal(app.named("instructions.readGlobal").length, 2);
+  await answerRead(app, 1, instructionsFile("Outside.", "r9"));
+  assert.equal(instructionsEditor().value, "Outside.");
+});
+
+test("a read of the global instructions that answers in a newer generation is not shown", async (ctx) => {
+  const app = await renderSettings(ctx);
+  openSection("settings.instructions");
+  await app.raise("onGeneration", "2");
+  await app.raise("onSecurityInvalidated", "2", "2");
+  await app.raise("onReady", true);
+  assert.equal(app.named("instructions.readGlobal").length, 2);
+  await answerRead(app, 0, instructionsFile("Old.", "r1"));
+  assert.equal(instructionsShown(), false);
+  await answerRead(app, 1, instructionsFile("New.", "r2"));
+  assert.equal(instructionsEditor().value, "New.");
+});
+
+test("the global instructions are not read before the generation's first snapshot", async (ctx) => {
+  const app = await renderSettings(ctx);
+  await app.raise("onGeneration", "2");
+  await app.raise("onReady", true);
+  openSection("settings.instructions");
+  assert.equal(app.named("instructions.readGlobal").length, 0);
+  assert.equal(shown(text("settings.instructions.loading")), true);
+  await app.raise("onSecurityInvalidated", "2", "2");
+  assert.equal(app.named("instructions.readGlobal").length, 1);
+});
+
+test("a save of the global instructions answered in a newer generation shows nothing", async (ctx) => {
+  const app = await renderSettings(ctx);
+  openSection("settings.instructions");
+  await answerRead(app, 0, instructionsFile("Be brief.", "r1"));
+  fireEvent.change(instructionsEditor(), { target: { value: "Mine." } });
+  saveInstructions();
+  await app.raise("onGeneration", "2");
+  await app.raise("onSecurityInvalidated", "2", "2");
+  await app.raise("onReady", true);
+  await act(async () =>
+    app
+      .named("instructions.saveGlobal")[0]
+      .reply.resolve({ outcome: "saved", revision: "r2" }),
+  );
+  await answerRead(app, 1, instructionsFile("Fresh.", "r5"));
+  assert.equal(instructionsEditor().value, "Fresh.");
+  assert.equal(shown(text("settings.instructions.saved")), false);
+  assert.equal(shown(text("settings.instructions.saving")), false);
+});
+
+/**
+ * The editor with this feature's hook and without the generation key the
+ * Instructions section gives it: what a stale answer leaves is what the
+ * editor itself does with it.
+ */
+function UnkeyedInstructions() {
+  const { file, save } = useGlobalInstructions();
+  return createElement(GlobalInstructionsSettings, {
+    file,
+    save,
+    disabled: false,
+  });
+}
+
+async function renderUnkeyedInstructions(ctx) {
+  const host = hostHarness(ctx);
+  await host.start((wrapper) =>
+    render(createElement(UnkeyedInstructions), { wrapper }),
+  );
+  return host;
+}
+
+test("without the generation key, a save of the global instructions answered in a newer generation ends Saving and shows nothing", async (ctx) => {
+  const app = await renderUnkeyedInstructions(ctx);
+  await answerRead(app, 0, instructionsFile("Base.", "r1"));
+  fireEvent.change(instructionsEditor(), { target: { value: "Mine." } });
+  saveInstructions();
+  await app.raise("onGeneration", "2");
+  await app.raise("onSecurityInvalidated", "2", "2");
+  await app.raise("onReady", true);
+  await answerRead(app, 1, instructionsFile("Fresh.", "r5"));
+  assert.equal(shown(text("settings.instructions.saving")), true);
+  await act(async () =>
+    app
+      .named("instructions.saveGlobal")[0]
+      .reply.resolve({ outcome: "saved", revision: "r2" }),
+  );
+  assert.equal(shown(text("settings.instructions.saving")), false);
+  assert.equal(shown(text("settings.instructions.saved")), false);
+  assert.equal(shown(text("settings.instructions.save_failed")), false);
+  assert.equal(instructionsEditor().value, "Fresh.");
+});
+
+test("without the generation key, a save of the global instructions answered after a security epoch change shows nothing", async (ctx) => {
+  const app = await renderUnkeyedInstructions(ctx);
+  await answerRead(app, 0, instructionsFile("Base.", "r1"));
+  fireEvent.change(instructionsEditor(), { target: { value: "Mine." } });
+  saveInstructions();
+  await app.raise("onSecurityInvalidated", "2", "1");
+  await answerRead(app, 1, instructionsFile("Base.", "r1"));
+  await act(async () =>
+    app
+      .named("instructions.saveGlobal")[0]
+      .reply.resolve({ outcome: "saved", revision: "r2" }),
+  );
+  assert.equal(shown(text("settings.instructions.saved")), false);
+  assert.equal(shown(text("settings.instructions.saving")), false);
+  assert.equal(instructionsEditor().value, "Base.");
 });
 
 test("the Instructions editor waits while the session is unavailable", async (ctx) => {

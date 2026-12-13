@@ -7,8 +7,11 @@
 // gives each to the shell or to the view that now owns it. It composes the
 // views as Settings.tsx does: the same slots, the automatic workspace root's
 // state held with the page, and the Instructions and archived sections only
-// when their props are given.
-import { createElement } from "react";
+// when their props are given. The Instructions editor reads through the
+// Host session in the App (useHostRead); here `globalInstructions` gives its
+// `read` and `save` as plain functions, read once as the section opens and
+// again on reload.
+import { createElement, useCallback, useEffect, useState } from "react";
 
 /** Loads the page's modules through `vite`; returns the page component. */
 export async function loadSettingsPage(vite) {
@@ -33,6 +36,28 @@ export async function loadSettingsPage(vite) {
       "/src/features/feedback/AutomaticErrorReportsSettings.tsx",
     ].map((path) => vite.ssrLoadModule(path)),
   );
+
+  function InstructionsFromActions({ actions, disabled, headingRef }) {
+    const [state, setState] = useState({
+      read: null,
+      loading: true,
+      failed: false,
+    });
+    const reload = useCallback(() => {
+      setState((current) => ({ ...current, loading: true, failed: false }));
+      actions.read().then(
+        (view) => setState({ read: { view }, loading: false, failed: false }),
+        () => setState({ read: null, loading: false, failed: true }),
+      );
+    }, [actions]);
+    useEffect(() => reload(), [reload]);
+    return createElement(GlobalInstructionsSettings, {
+      file: { ...state, reload },
+      save: actions.save,
+      disabled,
+      headingRef,
+    });
+  }
 
   return function SettingsPageFixture(props) {
     const automaticWorkspaceRoot = useAutomaticWorkspaceRootSetting(
@@ -92,7 +117,7 @@ export async function loadSettingsPage(vite) {
       instructions:
         props.globalInstructions &&
         ((headingRef) =>
-          createElement(GlobalInstructionsSettings, {
+          createElement(InstructionsFromActions, {
             actions: props.globalInstructions,
             disabled: props.disabled,
             headingRef,
