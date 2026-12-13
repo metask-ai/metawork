@@ -73,6 +73,9 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const { SkillRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/skills.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -8422,7 +8425,13 @@ async function renderAppFixture(
       )(taskId, runId, afterOrder),
     ...clientOverrides,
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("skills."))
+      ctx.mock.method(
+        SkillRequests.prototype,
+        name.slice("skills.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
     snapshot,
@@ -11377,7 +11386,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
     1440,
     {},
     {
-      readSkillScope: async (_generation, _epoch, reader, target) =>
+      "skills.readScope": async (_generation, _epoch, reader, target) =>
         target
           ? {
               available: true,
@@ -11396,8 +11405,8 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
                   : null,
             }
           : null,
-      skillDetail: async () => ({ available: false }),
-      uninstallSkill: async () => {
+      "skills.detail": async () => ({ available: false }),
+      "skills.uninstall": async () => {
         uninstalls++;
         return {
           accepted: true,

@@ -187,17 +187,17 @@ function managementScope(snapshot, assets = [review]) {
 }
 
 const requestNames = [
-  "refreshSkillCatalog",
-  "setSkillEnabled",
-  "chooseSkillImport",
-  "prepareSkillImport",
-  "installSkill",
-  "reimportSkill",
-  "uninstallSkill",
-  "uninstallExternalSkill",
-  "retrySkillVerification",
-  "exportSkill",
-  "skillDetail",
+  "refreshCatalog",
+  "setEnabled",
+  "chooseImport",
+  "prepareImport",
+  "install",
+  "reimport",
+  "uninstall",
+  "uninstallExternal",
+  "retry",
+  "export",
+  "detail",
 ];
 
 /**
@@ -223,24 +223,26 @@ async function renderHosted(ctx, view, snapshot, replies = {}) {
   const reads = [];
   const sent = [];
   const client = {
-    readSkillScope: async (...values) => {
-      reads.push(values);
-      return values[3] ? managementScope(snapshot) : null;
+    skills: {
+      readScope: async (...values) => {
+        reads.push(values);
+        return values[3] ? managementScope(snapshot) : null;
+      },
+      ...Object.fromEntries(
+        requestNames.map((name) => [
+          name,
+          (...values) => {
+            sent.push([name, ...values]);
+            return (
+              replies[name]?.(...values) ??
+              Promise.resolve(
+                name === "detail" ? { available: false } : undefined,
+              )
+            );
+          },
+        ]),
+      ),
     },
-    ...Object.fromEntries(
-      requestNames.map((name) => [
-        name,
-        (...values) => {
-          sent.push([name, ...values]);
-          return (
-            replies[name]?.(...values) ??
-            Promise.resolve(
-              name === "skillDetail" ? { available: false } : undefined,
-            )
-          );
-        },
-      ]),
-    ),
   };
   snapshotWriter.accept(snapshot);
   render(
@@ -332,7 +334,7 @@ test("the page reads its management scope in the session's fence and shows it", 
 
 test("a retry waits for the committed view in its generation, then the page goes on", async (ctx) => {
   const { refreshes, sent } = await renderSkills(ctx, {
-    retrySkillVerification: async (installId) => ({
+    retry: async (installId) => ({
       accepted: true,
       installId,
       verificationPending: true,
@@ -341,7 +343,7 @@ test("a retry waits for the committed view in its generation, then the page goes
   });
   const dialog = await openReview();
   fireEvent.click(dialog.getByRole("button", { name: "Retry" }));
-  assert.deepEqual(sent.at(-1), ["retrySkillVerification", review.installId]);
+  assert.deepEqual(sent.at(-1), ["retry", review.installId]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(dialog.getByRole("button", { name: "Retry" }).disabled, true);
   await act(async () => refreshes[0].resolve());
@@ -350,7 +352,7 @@ test("a retry waits for the committed view in its generation, then the page goes
 
 test("a failed retry waits for the committed view too, then shows the failure", async (ctx) => {
   const { refreshes } = await renderSkills(ctx, {
-    retrySkillVerification: async () => {
+    retry: async () => {
       throw new Error("rejected");
     },
   });
@@ -370,12 +372,12 @@ test("enabling waits for the committed view after a result, not after a failure"
     },
   ];
   const { refreshes, sent } = await renderSkills(ctx, {
-    setSkillEnabled: () => replies.shift()(),
+    setEnabled: () => replies.shift()(),
   });
   const toggle = () => screen.getByRole("switch", { name: "Toggle review" });
   fireEvent.click(toggle());
   assert.deepEqual(sent.at(-1), [
-    "setSkillEnabled",
+    "setEnabled",
     { scope: "personal" },
     "review",
     "disabled",
@@ -392,13 +394,13 @@ test("enabling waits for the committed view after a result, not after a failure"
 
 test("the catalog refresh reads the committed view after any result, and says when the Host did not take it", async (ctx) => {
   const { refreshes, sent } = await renderSkills(ctx, {
-    refreshSkillCatalog: async () => ({
+    refreshCatalog: async () => ({
       accepted: false,
       reason: "catalog_unavailable",
     }),
   });
   fireEvent.click(refreshButton());
-  assert.deepEqual(sent.at(-1), ["refreshSkillCatalog"]);
+  assert.deepEqual(sent.at(-1), ["refreshCatalog"]);
   assert.equal(refreshButton().disabled, true);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(shown(refreshFailed), false);
@@ -409,12 +411,12 @@ test("the catalog refresh reads the committed view after any result, and says wh
 
 test("choosing an import reads no committed view", async (ctx) => {
   const { refreshes, sent } = await renderSkills(ctx, {
-    chooseSkillImport: async () => ({ status: "cancelled" }),
+    chooseImport: async () => ({ status: "cancelled" }),
   });
   await chooseFolder();
   await waitFor(() =>
     assert.deepEqual(sent.at(-1), [
-      "chooseSkillImport",
+      "chooseImport",
       "directory",
       { kind: "personal" },
     ]),
@@ -426,7 +428,7 @@ test("choosing an import reads no committed view", async (ctx) => {
 test("the catalog refresh outlives the page: back on it, it still runs, one at a time", async (ctx) => {
   const reply = deferred();
   const { refreshes, sent } = await renderSkills(ctx, {
-    refreshSkillCatalog: () => reply.promise,
+    refreshCatalog: () => reply.promise,
   });
   fireEvent.click(refreshButton());
   await act(async () => showPage(false));
@@ -434,10 +436,7 @@ test("the catalog refresh outlives the page: back on it, it still runs, one at a
   await screen.findByRole("button", { name: /review/ });
   assert.equal(refreshButton().disabled, true);
   fireEvent.click(refreshButton());
-  assert.equal(
-    sent.filter(([name]) => name === "refreshSkillCatalog").length,
-    1,
-  );
+  assert.equal(sent.filter(([name]) => name === "refreshCatalog").length, 1);
   await act(async () => reply.reject(new Error("rejected")));
   await waitFor(() => assert.equal(refreshes.length, 1));
   await act(async () => refreshes[0].resolve());
@@ -453,7 +452,7 @@ test("the catalog refresh outlives the page: back on it, it still runs, one at a
 test("a result that arrives in a newer generation is dropped: no refresh, nothing in flight", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderSkills(ctx, {
-    retrySkillVerification: () => reply.promise,
+    retry: () => reply.promise,
   });
   let dialog = await openReview();
   fireEvent.click(dialog.getByRole("button", { name: "Retry" }));
@@ -477,7 +476,7 @@ test("a result that arrives in a newer generation is dropped: no refresh, nothin
 test("a failure that arrives in a newer generation shows nothing", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderSkills(ctx, {
-    retrySkillVerification: () => reply.promise,
+    retry: () => reply.promise,
   });
   const dialog = await openReview();
   fireEvent.click(dialog.getByRole("button", { name: "Retry" }));
@@ -516,20 +515,20 @@ async function chooseFolder() {
 
 test("a new generation shows a page of its own: an open import closes and its preview is released", async (ctx) => {
   const { raise, sent } = await renderSkills(ctx, {
-    chooseSkillImport: async () => prepared,
-    prepareSkillImport: async () => ({ status: "cancelled" }),
+    chooseImport: async () => prepared,
+    prepareImport: async () => ({ status: "cancelled" }),
   });
   await chooseFolder();
   await screen.findByRole("button", { name: "Install Skill" });
   await raise("onGeneration", "2");
   assertNotShown(screen.queryByRole("dialog"), "the import");
-  assert.deepEqual(sent.at(-1), ["prepareSkillImport", "7", "2", null]);
+  assert.deepEqual(sent.at(-1), ["prepareImport", "7", "2", null]);
 });
 
 test("a catalog refresh that ends in a newer generation reads no committed view and shows nothing", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderSkills(ctx, {
-    refreshSkillCatalog: () => reply.promise,
+    refreshCatalog: () => reply.promise,
   });
   fireEvent.click(refreshButton());
   await raise("onGeneration", "2");
@@ -543,7 +542,7 @@ test("a catalog refresh that ends in a newer generation reads no committed view 
 
 test("a catalog refresh failure belongs to its generation", async (ctx) => {
   const { raise, refreshes } = await renderSkills(ctx, {
-    refreshSkillCatalog: async () => {
+    refreshCatalog: async () => {
       throw new Error("rejected");
     },
   });
@@ -559,13 +558,13 @@ test("a catalog refresh failure belongs to its generation", async (ctx) => {
 test("an import the Host prepared for an older generation is released, not shown", async (ctx) => {
   const reply = deferred();
   const { raise, sent } = await renderSkills(ctx, {
-    chooseSkillImport: () => reply.promise,
+    chooseImport: () => reply.promise,
   });
   await chooseFolder();
-  await waitFor(() => assert.equal(sent.at(-1)?.[0], "chooseSkillImport"));
+  await waitFor(() => assert.equal(sent.at(-1)?.[0], "chooseImport"));
   await raise("onGeneration", "2");
   await act(async () => reply.resolve(prepared));
-  assert.deepEqual(sent.at(-1), ["prepareSkillImport", "7", "2", null]);
+  assert.deepEqual(sent.at(-1), ["prepareImport", "7", "2", null]);
   assertNotShown(screen.queryByRole("dialog"), "the import");
 });
 
@@ -620,7 +619,7 @@ async function renderUnkeyed(ctx, replies) {
 test("without the generation key, an older generation's uninstall ends busy, shows nothing and closes nothing", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderUnkeyed(ctx, {
-    uninstallSkill: () => reply.promise,
+    uninstall: () => reply.promise,
   });
   const dialog = await openReview();
   fireEvent.click(dialog.getByRole("button", { name: "Uninstall" }));
@@ -650,7 +649,7 @@ test("without the generation key, an older generation's uninstall ends busy, sho
 test("without the generation key, a definition read for an older generation is read again in the new one", async (ctx) => {
   const replies = [deferred(), deferred()];
   const { raise, sent } = await renderUnkeyed(ctx, {
-    skillDetail: () => replies[sent.length - 1].promise,
+    detail: () => replies[sent.length - 1].promise,
   });
   await openReview();
   assert.equal(shown("Loading the local definition…"), true);
@@ -658,7 +657,7 @@ test("without the generation key, a definition read for an older generation is r
   await act(async () => replies[0].resolve({ available: false }));
   assert.deepEqual(
     sent.map(([name]) => name),
-    ["skillDetail", "skillDetail"],
+    ["detail", "detail"],
   );
   assert.equal(shown("The Skill file is temporarily unavailable."), false);
   await act(async () => replies[1].resolve({ available: false }));

@@ -24,21 +24,7 @@ import {
 } from "../../services/react/settled-value.ts";
 
 /** The Host requests of Skills: the narrow port this feature uses. */
-type SkillHost = Pick<
-  BridgeClient,
-  | "readSkillScope"
-  | "refreshSkillCatalog"
-  | "setSkillEnabled"
-  | "chooseSkillImport"
-  | "prepareSkillImport"
-  | "installSkill"
-  | "reimportSkill"
-  | "uninstallSkill"
-  | "uninstallExternalSkill"
-  | "retrySkillVerification"
-  | "exportSkill"
-  | "skillDetail"
->;
+type SkillHost = Pick<BridgeClient, "skills">;
 
 const unavailableCatalog: SkillCatalogView = {
   availability: "unavailable",
@@ -100,7 +86,7 @@ export function useSkillScope(
   const read = useHostRead<SkillScopeView | null>({
     key: target && JSON.stringify(target),
     read: (fence) =>
-      client.readSkillScope(
+      client.skills.readScope(
         fence.generation,
         fence.securityEpoch,
         reader,
@@ -108,8 +94,8 @@ export function useSkillScope(
       ),
     version: scopeVersion,
     release: (fence) => {
-      void client
-        .readSkillScope(fence.generation, fence.securityEpoch, reader, null)
+      void client.skills
+        .readScope(fence.generation, fence.securityEpoch, reader, null)
         .catch(() => {});
     },
   });
@@ -165,7 +151,7 @@ export function useSkillCatalogRefresh(): SkillCatalogRefresh {
       const outcome = await command.run(() => {
         // It begins: what the last one left goes.
         setFailure(null);
-        return client.refreshSkillCatalog();
+        return client.skills.refreshCatalog();
       });
       if (
         outcome.kind === "failed" ||
@@ -212,7 +198,7 @@ export function useSkillManagementCommands() {
   const enabled = useSend(enablement);
   const requested = useSend(request);
   const discardImport = (previewId: string, revision: string) =>
-    client.prepareSkillImport(previewId, revision, null);
+    client.skills.prepareImport(previewId, revision, null);
   return {
     setEnabled: (
       skillPolicyKey: string,
@@ -221,7 +207,7 @@ export function useSkillManagementCommands() {
       expectedSelectionRevision: string,
     ) =>
       enabled(() =>
-        client.setSkillEnabled(
+        client.skills.setEnabled(
           { scope: "personal" },
           skillPolicyKey,
           state,
@@ -235,7 +221,7 @@ export function useSkillManagementCommands() {
     ) => {
       let chosen: SkillImportPreview | null = null;
       return requested(async () => {
-        chosen = await client.chooseSkillImport(kind, target);
+        chosen = await client.skills.chooseImport(kind, target);
         return chosen;
       }).catch((error: unknown) => {
         // Prepared for a generation that has passed: no page shows it, so
@@ -254,12 +240,14 @@ export function useSkillManagementCommands() {
       previewId: string,
       revision: string,
       confirmation: SkillImportEffect,
-    ) => changed(() => client.installSkill(previewId, revision, confirmation)),
+    ) =>
+      changed(() => client.skills.install(previewId, revision, confirmation)),
     reimport: (
       previewId: string,
       revision: string,
       confirmation: SkillImportEffect,
-    ) => changed(() => client.reimportSkill(previewId, revision, confirmation)),
+    ) =>
+      changed(() => client.skills.reimport(previewId, revision, confirmation)),
     uninstall: (
       target:
         | { installId: string }
@@ -267,17 +255,16 @@ export function useSkillManagementCommands() {
     ) =>
       changed(() =>
         "installId" in target
-          ? client.uninstallSkill(target.installId)
-          : client.uninstallExternalSkill(
+          ? client.skills.uninstall(target.installId)
+          : client.skills.uninstallExternal(
               target.skillId,
               target.expectedCatalogRevision,
             ),
       ),
-    retry: (installId: string) =>
-      changed(() => client.retrySkillVerification(installId)),
+    retry: (installId: string) => changed(() => client.skills.retry(installId)),
     exportSkill: (installId: string) =>
-      requested(() => client.exportSkill(installId)),
+      requested(() => client.skills.export(installId)),
     detail: (installId: string) =>
-      requested(() => client.skillDetail(installId)),
+      requested(() => client.skills.detail(installId)),
   };
 }

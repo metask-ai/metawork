@@ -82,6 +82,9 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const { SkillRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/skills.ts",
+);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
@@ -162,7 +165,7 @@ async function renderApp(
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
-    readSkillScope: async () => null,
+    "skills.readScope": async () => null,
     submitFeedback: async (report) => {
       sent.push(report);
       return { requestId: "1", state: "sent", reportId: "FB-1" };
@@ -182,7 +185,13 @@ async function renderApp(
       return { accepted: true, settings: { ...hostSettings } };
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("skills."))
+      ctx.mock.method(
+        SkillRequests.prototype,
+        name.slice("skills.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,

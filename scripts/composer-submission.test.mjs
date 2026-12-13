@@ -95,6 +95,9 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const { SkillRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/skills.ts",
+);
 
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -255,7 +258,7 @@ async function renderSubmissionApp(
       const { personalSkills, ...view } = snapshot;
       return productStateFixture(view, scope);
     },
-    readSkillScope: async (_generation, _epoch, _reader, target) =>
+    "skills.readScope": async (_generation, _epoch, _reader, target) =>
       target
         ? {
             available: true,
@@ -298,7 +301,13 @@ async function renderSubmissionApp(
       });
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("skills."))
+      ctx.mock.method(
+        SkillRequests.prototype,
+        name.slice("skills.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,
@@ -410,8 +419,8 @@ test("App sends a selected Skill and its message from the first unscoped draft",
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const refresh = ctx.mock.method(
-    BridgeClient.prototype,
-    "refreshSkillCatalog",
+    SkillRequests.prototype,
+    "refreshCatalog",
     async () => ({ accepted: true, reason: null }),
   );
   const skill = (id, displayName, enabled = true) => ({
@@ -635,7 +644,7 @@ async function renderPendingPasteApp(ctx, options) {
 async function renderSkillAttachmentApp(ctx) {
   const f = await renderPendingPasteApp(ctx, { newTask: true });
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
-  ctx.mock.method(BridgeClient.prototype, "refreshSkillCatalog", async () => ({
+  ctx.mock.method(SkillRequests.prototype, "refreshCatalog", async () => ({
     accepted: true,
     reason: null,
   }));
@@ -1153,8 +1162,8 @@ test("Composer shows loading on a cold directory switch, then uses that director
   );
   const pending = Promise.withResolvers();
   ctx.mock.method(
-    BridgeClient.prototype,
-    "readSkillScope",
+    SkillRequests.prototype,
+    "readScope",
     async (_generation, _securityEpoch, reader, target) => {
       if (!target) return null;
       if (reader === "composer" && target.workspaceId === "2")
@@ -1209,8 +1218,8 @@ test("streaming task revisions keep the Skill reader quiet and failed scoped rea
   let reads = 0;
   let failure = "QueueFull";
   ctx.mock.method(
-    BridgeClient.prototype,
-    "readSkillScope",
+    SkillRequests.prototype,
+    "readScope",
     async (_generation, _epoch, reader, target) => {
       if (!target || reader !== "composer") return null;
       reads++;
@@ -1271,8 +1280,8 @@ test("a restarted Automatic task opens both Skill pickers using its Workspace ca
   );
   const workspace = f.snapshot.workspaces[0];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "readSkillScope",
+    SkillRequests.prototype,
+    "readScope",
     async (_generation, _epoch, reader, scope) => {
       if (!scope) return null;
       assert.equal(reader, "composer");
@@ -1321,8 +1330,8 @@ test("an unavailable composer Skill scope shows no failure and rereads when its 
   let readable = false;
   let reads = 0;
   ctx.mock.method(
-    BridgeClient.prototype,
-    "readSkillScope",
+    SkillRequests.prototype,
+    "readScope",
     async (_generation, _epoch, reader, target) => {
       if (!target || reader !== "composer") return null;
       reads++;

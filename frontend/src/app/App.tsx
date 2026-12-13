@@ -4623,7 +4623,7 @@ function AppContent() {
             workspace.id,
             workspace.epoch,
           )
-        : await client.refreshSkillCatalog();
+        : await client.skills.refreshCatalog();
       if (!result.accepted && result.reason !== "catalog_loading") {
         settleOperationFeedback(
           feedbackToken,
