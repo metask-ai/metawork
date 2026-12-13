@@ -913,3 +913,143 @@ test("a page reads where the person is in the very render that shows it", async 
   await act(async () => app.refreshes.at(-1).resolve());
   await waitFor(() => assert.ok(openedTask("9"), "Task 9 opened"));
 });
+
+test("search opens empty again, however it closed", async (ctx) => {
+  const app = await renderApp(ctx);
+  const query = () =>
+    screen.getByRole("combobox", { name: t("search.title") }).value;
+  // Closed by Escape.
+  await keyboard("k");
+  fireEvent.change(
+    await screen.findByRole("combobox", { name: t("search.title") }),
+    { target: { value: "second" } },
+  );
+  await waitFor(() => assert.equal(app.scope().searchQuery, "second"));
+  fireEvent.keyDown(screen.getByRole("combobox", { name: t("search.title") }), {
+    key: "Escape",
+  });
+  await waitFor(() => assertNotShown(searchDialog(), "Search"));
+  assert.equal(app.scope().searchQuery, "");
+  await keyboard("k");
+  await waitFor(() => assert.ok(searchDialog(), "Search is shown"));
+  assert.equal(query(), "");
+  // Closed by a notification.
+  fireEvent.change(screen.getByRole("combobox", { name: t("search.title") }), {
+    target: { value: "first" },
+  });
+  await waitFor(() => assert.equal(app.scope().searchQuery, "first"));
+  await app.notify({ generation: "1", taskId: "5" });
+  await waitFor(() => assertNotShown(searchDialog(), "Search"));
+  assert.equal(app.scope().searchQuery, "");
+  assert.equal(app.scope().searchCursor, null);
+  await keyboard("k");
+  await waitFor(() => assert.ok(searchDialog(), "Search is shown"));
+  assert.equal(query(), "");
+});
+
+test("a result that could not open is not still said when search opens again", async (ctx) => {
+  const app = await renderApp(ctx);
+  app.snapshot.searchIndex = {
+    stale: false,
+    results: [
+      {
+        taskId: "5",
+        runId: null,
+        part: "title",
+        kind: "task",
+        detail: "Second task",
+      },
+    ],
+    nextCursor: null,
+  };
+  await keyboard("k");
+  fireEvent.change(
+    await screen.findByRole("combobox", { name: t("search.title") }),
+    { target: { value: "second" } },
+  );
+  await waitFor(() => assert.equal(app.scope().searchQuery, "second"));
+  await app.publish();
+  const result = await screen.findByRole("option", { name: /Second task/ });
+  await act(async () => {
+    app.snapshot.tasks = app.snapshot.tasks.filter((task) => task.id !== "5");
+    app.snapshot.searchIndex = { stale: false, results: [], nextCursor: null };
+    app.accept();
+    fireEvent.click(result);
+  });
+  await waitFor(() =>
+    assert.ok(screen.getByText(t("search.result_unavailable"))),
+  );
+  fireEvent.keyDown(screen.getByRole("combobox", { name: t("search.title") }), {
+    key: "Escape",
+  });
+  await waitFor(() => assertNotShown(searchDialog(), "Search"));
+  await keyboard("k");
+  await waitFor(() => assert.ok(searchDialog(), "Search is shown"));
+  assertNotShown(
+    screen.queryByText(t("search.result_unavailable")),
+    "the earlier result's failure",
+  );
+});
+
+test("the page already shown keeps a Task waiting to open; another page lets it go", async (ctx) => {
+  const app = await renderApp(ctx);
+  const workbench = () =>
+    screen.getByRole("button", { name: t("app.workbench") });
+  // The Workbench, already shown: Task 9 still opens once listed.
+  await app.notify({ generation: "1", taskId: "9" });
+  await act(async () => fireEvent.click(workbench()));
+  app.snapshot.tasks.push(idleTask("9", "Waited task"));
+  await app.publish();
+  await waitFor(() => assert.ok(openedTask("9"), "Task 9 is open"));
+  await act(async () => app.refreshes.at(-1).resolve());
+  // Another page lets the wait go: Task 11, listed later, does not open.
+  await app.notify({ generation: "1", taskId: "11" });
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: t("plugins.title") })),
+  );
+  await act(async () => fireEvent.click(workbench()));
+  app.snapshot.tasks.push(idleTask("11", "Let go"));
+  await app.publish();
+  await waitFor(() => assert.ok(taskRow("11"), "Task 11 is listed"));
+  assert.equal(openedTask("11"), false);
+  assert.ok(openedTask("9"), "Task 9 stays open");
+});
+
+test("Cmd+K and Cmd+N wait while a Task is renamed", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openTask(app, "3");
+  await act(async () =>
+    fireEvent.click(
+      taskRow("3")
+        .closest(".task-list-entry")
+        .querySelector(".task-list-menu-trigger"),
+    ),
+  );
+  await act(async () =>
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: t("task.rename") }),
+    ),
+  );
+  await waitFor(() =>
+    assert.ok(screen.getByRole("dialog", { name: t("task.rename_title") })),
+  );
+  await keyboard("k");
+  await keyboard("n");
+  assertNotShown(searchDialog(), "Search");
+  assert.ok(openedTask("3"), "the Task stays open");
+});
+
+test("a notification closes search without giving focus back to what opened it", async (ctx) => {
+  const app = await renderApp(ctx);
+  const opener = taskButton("3");
+  opener.focus();
+  await keyboard("k");
+  const input = await screen.findByRole("combobox", {
+    name: t("search.title"),
+  });
+  await waitForFocus(input, "the search field");
+  await app.notify({ generation: "1", taskId: "5" });
+  await waitFor(() => assertNotShown(searchDialog(), "Search"));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  assert.ok(document.activeElement !== opener, "focus went back to the opener");
+});
