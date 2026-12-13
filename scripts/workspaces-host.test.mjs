@@ -107,6 +107,15 @@ const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { ProjectHeading } = await vite.ssrLoadModule(
+  "/src/features/workspaces/ProjectHeading.tsx",
+);
+const { TaskWorkspaceDirectory } = await vite.ssrLoadModule(
+  "/src/features/workspaces/TaskWorkspaceDirectory.tsx",
+);
 const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -154,9 +163,9 @@ function assertNotShown(element, what) {
  * with the fixture's project "metawork-test" and a second model to choose.
  * `refreshes` holds each wait for a committed view, which the test ends;
  * `sent` records the workspace commands the bridge was given, answered by
- * `replies` (by default never).
+ * `replies` (by default never). `setup` changes the Host's snapshot first.
  */
-async function renderApp(ctx, { replies = {} } = {}) {
+async function renderApp(ctx, { replies = {}, setup = () => {} } = {}) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -200,6 +209,7 @@ async function renderApp(ctx, { replies = {} } = {}) {
     displayName: "Second model",
   });
   const workspace = snapshot.workspaces[0];
+  setup(snapshot);
   render(
     createElement(
       I18nContext.Provider,
@@ -435,6 +445,21 @@ test("a directory choice waits while Add project is in flight", async (ctx) => {
   assert.equal(app.named(command.choose).length, 0);
 });
 
+test("a Task history persistence failure holds neither the draft's directory nor its sending; the session does", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (snapshot) => {
+      snapshot.capabilities.taskHistoryPersistenceHealth = "write_failed";
+    },
+  });
+  await draftNewTask(app.user);
+  assert.ok(document.querySelector(".task-persistence-error"));
+  assert.equal(directorySelector().disabled, false);
+  assert.equal(send().disabled, false);
+  await app.raise("onReady", false);
+  await waitFor(() => assert.equal(directorySelector().disabled, true));
+  assert.equal(send().disabled, true);
+});
+
 // A project's pin, folder and removal.
 
 const pinNotice = () =>
@@ -611,4 +636,183 @@ test("a removal whose view cannot be read fails in its confirmation", async (ctx
   const alert = await within(dialog).findByRole("alert");
   assert.equal(alert.textContent, t("workspace.remove_failed"));
   assert.equal(remove.disabled, false);
+});
+
+// D9 (plan §5.2): what an older generation held ends with it, and an answer
+// it brings back is not shown, applied or followed by a read of the view.
+
+test("a new generation ends a directory choice's hold; its answer is neither applied nor followed by a view", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [command.choose]: () => reply.promise },
+  });
+  await draftNewTask(app.user);
+  const before = directorySelector().textContent;
+  await chooseLocalFolder(app.user);
+  await waitFor(() => assert.equal(send().disabled, true));
+  await app.connect("2");
+  // The new generation starts with nothing of the old one held.
+  await waitFor(() => assert.equal(send().disabled, false));
+  assert.equal(directorySelector().disabled, false);
+  await act(async () =>
+    reply.resolve({ selected: true, workspaceId: app.workspace.id }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(directorySelector().textContent, before);
+  assert.equal(workspaceNotice(), null);
+  assert.equal(send().disabled, false);
+});
+
+test("a new generation ends Add project's hold; its failure shows nothing and no view is read", async (ctx) => {
+  const replies = [];
+  const app = await renderApp(ctx, {
+    replies: {
+      [command.addProject]: () => {
+        const reply = deferred();
+        replies.push(reply);
+        return reply.promise;
+      },
+    },
+  });
+  await draftNewTask(app.user);
+  await app.user.click(projects().getByRole("button", { name: "Add project" }));
+  await waitFor(() => assert.equal(send().disabled, true));
+  await app.connect("2");
+  await waitFor(() => assert.equal(send().disabled, false));
+  // Add project can be asked again in the new generation.
+  await app.user.click(projects().getByRole("button", { name: "Add project" }));
+  assert.equal(app.named(command.addProject).length, 2);
+  await act(async () =>
+    replies[0].reject(new Error("WorkspaceDirectoryCapacity")),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(
+    projects().queryByText(t("workspace.directory_capacity")) === null,
+    true,
+  );
+  // The new one still holds the draft.
+  assert.equal(send().disabled, true);
+});
+
+test("a pin answered in a newer generation shows nothing and reads no view", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [command.setProjectPinned]: () => reply.promise },
+  });
+  await openProjectMenuItem(app.user, "Pin project");
+  assert.equal(app.named(command.setProjectPinned).length, 1);
+  await app.connect("2");
+  await act(async () =>
+    reply.resolve({
+      accepted: false,
+      workspaceId: app.workspace.id,
+      reason: "workspace_changed",
+    }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(feedbackStore.get().entries["workspace:pin:1"], undefined);
+  assert.equal(screen.queryByText(t("workspace.pin_failed")) === null, true);
+});
+
+test("a removal answered in a newer generation reads no view", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [command.removeProject]: () => reply.promise },
+  });
+  await confirmRemoval(app.user);
+  assert.equal(app.named(command.removeProject).length, 1);
+  await app.connect("2");
+  await act(async () =>
+    reply.resolve({
+      workspaceId: app.workspace.id,
+      accepted: true,
+      reason: null,
+    }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assertNotShown(screen.queryByRole("alert"), "A removal failure");
+});
+
+/**
+ * One element under a HostProvider whose client offers `workspaces` and
+ * whose AppConnection the test drives, ready in generation "1": nothing
+ * above it remounts on a new generation, as the Task list does.
+ */
+async function renderUnderHost(ctx, element, workspaces) {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const refreshes = [];
+  ctx.mock.method(AppConnection.prototype, "refresh", () => {
+    const gate = deferred();
+    refreshes.push(gate);
+    return gate.promise;
+  });
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(HostProvider, { client: { workspaces } }, element),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const raise = (name, ...values) =>
+    act(() => connections.at(-1).callbacks[name](...values));
+  const connect = async (generation) => {
+    await raise("onGeneration", generation);
+    await raise("onSecurityInvalidated", "1", generation);
+    await raise("onReady", true);
+  };
+  await connect("1");
+  return { refreshes, connect };
+}
+
+test("without the Task list's generation key, a removal answered in a newer generation shows no failure and frees its confirmation", async (ctx) => {
+  const reply = deferred();
+  const workspace = structuredClone(fixture.workspaces[0]);
+  const host = await renderUnderHost(
+    ctx,
+    createElement(
+      ProjectHeading,
+      { workspace, onNewTask() {} },
+      createElement("button", { type: "button" }, workspace.displayName),
+    ),
+    { removeProject: () => reply.promise },
+  );
+  const user = userEvent.setup({ document });
+  const { dialog, remove } = await confirmRemoval(user);
+  assert.equal(remove.disabled, true);
+  await host.connect("2");
+  await act(async () =>
+    reply.resolve({ workspaceId: workspace.id, accepted: true, reason: null }),
+  );
+  await waitFor(() => assert.equal(remove.disabled, false));
+  assertNotShown(within(dialog).queryByRole("alert"), "A removal failure");
+  assert.equal(host.refreshes.length, 0);
+});
+
+test("without a remount, a folder opened from Task information and answered in a newer generation shows no failure", async (ctx) => {
+  const reply = deferred();
+  const workspace = structuredClone(fixture.workspaces[0]);
+  const host = await renderUnderHost(
+    ctx,
+    createElement(
+      "dl",
+      null,
+      createElement(TaskWorkspaceDirectory, { workspace }),
+    ),
+    { open: () => reply.promise },
+  );
+  const user = userEvent.setup({ document });
+  const open = screen.getByRole("button", { name: "Open project folder" });
+  await user.click(open);
+  assert.equal(open.disabled, true);
+  await host.connect("2");
+  await act(async () => reply.reject(new Error("the old connection ended")));
+  await waitFor(() => assert.equal(open.disabled, false));
+  assertNotShown(screen.queryByRole("alert"), "An open failure");
+  assert.equal(host.refreshes.length, 0);
 });
