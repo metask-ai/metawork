@@ -1,41 +1,18 @@
 import type { ScheduledTaskMutation } from "../../contracts/contracts.ts";
 import type { BridgeClient } from "../../services/client.ts";
-import {
-  useHostCommand,
-  type HostCommandOutcome,
-} from "../../services/react/host-command.ts";
+import { useHostCommand } from "../../services/react/host-command.ts";
 import { useHostClient } from "../../services/react/host.tsx";
+import { settledValue } from "../../services/react/settled-value.ts";
 
 /** The Host requests of scheduled tasks: the narrow port this feature uses. */
 type ScheduledTaskHost = Pick<BridgeClient, "scheduledTasks">;
 
 /**
- * What the page awaits: the command's value, or its error thrown; a command
- * the session could not take was not sent, and fails. A result of an older
- * generation never arrives: the page that awaits it belongs to that
- * generation (ScheduledTasks keys it by generation), so nothing after its
- * await may run, a Task that Run now would open included.
- */
-async function settledValue<T>(
-  outcome: Promise<HostCommandOutcome<T>>,
-): Promise<T> {
-  const result = await outcome;
-  switch (result.kind) {
-    case "settled":
-      return result.value;
-    case "failed":
-      throw result.error;
-    case "stale":
-      return new Promise<T>(() => undefined);
-    case "busy":
-    case "unavailable":
-      throw new Error("The Host session cannot take the command now");
-  }
-}
-
-/**
- * The scheduled task commands. Each reads the committed view again after
- * its result, and after its failure too, in the generation it was sent in.
+ * The scheduled task commands, as the page awaits them (settledValue). Each
+ * reads the committed view again after its result, and after its failure
+ * too, in the generation it was sent in. A result of an older generation
+ * rejects as stale: the page shows nothing for it and opens no Task, and
+ * its busy state still ends.
  */
 export function useScheduledTaskCommands() {
   const client: ScheduledTaskHost = useHostClient();

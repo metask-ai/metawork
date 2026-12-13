@@ -55,6 +55,13 @@ const { McpManagement } = await vite.ssrLoadModule(
 const { McpRunInstallations } = await vite.ssrLoadModule(
   "/src/features/mcp/McpRunInstallations.tsx",
 );
+const { McpPage } = await vite.ssrLoadModule("/src/features/mcp/McpPage.tsx");
+const { McpInstallationCard } = await vite.ssrLoadModule(
+  "/src/features/mcp/McpInstallationCard.tsx",
+);
+const { useMcpCommands, useMcpInstallationCommands } = await vite.ssrLoadModule(
+  "/src/features/mcp/hooks.ts",
+);
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
@@ -504,4 +511,117 @@ test("an installation card in a newer generation has nothing in flight, and the 
   assert.equal(refreshes.length, 0);
   assertNotShown(screen.queryByRole("alert"), "a failure");
   assert.equal(cancelInstallation().disabled, false);
+});
+
+// Without the generation key: the page or card that sent a command stays
+// mounted in the new generation, and its own cleanup must end what it holds
+// in flight once the old result arrives (plan §10.10, the stale rejection).
+
+/** The MCP page with the feature's commands, as one generation's page. */
+function UnkeyedMcpPage({ snapshot }) {
+  const commands = useMcpCommands();
+  return createElement(McpPage, {
+    pluginNavigation: null,
+    management: snapshot.mcp,
+    installationOperations: snapshot.mcpInstallation.operations,
+    onCancelInstallation: commands.cancelInstallation,
+    onCaptureInstallation: commands.captureInstallation,
+    capabilities: {
+      connectionApproval: snapshot.capabilities.mcpConnectionApproval,
+      secretCapture: snapshot.capabilities.mcpSecretCapture,
+      secretMaxBytes: snapshot.capabilities.mcpSecretMaxBytes,
+      oauth: snapshot.capabilities.mcpOAuth,
+    },
+    query: "",
+    disabled: false,
+    onQuery() {},
+    onProbeHttpDraft: commands.probeHttpDraft,
+    onVerifyAndAddHttpDraft: commands.verifyAndAddHttpDraft,
+    onCreateOAuthHttp: commands.createOAuthHttp,
+    onUpdateStdio: commands.updateStdio,
+    onUpdateHttp: commands.updateHttp,
+    onRename: commands.rename,
+    onApprove: commands.approve,
+    onCaptureSecret: commands.captureSecret,
+    onAuthorize: commands.authorize,
+    onCancelAuthorization: commands.cancelAuthorization,
+    onSetEnabled: commands.setEnabled,
+    onSetAllowedTools: commands.setAllowedTools,
+    onRemove: commands.remove,
+    onTest: commands.test,
+    onApply: commands.apply,
+    onRefresh: commands.refresh,
+  });
+}
+
+function renderUnkeyedMcp(ctx, replies) {
+  const snapshot = mcpSnapshot();
+  return renderHosted(
+    ctx,
+    createElement(UnkeyedMcpPage, { snapshot }),
+    replies,
+  );
+}
+
+test("without the generation key, an older generation's change ends what is in flight and shows nothing", async (ctx) => {
+  const reply = deferred();
+  const { raise, refreshes } = await renderUnkeyedMcp(ctx, {
+    setServerEnabled: () => reply.promise,
+  });
+  fireEvent.click(toggle());
+  await waitFor(() => assert.equal(locked(toggle()), true));
+  await raise("onGeneration", "2");
+  // The same page: its command is still in flight.
+  assert.equal(locked(toggle()), true);
+  await act(async () =>
+    reply.resolve({ outcome: "saved", desiredGeneration: "8" }),
+  );
+  assert.equal(locked(toggle()), false);
+  assert.equal(refreshes.length, 0);
+  assert.equal(shown(disabledNotice), false);
+  assert.equal(shown(failedNotice), false);
+});
+
+test("without the generation key, an older generation's connection test is no longer in flight and shows nothing", async (ctx) => {
+  const reply = deferred();
+  const { raise } = await renderUnkeyedMcp(ctx, {
+    testConnection: () => reply.promise,
+  });
+  fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
+  const testButton = dialog.getByRole("button", { name: "Test connection" });
+  fireEvent.click(testButton);
+  assert.equal(testButton.disabled, true);
+  await raise("onGeneration", "2");
+  await act(async () => reply.reject(new Error("rejected late")));
+  assert.equal(testButton.disabled, false);
+  assert.equal(shown("Testing…"), false);
+  assert.equal(shown("Connection testing is temporarily unavailable."), false);
+});
+
+/** An installation card with the feature's commands, unkeyed. */
+function UnkeyedInstallationCard() {
+  const commands = useMcpInstallationCommands();
+  return createElement(McpInstallationCard, {
+    operation,
+    onCancelInstallation: commands.cancelInstallation,
+    onCaptureInstallation: commands.captureInstallation,
+  });
+}
+
+test("without the generation key, an installation card's older result ends its pending and shows nothing", async (ctx) => {
+  const reply = deferred();
+  const { raise, refreshes } = await renderHosted(
+    ctx,
+    createElement(UnkeyedInstallationCard),
+    { cancelInstallation: () => reply.promise },
+  );
+  fireEvent.click(cancelInstallation());
+  assert.equal(cancelInstallation().disabled, true);
+  await raise("onGeneration", "2");
+  assert.equal(cancelInstallation().disabled, true);
+  await act(async () => reply.reject(new Error("rejected late")));
+  assert.equal(cancelInstallation().disabled, false);
+  assert.equal(refreshes.length, 0);
+  assertNotShown(screen.queryByRole("alert"), "a failure");
 });
