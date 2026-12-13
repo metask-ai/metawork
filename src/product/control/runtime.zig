@@ -5396,9 +5396,6 @@ pub const Runtime = struct {
         const home = self.canonical_user_home orelse return error.RecoveryUnavailable;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
         try self.validateTaskMetaskAuthorization(task_id);
-        const key = candidate.input().projectedKey();
-        try self.registerTaskCredential(key);
-        slot.learn(key);
         var capabilities: ?task_runtime.RestoreCapabilities = null;
         errdefer if (capabilities) |*value| value.deinit() catch {};
         if (captured) |value| {
@@ -5414,6 +5411,16 @@ pub const Runtime = struct {
         // Only exact full authority permits reuse; an absent or unrelated
         // global default still resolves independently and gets a new identity.
         const generation = self.nextExecutionGeneration(scope.source_execution_generation) catch return error.ExecutionUnavailable;
+        // The pass hands what the slot learned to every Task after this
+        // returns, so the learned key must point at bytes that outlive the
+        // return: the candidate's, in the inputs handed over. Registered
+        // last, once nothing else can refuse the restore. A refusal learns
+        // nothing here and loses no scrub: `resolve_binding` registered this
+        // same candidate's key earlier in the admission and handed it to
+        // every Task then.
+        const key = candidate.input().projectedKey();
+        try self.registerTaskCredential(key);
+        slot.learn(key);
         return .{
             .candidate = candidate,
             .capabilities = capabilities,
@@ -11362,6 +11369,12 @@ pub const TestSupport = if (builtin.is_test) struct {
     /// One need through the Task driver's execution table, outside a pass.
     pub fn executeTaskNeed(control: *Runtime, need: product_task.protocol.Need) product_task.protocol.Outcome {
         return task_driver.testExecute(control, need);
+    }
+
+    /// An approval change's restore through the driver, as its callback asks
+    /// for it.
+    pub fn admitApprovalRestore(control: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
+        return task_driver.admitApprovalRestore(control, task_id, binding_epoch, revision);
     }
 
     pub const RunLog = TestRunLog;

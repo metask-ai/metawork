@@ -52,8 +52,10 @@ const RATCHET = {
   portOther: 68,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
-  // G4_EXCEPTIONS entry.
-  g4ExceptionPaths: 20,
+  // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; the approval callback's restore
+  // publishes the Schedule changes its credential made before it returns,
+  // as before PR 2b (PR 3 removes the approval callbacks).
+  g4ExceptionPaths: 21,
 };
 
 // G4: functions through which the execution table or an owner callback may

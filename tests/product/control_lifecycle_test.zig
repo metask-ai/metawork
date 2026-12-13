@@ -15257,6 +15257,174 @@ test "a credential the execution table registers is gone from every Task before 
     }
 }
 
+/// An allocator that keeps the blocks it is asked to free, filled with
+/// `byte`, and frees them only at `deinit`: a read of freed memory reads
+/// `byte`s, a second free of a block fails, and the backing allocator still
+/// reports what was never freed.
+const PoisonedFrees = struct {
+    backing: std.mem.Allocator,
+    byte: u8 = 'Q',
+    mutex: std.Io.Mutex = .init,
+    kept: std.ArrayList(Block) = .empty,
+
+    const Block = struct { memory: []u8, alignment: std.mem.Alignment };
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        // A moved block would free the old one behind this allocator.
+        return null;
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        for (self.kept.items) |block| if (block.memory.ptr == memory.ptr) @panic("block freed twice");
+        @memset(memory, self.byte);
+        self.kept.append(self.backing, .{ .memory = memory, .alignment = alignment }) catch @panic("out of memory");
+    }
+    fn deinit(self: *@This()) void {
+        for (self.kept.items) |block| self.backing.rawFree(block.memory, block.alignment, @returnAddress());
+        self.kept.deinit(self.backing);
+    }
+};
+
+test "a credential an approval change's restore learns reaches Schedule before the restore's entry returns" {
+    // The approval sync asks the driver for its restore. Resolving the
+    // binding learns a credential nothing in Product knew; the Schedule
+    // change that scrubbing it made is published before the sync goes on.
+    const secret = "approval-restore-secret";
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+    defer automatic_root.deinit();
+    var schedule_support: TestScheduleSupport = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = root;
+    configuration.directories.testing_automatic_workspace_root = &automatic_root;
+    configuration.schedule_timer = schedule_support.timer();
+    configuration.schedule_persistence = schedule_support.persistence();
+    configuration.schedule_notifier = schedule_support.notifier();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_scheduled_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    try waitInitialTaskCatalog(&control, task_id);
+    const plan = try control.createScheduledTask(.{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+        .approval_mode = .manual,
+        .input = "Use " ++ secret,
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    control.syncLifecycle();
+    try std.testing.expect(!control.schedule.takeChanged());
+    const schedule_commits = schedule_support.commits;
+    // Models now resolves the Task's model with that credential, and the
+    // Task's binding is asked for again.
+    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    const task = control.testTask(task_id).?;
+    try std.testing.expect(task.durable.model_intent != null);
+    task.runtime.execution().?.model_intent_revision = 0;
+    _ = product_control.TestSupport.admitApprovalRestore(&control, task_id, task.durable.binding_epoch, 1);
+    // The plan's durable instructions were scrubbed, and that change was
+    // published before the entry returned.
+    try std.testing.expect(schedule_support.commits > schedule_commits);
+    try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
+    try std.testing.expect(!control.schedule.takeChanged());
+}
+
+test "a restore's inputs refused after their key is registered hand the Tasks' scrub no freed key" {
+    // The execution table registers the candidate's key and the driver hands
+    // what it learned to every Task after the table returns. A refusal frees
+    // the candidate on its way out, so the table may learn the key only once
+    // nothing else can refuse.
+    fake_core.reset();
+    // Declared first, released last: Control frees into it until its end.
+    var frees: PoisonedFrees = .{ .backing = std.testing.allocator };
+    defer frees.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(frees.allocator(), std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try waitInitialTaskCatalog(&control, task_id);
+    // Text a scrub with the freed key's bytes would remove.
+    const poisoned = "notes " ++ "Q" ** 64;
+    try control.renameTask(task_id, poisoned);
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    // The gather's last step fails: no execution generation is left.
+    control.execution_generations.last = std.math.maxInt(u64);
+    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+        frees.allocator(),
+        .metask,
+        .anthropic_messages,
+        try frees.allocator().dupe(u8, "fixture-model"),
+        try frees.allocator().dupe(u8, models_contract.metask_anthropic_messages_url),
+        1,
+        try frees.allocator().dupe(u8, "restore-candidate-secret"),
+        "",
+    );
+    try std.testing.expect(candidate.input().projectedKey().len != 0);
+    const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
+        .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
+        .work = .{ .gather_restore_inputs = .{ .admit = .{
+            .candidate = candidate,
+            .captured = null,
+            .workspace_id = task.durable.workspace_id,
+            .workspace_epoch = task.durable.workspace_epoch,
+            .source_execution_generation = task.durable.execution_generation,
+            .recheck_mcp = false,
+        } } },
+    });
+    try std.testing.expectEqual(@as(anyerror, error.ExecutionUnavailable), outcome.restore_inputs.refused);
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    // The pass handed every Task's scrub only keys it still held.
+    try std.testing.expectEqualStrings(poisoned, task.durable.title);
+}
+
 test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal (D3)" {
     // The facts said MCP admitted restores; the apply started before the
     // execution table gathered the restore's inputs. The table asks again,

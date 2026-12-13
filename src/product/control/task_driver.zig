@@ -131,6 +131,9 @@ pub fn admitApprovalRestore(self: *Runtime, task_id: u64, binding_epoch: u64, re
     if (self.task_driver.driving) @panic("Task driver reentered");
     self.task_driver.driving = true;
     defer self.task_driver.driving = false;
+    // A credential the admission learned changed Schedule: published before
+    // the approval sync goes on, as every driver entry does.
+    defer publishScheduleChanges(self);
     self.task_runtime.requestCommand(task_id, binding_epoch, .{ .restore = .{ .approval = revision } });
     return admitRestore(self, task_id);
 }
