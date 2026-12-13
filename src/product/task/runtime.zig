@@ -2273,56 +2273,95 @@ pub const Runtime = struct {
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             changed = finishPermissionVerification(task) or changed;
-            const change = task.approval_change orelse continue;
-            // A lost execution RPC has no history token to read. The link
-            // owner settles that Run before recovering the committed profile.
-            if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
-                self.failApprovalChange(task.durable.id, .outcome_unknown, true);
-                changed = true;
-                continue;
-            }
-            if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) continue;
-            if (effects.shutting_down) continue;
-            switch (change.phase) {
-                .waiting, .recovering => switch (self.advanceApprovalAttachment(task.durable.id)) {
-                    .wait => {},
-                    .changed => changed = true,
-                    .detached => changed = self.advanceDetachedApprovalRecovery(task.durable.id, effects.recovery) or changed,
-                    .detach => {
-                        _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
-                            error.CloseInProgress => {},
-                            else => self.failApprovalRecovery(task.durable.id),
-                        };
+            // A step that leaves the change in a phase this call can act on
+            // takes the next step now. Nothing in flight would wake Control
+            // for it, so a later pass might not come. Steps only move a
+            // change forward, so there are fewer of them than phases.
+            var steps: usize = 0;
+            while (true) {
+                steps += 1;
+                std.debug.assert(steps <= @typeInfo(@FieldType(task_state.ApprovalChange, "phase")).@"enum".fields.len);
+                switch (self.advanceApprovalChange(task, effects)) {
+                    .unchanged => break,
+                    .waits => {
                         changed = true;
+                        break;
                     },
-                    .checkpoint => |baseline_confirmed| {
-                        const resources = effects.operation_fn(effects.context).worker.checkpoint;
-                        self.queueApprovalCheckpoint(task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
-                            if (err == error.QueueFull) continue;
-                            self.rejectApprovalChange(effects, task.durable.id, .checkpoint_failed, false);
-                        };
-                        changed = true;
-                    },
-                },
-                .baseline_commit, .mode_commit => {
-                    if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
-                        closeStarted(task)) continue;
-                    var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
-                        self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                        changed = true;
-                        continue;
-                    };
-                    self.queueApprovalHistory(task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
-                        candidate.deinit();
-                        if (err == error.QueueFull) continue;
-                        self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                    };
-                    changed = true;
-                },
-                .baseline_export, .mutation_export, .outcome_unknown => {},
+                    .continues => changed = true,
+                }
             }
         }
         return changed;
+    }
+
+    const ApprovalStep = enum {
+        /// Nothing to do now: the change waits on a job, a close, a restore,
+        /// the Core, the history writer, a person, or there is none.
+        unchanged,
+        /// Changed, and now waits on work that wakes Control when it is
+        /// done, or ended.
+        waits,
+        /// Changed into a phase the next step can act on at once.
+        continues,
+    };
+
+    /// One step of a Task's approval change.
+    fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, effects: ApprovalEffects) ApprovalStep {
+        const change = task.approval_change orelse return .unchanged;
+        // A lost execution RPC has no history token to read. The link
+        // owner settles that Run before recovering the committed profile.
+        if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
+            self.failApprovalChange(task.durable.id, .outcome_unknown, true);
+            return approvalStepAfterChange(task);
+        }
+        if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) return .unchanged;
+        if (effects.shutting_down) return .unchanged;
+        switch (change.phase) {
+            .waiting, .recovering => switch (self.advanceApprovalAttachment(task.durable.id)) {
+                .wait => return .unchanged,
+                // A mode to commit or a recovery to take is the next step's.
+                .changed => return approvalStepAfterChange(task),
+                .detached => return if (self.advanceDetachedApprovalRecovery(task.durable.id, effects.recovery)) .waits else .unchanged,
+                .detach => {
+                    _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
+                        error.CloseInProgress => {},
+                        else => self.failApprovalRecovery(task.durable.id),
+                    };
+                    return .waits;
+                },
+                .checkpoint => |baseline_confirmed| {
+                    const resources = effects.operation_fn(effects.context).worker.checkpoint;
+                    self.queueApprovalCheckpoint(task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
+                        if (err == error.QueueFull) return .unchanged;
+                        self.rejectApprovalChange(effects, task.durable.id, .checkpoint_failed, false);
+                        return approvalStepAfterChange(task);
+                    };
+                    return .waits;
+                },
+            },
+            .baseline_commit, .mode_commit => {
+                if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
+                    closeStarted(task)) return .unchanged;
+                var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
+                    self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+                    return approvalStepAfterChange(task);
+                };
+                self.queueApprovalHistory(task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
+                    candidate.deinit();
+                    if (err == error.QueueFull) return .unchanged;
+                    self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+                    return approvalStepAfterChange(task);
+                };
+                return .waits;
+            },
+            .baseline_export, .mutation_export, .outcome_unknown => return .unchanged,
+        }
+    }
+
+    /// An ended change waits on nothing; one that goes on may be in a phase
+    /// the next step can act on, such as a mode to commit or a recovery.
+    fn approvalStepAfterChange(task: *const task_state.Task) ApprovalStep {
+        return if (task.approval_change == null) .waits else .continues;
     }
 
     pub fn searchRevision(self: *const Runtime) u64 {

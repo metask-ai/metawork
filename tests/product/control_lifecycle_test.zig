@@ -15851,6 +15851,74 @@ test "approval recovery waits for a requested Session close before its worker st
     try expectApprovalRecoveryWaitsForClose(true);
 }
 
+// The pass that attaches the restored Session moves the change on to its
+// mode commit; that takes the history job then, not on a later pass that
+// nothing wakes. In the app a pass runs only on a wake, and the change used
+// to stay in `mode_commit` until something else woke Control.
+test "an approval change whose recovery opens a new Session commits its mode without another wake" {
+    fake_core.reset();
+    var wakes: ControlWakes = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    var detached = wakes.begin();
+    while (true) : (try detached.next()) {
+        control.syncLifecycle();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    const revision = try control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, 1);
+    var attached_passes: usize = 0;
+    var committed = wakes.begin();
+    while (true) : (try committed.next()) {
+        control.syncLifecycle();
+        const change = task.approval_change orelse break;
+        if (!task.runtime.hasAttachedSession()) continue;
+        // Every pass that leaves the change with the restored Session on
+        // has its mode commit in flight, which wakes Control when it ends.
+        attached_passes += 1;
+        try std.testing.expectEqual(.mode_commit, change.phase);
+        try std.testing.expect(control.task_runtime.approvalJobFor(task_id));
+    }
+    try std.testing.expect(attached_passes != 0);
+    try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+    try std.testing.expectEqual(revision, task.durable.approval_revision);
+    try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(task_id));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+}
+
 fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
     fake_core.reset();
     var tmp = std.testing.tmpDir(.{});
