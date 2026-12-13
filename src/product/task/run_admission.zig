@@ -1356,14 +1356,6 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
     }
 }
 
-fn redactLearned(self: *Runtime, learned: []const []const u8, leaves: Leaves, out: *Out) void {
-    for (learned) |credential| {
-        if (credential.len == 0) continue;
-        self.redactPreservedHistory(credential) catch out.effect(.history_write_failed);
-        if (self.redactProjectionsNoFail(credential, leaves.redaction)) out.published = true;
-    }
-}
-
 /// The next need of an admission, or how it ends.
 pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protocol.TaskFacts, leaves: Leaves, out: *Out) ?protocol.Step {
     std.debug.assert(admission.awaiting == null);
@@ -1524,7 +1516,6 @@ pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.
             .refused => |err| refuse(self, admission, err, out),
             .candidate => |result| {
                 admission.candidate = result.value;
-                redactLearned(self, result.learned, leaves, out);
                 settleBinding(self, admission, leaves, out);
             },
         },
@@ -1697,7 +1688,6 @@ fn mcpDone(self: *Runtime, admission: *Admission, next_stage: Stage, out: *Out) 
 
 fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResources, leaves: Leaves, out: *Out) void {
     const task_id = admission.task_id;
-    redactLearned(self, resources.learned, leaves, out);
     const input: input_queue.WaitingInput = switch (admission.origin) {
         .queued => blk: {
             const index = queuedIndex(self, admission) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);

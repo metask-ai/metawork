@@ -5728,6 +5728,23 @@ pub const Runtime = struct {
     }
 
     /// Only Runtime-owned originals are replaced. Workers own separate inputs.
+    /// Credentials Control registered while it executed a need, handed on by
+    /// the driver before the need's outcome is settled: every Task, not only
+    /// the one whose need it was, scrubs its projections and preserved
+    /// history of them before anything of the pass is published or captured
+    /// for history.
+    pub fn noteCredentialsLearned(self: *Runtime, credentials: []const []const u8, redaction: RedactionEffects) protocol.CredentialsScrubbed {
+        var scrubbed: protocol.CredentialsScrubbed = .{};
+        for (credentials) |credential| {
+            if (credential.len == 0) continue;
+            self.redactPreservedHistory(credential) catch {
+                scrubbed.history_write_failed = true;
+            };
+            if (self.redactProjectionsNoFail(credential, redaction)) scrubbed.rewrote = true;
+        }
+        return scrubbed;
+    }
+
     pub fn redactPreservedHistory(self: *Runtime, credential: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();

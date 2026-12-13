@@ -256,7 +256,7 @@ pub const Writer = struct {
         switch (target) {
             .ordinary, .background => {
                 if (!c.task_runtime.approvalJobCapacityAvailable()) return error.QueueFull;
-                c.syncHistoryCredentials(null, null);
+                c.syncHistoryCredentials(&.{}, null);
                 const token = if (target == .ordinary) self.ordinary_unknown.? else self.background_unknown.?;
                 var input: task_runtime.HistoryInput = .{ .resolution = token };
                 errdefer input.deinit();
@@ -331,7 +331,7 @@ pub const Writer = struct {
         const c = self.control();
         std.debug.assert(c.executor_shutdown);
         const token = self.ordinary_unknown orelse return;
-        c.syncHistoryCredentials(null, null);
+        c.syncHistoryCredentials(&.{}, null);
         const outcome = c.task_persistence.resolveCommit(token);
         if (outcome != .outcome_unknown) self.settleOrdinary(outcome == .committed);
     }
@@ -369,7 +369,7 @@ pub const Writer = struct {
 
     pub fn captureCandidate(self: *Writer, checkpoint: ?CheckpointPersistenceOverride) Error!task_persistence.OwnedCandidate {
         const c = self.control();
-        c.syncHistoryCredentials(null, null);
+        c.syncHistoryCredentials(&.{}, null);
         var scratch = try c.buildTaskStateWireWithCheckpoint(checkpoint);
         defer scratch.deinit();
         if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
@@ -714,7 +714,7 @@ pub const Writer = struct {
         }
         // Retry failed memory scrubs using the Store's retained credential
         // lease, even if its execution owner has already retired.
-        c.syncHistoryCredentials(null, null);
+        c.syncHistoryCredentials(&.{}, null);
         if (!self.health.allowsWrite(.after_readback)) return error.TaskPersistenceUnavailable;
         var scratch = c.buildTaskStateWireWithCheckpoint(checkpoint_override) catch |err| {
             self.markWriteFailed(if (err == error.OutOfMemory) .internal else .unknown);

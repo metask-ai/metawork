@@ -14953,6 +14953,135 @@ const ImageAdmissionProbe = struct {
     }
 };
 
+/// Every history candidate the writer captures, read for one value.
+const CapturedHistory = struct {
+    secret: []const u8,
+    commits: usize = 0,
+    exposed: usize = 0,
+
+    fn commit(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        input.token = @splat(29);
+        const bytes = product_task.history.encodeAlloc(std.testing.allocator, input.value, input.preserved, product_control.persistenceLimits(.{}, 16)) catch return .failed;
+        defer std.testing.allocator.free(bytes);
+        self.commits += 1;
+        if (std.mem.indexOf(u8, bytes, self.secret) != null) self.exposed += 1;
+        return .committed;
+    }
+
+    fn resolve(_: ?*anyopaque, _: product_task.history.CommitToken) product_task.history.Commit {
+        return .committed;
+    }
+
+    fn capability(self: *@This()) product_task.history.Capability {
+        return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve, .recover_fn = commit };
+    }
+};
+
+test "a credential the execution table registers is gone from every Task before the pass writes history or publishes" {
+    // Two ways the execution table learns a credential for one Task's Run:
+    // an image preparation, and the binding candidate Models resolves.
+    const Path = enum { image, binding };
+    inline for ([_]Path{ .image, .binding }) |path| {
+        const secret = switch (path) {
+            .image => "late-image-secret",
+            .binding => "late-binding-secret",
+        };
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var history: CapturedHistory = .{ .secret = secret };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(root);
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+        defer automatic_root.deinit();
+        var schedule_support: TestScheduleSupport = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = history.capability();
+        configuration.directories.testing_automatic_workspace_root = &automatic_root;
+        configuration.schedule_timer = schedule_support.timer();
+        configuration.schedule_persistence = schedule_support.persistence();
+        configuration.schedule_notifier = schedule_support.notifier();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 2,
+            .max_scheduled_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const first = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        try waitInitialTaskCatalog(&control, first);
+        try settleWorkspaceSkillQueries(&control, try control.taskWorkspaceId(first));
+        const other = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        try waitInitialTaskCatalog(&control, other);
+
+        var image: ImageAdmissionProbe = .{ .secret = secret };
+        switch (path) {
+            .image => control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare }),
+            .binding => {
+                // Models now resolves the Task's model with a credential
+                // nothing in Product knows yet; the Task's next Run binds it.
+                try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+                try std.testing.expect(control.testTask(first).?.durable.model_intent != null);
+                control.testTask(first).?.runtime.execution().?.model_intent_revision = 0;
+            },
+        }
+        defer control.setImageRunPreparation(null);
+        // Shown in the clear before anyone knew it was a credential: the
+        // other Task's title, a record of history Product keeps for a Task
+        // it no longer holds, and a scheduled plan's instructions.
+        const plan = try control.createScheduledTask(.{
+            .title = "Morning summary",
+            .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+            .approval_mode = .manual,
+            .input = "Use " ++ secret,
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        control.syncLifecycle();
+        try std.testing.expect(!control.schedule.takeChanged());
+        const schedule_commits = schedule_support.commits;
+        try control.renameTask(other, "notes " ++ secret);
+        try control.task_runtime.retainRecord(.{ .kind = .task, .id = 93, .order = 93, .payload = "{\"checkpoint_anchor\":\"none\",\"note\":\"" ++ secret ++ "\"}" });
+        try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) != null);
+
+        const commits = history.commits;
+        const exposed = history.exposed;
+        _ = try runPreparedTask(&control, first, .{ .text = "use the new credential" });
+        switch (path) {
+            .image => try std.testing.expectEqual(@as(usize, 1), image.calls),
+            .binding => {
+                // The Run is on the binding Models resolved for it.
+                const task = control.testTask(first).?;
+                try std.testing.expectEqual(task.durable.model_intent.?.revision, task.runtime.execution().?.model_intent_revision);
+            },
+        }
+        // The Run's history was written in the same pass, after the
+        // credential was registered: without it, everywhere.
+        try std.testing.expect(history.commits > commits);
+        try std.testing.expectEqual(exposed, history.exposed);
+        try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) == null);
+        for (control.task_runtime.retained.items) |record|
+            try std.testing.expect(std.mem.indexOf(u8, record.payload, secret) == null);
+        var snapshot: [256 * 1024]u8 = undefined;
+        const encoded = try control.writeAggregateFixture(&snapshot);
+        try std.testing.expect(std.mem.indexOf(u8, encoded, secret) == null);
+        // The plan's durable instructions were scrubbed, and the pass
+        // published that change, plan due times for waiting cards included,
+        // before it returned.
+        try std.testing.expect(schedule_support.commits > schedule_commits);
+        try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
+        try std.testing.expect(!control.schedule.takeChanged());
+        try waitTaskRunSettled(&control, first, 0);
+    }
+}
+
 test "image permission review carries Host cost facts without trusting a same-named tool" {
     const cases = .{
         .{ "host", "GenerateImage", true },

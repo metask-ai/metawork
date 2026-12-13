@@ -130,7 +130,25 @@ pub fn testExecute(self: *Runtime, need: protocol.Need) protocol.Outcome {
         .command_input = null,
         .slot = &slot,
     };
-    return execute(&context, need);
+    const outcome = execute(&context, need);
+    finishExecution(self, &slot, outcome);
+    return outcome;
+}
+
+/// Between `execute` and `settle`. A credential the execution table
+/// registered for the need reaches every Task, which scrubs its projections
+/// and preserved history of it, and the history store, before the outcome
+/// is settled: so before the Run is prepared, and before anything of this
+/// pass is published or captured for history. Run resources the table could
+/// not hand over go back only after that, since they hold those
+/// credentials' bytes.
+fn finishExecution(self: *Runtime, slot: *RunSlot, outcome: protocol.Outcome) void {
+    self.learnTaskCredentials(slot.learnedSlice());
+    slot.learned_count = 0;
+    switch (outcome) {
+        .run_resources => |result| if (result == .refused and slot.lent) self.releaseRunSlot(slot, .rollback),
+        else => {},
+    }
 }
 
 fn publishScheduleChanges(self: *Runtime) void {
@@ -168,6 +186,7 @@ fn driveTask(self: *Runtime, task_id: u64, budget_limit: usize, command_input: ?
                 };
                 slot.learned_count = 0;
                 const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
                 const settled = self.task_runtime.settle(need.ticket, outcome, taskLeaves(self, &slot));
                 applySettled(self, task_id, settled, &slot);
                 if (settled.pass_done) return false;
@@ -302,7 +321,7 @@ fn prepareMcp(context: *ExecContext, task_id: u64, membership: protocol.McpMembe
 fn resolveBinding(context: *ExecContext, task_id: u64) protocol.BindingResult {
     const candidate = exec_resources.resolveCandidate(context.control, task_id) catch |err| return .{ .refused = err };
     context.slot.learn(candidate.input().projectedKey());
-    return .{ .candidate = .{ .value = candidate, .learned = context.slot.learnedSlice() } };
+    return .{ .candidate = .{ .value = candidate } };
 }
 
 // guard: exec-table

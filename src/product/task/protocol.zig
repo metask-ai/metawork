@@ -283,9 +283,6 @@ pub const BindingResult = union(enum) {
     candidate: struct {
         /// Task takes it.
         value: models_contract.OwnedSourceCandidate,
-        /// Credentials Control registered for it, borrowed for `settle`:
-        /// Task redacts its own projections with them.
-        learned: []const []const u8,
     },
     /// Models' or Account's own refusal.
     refused: anyerror,
@@ -311,8 +308,15 @@ pub const RunResources = struct {
     command_input: ?task_state.RunInput = null,
     /// Accepting the command's attachment batch cannot be undone.
     command_input_irreversible: bool = false,
-    /// Credentials Control registered for this Run, borrowed for `settle`.
-    learned: []const []const u8 = &.{},
+};
+
+/// What every Task scrubbed of the credentials Control registered while it
+/// executed a need (`Runtime.noteCredentialsLearned`).
+pub const CredentialsScrubbed = struct {
+    /// A projection was rewritten or dropped: what is shown changed.
+    rewrote: bool = false,
+    /// A preserved history record could not be rewritten.
+    history_write_failed: bool = false,
 };
 
 pub const PersistResult = union(enum) {

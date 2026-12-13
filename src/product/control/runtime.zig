@@ -1609,12 +1609,12 @@ test "Task model credential collection carries more than 128 known values and re
     control.account_credentials = .{ .context = &owned, .visit_fn = Source.visit };
     defer control.account_credentials = null;
     control.task_persistence = .{ .context = &harness, .credentials_fn = Harness.credentials };
-    control.syncHistoryCredentials(null, null);
+    control.syncHistoryCredentials(&.{}, null);
     try std.testing.expect(harness.complete);
     try std.testing.expect(harness.count >= 140);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     control.allocator = failing.allocator();
-    control.syncHistoryCredentials(null, null);
+    control.syncHistoryCredentials(&.{}, null);
     control.allocator = std.testing.allocator;
     try std.testing.expect(!harness.complete);
 }
@@ -3513,10 +3513,12 @@ pub const Runtime = struct {
         return self.attachments.cancelReceive(id);
     }
 
+    /// A credential Product Control acquires outside the Task protocol:
+    /// both halves at once, then a Schedule change is published.
     fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
         defer self.publishScheduleChangesNoFail();
-        _ = try self.schedule.prepareCredentialRedaction(credential, self.scheduleRedaction());
-        self.learnProjectionCredential(credential);
+        try self.registerTaskCredential(credential);
+        _ = self.finishLearningCredentials(&.{credential});
     }
 
     pub fn commitAccountFactNoFail(
@@ -9508,8 +9510,10 @@ pub const Runtime = struct {
     /// the pass: Control's half of a Run's admission.
     pub fn gatherTaskRunResources(self: *Runtime, task_id: u64, request: product_task.protocol.RunResourceRequest, command_input: ?*const TaskRunInput, slot: *task_driver.RunSlot) Error!product_task.protocol.RunResources {
         const workspace = try self.workspace.taskRunAuthority(request.workspace_id, request.workspace_epoch);
+        // On an error the slot stays lent: what it holds carries the
+        // credentials registered so far, and the driver hands those to every
+        // Task before it takes the slot back.
         slot.lent = true;
-        errdefer self.releaseRunSlot(slot, .rollback);
         var command: ?task_runtime.RunInput = null;
         if (command_input) |input| {
             const value = try self.borrowTaskInput(task_id, input.*, &slot.staged, false);
@@ -9575,7 +9579,6 @@ pub const Runtime = struct {
             .instructions = &slot.instructions.?,
             .reasoning_effort = self.taskReasoningEffort(task_id),
             .command_input = command,
-            .learned = slot.learned[0..slot.learned_count],
         };
     }
 
@@ -9914,7 +9917,7 @@ pub const Runtime = struct {
         const source = self.account_credentials orelse return;
         _ = self.scrubAccountTokens(source);
         self.account_credentials = null;
-        self.syncHistoryCredentials(null, null);
+        self.syncHistoryCredentials(&.{}, null);
         self.invalidateProjectionSecurity();
     }
 
@@ -9925,7 +9928,7 @@ pub const Runtime = struct {
         const source = self.account_credentials orelse return;
         if (self.scrubAccountTokens(source)) self.invalidateProjectionSecurity();
         self.reconcileMcpInstallation(null);
-        self.syncHistoryCredentials(null, null);
+        self.syncHistoryCredentials(&.{}, null);
     }
 
     fn scrubAccountTokens(self: *Runtime, source: account_contract.AccessTokenProjection) bool {
@@ -9990,7 +9993,7 @@ pub const Runtime = struct {
         self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admit, .retire_fn = Batch.retire });
         if (!batch.admitted) return;
         if (batch.unknown) self.invalidateProjectionSecurity();
-        self.syncHistoryCredentials(null, null);
+        self.syncHistoryCredentials(&.{}, null);
     }
 
     const OwnerCredentialQuery = struct {
@@ -10038,25 +10041,64 @@ pub const Runtime = struct {
     /// revokes nothing.
     fn learnProjectionCredential(self: *Runtime, credential: []const u8) void {
         if (credential.len == 0) return;
-        if (!self.retainsProjectionCredential(credential)) self.invalidateProjectionSecurity();
-        self.reconcileMcpInstallation(credential);
-        _ = self.redactAllProductProjectionsNoFail(credential);
-        self.syncHistoryCredentials(credential, null);
+        self.registerProjectionCredential(credential);
+        _ = self.finishLearningCredentials(&.{credential});
     }
 
-    /// `prepareTaskCredential` for a Task protocol need: Control's half.
-    /// The credential joins the known set and every projection outside
-    /// Task is scrubbed of it now; the Task scrubs its own projections and
-    /// preserved history in its `settle`, before anything of the new Run is
-    /// projected. A Schedule change publishes once the driver's pass ends.
-    pub fn registerTaskCredential(self: *Runtime, credential: []const u8) Error!void {
-        self.task_driver.schedule_changed = true;
-        _ = try self.schedule.prepareCredentialRedaction(credential, self.scheduleRedaction());
-        if (credential.len == 0) return;
+    // Learning a credential is three steps, in this order, and every caller
+    // runs these same three: (1) `registerProjectionCredential`, the known
+    // set, MCP and every projection outside Task; (2) every Task scrubs its
+    // projections and preserved history (`scrubTasksOfCredentials`); (3) the
+    // history store learns it. Before (1), a credential for a Task also
+    // scrubs the durable Schedule store (`registerTaskCredential`). Outside
+    // the Task protocol they run at once (`prepareTaskCredential`,
+    // `learnProjectionCredential`). For a protocol need the execution table
+    // runs the first and the driver hands the rest on before the need's
+    // outcome is settled (`learnTaskCredentials`), so the order and what
+    // is scrubbed stay the same, and only the driver calls into Task.
+
+    /// Step 1: a value not known until now may have been shown in the
+    /// clear, so it revokes what was shown.
+    fn registerProjectionCredential(self: *Runtime, credential: []const u8) void {
         if (!self.retainsProjectionCredential(credential)) self.invalidateProjectionSecurity();
         self.reconcileMcpInstallation(credential);
         _ = self.redactProductProjectionsOutsideTaskNoFail(credential);
-        self.syncHistoryCredentials(credential, null);
+    }
+
+    /// Step 2: every Task. True when a projection was rewritten.
+    fn scrubTasksOfCredentials(self: *Runtime, credentials: []const []const u8) bool {
+        const scrubbed = self.task_runtime.noteCredentialsLearned(credentials, self.taskRedactionEffects());
+        if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        return scrubbed.rewrote;
+    }
+
+    /// Steps 2 and 3. True when a Task projection was rewritten. Empty
+    /// values are no credential and change nothing.
+    fn finishLearningCredentials(self: *Runtime, credentials: []const []const u8) bool {
+        for (credentials) |credential| {
+            if (credential.len != 0) break;
+        } else return false;
+        const rewrote = self.scrubTasksOfCredentials(credentials);
+        self.syncHistoryCredentials(credentials, null);
+        return rewrote;
+    }
+
+    /// For a Task protocol need, run by the execution table: the durable
+    /// Schedule store, then step 1. The driver runs the rest
+    /// (`learnTaskCredentials`).
+    pub fn registerTaskCredential(self: *Runtime, credential: []const u8) Error!void {
+        _ = try self.schedule.prepareCredentialRedaction(credential, self.scheduleRedaction());
+        if (credential.len == 0) return;
+        self.registerProjectionCredential(credential);
+    }
+
+    /// What the execution table registered for one need, handed on by the
+    /// driver before the need's outcome is settled: steps 2 and 3. A
+    /// Schedule change they made is published when the driver's pass ends.
+    pub fn learnTaskCredentials(self: *Runtime, credentials: []const []const u8) void {
+        if (credentials.len == 0) return;
+        self.task_driver.schedule_changed = true;
+        if (self.finishLearningCredentials(credentials)) self.bumpRevision();
     }
 
     /// What was shown was masked by more than will be known from here on, so
@@ -10064,10 +10106,10 @@ pub const Runtime = struct {
     fn retireProjectionCredential(self: *Runtime, credential: []const u8) void {
         if (credential.len == 0) return;
         if (self.redactAllProductProjectionsNoFail(credential)) self.invalidateProjectionSecurity();
-        self.syncHistoryCredentials(null, credential.ptr);
+        self.syncHistoryCredentials(&.{}, credential.ptr);
     }
 
-    pub fn syncHistoryCredentials(self: *Runtime, extra: ?[]const u8, retiring: ?[*]const u8) void {
+    pub fn syncHistoryCredentials(self: *Runtime, extra: []const []const u8, retiring: ?[*]const u8) void {
         if (self.task_persistence.credentials_fn == null) return;
         const Collection = struct {
             allocator: std.mem.Allocator,
@@ -10083,7 +10125,7 @@ pub const Runtime = struct {
         var collected: Collection = .{ .allocator = self.allocator, .retiring = retiring };
         defer collected.values.deinit(self.allocator);
         var complete = true;
-        if (extra) |value| Collection.visit(&collected, value) catch {
+        for (extra) |value| Collection.visit(&collected, value) catch {
             complete = false;
         };
         self.visitOwnerCredentials(&collected, Collection.visit) catch {
@@ -10123,22 +10165,11 @@ pub const Runtime = struct {
     /// not shown.
     fn redactAllProductProjectionsNoFail(self: *Runtime, credential: []const u8) bool {
         if (credential.len == 0) return false;
-        self.task_runtime.redactPreservedHistory(credential) catch self.history_writer.markWriteFailed(.unknown);
-        var rewrote = self.redactWorkspaceProjectionsNoFail(credential);
-        rewrote = self.redactCatalogProjectionsNoFail(credential) or rewrote;
-        rewrote = self.schedule.redactInMemoryNoFail(
-            credential,
-            self.scheduleRedaction(),
-        ) or rewrote;
-        return self.task_runtime.redactProjectionsNoFail(credential, .{
-            .context = self,
-            .redact_fn = redactFixedWidthNoFail,
-            .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
-        }) or rewrote;
+        const tasks = self.scrubTasksOfCredentials(&.{credential});
+        return self.redactProductProjectionsOutsideTaskNoFail(credential) or tasks;
     }
 
-    /// `redactAllProductProjectionsNoFail` without Task's projections and
-    /// preserved history, which the Task scrubs itself.
+    /// Every projection outside Task: Workspace, Skill catalogs and Schedule.
     fn redactProductProjectionsOutsideTaskNoFail(self: *Runtime, credential: []const u8) bool {
         if (credential.len == 0) return false;
         var rewrote = self.redactWorkspaceProjectionsNoFail(credential);
@@ -15478,7 +15509,7 @@ test "credential maintenance not ready preserves ordinary unknown health through
     const token = control.history_writer.ordinary_unknown.?;
     try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     const revision = control.currentRevision();
-    control.syncHistoryCredentials(null, null);
+    control.syncHistoryCredentials(&.{}, null);
     try std.testing.expectEqual(TaskPersistenceHealth.outcome_unknown, control.history_writer.health);
     try std.testing.expectEqual(revision, control.currentRevision());
     try control.renameTask(3, "newer unsaved memory");
@@ -15806,7 +15837,7 @@ test "a credential sync that finds the store busy leaves history health as it wa
     control.task_persistence = .{ .enabled = true, .credentials_fn = Busy.credentials };
     control.history_writer.health = .ready;
     const revision = control.currentRevision();
-    control.syncHistoryCredentials(null, null);
+    control.syncHistoryCredentials(&.{}, null);
     try std.testing.expectEqual(TaskPersistenceHealth.ready, control.history_writer.health);
     try std.testing.expectEqual(revision, control.currentRevision());
 }
