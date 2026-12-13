@@ -129,7 +129,7 @@ const { ModelSetupNotice } = await vite.ssrLoadModule(
   "/src/features/models/ModelSetup.tsx",
 );
 const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
+  "/src/app/settings/SettingsPage.tsx",
 );
 const { suggestChatCompletionsEndpoint } = await vite.ssrLoadModule(
   "/src/features/settings/model-connection.ts",

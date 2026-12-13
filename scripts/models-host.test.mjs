@@ -70,7 +70,7 @@ const { isStaleHostCommand } = await vite.ssrLoadModule(
   "/src/services/react/settled-value.ts",
 );
 const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
+  "/src/app/settings/SettingsPage.tsx",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");

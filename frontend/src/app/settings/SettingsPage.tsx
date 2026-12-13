@@ -25,18 +25,21 @@ import {
 import {
   AccountRecharge,
   AccountUsageSummary,
-} from "./AccountUsageSummary.tsx";
-import { ArchivedTasks, type ArchivedTasksProps } from "./ArchivedTasks.tsx";
+} from "../../features/settings/AccountUsageSummary.tsx";
+import {
+  ArchivedTasks,
+  type ArchivedTasksProps,
+} from "../../features/settings/ArchivedTasks.tsx";
 import {
   CustomModelsSettings,
   type CustomModelActions,
-} from "./CustomModelsSettings.tsx";
+} from "../../features/settings/CustomModelsSettings.tsx";
 import { supportsCustomProviders } from "../../stores/model-setup.ts";
 import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import {
   GlobalInstructionsSettings,
   type GlobalInstructionsActions,
-} from "./GlobalInstructionsSettings.tsx";
+} from "../../features/settings/GlobalInstructionsSettings.tsx";
 import type { SettingsFocusTarget } from "../../stores/navigation.ts";
 
 type SettingsSection =

@@ -57,7 +57,7 @@ const { AccountIdentity } = await vite.ssrLoadModule(
   "/src/features/account/AccountIdentity.tsx",
 );
 const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
+  "/src/app/settings/SettingsPage.tsx",
 );
 const { AboutSettingsContent } = await vite.ssrLoadModule(
   "/src/features/account/AboutSettingsContent.tsx",

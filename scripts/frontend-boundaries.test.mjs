@@ -1122,7 +1122,7 @@ test("Settings is a full content overlay that preserves the App mount", async ()
     /\.settings-nav a\s*\{[\s\S]*grid-template-columns: 22px minmax\(0, 1fr\);[\s\S]*min-height: 36px;/,
   );
   const settings = await readFile(
-    resolve(sourceRoot, "features", "settings", "SettingsPage.tsx"),
+    resolve(sourceRoot, "app", "settings", "SettingsPage.tsx"),
     "utf8",
   );
   assert.match(settings, /role="dialog"/);
@@ -1533,8 +1533,8 @@ test("transition T4 keeps the import of old credentials in one feature that only
   );
   for (const [path, source] of [
     [
-      "features/settings/SettingsPage.tsx",
-      'import { LegacyImportSettingsRow } from "../legacy-import/LegacyImport.tsx";',
+      "app/settings/SettingsPage.tsx",
+      'import { LegacyImportSettingsRow } from "../../features/legacy-import/LegacyImport.tsx";',
     ],
     [
       "app/AppShell.tsx",

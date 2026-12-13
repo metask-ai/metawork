@@ -15,7 +15,7 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
+  "/src/app/settings/SettingsPage.tsx",
 );
 const { ConnectionFailureScreen } = await vite.ssrLoadModule(
   "/src/features/connection/ConnectionFailureScreen.tsx",

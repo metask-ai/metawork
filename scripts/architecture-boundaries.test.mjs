@@ -1181,9 +1181,7 @@ test("Product Models owns custom providers independently of Account", () => {
     "frontend/src/features/settings/CustomModelsSettings.tsx",
   );
   const settings =
-    read("frontend/src/features/settings/SettingsPage.tsx") +
-    "\n" +
-    modelSettings;
+    read("frontend/src/app/settings/SettingsPage.tsx") + "\n" + modelSettings;
   const windowsBringup = read("scripts/run-windows-bringup.mjs");
   const identity = read("src/app/identity.zig");
 

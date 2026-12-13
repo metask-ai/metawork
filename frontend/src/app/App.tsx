@@ -109,7 +109,7 @@ import {
   useUpdateControls,
 } from "../features/account/hooks.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
-import { SettingsPage } from "../features/settings/SettingsPage.tsx";
+import { SettingsPage } from "./settings/SettingsPage.tsx";
 import {
   LegacyImportNotice,
   LegacyImportSettingsRow,
