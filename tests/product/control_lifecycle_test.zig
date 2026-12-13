@@ -24,6 +24,7 @@ const createTestComposition = fixture.createTestComposition;
 const productControlConfiguration = fixture.productControlConfiguration;
 const productControlTaskInput = fixture.productControlTaskInput;
 const waitControlSnapshot = fixture.waitProductControlSnapshot;
+const ControlWakes = fixture.ControlWakes;
 const installControlExecution = fixture.installProductControlExecution;
 const installControlExecutionGeneration = fixture.installProductControlExecutionGeneration;
 const task_state = product_task.testing.state_module;
@@ -5940,10 +5941,12 @@ test "accepted Task deletion advances after checkpoint quiescence without a seco
 test "definite descriptor failure preserves terminal history and leaves a recoverable orphan" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -5967,6 +5970,7 @@ test "definite descriptor failure preserves terminal history and leaves a recove
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -5994,23 +5998,16 @@ test "definite descriptor failure preserves terminal history and leaves a recove
         .digest = digest,
         .byte_size = "fixture-checkpoint".len,
     };
-    var blob_ready = false;
-    for (0..10_000) |_| {
-        checkpoint_store.verify(identity) catch {
-            std.Thread.yield() catch {};
-            continue;
-        };
-        blob_ready = true;
-        break;
-    }
-    try std.testing.expect(blob_ready);
-    for (0..10_000) |_| {
+    // The Run's worker writes the blob, publishes the descriptor and wakes
+    // Control; the pass that takes it commits, and the commit fails. Nothing
+    // is drained before the blob is there.
+    var committed = wakes.begin();
+    while (true) : (try committed.next()) {
+        checkpoint_store.verify(identity) catch continue;
         try control.drainAgentEvents();
         _ = try control.writeAggregateFixture(&snapshot);
         if (persistence.commits > terminal_commits) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(persistence.commits > terminal_commits);
     try checkpoint_store.verify(identity);
     try std.testing.expectEqual(
         product_task.testing.state_module.ConversationCoverage.pending,
@@ -6051,10 +6048,12 @@ test "definite descriptor failure preserves terminal history and leaves a recove
 test "unknown descriptor commit remains retryable without freezing Product Task" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -6078,6 +6077,7 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -6105,21 +6105,14 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
         .digest = digest,
         .byte_size = "fixture-checkpoint".len,
     };
-    var outcome_observed = false;
-    for (0..10_000) |_| {
-        checkpoint_store.verify(identity) catch {
-            std.Thread.yield() catch {};
-            continue;
-        };
+    // The Run's worker writes the blob, publishes the descriptor and wakes
+    // Control; the pass that takes it commits, and the outcome is unknown.
+    var exported = wakes.begin();
+    while (true) : (try exported.next()) {
         try control.drainAgentEvents();
         const snapshot_json = try control.writeAggregateFixture(&snapshot);
-        if (std.mem.indexOf(u8, snapshot_json, "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"") != null) {
-            outcome_observed = true;
-            break;
-        }
-        std.Thread.yield() catch {};
+        if (std.mem.indexOf(u8, snapshot_json, "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"") != null) break;
     }
-    try std.testing.expect(outcome_observed);
     try checkpoint_store.verify(identity);
     try std.testing.expectEqual(
         product_task.testing.state_module.ConversationCoverage.pending,
@@ -6128,17 +6121,38 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     try control.setTaskArchived(task_id, true);
     try control.setTaskArchived(task_id, false);
     try control.renameTask(task_id, "Still usable");
+    // The writer reads the unknown write back once by itself, at once, on
+    // the approval lane, and the store still answers unknown. Wait until a
+    // pass has reaped that readback, so the writer waits on its timer: one
+    // reaped after the timer below would back off again, and with no run
+    // clock or timer here nothing would read back until the user asked.
+    var first_read_back = wakes.begin();
+    while (true) : (try first_read_back.next()) {
+        control.syncLifecycle();
+        if (persistence.readbacks.load(.acquire) != 0 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), persistence.readbacks.load(.acquire));
+    try std.testing.expect(control.history_writer.blocked());
     persistence.result = .committed;
     // The writer's timer comes due, and its readback decides the unknown
-    // write; no command reads it back.
+    // write; no command reads it back. The readback runs on the approval
+    // lane and wakes Control when it is done; the writer is free once a
+    // pass has reaped it.
     control.onHistoryReadbackTimer();
-    for (0..10_000) |_| {
+    var read_back = wakes.begin();
+    while (true) : (try read_back.next()) {
         control.syncLifecycle();
         if (!control.history_writer.blocked()) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(!control.history_writer.blocked());
     try control.renameTask(task_id, "Saved after retry");
+    // The first Run's worker still has work after its descriptor, the
+    // automatic title, and holds the Task's leases until it is done; a new
+    // Run is refused until then. Its last wake comes after it lets them go.
+    var first_run_done = wakes.begin();
+    while (true) : (try first_run_done.next()) {
+        try control.drainAgentEvents();
+        if (!control.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
+    }
     fake_core.setCheckpointGeneration(1);
     const continuation_id = try runPreparedTask(&control, task_id, .{
         .text = "continue after unknown descriptor",
@@ -6148,13 +6162,13 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     try control.setTaskArchived(task_id, false);
     // Terminal publication precedes the checkpoint worker releasing its
     // lease. Wait for that independently observable completion before asking
-    // compact to mutate the same Session.
-    for (0..10_000) |_| {
+    // compact to mutate the same Session: the worker wakes Control once it
+    // has released its leases.
+    var released = wakes.begin();
+    while (true) : (try released.next()) {
         try control.drainAgentEvents();
         if (!control.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(!control.testTask(task_id).?.runtime.worker_leases.hasLive());
     const compact_id = try control.compactTaskAtBinding(task_id, 1);
     try std.testing.expectEqual(@as(u64, 1), compact_id);
     try waitTaskSnapshot(
@@ -6756,6 +6770,7 @@ const ScheduledApproval = struct {
     task_persistence: TaskPersistenceProbe = .{},
     clock: UnattendedClock = .{},
     approvals_announced: usize = 0,
+    wakes: ControlWakes = .{},
     control: product_control.Runtime,
 
     const Options = struct {
@@ -6773,7 +6788,13 @@ const ScheduledApproval = struct {
     fn init(self: *@This(), options: Options) !void {
         fake_core.reset();
         fake_core.setNextPlan(options.plan);
-        self.runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 2 });
+        self.wakes = .{};
+        self.runtime = try createTestComposition(.{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_sessions = 2,
+            .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = ControlWakes.eventReady },
+        });
         errdefer {
             shutdownTestComposition(self.runtime) catch unreachable;
             deinitTestComposition(self.runtime);
@@ -6798,6 +6819,7 @@ const ScheduledApproval = struct {
         configuration.run_clock = .{ .context = &self.clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs };
         configuration.unattended_wait_timer = self.clock.timer();
         configuration.run_notifier = .{ .context = self, .enabled = true, .notify_fn = announce };
+        configuration.change_notifier = .{ .context = &self.wakes, .wake = ControlWakes.changed };
         self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 1,
@@ -6835,13 +6857,15 @@ const ScheduledApproval = struct {
         return fake_core.ui_unavailable_callbacks;
     }
 
-    fn waitUnavailableCallbacks(self: *@This(), count: usize) !void {
-        for (0..10_000) |_| {
+    /// Runs passes until Product has ended `count` of the Task's first
+    /// Run's requests unanswered. A pass ends a request; a request the Run
+    /// raises later reaches Product with the Agent's event wake.
+    fn waitUnanswered(self: *@This(), task_id: u64, count: u32) !void {
+        var ended = self.wakes.begin();
+        while (true) : (try ended.next()) {
             try self.control.drainAgentEvents();
-            if (unavailableCallbacks() >= count) return;
-            std.Thread.yield() catch {};
+            if (self.control.testTask(task_id).?.durable.runs[0].?.permission_unanswered >= count) return;
         }
-        return error.TestUnexpectedResult;
     }
 };
 
@@ -6900,7 +6924,7 @@ test "once its plan is due again, an unattended Run's later request ends unanswe
     scenario.control.onScheduledTaskTimer();
     // The first request ends at the next pass; the second, raised after it,
     // ends as soon as Product takes it.
-    try scenario.waitUnavailableCallbacks(2);
+    try scenario.waitUnanswered(task_id, 2);
     for (0..100) |_| try scenario.control.drainAgentEvents();
     const task = scenario.control.testTask(task_id).?;
     const run = task.durable.runs[0].?;
@@ -6912,6 +6936,15 @@ test "once its plan is due again, an unattended Run's later request ends unanswe
     for (task.durable.ui_history[0..2]) |entry| try std.testing.expectEqual(task_state.UiRecordState.unanswered, entry.?.state);
     // The records split the Run's process groups like a person's denial.
     try std.testing.expect(task.durable.ui_history[0].?.splitsProcessGroup());
+    // Both answers reached the Core: its callbacks return before the Run can
+    // end, and the Run's end wakes Control.
+    fake_core.releaseControlled();
+    var ended = scenario.wakes.begin();
+    while (true) : (try ended.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task_state.productTerminalFacts(&task.durable.runs[0].?) != null) break;
+    }
+    try std.testing.expectEqual(@as(usize, 2), ScheduledApproval.unavailableCallbacks());
 }
 
 test "a full-access scheduled run waits on a person before reading a sensitive location" {
@@ -6972,10 +7005,12 @@ test "an unattended wait timer the platform refused is armed again on the next p
 test "a scheduled run waits on its approval, ends it unanswered at the limit, and completes with that step not done" {
     fake_core.reset();
     fake_core.setNextPlan(.ui_wait);
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -7013,6 +7048,7 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
             .task_persistence = task_persistence.capability(),
             .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
             .unattended_wait_timer = clock.timer(),
+            .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
         },
     );
     defer control.deinit();
@@ -7049,23 +7085,27 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
     fake_core.lock();
     try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
     fake_core.unlock();
-    // At the limit the request ends unanswered and the Run goes on.
+    // At the limit the request ends unanswered and the Run goes on: the
+    // timer's own pass ends it.
     clock.now_unix_ms += 1;
     control.onUnattendedWaitTimer();
-    for (0..10_000) |_| {
-        fake_core.lock();
-        const released = fake_core.ui_unavailable_callbacks == 1;
-        fake_core.unlock();
-        if (released) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), control.testTask(task_id).?.durable.runs[0].?.permission_unanswered);
     // The timer that just fired is not armed again: nothing waits now.
     const arms = clock.arm_count;
     try control.drainAgentEvents();
     try std.testing.expectEqual(arms, clock.arm_count);
     fake_core.releaseControlled();
-    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    // The Run ends on its worker; its events and its end each wake Control.
+    var completed = wakes.begin();
+    while (true) : (try completed.next()) {
+        try control.drainAgentEvents();
+        const terminal = task_state.productTerminalFacts(&control.testTask(task_id).?.durable.runs[0].?) orelse continue;
+        try std.testing.expectEqual(task_state.RunOutcome.completed, terminal.outcome);
+        break;
+    }
     fake_core.lock();
+    // The Core had its callback back, unanswered, before the Run could end.
+    try std.testing.expectEqual(@as(usize, 1), fake_core.ui_unavailable_callbacks);
     try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
     fake_core.unlock();
     try waitControlSnapshot(&control, "\"unapprovedSteps\":true");
@@ -7114,10 +7154,12 @@ test "a plan due again while its previous run waits on an approval ends that wai
     fake_core.reset();
     fake_core.setNextPlan(.ui_wait);
     defer fake_core.releaseControlled();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -7155,6 +7197,7 @@ test "a plan due again while its previous run waits on an approval ends that wai
             .task_persistence = task_persistence.capability(),
             .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
             .unattended_wait_timer = clock.timer(),
+            .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
         },
     );
     defer control.deinit();
@@ -7182,24 +7225,24 @@ test "a plan due again while its previous run waits on an approval ends that wai
     try std.testing.expectEqual(@as(usize, 1), control.schedule.store.find(schedule_id).?.occurrence_count);
     try std.testing.expect(schedule_support.notification_kind == null);
     // The next pass ends it: denied as nobody's decision, and the Run goes on.
-    for (0..10_000) |_| {
+    var ended = wakes.begin();
+    while (true) : (try ended.next()) {
         try control.drainAgentEvents();
-        fake_core.lock();
-        const released = fake_core.ui_unavailable_callbacks == 1;
-        fake_core.unlock();
-        if (released) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+        if (control.testTask(first).?.durable.runs[0].?.permission_unanswered != 0) break;
+    }
     fake_core.lock();
     try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
     fake_core.unlock();
     fake_core.setNextPlan(.controlled);
     fake_core.releaseControlled();
-    for (0..10_000) |_| {
+    // The Run ends on its worker; its events and its end each wake Control.
+    var completed = wakes.begin();
+    while (true) : (try completed.next()) {
         try control.drainAgentEvents();
         if (control.schedule.store.find(schedule_id).?.occurrences()[0].task_outcome == .completed) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    }
+    // The Core had its callback back, unanswered, before the Run could end.
+    try std.testing.expectEqual(@as(usize, 1), ScheduledApproval.unavailableCallbacks());
     try std.testing.expectEqual(
         @as(?product_control.ScheduleNotificationKind, .completed_unapproved),
         schedule_support.notification_kind,
@@ -8300,10 +8343,12 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
         deinitTestComposition(runtime);
     }
     var persistence: TaskPersistenceProbe = .{ .storage = bytes };
+    var wakes: ControlWakes = .{};
     var configuration = productControlConfiguration();
     var records: product_control.TestSupport.RunLog = .{ .only = .@"task.create_rejected" };
     configuration.log_sink = records.sink();
     configuration.task_persistence = persistence.capability();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
@@ -8344,13 +8389,13 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.lookupHandoffReceipt(binding, source.account, &instance, "create-1"));
     persistence.result = .committed;
     // The writer reads the handoff's write back by itself and the handoff
-    // completes then; no command reads it back.
-    for (0..10_000) |_| {
+    // completes then; no command reads it back. The readback runs on the
+    // approval lane and wakes Control when it is done.
+    var read_back = wakes.begin();
+    while (true) : (try read_back.next()) {
         control.syncLifecycle();
         if (control.history_writer.pending_handoff == null) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(control.history_writer.pending_handoff == null);
     const id = (try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1")).?;
     persistence.result = .committed;
     const replay = try control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual);
@@ -9054,7 +9099,13 @@ test "calendar schedule launches manual and timed Tasks through the same durable
 
 fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurrence, timed_outcome: enum { completed, failed }) !void {
     fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    var wakes: ControlWakes = .{};
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -9078,6 +9129,7 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         .schedule_timer = schedule.timer(),
         .schedule_persistence = schedule.persistence(),
         .task_persistence = history.capability(),
+        .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
     });
     defer control.deinit();
     var vault: TaskModelsVault = .{};
@@ -9102,11 +9154,12 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         .recurrence = recurrence,
     });
     const first = try control.runScheduledTaskNow(id, 2);
-    for (0..10_000) |_| {
+    // The Run ends on its worker; its events and its end each wake Control.
+    var first_completed = wakes.begin();
+    while (true) : (try first_completed.next()) {
         try control.drainAgentEvents();
         if (control.schedule.store.find(id).?.occurrences()[0].task_outcome == .completed) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    }
     if (recurrence == .calendar) {
         var snapshot_storage: [512 * 1024]u8 = undefined;
         const snapshot = try control.writeAggregateFixture(&snapshot_storage);
@@ -9129,7 +9182,8 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
     try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
     const running_order = timed.durable.recent_order;
     fake_core.releaseControlled();
-    for (0..10_000) |_| {
+    var timed_ended = wakes.begin();
+    while (true) : (try timed_ended.next()) {
         try control.drainAgentEvents();
         if (task_state.productTerminalFacts(&timed.durable.runs[0].?)) |terminal| {
             try std.testing.expectEqual(switch (timed_outcome) {
@@ -9138,8 +9192,7 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
             }, terminal.outcome);
             break;
         }
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(running_order + 1, timed.durable.recent_order);
     try std.testing.expectEqual(previous_order + 1, running_order);
     // The first Task was created, explicitly started with Run now, and completed.
