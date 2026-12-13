@@ -61,7 +61,6 @@ import type {
   NewTaskModelSelectionIntent,
   TaskRunInput,
   TaskWorkspaceIntent,
-  UiResponsePayload,
   WorkspaceChoice,
   AttachmentThumbnailResult,
   FileDescriptionResult,
@@ -86,7 +85,6 @@ import {
   assertSignalAcknowledged,
   assertTaskArchived,
   assertTaskFlag,
-  assertUiResponseAccepted,
   decodeInboxCommandResult,
   decodeInboxConversationPage,
   decodeInboxTaskDetail,
@@ -110,7 +108,6 @@ import {
   decodeTaskRunResult,
   decodeTaskCompletionSeenResult,
   decodeTaskModelSelectionResult,
-  decodeTaskApprovalModeResult,
   decodePersistenceRecoveryResult,
   decodeWorkspaceChoice,
   decodeFileChangeDiff,
@@ -134,6 +131,7 @@ import { McpRequests } from "./requests/mcp.ts";
 import { ModelRequests } from "./requests/models.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
+import { TaskRequests } from "./requests/tasks.ts";
 import { UpdateRequests } from "./requests/updates.ts";
 export {
   RendererBridgeContractError,
@@ -226,6 +224,10 @@ export class BridgeClient {
   );
   /** The `metawork.instructions` requests. */
   readonly instructions = new InstructionRequests((command, payload) =>
+    this.invoke(command, payload),
+  );
+  /** The `metawork.tasks` requests that have moved out of client.ts. */
+  readonly tasks = new TaskRequests((command, payload) =>
     this.invoke(command, payload),
   );
   /** The `metawork.skills` requests. */
@@ -1213,22 +1215,6 @@ export class BridgeClient {
       await this.invoke(commands.releaseAttachment, { token }),
     );
   }
-  async setApprovalMode(
-    taskId: string,
-    targetMode: ApprovalMode,
-    expectedBindingEpoch: string,
-    expectedApprovalRevision: string,
-  ) {
-    return decodeTaskApprovalModeResult(
-      await this.invoke(commands.setApprovalMode, {
-        taskId,
-        targetMode,
-        expectedBindingEpoch,
-        expectedApprovalRevision,
-      }),
-      taskId,
-    );
-  }
   async selectTaskModel(
     taskId: string,
     expectedSelectionRevision: string,
@@ -1297,24 +1283,6 @@ export class BridgeClient {
       await this.invoke(commands.cancel, { taskId, runId }),
       taskId,
       runId,
-    );
-  }
-  async respondUi(
-    taskId: string,
-    runId: string,
-    requestId: string,
-    response: UiResponsePayload,
-  ) {
-    assertUiResponseAccepted(
-      await this.invoke(commands.respondUi, {
-        taskId,
-        runId,
-        requestId,
-        ...response,
-      }),
-      taskId,
-      runId,
-      requestId,
     );
   }
   async renameTask(taskId: string, title: string) {

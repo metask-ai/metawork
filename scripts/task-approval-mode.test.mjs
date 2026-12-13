@@ -238,7 +238,7 @@ test("approval command is strict, identity-bound and transports the two exact CA
     },
   });
   assert.equal(
-    (await client.setApprovalMode("3", "auto_review", "7", "1"))
+    (await client.tasks.setApprovalMode("3", "auto_review", "7", "1"))
       .approvalRevision,
     "2",
   );

@@ -114,10 +114,7 @@ import {
   LegacyImportSettingsRow,
   useLegacyImport,
 } from "../features/legacy-import/LegacyImport.tsx";
-import {
-  TaskApprovalRequests,
-  type ApprovalObservation,
-} from "../features/approvals/mode-state.ts";
+import { useApprovals } from "../features/approvals/hooks.ts";
 import {
   ApprovalModeMenu,
   NewTaskApprovalModeMenu,
@@ -126,11 +123,6 @@ import { ComposerFooter } from "../features/composer/ComposerFooter.tsx";
 import { automaticWorkspaceOptionId } from "../features/composer/WorkspaceContextSelector.tsx";
 import { createTaskInputHistoryReader } from "../features/composer/input-history.ts";
 import { ApprovalPanel } from "../features/approvals/ApprovalPanel.tsx";
-import {
-  uiRequestIdentity,
-  uiResponsePhase,
-} from "../features/approvals/response-state.ts";
-import { useUiResponseStates } from "../features/approvals/useUiResponseStates.ts";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
 import {
   useSkillCatalogRefresh,
@@ -268,7 +260,6 @@ import type {
   FileChangeView,
   ApprovalMode,
   AppSnapshot,
-  UiResponsePayload,
 } from "../contracts/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
@@ -588,10 +579,6 @@ function AppContent() {
     () => undefined,
   );
   const [taskPending, setTaskPending] = useState<Record<string, string>>({});
-  const approvalRequestsRef = useRef(new TaskApprovalRequests());
-  const [approvalRequests, setApprovalRequests] = useState(
-    approvalRequestsRef.current.view(),
-  );
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
   const reasoningEffort = useReasoningEffort();
   const {
@@ -608,16 +595,13 @@ function AppContent() {
   // here that still compare it after an await; useHostCommand takes them
   // over as their features move.
   const bridgeGenerationRef = hostConnection.generation;
+  // The Tasks' approvals: the mode change and the answer to a permission
+  // request. Called after useAccountCommands: the snapshot store calls
+  // their listeners in that order, the order of the acceptance hub.
+  const approvals = useApprovals(feedbackWriter, hostConnection.generation);
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
-  const {
-    states: uiResponseStates,
-    begin: beginUiResponse,
-    accepted: acceptUiResponse,
-    failed: failUiResponse,
-    observeSnapshot: observeUiResponseSnapshot,
-  } = useUiResponseStates();
   const client = useHostClient();
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
@@ -1789,10 +1773,7 @@ function AppContent() {
   const currentTaskScope = activeTask ? `task:${activeTask.id}` : "new-task";
   const taskMutationPending =
     currentTaskScope in taskPending ||
-    Boolean(
-      activeTask &&
-      (activeTask.approvalChange || approvalRequests[activeTask.id]),
-    );
+    approvals.taskMutationPending(activeTask);
   const taskMutationDisabled = appMutationDisabled || taskMutationPending;
   const renameTarget = renameEditor
     ? snapshot.taskIndex.find((task) => task.id === renameEditor.taskId)
@@ -2151,7 +2132,6 @@ function AppContent() {
     const removeHub = hostConnection.listen({
       onSnapshot: (next, generation) => {
         const previous = snapshotStore.get();
-        observeUiResponseSnapshot(next);
         if (previous && previous.securityEpoch !== next.securityEpoch)
           setHistoryRequests((goals) =>
             narrowHistoryGoals(goals, taskReadingMemory.reading),
@@ -2162,14 +2142,12 @@ function AppContent() {
             previous.historyEpoch !== next.historyEpoch)
         )
           inputHistoryReader.clear();
-        // Accepting runs the store's listeners at once, the account's
-        // feedback among them (features/account/hooks.ts): it observes the
-        // snapshot here, before the steps below.
+        // Accepting runs the store's listeners at once, in the order they
+        // subscribed: the account's feedback (features/account/hooks.ts),
+        // then the approvals' answers and requests
+        // (features/approvals/hooks.ts). They observe the snapshot here,
+        // before the steps below.
         snapshotWriter.accept(next);
-        publishApprovalObservations(
-          approvalRequestsRef.current.observe(next, generation),
-        );
-        setApprovalRequests(approvalRequestsRef.current.view());
         setLocalSubmissions((entries) =>
           entries.flatMap((entry) => {
             if (
@@ -2295,9 +2273,8 @@ function AppContent() {
         taskReadingMemory.reading.clear();
         taskReadingMemory.processDisclosure.clear();
         taskReadingMemory.toolDisclosure.clear();
-        approvalRequestsRef.current.reset(generation);
+        approvals.startGeneration(generation);
         snapshotWriter.clear();
-        setApprovalRequests({});
         if (attachmentOperation.current) {
           attachmentOperation.current.cancelled = true;
           void attachmentOperation.current.add.cancel().catch(() => undefined);
@@ -2309,7 +2286,7 @@ function AppContent() {
       removeHub();
       setRootRenderBlockReason(null);
     };
-  }, [hostConnection, observeUiResponseSnapshot, taskDrafts.pruneDrafts]);
+  }, [hostConnection, approvals.startGeneration, taskDrafts.pruneDrafts]);
   useEffect(() => {
     const management =
       route === "skills"
@@ -2597,89 +2574,6 @@ function AppContent() {
       else delete next[taskId];
       return next;
     });
-  }
-  function publishApprovalObservations(results: ApprovalObservation[]) {
-    for (const result of results) {
-      const audience = { scope: "task" as const, taskId: result.taskId };
-      if (
-        result.outcome === "completed" ||
-        (result.outcome === "failed" &&
-          snapshotStore.get()?.tasks.find((task) => task.id === result.taskId)
-            ?.approvalResult?.outcome === "failed")
-      )
-        observeLocalFeedback(`permission:${result.taskId}`, null);
-      else if (result.outcome === "failed" && result.reason)
-        observeLocalFeedback(
-          `permission:${result.taskId}`,
-          attentionStatus(
-            `permission.change.failure.${result.reason}`,
-            audience,
-          ),
-        );
-      else
-        observeLocalFeedback(
-          `permission:${result.taskId}`,
-          attentionStatus("permission.change.not_confirmed", audience),
-        );
-    }
-  }
-  async function setTaskApprovalMode(targetMode: ApprovalMode) {
-    const task = activeTask;
-    if (!task || bridgeUnavailable) return;
-    const requests = approvalRequestsRef.current;
-    const intent = requests.begin(task, targetMode);
-    if (!intent) return;
-    const feedbackToken = beginOperationFeedback(`permission:${task.id}`, {
-      scope: "task",
-      taskId: task.id,
-    });
-    setApprovalRequests(requests.view());
-    try {
-      const result = await client.setApprovalMode(
-        intent.taskId,
-        targetMode,
-        intent.bindingEpoch,
-        intent.revision,
-      );
-      if (!requests.current(intent)) return;
-      if (result.accepted) requests.accept(intent, result.approvalRevision);
-      else {
-        requests.reject(intent);
-        settleOperationFeedback(
-          feedbackToken,
-          attentionStatus(`permission.change.rejection.${result.reason}`, {
-            scope: "task",
-            taskId: intent.taskId,
-          }),
-        );
-      }
-      setApprovalRequests(requests.view());
-      await refreshSnapshot();
-    } catch {
-      if (!requests.current(intent)) return;
-      requests.requireSync(intent);
-      setApprovalRequests(requests.view());
-      // A lost response is not a rejection. Refresh only; never replay the intent.
-      await refreshSnapshot().catch(() => undefined);
-    }
-  }
-  async function refreshTaskApprovalMode() {
-    const taskId = activeTask?.id;
-    if (!taskId || bridgeUnavailable) return;
-    const intent = approvalRequestsRef.current.view()[taskId]?.intent;
-    try {
-      await refreshSnapshot();
-      const observed = snapshotStore
-        .get()
-        ?.tasks.find((task) => task.id === taskId);
-      if (intent && observed && !observed.approvalChange) {
-        const result = approvalRequestsRef.current.unconfirmed(intent);
-        if (result) publishApprovalObservations([result]);
-        setApprovalRequests(approvalRequestsRef.current.view());
-      }
-    } catch {
-      /* The connection owns failed observation. */
-    }
   }
   async function selectModelForTask(selectionId: string) {
     const task = activeTask;
@@ -4477,26 +4371,6 @@ function AppContent() {
     }
     requestTaskDeletion(task);
   }
-  async function respondUi(payload: UiResponsePayload) {
-    const pending = activeTask?.pendingUi;
-    if (viewSyncFailed || !bridgeReady || !activeTask || !pending) return;
-    const identity = uiRequestIdentity(activeTask.id, pending);
-    if (!beginUiResponse(identity)) return;
-    try {
-      await client.respondUi(
-        activeTask.id,
-        pending.runId,
-        pending.requestId,
-        payload,
-      );
-    } catch {
-      failUiResponse(identity);
-      await refreshSnapshot().catch(() => undefined);
-      return;
-    }
-    acceptUiResponse(identity);
-    await refreshCommittedView();
-  }
   const fileReferenceAudience = attachmentAudience.current;
   const fileReferenceAllowed =
     taskCanCompose &&
@@ -5124,10 +4998,10 @@ function AppContent() {
           ) : activeTask ? (
             <ApprovalModeMenu
               task={activeTask}
-              request={approvalRequests[activeTask.id] ?? null}
+              request={approvals.request(activeTask.id)}
               disabled={bridgeUnavailable}
-              onSelect={(mode) => void setTaskApprovalMode(mode)}
-              onRefresh={() => void refreshTaskApprovalMode()}
+              onSelect={(mode) => void approvals.setMode(activeTask, mode)}
+              onRefresh={() => void approvals.refreshMode(activeTask)}
             />
           ) : null
         }
@@ -6313,16 +6187,17 @@ function AppContent() {
                   setAttachmentViewer({ media: target, name });
                 }}
                 onReviewFileChanges={openFileChanges}
-                onRespond={(payload) => void respondUi(payload)}
+                onRespond={(payload) =>
+                  void approvals.respond(activeTask, payload)
+                }
                 renderPendingUi={(props) => {
                   const { taskId, ...panelProps } = props;
-                  const identity = uiRequestIdentity(taskId, props.pending);
                   return (
                     <ApprovalPanel
                       {...panelProps}
-                      responsePhase={uiResponsePhase(
-                        uiResponseStates,
-                        identity,
+                      responsePhase={approvals.responsePhase(
+                        taskId,
+                        props.pending,
                       )}
                     />
                   );

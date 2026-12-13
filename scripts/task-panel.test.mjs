@@ -9107,8 +9107,11 @@ test("App switches the current Task only after Host commits and preserves its dr
   const originalBinding = structuredClone(source.binding);
   const calls = [];
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/tasks.ts",
+  );
   ctx.mock.method(
-    BridgeClient.prototype,
+    TaskRequests.prototype,
     "setApprovalMode",
     async (...args) => {
       calls.push(args);
