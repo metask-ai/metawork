@@ -4051,16 +4051,107 @@ pub fn createTestRuntime(limits: lifecycle.Limits) !*lifecycle.Runtime {
     );
 }
 
+/// Waits for the next wake Product Control gets from work off its thread,
+/// the one the app's main loop runs a pass on. That work publishes its
+/// result before it wakes Control, so a test whose condition is still false
+/// after a pass waits here for the next wake instead of counting passes: no
+/// pass budget runs out on a loaded machine, and work that never wakes
+/// Control fails the wait instead of being polled past. Write a wait as
+/// `var wait = wakes.begin(); while (true) : (try wait.next()) { pass; if (done) break; }`,
+/// with `begin` before the first pass.
+pub const WakeWait = struct {
+    count: *const std.atomic.Value(u32),
+    /// Wakes a `LifecycleWakeLoop` holds that no pass has drained yet.
+    undrained: ?*const std.atomic.Value(usize) = null,
+    /// Wakes counted before the pass that just ran began.
+    seen: u32,
+    deadline: std.Io.Clock.Timestamp,
+
+    /// One deadline bounds a whole wait, for a lost wake only.
+    pub const limit: std.Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
+    /// The pass that just ran left the condition false. Returns once a wake
+    /// has come since that pass began, or at once while a wake waits to be
+    /// drained: a result published before the pass began, the pass saw.
+    pub fn next(self: *WakeWait) error{NoWakeBeforeDeadline}!void {
+        while (true) {
+            if (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.gte, self.deadline))
+                return error.NoWakeBeforeDeadline;
+            const count = self.count.load(.acquire);
+            if (count != self.seen) {
+                self.seen = count;
+                return;
+            }
+            if (self.undrained) |pending| if (pending.load(.acquire) != 0) return;
+            fixtureIo().futexWaitTimeout(u32, &self.count.raw, count, .{ .deadline = self.deadline }) catch {};
+        }
+    }
+};
+
+fn countWake(count: *std.atomic.Value(u32)) void {
+    _ = count.fetchAdd(1, .release);
+    fixtureIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+}
+
+fn beginWait(count: *const std.atomic.Value(u32), undrained: ?*const std.atomic.Value(usize)) WakeWait {
+    return .{
+        .count = count,
+        .undrained = undrained,
+        .seen = count.load(.acquire),
+        .deadline = .fromNow(fixtureIo(), WakeWait.limit),
+    };
+}
+
+/// Product Control's change notifier and the Agent's event readiness,
+/// counted for a test that runs Control's passes itself. Wire both:
+/// `configuration.change_notifier` and the composition's
+/// `event_ready_notifier`.
+pub const ControlWakes = struct {
+    count: std.atomic.Value(u32) = .init(0),
+
+    pub fn changed(context: ?*anyopaque) bool {
+        const self: *ControlWakes = @ptrCast(@alignCast(context.?));
+        countWake(&self.count);
+        return true;
+    }
+
+    pub fn eventReady(context: ?*anyopaque) lifecycle.EventReadyNotification {
+        const self: *ControlWakes = @ptrCast(@alignCast(context.?));
+        countWake(&self.count);
+        return .scheduled;
+    }
+
+    pub fn begin(self: *ControlWakes) WakeWait {
+        return beginWait(&self.count, null);
+    }
+};
+
 /// Models native wake queuing and the Agent coordinator's separate coalescing
 /// flag. Every delivered effects_wake drains Product exactly once.
 pub const LifecycleWakeLoop = struct {
     pending: std.atomic.Value(usize) = .init(0),
     agent_pending: std.atomic.Value(bool) = .init(false),
+    /// Every wake delivered, for `begin`.
+    delivered: std.atomic.Value(u32) = .init(0),
 
     pub fn wake(context: ?*anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         _ = self.pending.fetchAdd(1, .release);
+        countWake(&self.delivered);
         return true;
+    }
+
+    /// A wait whose passes are `drain`: it returns at once while a wake is
+    /// queued, and otherwise waits for the next one.
+    pub fn begin(self: *@This()) WakeWait {
+        return beginWait(&self.delivered, &self.pending);
+    }
+
+    /// A wait whose loop runs no pass and only reads what a worker publishes
+    /// before it wakes Control, such as a job's completion: wakes still
+    /// queued do not end it.
+    pub fn beginWithoutPasses(self: *@This()) WakeWait {
+        return beginWait(&self.delivered, null);
     }
 
     pub fn agentWake(context: ?*anyopaque) lifecycle.EventReadyNotification {
