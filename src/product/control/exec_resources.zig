@@ -66,6 +66,15 @@ pub fn commitBeforeSubmit(h: Handle) Error!void {
     return self.history_writer.commitBestEffort();
 }
 
+/// Whether MCP applying its configuration holds a restore back now: what
+/// today's restore entries would report as `RecoveryUnavailable` for a
+/// queued message.
+// guard: exec-table
+pub fn mcpHoldsRestores(h: Handle) bool {
+    const self = controlOf(h);
+    return self.mcpHoldsRestores();
+}
+
 /// Transitional (`restore_legacy`, PR 2b removes it): today's restore entry
 /// for a queued message, unchanged.
 // guard: exec-table

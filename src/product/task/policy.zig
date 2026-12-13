@@ -713,8 +713,13 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
             error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         // The restore entry already reported the refusal as the user would
-        // see it; every refusal fails the message (renderer-bridge-contract).
-        .queued_restore => fail,
+        // see it; every refusal it reports fails the message
+        // (renderer-bridge-contract). MCP applying its configuration is asked
+        // before the entry is called, and the message waits for it (D3).
+        .queued_restore => switch (err) {
+            error.McpRestoreBusy => .{ .wait = .session_recovering },
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+        },
         .continuation_binding, .continuation_run, .command_run => fail,
         .continuation_preparation => switch (err) {
             error.CatalogLoading, error.TaskBusy => .{ .wait = null },

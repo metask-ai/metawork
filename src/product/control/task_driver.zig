@@ -332,6 +332,20 @@ fn resolveBinding(context: *ExecContext, task_id: u64) protocol.BindingResult {
 
 // guard: exec-table
 fn restoreLegacy(context: *ExecContext, ticket: protocol.Ticket, restore: protocol.RestoreLegacy) protocol.RestoreLegacyResult {
+    // Today's entries report MCP holding restores back as unavailable. For
+    // a queued message it is asked first, so the fact reaches Task as MCP's
+    // own refusal (D3); the entries themselves are unchanged.
+    const queued = switch (restore) {
+        .conversation => true,
+        .rebind => |rebind| rebind.continuation_source_id == null,
+    };
+    if (queued and exec_resources.mcpHoldsRestores(context.control)) {
+        if (restore == .rebind) {
+            var candidate = restore.rebind.candidate;
+            candidate.deinit();
+        }
+        return .{ .refused = error.McpRestoreBusy };
+    }
     switch (restore) {
         .conversation => {
             _ = exec_resources.restoreForQueuedInput(context.control, ticket.task_id, ticket.binding_epoch) catch |err| return .{ .refused = err };

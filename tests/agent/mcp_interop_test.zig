@@ -5615,6 +5615,215 @@ fn settleCoordinator(coordinator: *management_coordinator.Coordinator) !void {
     return error.CoordinatorDidNotSettle;
 }
 
+/// One turn of the Application's main loop, on a wake one of its owners
+/// asked for: the MCP Coordinator, then Product. Waits for that wake itself,
+/// bounded by time; never drains on its own account.
+fn mainLoopTurn(wakes: *@import("lifecycle_fixture").LifecycleWakeLoop, coordinator: *management_coordinator.Coordinator, control: *product_control.Runtime) !void {
+    const started = std.Io.Timestamp.now(std.testing.io, .awake);
+    while (wakes.pending.load(.acquire) == 0) {
+        if (started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).toSeconds() > 60) return error.WakeNeverCame;
+        std.Thread.yield() catch {};
+    }
+    _ = coordinator.drain();
+    try wakes.drain(control);
+}
+
+/// The main-loop turn a Bridge command runs in: after the command, the
+/// loop's owners take their turn without waiting for a wake.
+fn commandTurn(coordinator: *management_coordinator.Coordinator, control: *product_control.Runtime) !void {
+    _ = coordinator.drain();
+    try control.drainAgentEvents();
+}
+
+/// Until `done` holds: a main-loop turn for each wake that comes, nothing in
+/// between. Bounded by time.
+fn turnUntil(wakes: *@import("lifecycle_fixture").LifecycleWakeLoop, coordinator: *management_coordinator.Coordinator, control: *product_control.Runtime, context: anytype, comptime done: fn (@TypeOf(context)) bool) !void {
+    const started = std.Io.Timestamp.now(std.testing.io, .awake);
+    while (!done(context)) {
+        if (wakes.pending.load(.acquire) != 0) {
+            _ = coordinator.drain();
+            try wakes.drain(control);
+            continue;
+        }
+        if (started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).toSeconds() > 60) return error.ConditionNeverHeld;
+        std.Thread.yield() catch {};
+    }
+}
+
+const WakingCoordinatorHost = struct {
+    wakes: *@import("lifecycle_fixture").LifecycleWakeLoop,
+    fn request(_: *anyopaque, _: u64, _: product_control.NativeDialog.Message, _: *const product_control.NativeDialog.Completion) !u64 {
+        return error.UnexpectedDialog;
+    }
+    fn open(_: *anyopaque, _: []const u8) bool {
+        return false;
+    }
+    fn now(_: *anyopaque) ?u64 {
+        return null;
+    }
+    fn notify(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        _ = @import("lifecycle_fixture").LifecycleWakeLoop.wake(self.wakes);
+    }
+    fn host(self: *@This()) management_coordinator.Host {
+        return .{ .context = self, .request_dialog_fn = request, .open_url_fn = open, .now_unix_ms_fn = now, .notify_fn = notify };
+    }
+};
+
+test "a queued message waits while the Coordinator applies MCP configuration and restores on the wakes that follow (D3)" {
+    const WakeLoop = @import("lifecycle_fixture").LifecycleWakeLoop;
+    const task_state = product_task.testing.state_module;
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const trace = try std.fmt.allocPrint(a, "{s}/d3.jsonl", .{root});
+    defer a.free(trace);
+    const gate = try std.fmt.allocPrint(a, "{s}/d3-gate", .{root});
+    defer a.free(gate);
+    // The server MCP runs. After its first catalog request it holds each
+    // further one until `d3-gate.release` exists; until the test says so it
+    // does.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "d3-gate.release", .data = "release" });
+    var server = try HttpFixture.startWithGate("2026-07-28", "json", trace, 60_000, "text", gate);
+    defer server.deinit();
+    var preparation = try prepareHttpFixtureWithNegotiation(server.endpoint, "modern_only");
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    const approved = &preparation.registry.?.value.servers[0];
+    const fingerprint = mcp_configuration.connectionFingerprint(approved.*);
+    approved.connection_approval = .{ .fingerprint = try preparation.registry.?.arena.allocator().dupe(u8, &fingerprint) };
+    var manifest = (try mcp_configuration.RuntimeManifest.candidate(a, &preparation)).?;
+    var manifest_owned = true;
+    defer if (manifest_owned) manifest.deinit();
+    const storage = try a.alloc(u8, mcp_configuration.max_store_bytes);
+    defer a.free(storage);
+    var durable: DurableRegistry = .{ .storage = storage };
+    var wakes: WakeLoop = .{};
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, a, &preparation, .{ .http_engine = &http_engine });
+    defer runtime_build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, a, .{ .max_sessions = 1, .event_ready_notifier = .{ .context = &wakes, .notify_fn = WakeLoop.agentWake } });
+    var runtime_owned = true;
+    defer if (runtime_owned) {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    };
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&runtime_build.input.?));
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    var activation_owned = true;
+    defer if (activation_owned) activation.deinit();
+    const budget = try mcp_platform.CatalogBudget.init(a, std.testing.io, runtime.runtimePort());
+    defer budget.release();
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, root);
+    defer checkpoints.deinit();
+    var history = try product_task.history.FileStore.init(std.testing.io, root);
+    defer history.deinit();
+    var typed_history: TaskSwitchHistory = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
+        .directories = .{ .canonical_user_home = root },
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .change_notifier = .{ .context = &wakes, .wake = WakeLoop.wake },
+        .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable, &manifest) },
+    });
+    runtime_owned = false;
+    preparation_owned = false;
+    manifest_owned = false;
+    activation_owned = false;
+    defer shutdownProduct(&control, runtime);
+    const NativeRuntime = @typeInfo(@FieldType(mcp_platform.CredentialStore, "runtime")).pointer.child;
+    const native_runtime = try a.create(NativeRuntime);
+    defer a.destroy(native_runtime);
+    native_runtime.options.platform.services = .{};
+    var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = native_runtime, .main_thread_id = std.Thread.getCurrentId() };
+    var authorizations: mcp_platform.HttpAuthorizations = .{ .allocator = a };
+    defer authorizations.deinit();
+    var host: WakingCoordinatorHost = .{ .wakes = &wakes };
+    var coordinator = management_coordinator.Coordinator.init(a, std.testing.io, control.mcpManagementPort(), runtime.runtimePort(), &credentials, &authorizations, host.host(), .{ .http_engine = &http_engine, .catalog_budget = budget });
+    defer coordinator.deinit();
+    try installExecution(&control);
+    const workspace = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    const task = control.testTask(task_id).?;
+    while ((try control.taskCatalog(task_id)).availability == .loading) try mainLoopTurn(&wakes, &coordinator, &control);
+    // The Task gives up its Session: the next message needs a restore.
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    while (!(task.runtime.attachment == .detached and task.runtime.close_thread == null))
+        try mainLoopTurn(&wakes, &coordinator, &control);
+
+    // The user turns the server off and on again. Turning it on, the
+    // Coordinator applies the configuration, and the server holds the
+    // apply's catalog request until the test lets go.
+    const Settled = struct {
+        fn done(c: *management_coordinator.Coordinator) bool {
+            return c.configuration_apply_job == null and !c.apply_pending and
+                c.control.inspectMcpDesiredConfiguration().?.runtime_alignment == .current;
+        }
+    };
+    // Setup, not what D3 is about: MCP has no catalog refresh under way,
+    // which would refuse the user's edit.
+    for (0..60_000) |_| {
+        _ = coordinator.drain();
+        while (wakes.pending.load(.acquire) != 0) try wakes.drain(&control);
+        control.syncLifecycle();
+        if (control.mcp.?.refresh_job == null and Settled.done(&coordinator)) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .enabled = false }));
+    try commandTurn(&coordinator, &control);
+    try turnUntil(&wakes, &coordinator, &control, &coordinator, Settled.done);
+    try tmp.dir.deleteFile(std.testing.io, "d3-gate.release");
+    tmp.dir.deleteFile(std.testing.io, "d3-gate.waiting") catch {};
+    try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .enabled = true }));
+    try commandTurn(&coordinator, &control);
+    const Gate = struct {
+        fn held(dir: std.Io.Dir) bool {
+            dir.access(std.testing.io, "d3-gate.waiting", .{}) catch return false;
+            return true;
+        }
+    };
+    try turnUntil(&wakes, &coordinator, &control, tmp.dir, Gate.held);
+    try std.testing.expect(control.mcpHoldsRestores());
+
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    const accepted = try control.sendInput("d3-queued", task_id, .{ .text = "sent while MCP applies" });
+    try std.testing.expectEqual(.accepted, accepted.outcome);
+    try commandTurn(&coordinator, &control);
+    // However many wakes come meanwhile, the message only waits.
+    while (wakes.pending.load(.acquire) != 0) try mainLoopTurn(&wakes, &coordinator, &control);
+    const waiting = for (task.input_submissions.items) |*record| {
+        if (std.mem.eql(u8, record.submission.operationId(), "d3-queued")) break record;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.waiting, waiting.state);
+    try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, waiting.waiting_reason.?);
+    try std.testing.expect(!waiting.preparation_attempted);
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    try std.testing.expect(task.runtime.attachment == .detached);
+
+    // The server answers; the apply ends. From here only the wakes the
+    // Coordinator and Product's own owners ask for move the message.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "d3-gate.release", .data = "release" });
+    while (for (task.input_submissions.items) |record| {
+        if (std.mem.eql(u8, record.submission.operationId(), "d3-queued")) break true;
+    } else false) try mainLoopTurn(&wakes, &coordinator, &control);
+    try std.testing.expect(!control.mcpHoldsRestores());
+    // One restore, and the message is the first Run of the restored Session.
+    try std.testing.expectEqual(attempts_before + 1, control.task_runtime.next_restore_attempt_id);
+    var run_found = false;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.submission) |submission| {
+        if (std.mem.eql(u8, submission.operationId(), "d3-queued")) run_found = true;
+    };
+    try std.testing.expect(run_found);
+}
+
 test "real Coordinator settles eligibility loss and edit without self waking" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);

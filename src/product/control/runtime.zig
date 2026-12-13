@@ -239,7 +239,10 @@ const input_admission_dispositions = struct {
         .{ .err = error.RestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceOutcomeUnknown, .queued_run = .{ .retry = .history_blocked }, .reason = .admission_failed },
         // D3, changed in PR 2a (§7 Q1): a queued message waits while MCP
-        // applies its configuration; it failed as `admission_failed`.
+        // applies its configuration; it failed as `admission_failed`. Task
+        // asks before its restore or rebind (`startWaitingInput`, and the
+        // execution table before today's restore entries, which still
+        // report it as `RecoveryUnavailable`: table b).
         .{ .err = error.McpRestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
         .{ .err = error.RecoveryUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
@@ -260,6 +263,9 @@ test "Product ownership: input admission dispositions are pinned (S0 table a)" {
             },
         }
         try std.testing.expectEqual(row.continuation_waits, task_policy_testing.dispose(.continuation_preparation, refusal) == .wait);
+        // A queued message's restore fails on every refusal its entry
+        // reports; MCP holding restores back is asked first and waits (D3).
+        try std.testing.expectEqual(row.err == error.McpRestoreBusy, task_policy_testing.dispose(.queued_restore, refusal) == .wait);
     }
 }
 
@@ -8467,6 +8473,12 @@ pub const Runtime = struct {
         return self.observeTaskRecoveryAuthority(query);
     }
 
+    /// MCP is applying its configuration, and no Session is restored or
+    /// rebound meanwhile.
+    pub fn mcpHoldsRestores(self: *Runtime) bool {
+        return !self.shutting_down and self.agent_runtime.restoreAdmission(null) == .mcp_busy;
+    }
+
     pub fn observeTaskRecoveryAuthority(
         self: *Runtime,
         query: task_runtime.ProjectionAuthorityQuery,
@@ -11380,6 +11392,11 @@ test "updates Control publishes committed facts through the canonical live conte
 }
 
 pub const TestSupport = if (builtin.is_test) struct {
+    /// One need through the Task driver's execution table, outside a pass.
+    pub fn executeTaskNeed(control: *Runtime, need: product_task.protocol.Need) product_task.protocol.Outcome {
+        return task_driver.testExecute(control, need);
+    }
+
     pub const RunLog = TestRunLog;
     pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const visionRelocatedRead = @import("file_readers.zig").testRelocatedRead;
