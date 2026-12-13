@@ -952,6 +952,8 @@ test "Control permission reviewer cannot preempt a valid manual command with a q
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         try std.testing.expectEqual(if (automatic_first) @as(@TypeOf(task.durable.ui_history[0].?.answered_by.?), .reviewer) else .user, task.durable.ui_history[0].?.answered_by.?);
         try std.testing.expectEqual(if (automatic_first) @as(@TypeOf(task.durable.ui_history[0].?.state), .allowed_once) else .denied, task.durable.ui_history[0].?.state);
+        // A person who answers first leaves the review superseded, not failed.
+        try std.testing.expectEqualStrings(if (automatic_first) "allow_once" else "superseded", @tagName(task.durable.ui_history[0].?.review.?.outcome));
         try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
         try std.testing.expectEqual(1, records.count);
         if (automatic_first) {
@@ -1551,6 +1553,130 @@ test "Task permission review failures and needs-user retain the original manual 
         try std.testing.expectEqual(case.cause, record.review.?.cause.?);
         try std.testing.expectEqualStrings(if (outcome == .failure) "failed" else "needs_user", @tagName(record.review.?.outcome));
         if (outcome != .failure) try std.testing.expectEqualStrings("Evidence *** is missing.", record.review.?.reasonText().?);
+    }
+}
+
+/// A run clock the test moves: boot milliseconds and the wall clock.
+const ReviewClock = struct {
+    ms: u64 = 1_000,
+    unix_ms: u64 = 1_765_000_000_000,
+
+    fn now(context: ?*anyopaque) ?u64 {
+        const self: *const ReviewClock = @ptrCast(@alignCast(context.?));
+        return self.ms;
+    }
+
+    fn nowUnix(context: ?*anyopaque) ?u64 {
+        const self: *const ReviewClock = @ptrCast(@alignCast(context.?));
+        return self.unix_ms;
+    }
+
+    fn configuration(self: *ReviewClock) product_control.Configuration {
+        var value = productControlConfiguration();
+        value.run_clock = .{ .context = self, .now_ms_fn = now, .now_unix_ms_fn = nowUnix };
+        return value;
+    }
+};
+
+fn reviewSpending(decision: enum { allow_once, needs_user, deny }, reason: []const u8) product_task.PermissionReviewOutcome {
+    var outcome = reviewSuggestion(switch (decision) {
+        .allow_once => .allow_once,
+        .needs_user => .needs_user,
+        .deny => .deny,
+    }, reason);
+    outcome.suggestion.usage = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 };
+    return outcome;
+}
+
+fn expectReviewSpent(review: product_task.testing.attachment_module.PermissionReviewState.Audit, duration_ms: u64) !void {
+    try std.testing.expectEqual(@as(?u64, duration_ms), review.duration_ms);
+    // The model replied, so what it reported using is kept.
+    const usage = review.usage orelse return error.ReviewUsageMissing;
+    try std.testing.expectEqual(@as(u64, 11), usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 7), usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 3), usage.cache_read_input_tokens);
+    try std.testing.expectEqual(@as(u64, 2), usage.cache_creation_input_tokens);
+}
+
+test "automatic review keeps how long each decision took and what its model reported, in the record and the view" {
+    const Case = enum { allow_once, deny, needs_user, invalid_reply, timeout };
+    for (std.enums.values(Case)) |case| {
+        var clock: ReviewClock = .{};
+        const scenario = try ReviewScenario.initWithConfiguration(clock.configuration());
+        defer scenario.deinit();
+        var preparation = try scenario.prepare();
+        defer preparation.deinit();
+        // Under review: the view says since when, on the wall clock.
+        var output: [512 * 1024]u8 = undefined;
+        var view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"reviewing\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewStartedAtUnixMs\":\"1765000000000\"") != null);
+        clock.ms += 3_250;
+        clock.unix_ms += 3_250;
+        const outcome: product_task.PermissionReviewOutcome = switch (case) {
+            .allow_once => reviewSpending(.allow_once, "Matches the request."),
+            .deny => reviewSpending(.deny, "Sends data out."),
+            .needs_user => reviewSpending(.needs_user, "Needs the user's word."),
+            .invalid_reply => .{ .failure = .{ .invalid_output = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
+            .timeout => .{ .failure = .timeout },
+        };
+        var commit = ReviewCommit{};
+        const answered = try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
+        try std.testing.expectEqual(case == .allow_once or case == .deny, answered);
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (!answered) {
+            // Handed to a person; their answer carries what the review spent.
+            try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .allow_once });
+        }
+        const record = &task.durable.ui_history[0].?;
+        const review = record.review.?;
+        try std.testing.expectEqualStrings(switch (case) {
+            .allow_once => "allow_once",
+            .deny => "deny",
+            .needs_user => "needs_user",
+            .invalid_reply, .timeout => "failed",
+        }, @tagName(review.outcome));
+        if (case == .timeout) {
+            // No reply arrived: nothing was reported as used.
+            try std.testing.expectEqual(@as(?u64, 3_250), review.duration_ms);
+            try std.testing.expect(review.usage == null);
+        } else try expectReviewSpent(review, 3_250);
+        view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewStartedAtUnixMs\":null") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, if (case == .timeout)
+            "\"durationMs\":\"3250\",\"usage\":null}"
+        else
+            "\"durationMs\":\"3250\",\"usage\":{\"input\":\"11\",\"output\":\"7\",\"cacheRead\":\"3\",\"cacheCreation\":\"2\"}}") != null);
+    }
+}
+
+test "a person answering while the reviewer holds the request supersedes the review, and its late result is dropped" {
+    for ([_]product_control.PermissionChoice{ .allow_once, .deny_once }) |choice| {
+        var clock: ReviewClock = .{};
+        const scenario = try ReviewScenario.initWithConfiguration(clock.configuration());
+        defer scenario.deinit();
+        var preparation = try scenario.prepare();
+        defer preparation.deinit();
+        clock.ms += 1_500;
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+        try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = choice });
+        const record = &task.durable.ui_history[0].?;
+        try std.testing.expectEqual(.user, record.answered_by.?);
+        const review = record.review.?;
+        // Not a failure of the review: someone answered first.
+        try std.testing.expectEqualStrings("superseded", @tagName(review.outcome));
+        try std.testing.expect(review.cause == null and review.reasonText() == null and review.usage == null);
+        try std.testing.expectEqual(@as(?u64, 1_500), review.duration_ms);
+        // The reviewer's result arrives after the answer and changes nothing.
+        var commit = ReviewCommit{};
+        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Too late."), commit.effects(scenario)));
+        try std.testing.expectEqual(@as(usize, 0), commit.calls);
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqualStrings("superseded", @tagName(task.durable.ui_history[0].?.review.?.outcome));
+        var output: [512 * 1024]u8 = undefined;
+        const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"review\":{\"outcome\":\"superseded\",\"cause\":null,\"reason\":null,\"durationMs\":\"1500\",\"usage\":null}") != null);
     }
 }
 

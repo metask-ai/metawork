@@ -5051,6 +5051,8 @@ test("handoff history keeps model advice separate from user and cancellation att
       outcome: "needs_user",
       cause: "reviewer_concern",
       reason: "Confirm this publication.",
+      durationMs: null,
+      usage: null,
     },
   };
   value.tasks[0].uiHistory.push(record);
@@ -5063,8 +5065,185 @@ test("handoff history keeps model advice separate from user and cancellation att
   record.reviewReason = null;
   record.review.reason = "bad\nreason";
   assert.throws(() => decodeAppSnapshot(value));
-  record.review = { outcome: "failed", cause: "timeout", reason: null };
+  record.review = {
+    outcome: "failed",
+    cause: "timeout",
+    reason: null,
+    durationMs: null,
+    usage: null,
+  };
   assert.doesNotThrow(() => decodeAppSnapshot(value));
+});
+
+test("a review audit carries its time and usage, and refuses spending no review produces", () => {
+  const value = clone(fixture);
+  const usage = {
+    input: "11",
+    output: "7",
+    cacheRead: "3",
+    cacheCreation: "2",
+  };
+  const record = {
+    requestId: "18",
+    runId: "7",
+    order: "1",
+    kind: "permission",
+    state: "allowed_once",
+    detail: "",
+    itemCount: 0,
+    detailTruncated: false,
+    redacted: false,
+    answeredBy: "user",
+    reviewReason: null,
+    agentRequestId: "",
+    permission: null,
+    review: {
+      outcome: "needs_user",
+      cause: "reviewer_concern",
+      reason: "Confirm this publication.",
+      durationMs: "3250",
+      usage,
+    },
+  };
+  value.tasks[0].uiHistory.push(record);
+  const decoded = decodeAppSnapshot(value).tasks[0].uiHistory.at(-1).review;
+  assert.equal(decoded.durationMs, "3250");
+  assert.deepEqual(decoded.usage, usage);
+  const rejects = (review) => {
+    record.review = review;
+    assert.throws(() => decodeAppSnapshot(value), /review/);
+  };
+  const accepts = (review) => {
+    record.review = review;
+    assert.doesNotThrow(() => decodeAppSnapshot(value));
+  };
+  // A decision with a known time reports what its reply used.
+  rejects({
+    outcome: "needs_user",
+    cause: "reviewer_concern",
+    reason: "Confirm.",
+    durationMs: "3250",
+    usage: null,
+  });
+  rejects({
+    outcome: "needs_user",
+    cause: "reviewer_concern",
+    reason: "Confirm.",
+    durationMs: "-1",
+    usage,
+  });
+  rejects({
+    outcome: "needs_user",
+    cause: "reviewer_concern",
+    reason: "Confirm.",
+    durationMs: "3250",
+    usage: { ...usage, input: "x" },
+  });
+  // A failure may have spent tokens, or not.
+  accepts({
+    outcome: "failed",
+    cause: "invalid_response",
+    reason: null,
+    durationMs: "60000",
+    usage,
+  });
+  accepts({
+    outcome: "failed",
+    cause: "timeout",
+    reason: null,
+    durationMs: "60000",
+    usage: null,
+  });
+  // Never reviewed: nothing spent.
+  rejects({
+    outcome: "not_started",
+    cause: "sensitive_location",
+    reason: null,
+    durationMs: "1",
+    usage: null,
+  });
+  rejects({
+    outcome: "not_started",
+    cause: "sensitive_location",
+    reason: null,
+    durationMs: null,
+    usage,
+  });
+  // Superseded: a person answered first, or the run ended.
+  accepts({
+    outcome: "superseded",
+    cause: null,
+    reason: null,
+    durationMs: "1500",
+    usage: null,
+  });
+  rejects({
+    outcome: "superseded",
+    cause: "state_changed",
+    reason: null,
+    durationMs: "1500",
+    usage: null,
+  });
+  rejects({
+    outcome: "superseded",
+    cause: null,
+    reason: "No reason.",
+    durationMs: "1500",
+    usage: null,
+  });
+  rejects({
+    outcome: "superseded",
+    cause: null,
+    reason: null,
+    durationMs: "1500",
+    usage,
+  });
+  record.review = {
+    outcome: "superseded",
+    cause: null,
+    reason: null,
+    durationMs: "1500",
+    usage: null,
+  };
+  record.state = "cancelled";
+  record.answeredBy = null;
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
+  record.state = "allowed_once";
+  record.answeredBy = "policy";
+  assert.throws(() => decodeAppSnapshot(value), /superseded|review/);
+});
+
+test("a review start is published only while the review is under way", () => {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  assert.equal(
+    decodeAppSnapshot(value).tasks[0].permissionReviewStartedAtUnixMs,
+    null,
+  );
+  task.permissionReviewStartedAtUnixMs = "1765000000000";
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /permissionReviewStartedAtUnixMs/,
+  );
+  task.approvalMode = "auto_review";
+  task.permissionReviewState = "reviewing";
+  assert.equal(
+    decodeAppSnapshot(value).tasks[0].permissionReviewStartedAtUnixMs,
+    "1765000000000",
+  );
+  // Unknown while reviewing is still a review under way.
+  task.permissionReviewStartedAtUnixMs = null;
+  assert.doesNotThrow(() => decodeAppSnapshot(value));
+  task.permissionReviewStartedAtUnixMs = "0";
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /permissionReviewStartedAtUnixMs/,
+  );
+  delete task.permissionReviewStartedAtUnixMs;
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /permissionReviewStartedAtUnixMs/,
+  );
 });
 
 test("rejection-limit handoff keeps the model reason and no new approval mode", () => {

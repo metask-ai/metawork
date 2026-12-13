@@ -64,14 +64,24 @@ pub const Failure = union(enum) {
     not_delegated,
     invalid_input,
     input_limit,
-    invalid_output,
-    output_limit,
-    incomplete_output,
+    /// The model replied, but not with a usable decision. These three carry
+    /// the usage the reply reported: the call was paid for either way.
+    invalid_output: completion.Usage,
+    output_limit: completion.Usage,
+    incomplete_output: completion.Usage,
     out_of_memory,
     cancelled,
     timeout,
     watchdog_unavailable,
     completion: completion.Failure,
+
+    /// What the model reported using, when it replied at all.
+    pub fn usage(self: Failure) ?completion.Usage {
+        return switch (self) {
+            .invalid_output, .output_limit, .incomplete_output => |value| value,
+            else => null,
+        };
+    }
 };
 
 pub const Outcome = union(enum) {
@@ -326,11 +336,11 @@ pub fn review(
         .failure => |failure| return .{ .failure = .{ .completion = failure } },
         .result => |value| value,
     };
-    if (result.stop_reason == .max_tokens) return .{ .failure = .output_limit };
-    if (result.stop_reason != .end_turn) return .{ .failure = .incomplete_output };
+    if (result.stop_reason == .max_tokens) return .{ .failure = .{ .output_limit = result.usage } };
+    if (result.stop_reason != .end_turn) return .{ .failure = .{ .incomplete_output = result.usage } };
     const suggestion = decodeSuggestion(allocator, result.text, result.usage) catch |err| return .{ .failure = switch (err) {
-        error.InvalidOutput => .invalid_output,
-        error.OutputLimit => .output_limit,
+        error.InvalidOutput => .{ .invalid_output = result.usage },
+        error.OutputLimit => .{ .output_limit = result.usage },
         error.OutOfMemory => .out_of_memory,
     } };
     if (cancellation.isRequested()) return .{ .failure = .cancelled };
@@ -647,15 +657,16 @@ test "review preflight rejects cancellation expired deadline missing delegation 
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
-test "invalid model output and incomplete output are failures not deny or needs_user" {
+test "invalid model output and incomplete output are failures not deny or needs_user, with the usage the reply reported" {
+    const replied: completion.Usage = .{ .input_tokens = 3, .output_tokens = 5 };
     for ([_]struct { text: []const u8, stop: []const u8, failure: Failure }{
-        .{ .text = "allow", .stop = "end_turn", .failure = .invalid_output },
-        .{ .text = "", .stop = "max_tokens", .failure = .output_limit },
-        .{ .text = "{\"decision\":0,\"reason\":\"ok\"}", .stop = "end_turn", .failure = .invalid_output },
-        .{ .text = "{\"decision\":\"0\",\"reason\":\"ok\"}", .stop = "end_turn", .failure = .invalid_output },
-        .{ .text = "{\"decision\":\"allow_once\",\"reason\":[111,107]}", .stop = "end_turn", .failure = .invalid_output },
-        .{ .text = "{\"decision\":\"allow_once\",\"reason\":\"ok\"}", .stop = "max_tokens", .failure = .output_limit },
-        .{ .text = "{\"decision\":\"deny\",\"reason\":\"ok\"}", .stop = "stop_sequence", .failure = .incomplete_output },
+        .{ .text = "allow", .stop = "end_turn", .failure = .{ .invalid_output = replied } },
+        .{ .text = "", .stop = "max_tokens", .failure = .{ .output_limit = replied } },
+        .{ .text = "{\"decision\":0,\"reason\":\"ok\"}", .stop = "end_turn", .failure = .{ .invalid_output = replied } },
+        .{ .text = "{\"decision\":\"0\",\"reason\":\"ok\"}", .stop = "end_turn", .failure = .{ .invalid_output = replied } },
+        .{ .text = "{\"decision\":\"allow_once\",\"reason\":[111,107]}", .stop = "end_turn", .failure = .{ .invalid_output = replied } },
+        .{ .text = "{\"decision\":\"allow_once\",\"reason\":\"ok\"}", .stop = "max_tokens", .failure = .{ .output_limit = replied } },
+        .{ .text = "{\"decision\":\"deny\",\"reason\":\"ok\"}", .stop = "stop_sequence", .failure = .{ .incomplete_output = replied } },
     }) |fixture| {
         const wire = try providerResponse(fixture.text, fixture.stop);
         defer std.testing.allocator.free(wire);
@@ -666,6 +677,7 @@ test "invalid model output and incomplete output are failures not deny or needs_
         const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000));
         try std.testing.expect(outcome == .failure);
         try std.testing.expectEqual(fixture.failure, outcome.failure);
+        try std.testing.expectEqual(replied, outcome.failure.usage().?);
         try std.testing.expectEqual(@as(usize, 1), fake.calls);
     }
 }
@@ -680,7 +692,10 @@ test "Completion failures are preserved with no retry or response body diagnosti
         const owner = try fake.owner();
         defer owner.deinit();
         var token = owner.newCancellation();
-        try std.testing.expectEqual(fixture.expected, review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000)).failure.completion);
+        const failure = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000)).failure;
+        try std.testing.expectEqual(fixture.expected, failure.completion);
+        // No reply arrived, so nothing was reported as used.
+        try std.testing.expect(failure.usage() == null);
         try std.testing.expectEqual(@as(usize, 1), fake.calls);
     }
     var fake = FakeTransport{ .status = 429, .response = "private provider diagnostic" };

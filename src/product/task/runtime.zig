@@ -355,6 +355,16 @@ pub const PreparedPermissionReview = struct {
     }
 };
 
+/// The reviewer's usage, in the shape a review audit keeps.
+fn reviewUsage(value: @FieldType(permission_review.Suggestion, "usage")) ReviewState.Usage {
+    return .{
+        .input_tokens = value.input_tokens,
+        .output_tokens = value.output_tokens,
+        .cache_read_input_tokens = value.cache_read_input_tokens,
+        .cache_creation_input_tokens = value.cache_creation_input_tokens,
+    };
+}
+
 pub const PermissionReviewEffects = struct {
     context: *anyopaque,
     /// Required durable commit, unlike best-effort human approvals.
@@ -3616,7 +3626,9 @@ pub const Runtime = struct {
         }
         task.runtime.permission_review.invalidate();
         const review = &task.runtime.permission_review;
-        review.observation = .{ .started_ms = if (self.log_sink != null) self.log_clock.now() else null };
+        // Timed whether or not anything is logged: the record keeps how long
+        // the review took, and the card shows it while it runs.
+        review.observation = .{ .started_ms = self.log_clock.now(), .started_unix_ms = self.log_clock.nowUnixMs() };
         errdefer |err| {
             const cause: ReviewState.Cause = switch (@as(anyerror, err)) {
                 error.ReviewInputLimit, error.ReviewIntentUnavailable, error.WriteFailed => .context_incomplete,
@@ -3624,7 +3636,7 @@ pub const Runtime = struct {
                 else => .unavailable,
             };
             self.recordReview(task_id, run.id, review.observation, .{ .outcome = if (review.phase == .reviewing) .failed else .not_started, .cause = cause });
-            review.settle(observation.request_id, .{ .cause = cause });
+            review.settle(observation.request_id, .{ .cause = cause, .duration_ms = self.log_clock.elapsed(review.observation.started_ms) });
         }
         var pending = try access.copyPendingUiRequest(self.allocator);
         defer {
@@ -3757,7 +3769,9 @@ pub const Runtime = struct {
         if (!task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
         const previous_approval_order = task.pendingApprovalOrder(identity.run_id);
-        task.runtime.permission_review.settle(identity.request_id, explanation);
+        var measured = explanation;
+        if (measured.duration_ms == null) measured.duration_ms = self.log_clock.elapsed(observation.started_ms);
+        task.runtime.permission_review.settle(identity.request_id, measured);
         notePendingApprovalGroupChange(task, previous_approval_order);
         self.recordReview(identity.task_id, identity.run_id, observation, .{
             .outcome = switch (explanation.cause) {
@@ -3786,7 +3800,9 @@ pub const Runtime = struct {
         if (!reviewTaskEligible(task) or !task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
         var sub_reason: ReviewSubReason = .stale_request;
-        defer _ = self.settleReview(identity, .{}, sub_reason, null);
+        // Once the model replied its usage is known, whatever happens next.
+        var spent: ?ReviewState.Usage = null;
+        defer _ = self.settleReview(identity, .{ .usage = spent }, sub_reason, null);
         if (task.runtime.active_run_id != identity.run_id) return false;
         const run = task_state.findRun(task.durable.runs, identity.run_id) orelse return false;
         if (!std.meta.eql(identity, reviewIdentity(task, run, identity.request_id, identity.policy_generation)) or
@@ -3808,16 +3824,17 @@ pub const Runtime = struct {
                     .invalid_input, .input_limit => .context_incomplete,
                     .out_of_memory => .capacity,
                     else => .unavailable,
-                } }, null, status);
+                }, .usage = if (failure.usage()) |used| reviewUsage(used) else null }, null, status);
                 return false;
             },
             .suggestion => |value| value,
         };
+        spent = reviewUsage(suggestion.usage);
         const choice: ?PermissionChoice = switch (suggestion.decision) {
             .needs_user => null,
             .allow_once => blk: {
                 if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
-                    _ = self.finishPermissionReview(identity, .{ .cause = .input_changed });
+                    _ = self.finishPermissionReview(identity, .{ .cause = .input_changed, .usage = spent });
                     return false;
                 }
                 break :blk .allow_once;
@@ -3881,10 +3898,14 @@ pub const Runtime = struct {
         const rejection_limit = !unattended and suggestion.decision == .deny and
             task.runtime.permission_review.consecutive_denials >= task_attachment.PermissionReviewState.rejection_limit - 1;
         if (choice == null or rejection_limit or (unattended and suggestion.decision == .deny)) {
-            _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value });
+            _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value, .usage = spent });
             return false;
         }
-        var audit = task_attachment.PermissionReviewState.Audit{ .outcome = if (suggestion.decision == .deny) .deny else .allow_once };
+        var audit = task_attachment.PermissionReviewState.Audit{
+            .outcome = if (suggestion.decision == .deny) .deny else .allow_once,
+            .duration_ms = self.log_clock.elapsed(observation.started_ms),
+            .usage = spent,
+        };
         @memcpy(audit.reason[0..projected.value.len], projected.value);
         audit.reason_len = projected.value.len;
         task.runtime.permission_review.audit = audit;
@@ -5581,7 +5602,7 @@ pub const Runtime = struct {
             .run_id = run.id,
             .kind = .permission,
             .state = .unanswered,
-            .review = task.runtime.permission_review.auditFor(run.id, request_id),
+            .review = task.runtime.permission_review.auditFor(run.id, request_id, self.log_clock.now()),
         };
         fillUiRecord(&record, parsed.value(), run.redactionSecrets());
         const history_slot = task.durable.ui_history_next;
@@ -10734,7 +10755,7 @@ fn prepareUiRecord(
         .kind = kindForResponse(response),
         .state = stateForResponse(response),
         .answered_by = .user,
-        .review = task.runtime.permission_review.auditFor(run_id, request_id),
+        .review = task.runtime.permission_review.auditFor(run_id, request_id, self.log_clock.now()),
     };
     var pending = try access.copyPendingUiRequest(self.allocator);
     defer {
@@ -11254,7 +11275,7 @@ fn prepareCancelledUiRecord(
         .run_id = run_id,
         .kind = .permission,
         .state = .cancelled,
-        .review = task.runtime.permission_review.auditFor(run_id, pending.request_id),
+        .review = task.runtime.permission_review.auditFor(run_id, pending.request_id, self.log_clock.now()),
     };
     fillUiRecord(&record, parsed.value(), secrets);
     return record;

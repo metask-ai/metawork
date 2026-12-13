@@ -664,6 +664,13 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         if (review.reason_len > 0) try input.text.writeJson(writer, review.reason[0..review.reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    // When the review now under way began, so the card can show how long it
+    // has taken. Null whenever nothing is under review or no clock read it.
+    writer.writeAll(",\"permissionReviewStartedAtUnixMs\":") catch return error.SnapshotTooLarge;
+    if (review_phase == .reviewing and task.runtime.permission_review.observation.started_unix_ms != null)
+        writer.print("\"{d}\"", .{task.runtime.permission_review.observation.started_unix_ms.?}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"modelIntent\":") catch return error.SnapshotTooLarge;
     if (task.durable.model_intent) |intent| {
         writer.writeAll("{\"modelRef\":{\"sourceId\":") catch return error.SnapshotTooLarge;
@@ -2399,6 +2406,15 @@ fn writeUiHistory(
             if (review.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
             writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
             if (review.reasonText()) |reason| try text.writeJson(writer, reason) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            writer.writeAll(",\"durationMs\":") catch return error.SnapshotTooLarge;
+            if (review.duration_ms) |duration| writer.print("\"{d}\"", .{duration}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            writer.writeAll(",\"usage\":") catch return error.SnapshotTooLarge;
+            if (review.usage) |usage| writer.print("{{\"input\":\"{d}\",\"output\":\"{d}\",\"cacheRead\":\"{d}\",\"cacheCreation\":\"{d}\"}}", .{
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_input_tokens,
+                usage.cache_creation_input_tokens,
+            }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
             writer.writeByte('}') catch return error.SnapshotTooLarge;
         } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.print(",\"itemCount\":{d},\"detailTruncated\":{},\"redacted\":{},\"agentRequestId\":", .{

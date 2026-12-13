@@ -726,6 +726,45 @@ test "policy answers written by version 24 gain their basis and still load" {
     }
 }
 
+test "review audits written by version 27 load unchanged, and version 28 keeps their time, usage and superseded outcome" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temp.dir);
+    var state = try history.fixture(a);
+    const record = &state.tasks[0].ui_history[0];
+    record.state = "allowed_once";
+    record.answered_by = "user";
+    record.review_reason = null;
+    record.review_authority = null;
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm the destination." };
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..27]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 27);
+    }
+    {
+        // Upgraded through the marker: the record loads as it was written.
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 28), db.schemaVersion());
+        try expectSame(a, db.capability(), state);
+    }
+    for ([_]history.wire.ReviewWire{
+        .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm the destination.", .duration_ms = 3_250, .usage = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } },
+        .{ .outcome = "failed", .cause = "timeout", .reason = null, .duration_ms = 60_000 },
+        .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 1_500 },
+    }) |review| {
+        record.review = review;
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+        defer database.destroy() catch unreachable;
+        _ = try save(a, database.capability(), state);
+        try expectSame(a, database.capability(), state);
+    }
+}
+
 test "history schema rejects structural counterexamples and rolls back the preceding write" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

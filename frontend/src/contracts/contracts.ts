@@ -1385,9 +1385,25 @@ export type PermissionReviewCause =
   | "sensitive_location"
   | "unverifiable_target";
 export type PermissionReview = {
-  outcome: "allow_once" | "deny" | "needs_user" | "failed" | "not_started";
+  /** `superseded`: answered, or the run ended, while the reviewer still held the request. Not a failure. */
+  outcome:
+    | "allow_once"
+    | "deny"
+    | "needs_user"
+    | "failed"
+    | "not_started"
+    | "superseded";
   cause: PermissionReviewCause | null;
   reason: string | null;
+  /** How long the request was under review. Null when it never reached the reviewer, or it was recorded before this was kept. */
+  durationMs: string | null;
+  /** Tokens the reviewer's model reported. Null unless it replied. */
+  usage: {
+    input: string;
+    output: string;
+    cacheRead: string;
+    cacheCreation: string;
+  } | null;
 };
 export type UiRecord = {
   afterOutputCount?: number;
@@ -1615,6 +1631,8 @@ export type TaskView = {
     cause: PermissionReviewCause;
     reason: string | null;
   } | null;
+  /** When the review now under way began (Unix milliseconds). Null unless `permissionReviewState` is `reviewing`. */
+  permissionReviewStartedAtUnixMs: string | null;
   id: string;
   recentOrder: string;
   title: string;

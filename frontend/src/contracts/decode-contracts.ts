@@ -4060,13 +4060,20 @@ function decodePermissionReview(
   path: string,
 ): UiRecord["review"] {
   if (value === null) return null;
-  const item = object(value, path, ["outcome", "cause", "reason"]);
+  const item = object(value, path, [
+    "outcome",
+    "cause",
+    "reason",
+    "durationMs",
+    "usage",
+  ]);
   const outcome = enumValue(item.outcome, `${path}.outcome`, [
     "allow_once",
     "deny",
     "needs_user",
     "failed",
     "not_started",
+    "superseded",
   ] as const);
   const cause = nullableEnum(item.cause, `${path}.cause`, [
     "unavailable",
@@ -4089,10 +4096,44 @@ function decodePermissionReview(
       (new TextEncoder().encode(reason).length > 512 ||
         reason.trim().length === 0 ||
         /[\u0000-\u001f\u007f]/u.test(reason))) ||
-    (outcome === "failed" || outcome === "not_started") !== (reason === null)
+    (outcome === "failed" ||
+      outcome === "not_started" ||
+      outcome === "superseded") !==
+      (reason === null)
   )
     fail(path, "invalid permission review summary");
-  return { outcome, cause, reason };
+  const durationMs = nullableDecimalString(
+    item.durationMs,
+    `${path}.durationMs`,
+  );
+  let usage: NonNullable<UiRecord["review"]>["usage"] = null;
+  if (item.usage !== null) {
+    const used = object(item.usage, `${path}.usage`, [
+      "input",
+      "output",
+      "cacheRead",
+      "cacheCreation",
+    ]);
+    usage = {
+      input: wireId(used.input, `${path}.usage.input`),
+      output: wireId(used.output, `${path}.usage.output`),
+      cacheRead: wireId(used.cacheRead, `${path}.usage.cacheRead`),
+      cacheCreation: wireId(used.cacheCreation, `${path}.usage.cacheCreation`),
+    };
+  }
+  // A request never reviewed spent nothing; a superseded review ended
+  // before any reply counted, and names no cause of its own.
+  if (
+    (outcome === "not_started" && (durationMs !== null || usage !== null)) ||
+    (outcome === "superseded" && (cause !== null || usage !== null)) ||
+    (durationMs !== null &&
+      usage === null &&
+      (outcome === "allow_once" ||
+        outcome === "deny" ||
+        outcome === "needs_user"))
+  )
+    fail(path, "invalid permission review spending");
+  return { outcome, cause, reason, durationMs, usage };
 }
 function decodeUiRecord(value: unknown, path: string): UiRecord {
   const hasAnchor = Object.hasOwn(record(value, path), "afterOutputCount");
@@ -4183,6 +4224,12 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
       review.reason !== reviewReason)
   )
     fail(path, "review summary must match reviewer decision");
+  if (
+    review?.outcome === "superseded" &&
+    answeredBy !== "user" &&
+    state !== "cancelled"
+  )
+    fail(path, "a superseded review belongs to a person's answer or a stop");
   return {
     review,
     ...(hasAnchor
@@ -4586,6 +4633,7 @@ function decodeTask(
     "approvalResult",
     "permissionReviewState",
     "permissionReviewExplanation",
+    "permissionReviewStartedAtUnixMs",
     "binding",
     "modelIntent",
     "modelSelectionAvailability",
@@ -4813,6 +4861,21 @@ function decodeTask(
       );
     permissionReviewExplanation = { cause, reason };
   }
+  const permissionReviewStartedAtUnixMs =
+    item.permissionReviewStartedAtUnixMs === null
+      ? null
+      : positiveWireId(
+          item.permissionReviewStartedAtUnixMs,
+          `${path}.permissionReviewStartedAtUnixMs`,
+        );
+  if (
+    permissionReviewStartedAtUnixMs !== null &&
+    permissionReviewState !== "reviewing"
+  )
+    fail(
+      `${path}.permissionReviewStartedAtUnixMs`,
+      "expected a start only for a review under way",
+    );
   if (
     (approvalMode === "full_access") !==
       (permissionProfile === "full_access") ||
@@ -5206,6 +5269,7 @@ function decodeTask(
     approvalResult,
     permissionReviewState,
     permissionReviewExplanation,
+    permissionReviewStartedAtUnixMs,
     binding,
     modelIntent,
     modelSelectionAvailability,

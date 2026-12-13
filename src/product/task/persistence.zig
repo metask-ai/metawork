@@ -1351,6 +1351,10 @@ pub const ReviewWire = struct {
     outcome: []const u8,
     cause: ?[]const u8,
     reason: ?[]const u8,
+    /// How long the request was under review; absent before version 28.
+    duration_ms: ?u64 = null,
+    /// What the reviewer's model reported using; absent when it never replied.
+    usage: ?UsageWire = null,
 };
 
 pub const UiRecordWire = struct {
@@ -1575,6 +1579,13 @@ pub fn projectTask(
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,
                 .reason = review.reasonText(),
+                .duration_ms = review.duration_ms,
+                .usage = if (review.usage) |usage| .{
+                    .input_tokens = usage.input_tokens,
+                    .output_tokens = usage.output_tokens,
+                    .cache_read_input_tokens = usage.cache_read_input_tokens,
+                    .cache_creation_input_tokens = usage.cache_creation_input_tokens,
+                } else null,
             } else null,
             .detail = record.detailSlice(),
             .item_count = record.item_count,
@@ -3112,6 +3123,13 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         var audit = task_state.UiRecord.Review{
             .outcome = parseEnum(task_state.UiRecord.ReviewOutcome, review.outcome).?,
             .cause = if (review.cause) |cause| parseEnum(task_state.UiRecord.ReviewCause, cause).? else null,
+            .duration_ms = review.duration_ms,
+            .usage = if (review.usage) |usage| .{
+                .input_tokens = usage.input_tokens,
+                .output_tokens = usage.output_tokens,
+                .cache_read_input_tokens = usage.cache_read_input_tokens,
+                .cache_creation_input_tokens = usage.cache_creation_input_tokens,
+            } else null,
         };
         if (review.reason) |reason| {
             @memcpy(audit.reason[0..reason.len], reason);
@@ -4643,8 +4661,17 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
             if (!validText(reason, 512, false) or std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.Invalid;
             for (reason) |byte| if (byte < 0x20 or byte == 0x7f) return error.Invalid;
         }
-        if ((outcome == .failed or outcome == .not_started) and review.reason != null) return error.Invalid;
+        if ((outcome == .failed or outcome == .not_started or outcome == .superseded) and review.reason != null) return error.Invalid;
         if ((outcome == .allow_once or outcome == .deny or outcome == .needs_user) and review.reason == null) return error.Invalid;
+        // A request that never reached the reviewer has no review time and
+        // no usage; one that was superseded ended before any reply counted.
+        if (outcome == .not_started and (review.duration_ms != null or review.usage != null)) return error.Invalid;
+        if (outcome == .superseded and (review.cause != null or review.usage != null)) return error.Invalid;
+        // The reviewer's own decisions and concerns are replies: they
+        // report what they used whenever a duration is known (version 28 on).
+        if ((outcome == .allow_once or outcome == .deny or outcome == .needs_user) and review.duration_ms != null and review.usage == null) return error.Invalid;
+        // Superseded only describes a person's answer, or the Run ending.
+        if (outcome == .superseded and !(std.mem.eql(u8, record.answered_by orelse "", "user") or std.mem.eql(u8, record.state, "cancelled"))) return error.Invalid;
         if (record.answered_by != null and std.mem.eql(u8, record.answered_by.?, "reviewer")) {
             if (!std.mem.eql(u8, review.outcome, if (std.mem.eql(u8, record.state, "denied")) "deny" else "allow_once")) return error.Invalid;
             if (record.review_reason == null or review.reason == null or !std.mem.eql(u8, record.review_reason.?, review.reason.?)) return error.Invalid;
@@ -7455,6 +7482,78 @@ test "restored history allocates actual contents without Run execution and prese
     try std.testing.checkAllAllocationFailures(std.testing.allocator, restoreHistoryAllocationCase, .{true});
     // This is a history record memory bound, independent of the input capacity.
     try std.testing.expect(@sizeOf(task_state.RunRecord) < 4096);
+}
+
+test "a review audit keeps its time and usage, and refuses combinations no review produces" {
+    var runs = [_]RunWire{reviewTestRun()};
+    var task = reviewTestTask();
+    task.runs = &runs;
+    const spent: UsageWire = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 };
+    var record = UiRecordWire{
+        .request_id = 1,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "allowed_once",
+        .detail = "Bash",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+        .answered_by = "user",
+        .review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm this publication.", .duration_ms = 3_250, .usage = spent },
+    };
+    try validateReviewAudit(record, task);
+    const restored = restoreUiRecord(record);
+    try std.testing.expectEqual(@as(?u64, 3_250), restored.review.?.duration_ms);
+    try std.testing.expectEqual(@as(u64, 11), restored.review.?.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u64, 2), restored.review.?.usage.?.cache_creation_input_tokens);
+    // Written before version 28: neither field.
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm this publication." };
+    try validateReviewAudit(record, task);
+    // A decision that reports its time reports what its reply used.
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm this publication.", .duration_ms = 3_250 };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    // A failure may have spent tokens, or not.
+    record.review = .{ .outcome = "failed", .cause = "invalid_response", .reason = null, .duration_ms = 60_000, .usage = spent };
+    try validateReviewAudit(record, task);
+    record.review = .{ .outcome = "failed", .cause = "timeout", .reason = null, .duration_ms = 60_000 };
+    try validateReviewAudit(record, task);
+    // Never reviewed: no time, no usage.
+    record.review = .{ .outcome = "not_started", .cause = "sensitive_location", .reason = null, .duration_ms = 1 };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    record.review = .{ .outcome = "not_started", .cause = "sensitive_location", .reason = null, .usage = spent };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    // Superseded: a person answered first, or the Run ended.
+    record.review = .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 1_500 };
+    try validateReviewAudit(record, task);
+    try std.testing.expectEqual(task_state.UiRecord.ReviewOutcome.superseded, restoreUiRecord(record).review.?.outcome);
+    record.state = "cancelled";
+    record.answered_by = null;
+    try validateReviewAudit(record, task);
+    record.state = "allowed_once";
+    record.answered_by = "user";
+    for ([_]ReviewWire{
+        .{ .outcome = "superseded", .cause = "state_changed", .reason = null },
+        .{ .outcome = "superseded", .cause = null, .reason = "No reason." },
+        .{ .outcome = "superseded", .cause = null, .reason = null, .usage = spent },
+    }) |review| {
+        record.review = review;
+        try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    }
+    // Never on a step nobody answered: a review was handed over first.
+    runs[0].permission_interaction = "noninteractive";
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm.", .duration_ms = 900, .usage = spent };
+    record.state = "unanswered";
+    record.answered_by = null;
+    try validateReviewAudit(record, task);
+    record.review = .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 900 };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    runs[0].permission_interaction = "interactive";
+    record.state = "allowed_once";
+    // Never on the reviewer's own answer.
+    record.answered_by = "reviewer";
+    record.review_reason = "Bounded.";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
 }
 
 test "permission handoff summary survives user and cancellation history without reviewer attribution" {

@@ -101,7 +101,12 @@ pub const PermissionReviewIdentity = struct {
 
 pub const PermissionReviewState = struct {
     pub const Observation = struct {
+        /// Boot-clock milliseconds when review began: the review's duration
+        /// counts from here, whether or not anything is logged.
         started_ms: ?u64 = null,
+        /// The same moment on the wall clock, published while the review
+        /// runs so the card can say how long it has taken. Process-only.
+        started_unix_ms: ?u64 = null,
         tool_namespace: ?agent.PermissionToolNamespace = null,
     };
     pub const Phase = enum { idle, reviewing, needs_user };
@@ -109,12 +114,27 @@ pub const PermissionReviewState = struct {
     /// leaves the request to a person without asking the reviewer.
     pub const Cause = enum { unavailable, reviewer_concern, rejection_limit, context_incomplete, timeout, call_failed, invalid_response, capacity, input_changed, state_changed, sensitive_location, unverifiable_target };
     pub const rejection_limit = 3;
-    pub const Outcome = enum { allow_once, deny, needs_user, failed, not_started };
+    /// `superseded`: the request was answered or ended while the reviewer
+    /// still held it, so the review no longer counts. Not a failure.
+    pub const Outcome = enum { allow_once, deny, needs_user, failed, not_started, superseded };
+    /// Tokens the review's model call reported.
+    pub const Usage = struct {
+        input_tokens: u64 = 0,
+        output_tokens: u64 = 0,
+        cache_read_input_tokens: u64 = 0,
+        cache_creation_input_tokens: u64 = 0,
+    };
     pub const Audit = struct {
         outcome: Outcome,
         cause: ?Cause = null,
         reason: [512]u8 = @splat(0),
         reason_len: usize = 0,
+        /// How long the request was under review. Null when it never
+        /// reached the reviewer (`not_started`) or no clock was available.
+        duration_ms: ?u64 = null,
+        /// Null unless the model replied; a reply that was no decision is
+        /// still paid for.
+        usage: ?Usage = null,
 
         pub fn reasonText(self: *const Audit) ?[]const u8 {
             return if (self.reason_len == 0) null else self.reason[0..self.reason_len];
@@ -122,7 +142,14 @@ pub const PermissionReviewState = struct {
     };
     /// Reason must already have passed the Host text projection. Borrowed only
     /// for settle; the audit is copied only when the request resolves.
-    pub const Explanation = struct { cause: Cause = .unavailable, reason: []const u8 = "" };
+    pub const Explanation = struct {
+        cause: Cause = .unavailable,
+        reason: []const u8 = "",
+        /// Measured by the caller, which holds the clock; kept only for a
+        /// request that reached the reviewer.
+        duration_ms: ?u64 = null,
+        usage: ?Usage = null,
+    };
 
     observation: Observation = .{},
     audit: ?Audit = null,
@@ -158,6 +185,10 @@ pub const PermissionReviewState = struct {
         if (self.phase == .needs_user and self.settled_request_id == request_id) return;
         var audit = self.audit orelse Audit{ .outcome = if (self.phase == .reviewing) .failed else .not_started };
         audit.cause = explanation.cause;
+        if (self.phase == .reviewing) {
+            if (explanation.duration_ms) |value| audit.duration_ms = value;
+            if (explanation.usage) |value| audit.usage = value;
+        }
         if (explanation.cause == .reviewer_concern or explanation.cause == .rejection_limit) {
             audit.outcome = if (explanation.cause == .rejection_limit) .deny else .needs_user;
             if (explanation.reason.len <= audit.reason.len) {
@@ -177,9 +208,19 @@ pub const PermissionReviewState = struct {
         }
     }
 
-    pub fn auditFor(self: *const PermissionReviewState, run_id: u64, request_id: u64) ?Audit {
-        if (self.phaseForRequest(run_id, request_id) == .idle) return null;
-        return self.audit orelse Audit{ .outcome = .failed, .cause = .state_changed };
+    /// The review audit a record of this request carries. `now_ms` is the
+    /// boot clock the review's start was read from.
+    pub fn auditFor(self: *const PermissionReviewState, run_id: u64, request_id: u64, now_ms: ?u64) ?Audit {
+        return switch (self.phaseForRequest(run_id, request_id)) {
+            .idle => null,
+            .needs_user => self.audit orelse Audit{ .outcome = .failed, .cause = .state_changed },
+            // The reviewer's own answer arrives with its audit already set.
+            // Anything else ended the request first: the review is void.
+            .reviewing => self.audit orelse Audit{
+                .outcome = .superseded,
+                .duration_ms = if (self.observation.started_ms) |start| if (now_ms) |now| now -| start else null else null,
+            },
+        };
     }
 
     pub fn matches(self: *const PermissionReviewState, identity: PermissionReviewIdentity) bool {
@@ -435,6 +476,36 @@ test "permission review first settlement keeps its reason and invalidation scrub
     for (state.reason) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
     state.settle(10, .{ .cause = .timeout, .reason = "Must not publish this as a model concern" });
     try std.testing.expectEqual(@as(usize, 0), state.reason_len);
+}
+
+test "a request answered while the reviewer holds it records the review as superseded, with its time" {
+    const Outcome = PermissionReviewState.Outcome;
+    const Cause = PermissionReviewState.Cause;
+    var state = PermissionReviewState{};
+    state.phase = .reviewing;
+    state.identity = .{ .task_id = 1, .run_id = 7, .run_generation = 1, .execution_generation = 1, .binding_epoch = 1, .workspace_epoch = 1, .route_id = 1, .request_id = 1, .policy_generation = 1, .delegation_generation = state.generation };
+    state.observation = .{ .started_ms = 1_000, .started_unix_ms = 1_700_000_000_000 };
+    const superseded = state.auditFor(7, 1, 4_250).?;
+    try std.testing.expectEqual(Outcome.superseded, superseded.outcome);
+    try std.testing.expectEqual(@as(?Cause, null), superseded.cause);
+    try std.testing.expectEqual(@as(?u64, 3_250), superseded.duration_ms);
+    try std.testing.expect(superseded.usage == null and superseded.reasonText() == null);
+    try std.testing.expectEqual(@as(?u64, null), state.auditFor(7, 1, null).?.duration_ms);
+    // The reviewer's own answer keeps the audit it set.
+    state.audit = .{ .outcome = .deny, .duration_ms = 900, .usage = .{ .input_tokens = 3 } };
+    try std.testing.expectEqual(Outcome.deny, state.auditFor(7, 1, 4_250).?.outcome);
+    try std.testing.expectEqual(@as(?u64, 900), state.auditFor(7, 1, 4_250).?.duration_ms);
+    state.audit = null;
+    // A handover keeps what was measured; a request never reviewed has none.
+    state.settle(1, .{ .cause = .timeout, .duration_ms = 60_000, .usage = .{ .output_tokens = 2 } });
+    const failed = state.auditFor(7, 1, 99_000).?;
+    try std.testing.expectEqual(Outcome.failed, failed.outcome);
+    try std.testing.expectEqual(@as(?u64, 60_000), failed.duration_ms);
+    try std.testing.expectEqual(@as(u64, 2), failed.usage.?.output_tokens);
+    var idle = PermissionReviewState{};
+    idle.settle(2, .{ .cause = .sensitive_location, .duration_ms = 5 });
+    try std.testing.expectEqual(Outcome.not_started, idle.audit.?.outcome);
+    try std.testing.expect(idle.audit.?.duration_ms == null and idle.audit.?.usage == null);
 }
 
 test "permission review projection is bound to the current request and live identity" {
