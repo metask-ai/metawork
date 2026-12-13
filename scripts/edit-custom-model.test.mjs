@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editCustomModel } from "../frontend/src/app/edit-custom-model.ts";
+import { editCustomModel } from "../frontend/src/features/models/edit-custom-model.ts";
 import { inspectModelEndpoint } from "../frontend/src/features/settings/model-connection.ts";
 import {
   declareImageInput,

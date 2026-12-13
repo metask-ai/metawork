@@ -1,11 +1,14 @@
-import type { BridgeClient } from "../services/client.ts";
-import type { CustomProviderView, ModelsView } from "../contracts/contracts.ts";
+import type { BridgeClient } from "../../services/client.ts";
+import type {
+  CustomProviderView,
+  ModelsView,
+} from "../../contracts/contracts.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,
   ModelEditPart,
-} from "../stores/custom-model-edit.ts";
-import { declareImageInput } from "../stores/model-declaration.ts";
+} from "../../stores/custom-model-edit.ts";
+import { declareImageInput } from "../../stores/model-declaration.ts";
 
 type Client = Pick<
   BridgeClient,
