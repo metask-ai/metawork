@@ -16982,6 +16982,36 @@ const RecoveryContract = struct {
     }
 };
 
+test "an explicit Run whose rebind meets MCP applying gets MCP's refusal and keeps its Session (D3)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const session = task.runtime.attachedConst().?.binding.route_id;
+    var destroys: RecoveryContract.DestroyCalls = .{};
+    destroys.install();
+    const exports = RecoveryContract.counter("checkpoint_exports");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    c.runtime.mcp_operation.phase = .apply;
+    c.runtime.sessions_mutex.unlock(std.testing.io);
+    defer {
+        c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
+        c.runtime.mcp_operation.phase = .idle;
+        c.runtime.sessions_mutex.unlock(std.testing.io);
+    }
+    // The Run needs the Task's intent rebound; MCP holds restores back. The
+    // command gets MCP's own refusal before anything of the rebind starts.
+    try std.testing.expectError(error.McpRestoreBusy, c.control.runTask(task.durable.id, .{ .text = "on the other model" }));
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
+    try std.testing.expectEqual(session, task.runtime.attachedConst().?.binding.route_id);
+    try std.testing.expectEqual(exports, RecoveryContract.counter("checkpoint_exports"));
+    try std.testing.expectEqual(restores, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqual(@as(usize, 0), destroys.count.load(.acquire));
+}
+
 test "recovery contract: a restore runs on the inputs it froze at admission (PA §4.6)" {
     var c: RecoveryContract = undefined;
     try c.init(.{});

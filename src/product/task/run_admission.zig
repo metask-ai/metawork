@@ -1375,7 +1375,7 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                 break :rebind .{ .rebind = .{
                     .candidate = candidate,
                     .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
-                    .queued = admission.origin == .queued,
+                    .asks_mcp = admission.stage == .rebind,
                 } };
             });
             var published = false;

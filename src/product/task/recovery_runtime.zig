@@ -1482,12 +1482,15 @@ pub const RestoreOrigin = union(enum) {
     /// transitional (PR 3 removes it).
     approval: u64,
     /// A Run's rebind to the Task's intent, with the candidate its binding
-    /// need resolved: a message's (no source), a continuation's (its source
-    /// Run) or a compaction's. Only the rebind's own checks apply.
+    /// need resolved: a message's or an explicit Run's (no source), a
+    /// continuation's (its source Run) or a compaction's. Only the rebind's
+    /// own checks apply. A message's and an explicit Run's ask MCP first
+    /// (`asks_mcp`), as the restore entries did for every rebind but a
+    /// continuation's.
     rebind: struct {
         candidate: models_contract.OwnedSourceCandidate,
         continuation_source_id: ?u64 = null,
-        queued: bool = false,
+        asks_mcp: bool = false,
     },
 };
 
@@ -1508,7 +1511,7 @@ pub const RestoreAdmission = struct {
         user,
         queued,
         approval: u64,
-        rebind: struct { continuation_source_id: ?u64, queued: bool },
+        rebind: struct { continuation_source_id: ?u64, asks_mcp: bool },
     };
 
     pub const Stage = enum {
@@ -1532,7 +1535,7 @@ pub const RestoreAdmission = struct {
             .rebind => |rebind| .{
                 .task_id = task_id,
                 .binding_epoch = binding_epoch,
-                .origin = .{ .rebind = .{ .continuation_source_id = rebind.continuation_source_id, .queued = rebind.queued } },
+                .origin = .{ .rebind = .{ .continuation_source_id = rebind.continuation_source_id, .asks_mcp = rebind.asks_mcp } },
                 .stage = .rebind,
                 .plan = .rebind,
                 .candidate = rebind.candidate,
@@ -1552,12 +1555,13 @@ pub const RestoreAdmission = struct {
         };
     }
 
-    /// A queued message's restore asks MCP first whether it holds restores
-    /// back: a wait, not a failure (D3).
-    fn queuedRestore(self: *const RestoreAdmission) bool {
+    /// A queued message's restore, and a message's or an explicit Run's
+    /// rebind, ask MCP first whether it holds restores back, and report it as
+    /// MCP's own refusal: a queued message waits on it (D3).
+    fn asksMcp(self: *const RestoreAdmission) bool {
         return switch (self.origin) {
             .queued => true,
-            .rebind => |rebind| rebind.queued,
+            .rebind => |rebind| rebind.asks_mcp,
             else => false,
         };
     }
@@ -1631,7 +1635,7 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
     const task_id = admission.task_id;
     while (true) switch (admission.stage) {
         .entry => {
-            if (admission.queuedRestore() and runtimeAdmission(facts.authority) == .busy)
+            if (admission.asksMcp() and runtimeAdmission(facts.authority) == .busy)
                 return .{ .ended = .{ .refused = error.McpRestoreBusy } };
             switch (admission.origin) {
                 .user, .queued => if (userRestoreBlocker(self, task_id, facts.shutting_down)) |err|
@@ -1673,7 +1677,7 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
             }
         },
         .rebind => {
-            if (admission.queuedRestore() and admission.origin == .rebind and runtimeAdmission(facts.authority) == .busy)
+            if (admission.asksMcp() and admission.origin == .rebind and runtimeAdmission(facts.authority) == .busy)
                 return .{ .ended = .{ .refused = error.McpRestoreBusy } };
             const rebind = modelRebindFacts(self, task_id) catch |err| return .{ .ended = .{ .refused = admission.refusal(err) } };
             if (!rebind.attached) {
@@ -1694,7 +1698,7 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
                 .workspace_id = rebind.workspace_id,
                 .workspace_epoch = rebind.workspace_epoch,
                 .source_execution_generation = rebind.execution_generation,
-                .recheck_mcp = admission.queuedRestore(),
+                .recheck_mcp = admission.asksMcp(),
             } } } };
         },
         .inputs => unreachable,
@@ -1738,7 +1742,7 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
             },
         },
         .inputs => switch (outcome.restore_inputs) {
-            .refused => |err| return .{ .refused = if (err == error.McpRestoreBusy and admission.queuedRestore()) err else admission.refusal(err) },
+            .refused => |err| return .{ .refused = if (err == error.McpRestoreBusy and admission.asksMcp()) err else admission.refusal(err) },
             .ready => |ready| {
                 var inputs = ready;
                 defer inputs.candidate.deinit();
