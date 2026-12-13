@@ -170,7 +170,7 @@ function permissionRequest(requestId = "11") {
  * holds each wait for a committed view, which the test ends; `sent` records
  * the approval commands the transport was given, answered by `replies`.
  */
-async function renderApp(ctx, { task = {}, replies = {} } = {}) {
+async function renderApp(ctx, { task = {}, replies = {}, client = {} } = {}) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -189,6 +189,7 @@ async function renderApp(ctx, { task = {}, replies = {} } = {}) {
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
     onFileDrop: () => () => {},
+    ...client,
   }))
     ctx.mock.method(BridgeClient.prototype, name, fn);
   const sent = [];
@@ -240,23 +241,25 @@ async function renderApp(ctx, { task = {}, replies = {} } = {}) {
     await raise("onReady", true);
     await raise("onStatus", { kind: "connected", recovered: false });
   };
+  /** Opens the Task from the list, and the Host shows it. */
+  const openTask = async () => {
+    const entry = await waitFor(() => {
+      const found = document.querySelector('[data-task-id="3"]');
+      assert.ok(found, "the Task is listed");
+      return found;
+    });
+    await act(async () =>
+      fireEvent.click(entry.querySelector("button") ?? entry),
+    );
+    await publish();
+    await waitFor(() =>
+      assert.ok(document.getElementById("task-approval-mode-3")),
+    );
+  };
   await connect("1");
-  const entry = await waitFor(() => {
-    const found = document.querySelector('[data-task-id="3"]');
-    assert.ok(found, "the Task is listed");
-    return found;
-  });
-  await act(async () =>
-    fireEvent.click(entry.querySelector("button") ?? entry),
-  );
-  await publish();
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".commandbar-task")?.textContent ?? "",
-      /Approval task/,
-    ),
-  );
+  await openTask();
   return {
+    openTask,
     snapshot,
     source,
     sent,
@@ -277,8 +280,16 @@ async function renderApp(ctx, { task = {}, replies = {} } = {}) {
   };
 }
 
-const modeTrigger = () =>
-  screen.getByRole("combobox", { name: t("permission.task.label") });
+/**
+ * The open Task's approval mode menu. A new task's draft has a menu of its
+ * own with the same name: this is the one with the Task's id, and its
+ * absence fails.
+ */
+const modeTrigger = () => {
+  const trigger = document.getElementById("task-approval-mode-3");
+  assert.ok(trigger, "the Task's approval mode menu is shown");
+  return trigger;
+};
 
 async function chooseMode(label) {
   const user = userEvent.setup({ document });
@@ -434,8 +445,9 @@ async function answeredInNewerGeneration(ctx, settle) {
   await chooseMode(/Full access/);
   assert.equal(modeTrigger().disabled, true);
   await app.connect("2");
+  await app.openTask();
   // The new generation starts with no request of the old one.
-  await waitFor(() => assert.equal(modeTrigger().disabled, false));
+  assert.equal(modeTrigger().disabled, false);
   assert.equal(modeStatus(), null);
   await act(async () => settle(reply));
   assert.equal(app.refreshes.length, 0);
@@ -564,15 +576,16 @@ test("the approval step follows the account's: its announcement is the one read"
   assert.equal(announced?.textContent, t("permission.change.not_confirmed"));
 });
 
-test("an approval change holds the Task's other mutations while it is in flight", async (ctx) => {
-  const reply = deferred();
+/** The Task, with its Run done, so that it could be compacted. */
+async function renderIdleTask(ctx, replies, client) {
   const app = await renderApp(ctx, {
     task: {
       currentRunPhase: null,
       activeOperation: null,
       compactBlocker: null,
     },
-    replies: { [setModeCommand]: () => reply.promise },
+    replies,
+    client,
   });
   Object.assign(app.source.runs[0], {
     phase: "completed",
@@ -593,23 +606,53 @@ test("an approval change holds the Task's other mutations while it is in flight"
   });
   app.source.currentRunId = null;
   await app.publish();
-  const compact = async () => {
-    const input = screen.getByRole("combobox", { name: "" });
-    fireEvent.change(input, { target: { value: "/compact" } });
-    const option = await screen.findByRole("option", {
-      name: /Compact context/,
-    });
-    const disabled = option.getAttribute("aria-disabled") === "true";
-    fireEvent.change(input, { target: { value: "" } });
-    return disabled;
-  };
-  assert.equal(await compact(), false);
+  return app;
+}
+
+/**
+ * Whether the Composer offers /compact as disabled: one of the readers of
+ * taskMutationPending (the attachment removal is the other). Typing in the
+ * Composer waits for views of its own; they are ended here.
+ */
+async function compactDisabled(app) {
+  const input = screen.getByRole("combobox", { name: "" });
+  fireEvent.change(input, { target: { value: "/compact" } });
+  const option = await screen.findByRole("option", {
+    name: /Compact context/,
+  });
+  const disabled = option.getAttribute("aria-disabled") === "true";
+  fireEvent.change(input, { target: { value: "" } });
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+  });
+  return disabled;
+}
+
+test("the Renderer's own approval request holds the Task's other mutations", async (ctx) => {
+  const reply = deferred();
+  const app = await renderIdleTask(ctx, {
+    [setModeCommand]: () => reply.promise,
+  });
+  assert.equal(await compactDisabled(app), false);
   await chooseMode(/Full access/);
-  // The Renderer's own request holds the Task.
-  assert.equal(await compact(), true);
-  await act(async () => reply.resolve(accepted()));
-  // So does the Host's change, once its snapshot shows it. (Typing in the
-  // Composer waits for views of its own: this test ends them all.)
+  assert.equal(await compactDisabled(app), true);
+  // Rejected: the request ends, and with it the hold.
+  await act(async () =>
+    reply.resolve({
+      accepted: false,
+      taskId: "3",
+      approvalRevision: null,
+      reason: "busy",
+    }),
+  );
+  await waitFor(() => assert.equal(modeTrigger().disabled, false));
+  assert.equal(await compactDisabled(app), false);
+});
+
+test("the Host's approval change holds the Task's other mutations", async (ctx) => {
+  const app = await renderIdleTask(ctx);
+  assert.equal(await compactDisabled(app), false);
+  // A change this Renderer did not ask for (another window's).
   Object.assign(app.source, {
     availableApprovalModes: [],
     approvalChange: {
@@ -619,10 +662,7 @@ test("an approval change holds the Task's other mutations while it is in flight"
     },
   });
   await app.publish();
-  await act(async () => {
-    for (const gate of app.refreshes) gate.resolve();
-  });
-  assert.equal(await compact(), true);
+  assert.equal(await compactDisabled(app), true);
   Object.assign(app.source, {
     approvalMode: "full_access",
     approvalRevision: "2",
@@ -631,7 +671,100 @@ test("an approval change holds the Task's other mutations while it is in flight"
     availableApprovalModes: ["manual", "auto_review", "full_access"],
   });
   await app.publish();
-  assert.equal(await compact(), false);
+  assert.equal(await compactDisabled(app), false);
+  assert.deepEqual(app.sent, []);
+});
+
+/** An attachment of the Composer's draft, as the Host hands it over. */
+const attachment = (letter) => ({
+  token: letter.repeat(48),
+  kind: "file",
+  displayName: `${letter}.html`,
+  sizeBytes: "3",
+});
+
+/**
+ * The Task with two files added to its draft: `releases` records each
+ * removal the Composer sent to the Host.
+ */
+async function renderDraftWithFiles(ctx, replies) {
+  const releases = [];
+  const app = await renderIdleTask(ctx, replies, {
+    createAttachmentAdd: () => ({
+      run: async () => ({
+        status: "ready",
+        attachments: [attachment("a"), attachment("b")],
+      }),
+      handoff: (commit) => commit(),
+      cancel: async () => ({ status: "cleaned", released: true }),
+    }),
+    releaseAttachment: async (token) => {
+      releases.push(token);
+      return { released: true };
+    },
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Add to message" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add files" }));
+  await screen.findByRole("button", { name: "Remove a.html" });
+  return { app, releases };
+}
+
+/** Removes a.html as a person would, and says whether the button let them. */
+function removeFirstFile() {
+  const remove = screen.getByRole("button", { name: "Remove a.html" });
+  const enabled = !remove.disabled;
+  fireEvent.click(remove);
+  return enabled;
+}
+
+test("an approval change holds the Composer's attachment removal", async (ctx) => {
+  const { app, releases } = await renderDraftWithFiles(ctx);
+  // The Host shows a change this Renderer did not ask for.
+  Object.assign(app.source, {
+    availableApprovalModes: [],
+    approvalChange: {
+      revision: "2",
+      targetMode: "full_access",
+      state: "pending",
+    },
+  });
+  await app.publish();
+  assert.equal(removeFirstFile(), true);
+  await act(async () => {});
+  assert.deepEqual(releases, []);
+  Object.assign(app.source, {
+    approvalMode: "full_access",
+    approvalRevision: "2",
+    approvalChange: null,
+    approvalResult: { revision: "2", outcome: "completed", reason: null },
+    availableApprovalModes: ["manual", "auto_review", "full_access"],
+  });
+  await app.publish();
+  assert.equal(removeFirstFile(), true);
+  await waitFor(() => assert.deepEqual(releases, ["a".repeat(48)]));
+});
+
+test("the Renderer's own approval request holds the Composer's attachment removal", async (ctx) => {
+  const reply = deferred();
+  const { releases } = await renderDraftWithFiles(ctx, {
+    [setModeCommand]: () => reply.promise,
+  });
+  await chooseMode(/Full access/);
+  assert.equal(removeFirstFile(), true);
+  await act(async () => {});
+  assert.deepEqual(releases, []);
+  await act(async () =>
+    reply.resolve({
+      accepted: false,
+      taskId: "3",
+      approvalRevision: null,
+      reason: "busy",
+    }),
+  );
+  await waitFor(() => assert.equal(modeTrigger().disabled, false));
+  assert.equal(removeFirstFile(), true);
+  await waitFor(() => assert.deepEqual(releases, ["a".repeat(48)]));
 });
 
 // The answer to a permission request (ApprovalPanel).
