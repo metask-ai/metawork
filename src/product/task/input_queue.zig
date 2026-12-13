@@ -415,6 +415,10 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
     {
         if (continuation == .unavailable) switch (continuation.unavailable) {
             .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
+                // D3 (§7 Q1): while MCP applies its configuration the
+                // Agent admits no restore. The message waits; MCP's apply
+                // ends with a wake, and the next pass restores.
+                if (authority.runtime_admission == .busy) return waitStep(self, task_id, index, .session_recovering);
                 if (beginInputPreparation(self, task_id, index)) {
                     const key = run_admission.OperationKey.of(task.input_submissions.items[index].submission.operationId());
                     const admission = run_admission.beginAdmission(self, task_id, .{ .queued = key }, task.durable.binding_epoch, .restore);
@@ -724,8 +728,26 @@ pub fn stopInputs(self: *Runtime, task_id: u64) bool {
     return changed or continuation_changed;
 }
 
+/// What an `admission_failed` was, for the log. The wire keeps that one
+/// reason for refusals that have none of their own; the log names who
+/// refused and how seriously. Null for a refusal no row names.
+fn admissionFailedLog(cause: ?anyerror) ?struct { level: log.Level, origin: log.Origin } {
+    const err = cause orelse return null;
+    return switch (task_policy.admissionError(err)) {
+        // A restore under way, or held back while MCP applies.
+        error.RestoreBusy, error.McpRestoreBusy => .{ .level = .info, .origin = .internal },
+        // The history store could not take the write, or its outcome is
+        // not known yet.
+        error.TaskPersistenceOutcomeUnknown, error.TaskPersistenceUnavailable => .{ .level = .warn, .origin = .environment },
+        error.TaskPersistenceFailed => .{ .level = .@"error", .origin = .environment },
+        error.RecoveryUnavailable => .{ .level = .warn, .origin = .unknown },
+        else => null,
+    };
+}
+
 pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
     if (cause) |err| if (err == error.OutOfMemory) return .@"error";
+    if (reason == .admission_failed) if (admissionFailedLog(cause)) |entry| return entry.level;
     return switch (reason) {
         .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
         .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
@@ -734,7 +756,8 @@ pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
     };
 }
 
-pub fn inputFailureOrigin(reason: SendInputReason) log.Origin {
+pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin {
+    if (reason == .admission_failed) if (admissionFailedLog(cause)) |entry| return entry.origin;
     return switch (reason) {
         .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
         .models_catalog_failed => .external_service,
@@ -770,7 +793,7 @@ pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: InputFailure, te
         .run_id = if (terminal_run) |run| @as(?u64, run.id) else null,
         .reason = failure.reason,
         .blocking_task_id = failure.blocking_task_id,
-        .origin = if (terminal) |value| value.origin else inputFailureOrigin(failure.reason),
+        .origin = if (terminal) |value| value.origin else inputFailureOrigin(failure.reason, failure.cause),
     });
 }
 
@@ -1261,7 +1284,7 @@ pub const InputCommand = enum { send, edit, retry };
 
 fn logInputRejected(self: *Runtime, task_id: u64, action: InputCommand, reason: SendInputReason, cause: ?anyerror) void {
     const sink = self.log_sink orelse return;
-    sink.record(inputFailureLevel(reason, cause), .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = inputFailureOrigin(reason) });
+    sink.record(inputFailureLevel(reason, cause), .@"input.rejected", .{ .task_id = task_id, .action = action, .reason = reason, .origin = inputFailureOrigin(reason, cause) });
 }
 
 /// A command refused before acceptance: the reason it reports is Task's,

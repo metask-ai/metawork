@@ -3122,8 +3122,8 @@ pub const Runtime = struct {
         return input_queue.inputFailureLevel(reason, cause);
     }
 
-    pub fn inputFailureOrigin(reason: SendInputReason) log.Origin {
-        return input_queue.inputFailureOrigin(reason);
+    pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin {
+        return input_queue.inputFailureOrigin(reason, cause);
     }
 
     pub fn recordInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) void {

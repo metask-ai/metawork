@@ -15377,6 +15377,99 @@ test "file delivery Run authority survives preparation changes until worker and 
     try std.testing.expectEqual(@as(usize, 1), probe.released);
 }
 
+/// The next wake the Product has asked for, then the pass it runs. Waits on
+/// the wake itself, bounded by time, never by a count of drains.
+fn awaitWakeAndDrain(wake_loop: *fixture.LifecycleWakeLoop, control: *product_control.Runtime) !void {
+    const started = std.Io.Timestamp.now(std.testing.io, .awake);
+    while (wake_loop.pending.load(.acquire) == 0) {
+        if (started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).toSeconds() > 60) return error.WakeNeverCame;
+        std.Thread.yield() catch {};
+    }
+    try wake_loop.drain(control);
+}
+
+/// Every wake already asked for, and nothing more.
+fn drainPendingWakes(wake_loop: *fixture.LifecycleWakeLoop, control: *product_control.Runtime) !void {
+    while (wake_loop.pending.load(.acquire) != 0) try wake_loop.drain(control);
+}
+
+test "a queued message waits while MCP applies its configuration and restores on the wake after (D3)" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var wake_loop: fixture.LifecycleWakeLoop = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1, .event_ready_notifier = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.agentWake } });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try waitInitialTaskCatalog(&control, task_id);
+    // The Task gives up its Session: the next message needs a restore.
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    while (!(task.runtime.attachment == .detached and task.runtime.close_thread == null))
+        try awaitWakeAndDrain(&wake_loop, &control);
+    try drainPendingWakes(&wake_loop, &control);
+
+    // MCP applies its configuration: the Agent admits no restore meanwhile.
+    runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    runtime.mcp_operation.phase = .apply;
+    runtime.sessions_mutex.unlock(std.testing.io);
+    // A failed expectation below must not leave the apply for shutdown.
+    defer {
+        runtime.sessions_mutex.lockUncancelable(std.testing.io);
+        runtime.mcp_operation.phase = .idle;
+        runtime.sessions_mutex.unlock(std.testing.io);
+    }
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    const accepted = try control.sendInput("d3-queued", task_id, .{ .text = "sent while MCP applies" });
+    try std.testing.expectEqual(.accepted, accepted.outcome);
+    // However many wakes come meanwhile, the message only waits.
+    try drainPendingWakes(&wake_loop, &control);
+    control.syncLifecycle();
+    const waiting = findSubmission(task, "d3-queued").?;
+    try std.testing.expectEqual(.waiting, waiting.state);
+    try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, waiting.waiting_reason.?);
+    try std.testing.expect(!waiting.preparation_attempted);
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    try std.testing.expect(task.runtime.attachment == .detached);
+
+    // The apply settles. Its owner wakes the Application once
+    // (mcp_management_coordinator.zig, `host.notify()` when the apply job
+    // ends); here that wake is the loop's. From here on only the wakes the
+    // Product's own owners ask for move the message.
+    runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    runtime.mcp_operation.phase = .idle;
+    runtime.sessions_mutex.unlock(std.testing.io);
+    _ = fixture.LifecycleWakeLoop.wake(&wake_loop);
+    while (findSubmission(task, "d3-queued") != null) try awaitWakeAndDrain(&wake_loop, &control);
+    // One restore, and the message is the first Run of the restored Session.
+    try std.testing.expectEqual(attempts_before + 1, control.task_runtime.next_restore_attempt_id);
+    var run_id: ?u64 = null;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.submission) |submission| {
+        if (std.mem.eql(u8, submission.operationId(), "d3-queued")) run_id = run.id;
+    };
+    try std.testing.expect(run_id != null);
+    try waitTaskSnapshot(&control, "\"title\"", "\"outcome\":\"completed\"");
+}
+
 test "approval recovery waits for Session pressure and the MCP apply barrier" {
     try expectApprovalRecoveryWaitsForClose(false);
 }

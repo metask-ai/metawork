@@ -234,11 +234,13 @@ const input_admission_dispositions = struct {
         .{ .err = error.ProjectionCapacity, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
         .{ .err = error.OutOfMemory, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
         .{ .err = error.ExecutorShuttingDown, .queued_run = .{ .fail = .shutting_down }, .reason = .shutting_down },
-        // No reason of their own: D3 and the restore refusals below fail as
-        // `admission_failed`.
+        // No reason of their own: the refusals below report
+        // `admission_failed` on the wire.
         .{ .err = error.RestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceOutcomeUnknown, .queued_run = .{ .retry = .history_blocked }, .reason = .admission_failed },
-        .{ .err = error.McpRestoreBusy, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
+        // D3, changed in PR 2a (§7 Q1): a queued message waits while MCP
+        // applies its configuration; it failed as `admission_failed`.
+        .{ .err = error.McpRestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
         .{ .err = error.RecoveryUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceFailed, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
@@ -258,6 +260,27 @@ test "Product ownership: input admission dispositions are pinned (S0 table a)" {
             },
         }
         try std.testing.expectEqual(row.continuation_waits, task_policy_testing.dispose(.continuation_preparation, refusal) == .wait);
+    }
+}
+
+// The log of a message that failed as `admission_failed` names who refused
+// it and how seriously (PR 2a): the wire keeps the one reason.
+test "Product logs who refused an admission_failed message" {
+    const Row = struct { err: anyerror, level: product_log.Level, origin: product_log.Origin };
+    for ([_]Row{
+        .{ .err = error.RestoreBusy, .level = .info, .origin = .internal },
+        .{ .err = error.McpRestoreBusy, .level = .info, .origin = .internal },
+        .{ .err = error.TaskPersistenceOutcomeUnknown, .level = .warn, .origin = .environment },
+        .{ .err = error.TaskPersistenceUnavailable, .level = .warn, .origin = .environment },
+        .{ .err = error.TaskPersistenceFailed, .level = .@"error", .origin = .environment },
+        .{ .err = error.RecoveryUnavailable, .level = .warn, .origin = .unknown },
+        // A refusal no row names keeps today's entry.
+        .{ .err = error.TooManyFiles, .level = .@"error", .origin = .internal },
+    }) |row| {
+        errdefer std.debug.print("admission_failed row {s}\n", .{@errorName(row.err)});
+        try std.testing.expectEqual(.admission_failed, task_policy_testing.refusalReason(task_policy_testing.admissionError(row.err)));
+        try std.testing.expectEqual(row.level, task_runtime.Runtime.inputFailureLevel(.admission_failed, row.err));
+        try std.testing.expectEqual(row.origin, task_runtime.Runtime.inputFailureOrigin(.admission_failed, row.err));
     }
 }
 
