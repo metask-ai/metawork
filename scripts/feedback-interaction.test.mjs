@@ -92,6 +92,9 @@ const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
 );
+const { AccountRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/account.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
@@ -171,20 +174,26 @@ async function setup(
       if (controls.failRead) throw new Error("fixture sync unavailable");
       return productStateFixture(snapshot, scope);
     },
-    beginLogin: async () => {
+    "account.beginLogin": async () => {
       controls.attempts++;
       if (controls.invoke) return controls.invoke();
       // The intermediate errorCode=none commit was coalesced: same error remains.
       snapshot.revision = String(BigInt(snapshot.revision) + 2n);
       return ended("begin_login");
     },
-    retryAccountRefresh: async () => {
+    "account.retryRefresh": async () => {
       controls.attempts++;
       if (controls.invoke) return controls.invoke();
       return ended("retry_refresh");
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("account."))
+      ctx.mock.method(
+        AccountRequests.prototype,
+        name.slice("account.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,

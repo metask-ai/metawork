@@ -26,15 +26,7 @@ import { accountFeedback } from "./account-feedback.ts";
 import type { UpdateControls } from "./update-actions.ts";
 
 /** The Host requests of the account: the narrow port this feature uses. */
-type AccountHost = Pick<
-  BridgeClient,
-  | "beginLogin"
-  | "retryAccountRefresh"
-  | "refreshAccountSummary"
-  | "logout"
-  | "cancelAccountOperation"
-  | "openAccountRecharge"
->;
+type AccountHost = Pick<BridgeClient, "account">;
 
 /**
  * Writes the command bar's feedback. The account's entries are the
@@ -292,7 +284,7 @@ export function useAccountCommands(
 
   function cancelAccountOperation() {
     if (!cancellable) return;
-    runAccountCommand(() => client.cancelAccountOperation(), "account.cancel");
+    runAccountCommand(() => client.account.cancelOperation(), "account.cancel");
   }
 
   function openAccountRecharge() {
@@ -317,7 +309,7 @@ export function useAccountCommands(
             ),
           );
         try {
-          const result = await client.openAccountRecharge();
+          const result = await client.account.openRecharge();
           finish(!result.accepted);
         } catch {
           finish(true);
@@ -328,26 +320,18 @@ export function useAccountCommands(
   }
 
   return {
-    beginLogin: () => runAccountCommand(() => client.beginLogin()),
-    retryRefresh: () => runAccountCommand(() => client.retryAccountRefresh()),
+    beginLogin: () => runAccountCommand(() => client.account.beginLogin()),
+    retryRefresh: () => runAccountCommand(() => client.account.retryRefresh()),
     refreshSummary: () =>
-      runAccountCommand(() => client.refreshAccountSummary()),
-    logout: () => runAccountCommand(() => client.logout()),
+      runAccountCommand(() => client.account.refreshSummary()),
+    logout: () => runAccountCommand(() => client.account.logout()),
     cancel: cancelAccountOperation,
     openRecharge: openAccountRecharge,
   };
 }
 
 /** The Host requests of updates: the narrow port this feature uses. */
-type UpdateHost = Pick<
-  BridgeClient,
-  | "checkUpdates"
-  | "openUpdateDownload"
-  | "prepareUpdateInstall"
-  | "cancelUpdateInstall"
-  | "restartToInstallUpdate"
-  | "openUpdateWebsite"
->;
+type UpdateHost = Pick<BridgeClient, "updates">;
 
 /**
  * The update commands the account menu and About offer. Each command but
@@ -362,31 +346,31 @@ export function useUpdateControls(): UpdateControls {
     disabled: unavailable,
     generation,
     check: async () => {
-      const result = await client.checkUpdates();
+      const result = await client.updates.check();
       await refresh();
       return result.outcome === "accepted";
     },
     download: async (version) => {
-      const result = await client.openUpdateDownload(version);
+      const result = await client.updates.openDownload(version);
       await refresh();
       return result.outcome === "accepted";
     },
     install: async (version) => {
-      const result = await client.prepareUpdateInstall(version);
+      const result = await client.updates.prepareInstall(version);
       await refresh();
       return result.outcome === "accepted";
     },
     cancel: async (version) => {
-      const result = await client.cancelUpdateInstall(version);
+      const result = await client.updates.cancelInstall(version);
       await refresh();
       return result.outcome === "accepted";
     },
     restart: async (version) => {
-      const result = await client.restartToInstallUpdate(version);
+      const result = await client.updates.restartToInstall(version);
       await refresh();
       return result.outcome === "accepted";
     },
     website: async () =>
-      (await client.openUpdateWebsite()).outcome === "opened",
+      (await client.updates.openWebsite()).outcome === "opened",
   };
 }

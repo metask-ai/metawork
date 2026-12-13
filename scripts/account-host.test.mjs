@@ -118,25 +118,32 @@ async function renderAccount(ctx) {
   });
   const sent = [];
   const client = {};
-  for (const name of [
-    "beginLogin",
-    "retryAccountRefresh",
-    "refreshAccountSummary",
-    "logout",
-    "cancelAccountOperation",
-    "openAccountRecharge",
-    "checkUpdates",
-    "openUpdateDownload",
-    "prepareUpdateInstall",
-    "cancelUpdateInstall",
-    "restartToInstallUpdate",
-    "openUpdateWebsite",
-  ])
-    client[name] = (...values) => {
-      const reply = deferred();
-      sent.push({ name, values, reply });
-      return reply.promise;
-    };
+  for (const [namespace, names] of Object.entries({
+    account: [
+      "beginLogin",
+      "retryRefresh",
+      "refreshSummary",
+      "logout",
+      "cancelOperation",
+      "openRecharge",
+    ],
+    updates: [
+      "check",
+      "openDownload",
+      "prepareInstall",
+      "cancelInstall",
+      "restartToInstall",
+      "openWebsite",
+    ],
+  })) {
+    client[namespace] = {};
+    for (const name of names)
+      client[namespace][name] = (...values) => {
+        const reply = deferred();
+        sent.push({ name: `${namespace}.${name}`, values, reply });
+        return reply.promise;
+      };
+  }
   let renders = 0;
   const view = renderHook(
     () => {
@@ -243,7 +250,7 @@ test("an operation holds `account` and a cancellation `account.cancel`, one of e
   });
   assert.deepEqual(
     app.sent.map((request) => request.name),
-    ["beginLogin"],
+    ["account.beginLogin"],
   );
   // A cancellation is sent while it is in flight, once.
   await act(async () => {
@@ -252,7 +259,7 @@ test("an operation holds `account` and a cancellation `account.cancel`, one of e
   });
   assert.deepEqual(
     app.sent.map((request) => request.name),
-    ["beginLogin", "cancelAccountOperation"],
+    ["account.beginLogin", "account.cancelOperation"],
   );
   assert.equal(app.view.result.current.cancelBusy, true);
   await act(async () =>
@@ -439,11 +446,11 @@ test("each update command but the website awaits the committed view; a failed on
   assert.equal(app.view.result.current.updates.generation, "1");
   const updates = app.view.result.current.updates;
   const commands = [
-    ["check", [], "checkUpdates"],
-    ["download", ["0.4.0"], "openUpdateDownload"],
-    ["install", ["0.4.0"], "prepareUpdateInstall"],
-    ["cancel", ["0.4.0"], "cancelUpdateInstall"],
-    ["restart", ["0.4.0"], "restartToInstallUpdate"],
+    ["check", [], "updates.check"],
+    ["download", ["0.4.0"], "updates.openDownload"],
+    ["install", ["0.4.0"], "updates.prepareInstall"],
+    ["cancel", ["0.4.0"], "updates.cancelInstall"],
+    ["restart", ["0.4.0"], "updates.restartToInstall"],
   ];
   for (const [index, [action, values, request]] of commands.entries()) {
     let result;
@@ -476,7 +483,7 @@ test("each update command but the website awaits the committed view; a failed on
   await act(async () => {
     website = updates.website();
   });
-  assert.equal(app.sent.at(-1).name, "openUpdateWebsite");
+  assert.equal(app.sent.at(-1).name, "updates.openWebsite");
   await act(async () => app.sent.at(-1).reply.resolve({ outcome: "opened" }));
   // Opening the website awaits no committed view.
   assert.equal(app.refreshes.length, refreshesBefore);
