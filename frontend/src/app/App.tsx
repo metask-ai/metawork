@@ -148,7 +148,7 @@ import {
 } from "../features/inbox/MessageInbox.tsx";
 import { McpInstallationCard } from "../features/mcp/McpInstallationCard.tsx";
 import { WorkspaceDirectoryFact } from "../features/workspaces/WorkspaceDirectoryFact.tsx";
-import { ScheduledTasksPage } from "../features/scheduled-tasks/ScheduledTasksPage.tsx";
+import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
 import { findRunFileReference } from "../stores/run-file-references.ts";
@@ -4726,18 +4726,6 @@ function AppContent() {
     await refreshCommittedView();
     return result;
   }
-  async function commitScheduleMutation<T>(
-    mutation: () => Promise<T>,
-  ): Promise<T> {
-    try {
-      const result = await mutation();
-      await refreshCommittedView();
-      return result;
-    } catch (error) {
-      await refreshCommittedView();
-      throw error;
-    }
-  }
   async function commitMcpMutation<
     T extends
       McpMutationResult | { outcome: "failed" | "busy" | "unavailable" },
@@ -7162,57 +7150,7 @@ function AppContent() {
           <PluginLoadingPage active="mcp" onChange={openAppPage} />
         )
       ) : route === "scheduled-tasks" ? (
-        snapshot.scheduledTasks ? (
-          <ScheduledTasksPage
-            snapshot={{
-              ...snapshot,
-              scheduledTasks: snapshot.scheduledTasks,
-            }}
-            disabled={
-              bridgeUnavailable || !snapshot.capabilities.scheduledTasks
-            }
-            bridgeUnavailable={bridgeUnavailable}
-            onCreate={(input) =>
-              commitScheduleMutation(() => client.createScheduledTask(input))
-            }
-            onUpdate={(id, epoch, input) =>
-              commitScheduleMutation(() =>
-                client.updateScheduledTask(id, epoch, input),
-              )
-            }
-            onSetEnabled={(id, epoch, enabled) =>
-              commitScheduleMutation(() =>
-                client.setScheduledTaskEnabled(id, epoch, enabled),
-              )
-            }
-            onRunNow={(id, epoch) =>
-              commitScheduleMutation(() =>
-                client.runScheduledTaskNow(id, epoch),
-              )
-            }
-            onDelete={(id, epoch) =>
-              commitScheduleMutation(() =>
-                client.deleteScheduledTask(id, epoch),
-              )
-            }
-            onRecover={() =>
-              commitScheduleMutation(() =>
-                client.recoverScheduledTaskStore(snapshot.revision),
-              )
-            }
-            onOpenTask={(taskId) => {
-              const task = snapshot.taskIndex.find(
-                (item) => item.id === taskId,
-              );
-              if (!task) return;
-              openTask(taskId);
-            }}
-          />
-        ) : (
-          <p role="status" aria-busy="true">
-            {t("common.loading")}
-          </p>
-        )
+        <ScheduledTasks />
       ) : (
         <div
           className="workbench-view"

@@ -1,4 +1,3 @@
-import { MetaWorkError } from "../contracts/metawork-error.ts";
 import type { Locale } from "../platform/local-preferences.ts";
 import type {
   SkillReadScope,
@@ -72,7 +71,6 @@ import type {
   ApprovalMode,
   Protocol,
   NewTaskModelSelectionIntent,
-  ScheduledTaskMutation,
   TaskRunInput,
   TaskWorkspaceIntent,
   UiResponsePayload,
@@ -133,11 +131,7 @@ import {
   decodeTaskCompletionSeenResult,
   decodeTaskModelSelectionResult,
   decodeTaskApprovalModeResult,
-  decodeScheduledTaskMutationResult,
-  decodeScheduledTaskEnabledResult,
-  decodeScheduledTaskRunResult,
   decodePersistenceRecoveryResult,
-  assertScheduledTaskDeleted,
   decodeWorkspaceChoice,
   decodeSkillImportPreview,
   decodeSkillMutationResult,
@@ -169,10 +163,13 @@ import { RendererBridgeContractError } from "../contracts/contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
+import { BridgeCommandTimeoutError } from "./command-timeout.ts";
+import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 export {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
 } from "../contracts/contract-error.ts";
+export { BridgeCommandTimeoutError } from "./command-timeout.ts";
 export type NativeBridge = NonNullable<typeof window.zero>;
 const defaultCommandTimeoutMs = 10000;
 // The state that says a file operation did what it was asked. Every other
@@ -192,20 +189,6 @@ const saveOnlyFileStates = new Set<FileActionState>([
   "target_changed",
   "cleanup_failed",
 ]);
-export class BridgeCommandTimeoutError extends MetaWorkError {
-  readonly command: string;
-  readonly timeoutMs: number;
-  constructor(command: string, timeoutMs: number) {
-    super(
-      "BridgeCommandTimeoutError",
-      `Native Host command timed out after ${timeoutMs} ms: ${command}`,
-      Object.values(commands).some((known) => known === command),
-    );
-    this.name = "BridgeCommandTimeoutError";
-    this.command = command;
-    this.timeoutMs = timeoutMs;
-  }
-}
 export type BridgeClientOptions = {
   bridge?: NativeBridge;
   commandTimeoutMs?: number;
@@ -250,6 +233,10 @@ export class BridgeClient {
     (command, payload) => this.invoke(command, payload),
     () => this.attachmentConnection?.generation,
     this.previewImages,
+  );
+  /** The `metawork.scheduledTasks` requests. */
+  readonly scheduledTasks = new ScheduledTaskRequests((command, payload) =>
+    this.invoke(command, payload),
   );
   constructor(options: BridgeClientOptions = {}) {
     this.bridgeOverride = options.bridge;
@@ -1945,64 +1932,6 @@ export class BridgeClient {
   async recoverTaskHistory(expectedRevision: string) {
     return decodePersistenceRecoveryResult(
       await this.invoke(commands.recoverTaskHistory, { expectedRevision }),
-    );
-  }
-  async createScheduledTask(input: ScheduledTaskMutation) {
-    return decodeScheduledTaskMutationResult(
-      await this.invoke(commands.createScheduledTask, input),
-    );
-  }
-  async updateScheduledTask(
-    scheduledTaskId: string,
-    expectedEpoch: string,
-    input: ScheduledTaskMutation,
-  ) {
-    return decodeScheduledTaskMutationResult(
-      await this.invoke(commands.updateScheduledTask, {
-        scheduledTaskId,
-        expectedEpoch,
-        ...input,
-      }),
-      scheduledTaskId,
-    );
-  }
-  async setScheduledTaskEnabled(
-    scheduledTaskId: string,
-    expectedEpoch: string,
-    enabled: boolean,
-  ) {
-    return decodeScheduledTaskEnabledResult(
-      await this.invoke(commands.setScheduledTaskEnabled, {
-        scheduledTaskId,
-        expectedEpoch,
-        enabled,
-      }),
-      scheduledTaskId,
-    );
-  }
-  async runScheduledTaskNow(scheduledTaskId: string, expectedEpoch: string) {
-    return decodeScheduledTaskRunResult(
-      await this.invoke(commands.runScheduledTaskNow, {
-        scheduledTaskId,
-        expectedEpoch,
-      }),
-      scheduledTaskId,
-    );
-  }
-  async deleteScheduledTask(scheduledTaskId: string, expectedEpoch: string) {
-    assertScheduledTaskDeleted(
-      await this.invoke(commands.deleteScheduledTask, {
-        scheduledTaskId,
-        expectedEpoch,
-      }),
-      scheduledTaskId,
-    );
-  }
-  async recoverScheduledTaskStore(expectedRevision: string) {
-    return decodePersistenceRecoveryResult(
-      await this.invoke(commands.recoverScheduledTaskStore, {
-        expectedRevision,
-      }),
     );
   }
 }

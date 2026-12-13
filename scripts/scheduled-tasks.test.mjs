@@ -1399,17 +1399,17 @@ test("Scheduled task Bridge commands preserve IDs, epochs, and exact payloads", 
     recurrence: { kind: "once", atUnixSeconds: "1800000000" },
   };
   assert.equal(
-    (await client.createScheduledTask(mutation)).scheduledTaskId,
+    (await client.scheduledTasks.create(mutation)).scheduledTaskId,
     "8",
   );
   // A requested restore can reconcile back to attention. The ACK is state,
   // not an echo of the request.
   assert.equal(
-    (await client.setScheduledTaskEnabled("8", "1", true)).enabled,
+    (await client.scheduledTasks.setEnabled("8", "1", true)).enabled,
     false,
   );
-  assert.equal((await client.runScheduledTaskNow("8", "2")).taskId, "9");
-  await client.deleteScheduledTask("8", "2");
+  assert.equal((await client.scheduledTasks.runNow("8", "2")).taskId, "9");
+  await client.scheduledTasks.delete("8", "2");
   assert.deepEqual(
     calls.map((call) => call.command),
     [

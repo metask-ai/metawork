@@ -83,6 +83,9 @@ const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
 );
+const { ScheduledTaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/scheduled-tasks.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -336,7 +339,7 @@ test("schedule timeout refreshes canonical state once without replaying the muta
   await renderApp(ctx, snapshot);
   let mutations = 0;
   let reads = 0;
-  ctx.mock.method(BridgeClient.prototype, "createScheduledTask", async () => {
+  ctx.mock.method(ScheduledTaskRequests.prototype, "create", async () => {
     mutations++;
     throw new BridgeCommandTimeoutError("metawork.scheduledTasks.create", 10);
   });

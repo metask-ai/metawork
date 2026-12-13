@@ -27,7 +27,7 @@ import { Switch } from "../../components/ui/switch.tsx";
 import { cn, controlFocus } from "../../components/ui/utils.ts";
 import { type MessageId, useI18n } from "../../i18n/context.ts";
 import { persistenceRecoveryErrorMessageId } from "../../i18n/persistence-recovery.ts";
-import { BridgeCommandTimeoutError } from "../../services/client.ts";
+import { BridgeCommandTimeoutError } from "../../services/command-timeout.ts";
 
 import {
   ScheduleRecurrencePicker,
