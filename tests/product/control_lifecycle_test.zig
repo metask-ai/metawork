@@ -24,6 +24,7 @@ const createTestComposition = fixture.createTestComposition;
 const productControlConfiguration = fixture.productControlConfiguration;
 const productControlTaskInput = fixture.productControlTaskInput;
 const waitControlSnapshot = fixture.waitProductControlSnapshot;
+const ControlWakes = fixture.ControlWakes;
 const installControlExecution = fixture.installProductControlExecution;
 const installControlExecutionGeneration = fixture.installProductControlExecutionGeneration;
 const task_state = product_task.testing.state_module;
@@ -5940,10 +5941,12 @@ test "accepted Task deletion advances after checkpoint quiescence without a seco
 test "definite descriptor failure preserves terminal history and leaves a recoverable orphan" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -5967,6 +5970,7 @@ test "definite descriptor failure preserves terminal history and leaves a recove
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -5994,23 +5998,16 @@ test "definite descriptor failure preserves terminal history and leaves a recove
         .digest = digest,
         .byte_size = "fixture-checkpoint".len,
     };
-    var blob_ready = false;
-    for (0..10_000) |_| {
-        checkpoint_store.verify(identity) catch {
-            std.Thread.yield() catch {};
-            continue;
-        };
-        blob_ready = true;
-        break;
-    }
-    try std.testing.expect(blob_ready);
-    for (0..10_000) |_| {
+    // The Run's worker writes the blob, publishes the descriptor and wakes
+    // Control; the pass that takes it commits, and the commit fails. Nothing
+    // is drained before the blob is there.
+    var committed = wakes.begin();
+    while (true) : (try committed.next()) {
+        checkpoint_store.verify(identity) catch continue;
         try control.drainAgentEvents();
         _ = try control.writeAggregateFixture(&snapshot);
         if (persistence.commits > terminal_commits) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(persistence.commits > terminal_commits);
     try checkpoint_store.verify(identity);
     try std.testing.expectEqual(
         product_task.testing.state_module.ConversationCoverage.pending,
@@ -6051,10 +6048,12 @@ test "definite descriptor failure preserves terminal history and leaves a recove
 test "unknown descriptor commit remains retryable without freezing Product Task" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -6078,6 +6077,7 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -6105,21 +6105,14 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
         .digest = digest,
         .byte_size = "fixture-checkpoint".len,
     };
-    var outcome_observed = false;
-    for (0..10_000) |_| {
-        checkpoint_store.verify(identity) catch {
-            std.Thread.yield() catch {};
-            continue;
-        };
+    // The Run's worker writes the blob, publishes the descriptor and wakes
+    // Control; the pass that takes it commits, and the outcome is unknown.
+    var exported = wakes.begin();
+    while (true) : (try exported.next()) {
         try control.drainAgentEvents();
         const snapshot_json = try control.writeAggregateFixture(&snapshot);
-        if (std.mem.indexOf(u8, snapshot_json, "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"") != null) {
-            outcome_observed = true;
-            break;
-        }
-        std.Thread.yield() catch {};
+        if (std.mem.indexOf(u8, snapshot_json, "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"") != null) break;
     }
-    try std.testing.expect(outcome_observed);
     try checkpoint_store.verify(identity);
     try std.testing.expectEqual(
         product_task.testing.state_module.ConversationCoverage.pending,
@@ -6128,17 +6121,38 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     try control.setTaskArchived(task_id, true);
     try control.setTaskArchived(task_id, false);
     try control.renameTask(task_id, "Still usable");
+    // The writer reads the unknown write back once by itself, at once, on
+    // the approval lane, and the store still answers unknown. Wait until a
+    // pass has reaped that readback, so the writer waits on its timer: one
+    // reaped after the timer below would back off again, and with no run
+    // clock or timer here nothing would read back until the user asked.
+    var first_read_back = wakes.begin();
+    while (true) : (try first_read_back.next()) {
+        control.syncLifecycle();
+        if (persistence.readbacks.load(.acquire) != 0 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), persistence.readbacks.load(.acquire));
+    try std.testing.expect(control.history_writer.blocked());
     persistence.result = .committed;
     // The writer's timer comes due, and its readback decides the unknown
-    // write; no command reads it back.
+    // write; no command reads it back. The readback runs on the approval
+    // lane and wakes Control when it is done; the writer is free once a
+    // pass has reaped it.
     control.onHistoryReadbackTimer();
-    for (0..10_000) |_| {
+    var read_back = wakes.begin();
+    while (true) : (try read_back.next()) {
         control.syncLifecycle();
         if (!control.history_writer.blocked()) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(!control.history_writer.blocked());
     try control.renameTask(task_id, "Saved after retry");
+    // The first Run's worker still has work after its descriptor, the
+    // automatic title, and holds the Task's leases until it is done; a new
+    // Run is refused until then. Its last wake comes after it lets them go.
+    var first_run_done = wakes.begin();
+    while (true) : (try first_run_done.next()) {
+        try control.drainAgentEvents();
+        if (!control.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
+    }
     fake_core.setCheckpointGeneration(1);
     const continuation_id = try runPreparedTask(&control, task_id, .{
         .text = "continue after unknown descriptor",
@@ -6148,13 +6162,13 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     try control.setTaskArchived(task_id, false);
     // Terminal publication precedes the checkpoint worker releasing its
     // lease. Wait for that independently observable completion before asking
-    // compact to mutate the same Session.
-    for (0..10_000) |_| {
+    // compact to mutate the same Session: the worker wakes Control once it
+    // has released its leases.
+    var released = wakes.begin();
+    while (true) : (try released.next()) {
         try control.drainAgentEvents();
         if (!control.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(!control.testTask(task_id).?.runtime.worker_leases.hasLive());
     const compact_id = try control.compactTaskAtBinding(task_id, 1);
     try std.testing.expectEqual(@as(u64, 1), compact_id);
     try waitTaskSnapshot(
@@ -8300,10 +8314,12 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
         deinitTestComposition(runtime);
     }
     var persistence: TaskPersistenceProbe = .{ .storage = bytes };
+    var wakes: ControlWakes = .{};
     var configuration = productControlConfiguration();
     var records: product_control.TestSupport.RunLog = .{ .only = .@"task.create_rejected" };
     configuration.log_sink = records.sink();
     configuration.task_persistence = persistence.capability();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
@@ -8344,13 +8360,13 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.lookupHandoffReceipt(binding, source.account, &instance, "create-1"));
     persistence.result = .committed;
     // The writer reads the handoff's write back by itself and the handoff
-    // completes then; no command reads it back.
-    for (0..10_000) |_| {
+    // completes then; no command reads it back. The readback runs on the
+    // approval lane and wakes Control when it is done.
+    var read_back = wakes.begin();
+    while (true) : (try read_back.next()) {
         control.syncLifecycle();
         if (control.history_writer.pending_handoff == null) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(control.history_writer.pending_handoff == null);
     const id = (try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1")).?;
     persistence.result = .committed;
     const replay = try control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual);
