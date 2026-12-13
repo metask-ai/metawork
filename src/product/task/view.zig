@@ -857,6 +857,9 @@ pub const PendingUiChoices = struct {
     /// sensitive place, a fetch's host). Both Session choices are offered,
     /// whatever Core offered; Core is answered once.
     scope: ?permission_decision.Remember = null,
+    /// A remembered allow may be offered: the Task runtime's
+    /// `rememberAllowAvailable`. False keeps only the remembered denial.
+    remember_allow: bool = true,
     /// The path a `sensitive_read` scope covers, as the OS names it.
     scope_target: ?[]const u8 = null,
     /// Why MetaWork left the request to a person, when it knows.
@@ -891,12 +894,16 @@ pub fn writePendingUi(
         if (permissionPresentationFits(value)) parsed_presentation else null
     else
         null;
+    const redacted = text.containsSensitive(permission.tool.name) or
+        text.containsSensitive(permission.arguments_json) or target_sensitive or presentation_redacted;
+    // A card that hides part of the request cannot state what a remembered
+    // allow would let through.
+    const allow_remembered = choices.remember_allow and !redacted;
     writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"redacted\":{},", .{
         request_id,
         run_id,
         order,
-        text.containsSensitive(permission.tool.name) or
-            text.containsSensitive(permission.arguments_json) or target_sensitive or presentation_redacted,
+        redacted,
     }) catch return error.SnapshotTooLarge;
     writer.print("\"kind\":\"permission\",\"toolNamespace\":\"{s}\",\"tool\":", .{
         @tagName(permission.tool.namespace),
@@ -917,12 +924,14 @@ pub fn writePendingUi(
         if (choice == .deny_tool or choice == .allow_tool) continue;
         if (choice == .allow_session or choice == .deny_session) {
             if (own_scope or visible_candidate == null or previous_policy or !choices.remember) continue;
+            if (choice == .allow_session and !allow_remembered) continue;
         }
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;
         wrote_choice = true;
     }
     if (own_scope) for ([_][]const u8{ "allow_session", "deny_session" }) |choice| {
+        if (std.mem.eql(u8, choice, "allow_session") and !allow_remembered) continue;
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, choice) catch return error.SnapshotTooLarge;
         wrote_choice = true;

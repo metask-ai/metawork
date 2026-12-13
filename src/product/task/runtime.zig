@@ -9475,6 +9475,7 @@ fn writePendingUiProjection(
         .{
             .previous_policy = run.prior_policy_request_id == pending.request_id,
             .remember = scope == .core,
+            .remember_allow = rememberAllowAvailable(runtime.allocator, run, parsed.value()) catch return error.OutOfMemory,
             .scope = switch (scope) {
                 .own => |remember| remember,
                 .none, .core => null,
@@ -10781,6 +10782,10 @@ fn prepareUiRecord(
     switch (response.permission) {
         .allow_session, .deny_session => {
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
+            // The same judgement the card was drawn with: an allow it did not
+            // offer to remember is refused, however it arrives.
+            if (response.permission == .allow_session and !try rememberAllowAvailable(self.allocator, run, request))
+                return error.InvalidUiResponse;
             const input = try self.allocator.create(PolicyInput);
             defer self.allocator.destroy(input);
             input.* = .{};
@@ -10816,6 +10821,42 @@ pub fn rememberAvailable(
     return request.candidate != null and !request.hard_to_undo and
         run.prior_policy_request_id != request_id and
         !task.durable.permission_grants.full();
+}
+
+/// Whether a card may offer to remember an allow: only one it can state in
+/// full. Never for a request whose text carries one of the Run's
+/// credentials, which the card hides, nor for a command that runs code from
+/// a file or from its own text, whose effect is whatever that code becomes.
+/// A remembered denial only narrows, so this never withholds one.
+pub fn rememberAllowAvailable(
+    allocator: std.mem.Allocator,
+    run: *const task_state.RunRecord,
+    request: agent.PermissionRequest,
+) std.mem.Allocator.Error!bool {
+    const secrets = run.redactionSecrets();
+    if (carriesSecret(request.tool.name, secrets) or carriesSecret(request.arguments_json, secrets)) return false;
+    if (request.candidate) |candidate| if (candidate.target) |target| if (carriesSecret(target, secrets)) return false;
+    if (request.tool.namespace == .builtin and std.mem.eql(u8, request.tool.name, "Bash")) {
+        // Arguments with no command string run nothing: Core refuses them.
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
+            .duplicate_field_behavior = .@"error",
+        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else true;
+        defer parsed.deinit();
+        const command = switch (parsed.value) {
+            .object => |object| switch (object.get("command") orelse return true) {
+                .string => |value| value,
+                else => return true,
+            },
+            else => return true,
+        };
+        if (permission_decision.command_programs.runsCode(command)) return false;
+    }
+    return true;
+}
+
+fn carriesSecret(value: []const u8, secrets: []const []const u8) bool {
+    for (secrets) |secret| if (secret.len != 0 and std.mem.indexOf(u8, value, secret) != null) return true;
+    return false;
 }
 
 /// The Task grant a remembered answer creates. Null when the request cannot

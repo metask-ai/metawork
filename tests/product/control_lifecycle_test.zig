@@ -1680,6 +1680,38 @@ test "a person answering while the reviewer holds the request supersedes the rev
     }
 }
 
+test "a card offers to remember an allow only when it can state everything that allow lets through" {
+    const Case = struct { command: []const u8, allow: bool };
+    for ([_]Case{
+        .{ .command = "{\"command\":\"git status\"}", .allow = true },
+        // The same text runs whatever build.py becomes.
+        .{ .command = "{\"command\":\"python build.py\"}", .allow = false },
+        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false },
+        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false },
+        // A credential the card hides.
+        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.command });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const run_id = task.runtime.active_run_id;
+        const request_id = task.runtime.pending_ui_request_id;
+        var output: [512 * 1024]u8 = undefined;
+        const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, if (case.allow)
+            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"]"
+        else
+            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        if (case.allow) continue;
+        // The same judgement refuses an allow the card never offered.
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        // A remembered denial only narrows: still offered and accepted.
+        try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
+        try std.testing.expectEqual(task_state.PermissionGrant.Effect.deny, task.durable.permission_grants.items.items[0].effect);
+    }
+}
+
 test "Task permission review rejects persistence failure before delivering and preserves manual authority" {
     for ([_]product_task.DurableCommit{ .failed, .outcome_unknown }) |failure| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.review_finished" };
