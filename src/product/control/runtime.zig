@@ -6157,11 +6157,15 @@ pub const Runtime = struct {
         // Task validates the exact pending request/choice before invalidation.
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        // A remembered allow is checked with the projection the card is
+        // drawn with: every credential Control knows now.
+        const text = self.liveViewText();
         var prepared = self.task_runtime.respondUi(
             task_id,
             run_id,
             request_id,
             response,
+            text.task(),
         ) catch |err| {
             if (err == error.UiRequestIdentityCollision) {
                 self.history_writer.commitProjection();
@@ -21812,7 +21816,8 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         1,
         with_candidate,
-        .{},
+        // The Task runtime judged a remembered allow statable.
+        .{ .remember_allow = true },
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
@@ -21851,7 +21856,7 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{});
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = true });
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -21859,7 +21864,9 @@ test "permission pending projection follows responses and candidate scope" {
     file_request.candidate.?.target = "C:/work/SECRET-KEY/output.txt";
     var private_storage: [4096]u8 = undefined;
     var private_writer = std.Io.Writer.fixed(&private_storage);
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{});
+    // A target the card hides takes the Session choices with it, whatever
+    // the Task runtime judged.
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = true });
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);

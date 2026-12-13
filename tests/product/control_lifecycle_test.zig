@@ -1396,7 +1396,7 @@ fn manualResponseAllocationFailure(allocator: std.mem.Allocator, scenario: *Revi
     const previous_allocator = runtime.allocator;
     runtime.allocator = allocator;
     defer runtime.allocator = previous_allocator;
-    var response = runtime.respondUi(scenario.task_id, review.identity.run_id, review.identity.request_id, .{ .permission = .deny_once }) catch |err| {
+    var response = runtime.respondUi(scenario.task_id, review.identity.run_id, review.identity.request_id, .{ .permission = .deny_once }, null) catch |err| {
         try std.testing.expect(task.runtime.permission_review.matches(review.identity));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         return err;
@@ -1547,7 +1547,7 @@ test "Task permission review failures and needs-user retain the original manual 
         try std.testing.expectEqual(case.cause, review.cause);
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try std.testing.expectEqual(preparation.identity.request_id, task.runtime.pending_ui_request_id);
-        var tentative = try scenario.control.task_runtime.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_once });
+        var tentative = try scenario.control.task_runtime.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_once }, null);
         tentative.rollback();
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try std.testing.expectEqual(case.cause, task.runtime.permission_review.cause);
@@ -2053,6 +2053,44 @@ test "a request handed straight to a person never shows an earlier request's rev
     try std.testing.expectEqualStrings("not_started", @tagName(review.outcome));
     try std.testing.expectEqualStrings("sensitive_location", @tagName(review.cause.?));
     try std.testing.expect(review.reasonText() == null and review.duration_ms == null and review.usage == null);
+}
+
+/// An Account token Control knows and the Run's execution does not carry.
+const ControlOnlyCredential = struct {
+    const value = "account-token-only-control-knows";
+
+    fn visit(_: *anyopaque, context: *anyopaque, visitor: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+        try visitor(context, value);
+    }
+};
+
+test "a remembered allow refused by the card is refused when answered, for a credential only Control knows" {
+    var token_context: u8 = 0;
+    for ([_]struct { arguments: []const u8, account: bool }{
+        // Not the Run's credential: Control knows it from the Account.
+        .{ .arguments = "{\"command\":\"echo account-token-only-control-knows\"}", .account = true },
+        // A credential only an escape in the arguments hides.
+        .{ .arguments = "{\"command\":\"echo fixture\\u002dsecret\"}", .account = false },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.arguments });
+        defer scenario.deinit();
+        if (case.account) scenario.control.setAccountProjectionCredentials(.{ .context = &token_context, .visit_fn = ControlOnlyCredential.visit });
+        defer if (case.account) scenario.control.clearAccountProjectionCredentials();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (case.account) {
+            try std.testing.expect(product_control.TestSupport.knowsCredentialText(&scenario.control, ControlOnlyCredential.value));
+            for (task.durable.runs[0].?.redactionSecrets()) |secret| try std.testing.expect(!std.mem.eql(u8, secret, ControlOnlyCredential.value));
+        }
+        const run_id = task.runtime.active_run_id;
+        const request_id = task.runtime.pending_ui_request_id;
+        var output: [512 * 1024]u8 = undefined;
+        const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        // A remembered denial is still offered and accepted.
+        try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
+    }
 }
 
 test "switching the approval mode away mid-review supersedes the review, and keeps a handover's audit" {

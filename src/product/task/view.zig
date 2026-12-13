@@ -129,7 +129,7 @@ pub const TextProjection = struct {
     // its UTF-8 boundary. Test projections without a bound scan all text.
     credential_span_fn: ?*const fn (*const anyopaque) usize = null,
 
-    fn containsSensitive(self: TextProjection, value: []const u8) bool {
+    pub fn containsSensitive(self: TextProjection, value: []const u8) bool {
         return self.contains_sensitive_fn(self.context, value);
     }
 
@@ -858,8 +858,9 @@ pub const PendingUiChoices = struct {
     /// whatever Core offered; Core is answered once.
     scope: ?permission_decision.Remember = null,
     /// A remembered allow may be offered: the Task runtime's
-    /// `rememberAllowAvailable`. False keeps only the remembered denial.
-    remember_allow: bool = true,
+    /// `rememberAllowAvailable`, judged with this same projection. False,
+    /// the default, keeps only the remembered denial.
+    remember_allow: bool = false,
     /// The path a `sensitive_read` scope covers, as the OS names it.
     scope_target: ?[]const u8 = null,
     /// Why MetaWork left the request to a person, when it knows.
@@ -896,9 +897,8 @@ pub fn writePendingUi(
         null;
     const redacted = text.containsSensitive(permission.tool.name) or
         text.containsSensitive(permission.arguments_json) or target_sensitive or presentation_redacted;
-    // A card that hides part of the request cannot state what a remembered
-    // allow would let through.
-    const allow_remembered = choices.remember_allow and !redacted;
+    // Whatever the card hides, `rememberAllowAvailable` already counted.
+    const allow_remembered = choices.remember_allow;
     writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"redacted\":{},", .{
         request_id,
         run_id,
@@ -2565,11 +2565,21 @@ test "a sensitive read MetaWork leaves to a person matches the independent Rende
     var storage: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{
+        .remember_allow = true,
         .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
         .scope_target = "C:/Users/me/.ssh/config",
         .reason = .{ .sensitive_location = .ssh },
     });
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_sensitive_read, "\r\n"), writer.buffered());
+
+    // Unless the Task runtime judged it statable, only the remembered
+    // denial is offered.
+    writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{
+        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
+        .scope_target = "C:/Users/me/.ssh/config",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\",\"deny_session\"]") != null);
 
     // Without a scope of its own, Core's choices stand and nothing is remembered.
     writer = std.Io.Writer.fixed(&storage);

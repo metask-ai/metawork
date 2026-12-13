@@ -3527,12 +3527,16 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// `remember_text` is the projection a card is drawn with; a remembered
+    /// allow is checked against it. Null for an answer that remembers
+    /// nothing, and then a remembered allow is refused.
     pub fn respondUi(
         self: *Runtime,
         task_id: u64,
         run_id: u64,
         request_id: u64,
         response: UiResponse,
+        remember_text: ?task_view.TextProjection,
     ) ControlError!PreparedUiResponse {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const run_record = task_state.findRun(task.durable.runs, run_id) orelse
@@ -3553,6 +3557,7 @@ pub const Runtime = struct {
             response,
             run_record.redactionSecrets(),
             &grant,
+            remember_text,
         );
         defer if (grant) |value| self.allocator.free(value.key);
         try ensureUiHistory(self.allocator, task);
@@ -3920,7 +3925,8 @@ pub const Runtime = struct {
         @memcpy(audit.reason[0..projected.value.len], projected.value);
         audit.reason_len = projected.value.len;
         task.runtime.permission_review.audit = audit;
-        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }) catch |err| {
+        // The reviewer answers once only: nothing is remembered.
+        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }, null) catch |err| {
             sub_reason = switch (err) {
                 error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
                 else => .response_failed,
@@ -9486,7 +9492,7 @@ fn writePendingUiProjection(
         .{
             .previous_policy = run.prior_policy_request_id == pending.request_id,
             .remember = scope == .core,
-            .remember_allow = rememberAllowAvailable(runtime.allocator, run, parsed.value()) catch return error.OutOfMemory,
+            .remember_allow = rememberAllowAvailable(runtime.allocator, text_projection, parsed.value()) catch return error.OutOfMemory,
             .scope = switch (scope) {
                 .own => |remember| remember,
                 .none, .core => null,
@@ -10760,6 +10766,7 @@ fn prepareUiRecord(
     response: UiResponse,
     secrets: []const []const u8,
     grant: *?task_state.PermissionGrant,
+    remember_text: ?task_view.TextProjection,
 ) ControlError!task_state.UiRecord {
     var record = task_state.UiRecord{
         .request_id = request_id,
@@ -10795,8 +10802,10 @@ fn prepareUiRecord(
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
             // The same judgement the card was drawn with: an allow it did not
             // offer to remember is refused, however it arrives.
-            if (response.permission == .allow_session and !try rememberAllowAvailable(self.allocator, run, request))
-                return error.InvalidUiResponse;
+            if (response.permission == .allow_session) {
+                const text = remember_text orelse return error.InvalidUiResponse;
+                if (!try rememberAllowAvailable(self.allocator, text, request)) return error.InvalidUiResponse;
+            }
             const input = try self.allocator.create(PolicyInput);
             defer self.allocator.destroy(input);
             input.* = .{};
@@ -10835,24 +10844,29 @@ pub fn rememberAvailable(
 }
 
 /// Whether a card may offer to remember an allow: only one it can state in
-/// full. Never for a request whose text carries one of the Run's
-/// credentials, which the card hides, nor for a command that runs code from
-/// a file or from its own text, whose effect is whatever that code becomes.
-/// A remembered denial only narrows, so this never withholds one.
+/// full. The one judgement: the card is drawn with it and an answer is
+/// checked against it, with the projection the card uses (Control's known
+/// credentials). Never for a request any of whose text the card would hide
+/// (its tool name, its arguments as sent or any string they decode to, its
+/// candidate target) or whose arguments do not decode, nor for a command
+/// that runs code from a file or from its own text, whose effect is
+/// whatever that code becomes. A remembered denial only narrows, so this
+/// never withholds one.
 pub fn rememberAllowAvailable(
     allocator: std.mem.Allocator,
-    run: *const task_state.RunRecord,
+    text: task_view.TextProjection,
     request: agent.PermissionRequest,
 ) std.mem.Allocator.Error!bool {
-    const secrets = run.redactionSecrets();
-    if (carriesSecret(request.tool.name, secrets) or carriesSecret(request.arguments_json, secrets)) return false;
-    if (request.candidate) |candidate| if (candidate.target) |target| if (carriesSecret(target, secrets)) return false;
+    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return false;
+    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer parsed.deinit();
+    if (decodedTextHidden(text, parsed.value, 0)) return false;
     if (request.tool.namespace == .builtin and std.mem.eql(u8, request.tool.name, "Bash")) {
         // Arguments with no command string run nothing: Core refuses them.
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
-            .duplicate_field_behavior = .@"error",
-        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else true;
-        defer parsed.deinit();
         const command = switch (parsed.value) {
             .object => |object| switch (object.get("command") orelse return true) {
                 .string => |value| value,
@@ -10865,8 +10879,23 @@ pub fn rememberAllowAvailable(
     return true;
 }
 
-fn carriesSecret(value: []const u8, secrets: []const []const u8) bool {
-    for (secrets) |secret| if (secret.len != 0 and std.mem.indexOf(u8, value, secret) != null) return true;
+/// Whether any key or string the arguments decode to, escapes undone, holds
+/// a known credential. Deeper than the reviewer's own bound counts as hidden.
+fn decodedTextHidden(text: task_view.TextProjection, value: std.json.Value, depth: usize) bool {
+    if (depth > permission_review.max_arguments_depth) return true;
+    switch (value) {
+        .string, .number_string => |string| return text.containsSensitive(string),
+        .array => |array| for (array.items) |item| {
+            if (decodedTextHidden(text, item, depth + 1)) return true;
+        },
+        .object => |object| {
+            var entries = object.iterator();
+            while (entries.next()) |entry| {
+                if (text.containsSensitive(entry.key_ptr.*) or decodedTextHidden(text, entry.value_ptr.*, depth + 1)) return true;
+            }
+        },
+        else => {},
+    }
     return false;
 }
 
@@ -14305,4 +14334,62 @@ test "a final name that cannot be keyed leaves a read unverifiable and a write u
     const write = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = long, .state = .missing } } });
     try std.testing.expect(write.write_target_key == null);
     try std.testing.expect(write.write_final_key == null);
+}
+
+test "a remembered allow is offered only for what the card can state, judged with the card's projection" {
+    const Known = struct {
+        fn contains(_: *const anyopaque, value: []const u8) bool {
+            return std.mem.indexOf(u8, value, "known-secret") != null;
+        }
+        fn write(_: *const anyopaque, _: *std.Io.Writer, _: []const u8) task_view.Error!void {
+            unreachable;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) task_view.Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) task_view.Error!bool {
+            unreachable;
+        }
+    };
+    const text: task_view.TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Known.contains,
+        .write_json_fn = Known.write,
+        .write_json_output_fn = Known.output,
+        .write_json_parts_fn = Known.parts,
+    };
+    const Case = struct { tool: []const u8, arguments: []const u8, allow: bool };
+    for ([_]Case{
+        .{ .tool = "Bash", .arguments = "{\"command\":\"git status\"}", .allow = true },
+        // No command string runs nothing: Core refuses it.
+        .{ .tool = "Bash", .arguments = "{}", .allow = true },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"python build.py\"}", .allow = false },
+        // Arguments that do not decode cannot be stated.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\",\"command\":\"ls\"}", .allow = false },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\"", .allow = false },
+        // A credential the projection knows, as sent or once decoded.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known-secret\"}", .allow = false },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known\\u002dsecret\"}", .allow = false },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"k\\u006eown-secret\":1}}", .allow = false },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"name\":\"plain\"}}", .allow = true },
+    }) |case| {
+        const request: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = if (std.mem.eql(u8, case.tool, "Bash")) .builtin else .mcp, .name = case.tool, .binding = "0" ** 64 },
+            .canonical_arguments_digest = "3" ** 64,
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
+            .candidate = .{ .rule_id = "2" ** 64, .scope = .exact_arguments, .target = null },
+        };
+        std.testing.expectEqual(case.allow, try rememberAllowAvailable(std.testing.allocator, text, request)) catch |err| {
+            std.debug.print("remember allow for {s} {s}\n", .{ case.tool, case.arguments });
+            return err;
+        };
+    }
 }
