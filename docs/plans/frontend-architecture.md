@@ -751,7 +751,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | C | **12-12 已做，实施记录见 §10.6。** `services/react` 的 `HostProvider`、`useHostSession`、`useHostClient`；`stores/snapshot` 外部 store 加写入口；`app/provider.tsx`。连接 effect、`refreshSnapshot`、`retryViewSynchronization`、`latestSnapshotRef` 都移出 App。快照接纳中枢暂时留在 app。加 R7（迁移期间豁免 R10 上限表里的 `app/` 文件）和 R8 | 清点显示，每个功能组都依赖连接、代次、`latestSnapshotRef` 和 `bridgeUnavailable` | −300 ~ −350（实际 −72：接纳中枢留在 App.tsx，见 §10.6） |
 | D | **12-12 已做，实施记录见 §10.7。** `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300（实际 −38：本 PR 不搬调用点，见 §10.7） |
 | 1 | **12-12 已做，实施记录见 §10.8。** 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60（实际 −62） |
-| 2 | MCP | 17 个命令，都是「提交然后刷新」，内部耦合低。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200 |
+| 2 | **12-13 已做，实施记录见 §10.9。** MCP | 17 个命令，内部耦合低（实际是 18 个调用点、三种刷新规则，见 §10.9）。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200（实际 −184） |
 | 3 | Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200 |
 | 4 | 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370 |
 | 5 | 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580 |
@@ -796,7 +796,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4 |
 | `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4 |
 | `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 5 或 15 |
-| `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management）、9 |
+| `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management；已做，改读 `McpManagement.tsx`，见 §10.9）、9 |
 | `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3 |
 | `task-completion-receipt:71` | `setCompletionAcknowledgementFailure(key)`、`task: newTaskDraftActive ? null : activeTask` | 9 |
 
@@ -1223,6 +1223,88 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 完整 `npm run test:node`（提交 5）：1,928 个用例，1,918 通过、10 跳过、0 失败，其中 6 个是新的 `scheduled-tasks-host`。是在看门狗下跑的：每个进程堆上限 2 GB，整个进程树的工作集超过 14 GB 就杀。实际峰值 8.6 GB，用时 102 秒。跑之前确认过没有别的 `zig`、`node --test` 在跑。
 - `git diff --stat e58887f1..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动；DOM 结构不变（组装组件不渲染元素，加载态的 `<p>` 原样搬过去）。
 
+### 10.9 功能迁移 2 实施记录：MCP（12-13，基于 main `5f89fcb9`）
+
+**提交**（每个提交单独通过 `tsc`；改到 App.tsx、`services/` 或 MCP 的都跑了渲染整个 App 的 8 个套件和 MCP、Skill、定时任务的套件，见「检查」）：
+1. `refactor(renderer): give the plugin pages one search query`：App 里的 `skillsQuery`、`mcpQuery` 每次都一起设成同一个值，合成一个 `pluginQuery`，两个页面收同一个值和 setter。
+2. `refactor(renderer): move the MCP commands out of App`：纯搬动。17 个命令和 App 的刷新规则原样进 `features/mcp/hooks.ts`；`McpManagement.tsx`（组装）原样挂上页面；任务视图里安装卡片的内容进 `McpRunInstallations.tsx`，slot 仍由 App 决定。R10：97 → 80。
+3. `refactor(renderer): run the MCP commands through useHostCommand`：改用新机制，加上三条代次语义差异和刷新规则的测试（新文件 `mcp-host`）。
+4. `refactor(renderer): move the MCP requests into services/requests`：D13 的第二个命名空间 `services/requests/mcp.ts`。
+5. 本节、§10.1 第 2 行、§10.3、§13。
+
+**清点**（和 §10.1 的说法对照）：
+- App 用到 17 个不同的 MCP `client.*` 方法。`captureMcpSecret` 有两处调用（页面存凭据、安装卡片存凭据），一共 18 个调用点。
+- 不都是「提交然后刷新」，有三种刷新规则：
+  - 改动，12 个调用点：安装卡片的取消和存凭据、验证并添加草稿、建 OAuth 服务器、改 stdio 和 HTTP 连接、改名、批准、存凭据、启停、允许的工具、删除。Host 存下了期望配置（结果带 `desiredGeneration` 且不是 `unchanged`）才等已提交视图，失败后也等。这就是原来的 `commitMcpMutation`。
+  - 发布，3 个：测试连接、应用配置、刷新目录。任何结果之后都等，失败后也等。
+  - 请求，3 个：探测草稿、发起授权、取消授权。都不等。
+- MCP 没有命令栏反馈，App 里也没有它的代次比较，所以 App 的 39 处代次比较和 begin/settle 的数目都不变。
+- 进行中状态都在页面里，App 里没有：`serverActionPending`、`savePending` 加 `saveOperation`、`draftProbePending`、`refreshPending`、`applyPending`、`cancelPending`，另有测试连接的请求状态。
+
+**结构**：
+- `McpPage.tsx`（视图）的 25 个 props 不变。
+- `McpManagement.tsx`（组装）：用 `useStore(snapshotStore)` 读快照，用 `useHostSession()` 取 `generation`、`unavailable`，再调 `useMcpCommands()`；页面以 `key={generation}` 挂载。app 传 4 个 props：插件导航、加载页、搜索词和它的 setter。加载页 `PluginLoadingPage` 在 app 层，所以作为 slot 传进来；快照还没有 MCP 视图时组装组件显示它，原来是 App 里的 `snapshot.mcp ? … : …`。
+- `McpRunInstallations.tsx`：一个 Run 下的安装卡片和「已拒绝」提示，原来是 App 的 `renderRunSupplement` 里那段 JSX。任务视图对 Task 的每个 Run 都调用这个 slot，所以命令放在每张卡片里（`useMcpInstallationCommands()`），只给属于这个 Run 的操作建实例。卡片的 key 是 `${generation}:${serverId}`。
+- `hooks.ts`：窄端口 `Pick<BridgeClient, "mcp">`。三种刷新规则各一个 `useHostCommand` 实例，因为 `refresh` 是按实例给的选项。`settledValue` 同 §10.8：`settled` 给值，`failed` 抛原错误，`unavailable`、`busy` 抛错，`stale` 永不 settle。不用 `exclusive`：页面自己按区域上锁，各个锁的范围不同。
+- `services/requests/mcp.ts`：`McpRequests`，18 个请求按命令名起名。多出来的 `createStdioServer` 产品代码没用，只有 `bridge-client` 测试调用；它属于同一个命名空间，一起搬了。`invoke` 多收一个可选的超时：探测草稿、验证并添加草稿、批准连接原来就不带命令超时，照旧。批准原来直接调 `bridge().invoke`，和超时为 0 的 `invoke` 完全相同。
+
+**视图形态：沿用迁移 1 的做法**（§10.8 第 3 条：回调返回 Promise，页面自己管忙闲，按代次 key 重挂）。理由：
+- 页面的忙闲不是一个值，是 6 个标志加测试连接的请求状态，各锁不同的区域（`mutationLocked`、`serverActionsLocked`、`refreshLocked`、`paneCloseLocked` 等）。`command.pending` 按实例算，要对上就得开 6 个实例，锁的组合仍要页面自己算。
+- 保存和探测有「放弃」的语义：关掉面板时，`closePane` 立刻清掉 `savePending`、`draftProbePending`，并用 `saveOperation` 作废在途的结果，用户可以马上再开一次添加。`command.pending` 要等 Host 回复才会变；换成它，这个行为就变了。
+- `mcp-page.test.mjs` 的 52 个用例全部经 props（`management` 和 `on*` 回调）驱动页面，改收 outcome 要改夹具。
+- 页面的全部状态（面板、草稿、确认框、提示）都属于一个连接代次：命令带的 `expectedDesiredGeneration` 也是从这一代的快照读出来的。按代次 key 整页换掉，正好就是「新代次里没有旧结果、没有旧忙闲」。
+
+**快照改从 store 读**：照 §10.8 核对过。MCP 页面的范围里 `taskId` 为 null，没有 `taskPage`，reducer 原样转交接纳的快照，所以 `mcp`、`mcpInstallation`、`capabilities` 和 store 里的是同一个对象，在同一批渲染。换代和安全失效时两边同时变成「没有 MCP 视图」，显示加载页。安装卡片的 slot 仍读 App 的快照：有 `taskPage` 时 reducer 会沿用旧的 `mcpInstallation` 对象，让 `renderRunSupplement` 在只改 Run 的更新里保持不变（`store.ts` 的注释写明了），这一点不动。
+
+**插件页共用的搜索词**：§7 写的是「改为 PluginNavigation 持有 pluginQuery」，§4.3 写的是 App 里 `query={pluginQuery} onQuery={setPluginQuery}`。按 §4.3 做：`PluginNavigation` 在每个页面（和加载页）里各渲染一份，在 Skills 和 MCP 之间切换时会卸载，搜索词放在它里面，切页就丢了。所以由 app 层持有一个 `pluginQuery`，传给两个页面。原来的两个状态总是一起设成同一个值，合成一个之后，两个页面看到的搜索词不变。
+
+**代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/mcp-host.test.mjs`）：
+1. 换代后才回来的结果和失败，不再进页面或安装卡片：不刷新，不显示提示。原来会在新代次里再读一次快照，旧页面照样显示结果。测试：「a result that arrives in a newer generation is dropped: no refresh, nothing in flight」「a failure that arrives in a newer generation shows nothing」「an installation card in a newer generation has nothing in flight, and the old result shows nothing」。
+2. 换代后总是换一个新页面：打开的表单、面板、确认框和草稿关掉，忙闲清零，标题重新取得焦点。原来只要两个代次之间渲染过一次清空后的快照，页面就已经卸载重挂，和现在一样；真实 WebView 里基本都会先渲染这一次。任务视图里的安装卡片原来就随 `TaskContent` 的代次 key 重挂，在 App 里没有差异；`McpRunInstallations` 自己也按代次给 key，不依赖外层。测试：「a new generation shows a page of its own: an open form and its draft close」，以及第 1 条测试里的「新代次那一帧不锁」。
+3. 会话不可用时，命令不再发出，页面显示它对失败调用显示的内容。页面在不可用时本来就禁用了它的操作，只有两处不看 `disabled`：配置没有生效的两种横幅里的「Retry connection」（`disabled={applyPending}`），和等待授权时的「Cancel」（`disabled={cancelPending}`）。这两处原来照样发出。任务视图里的安装卡片在不可用时由 `TaskContent` 禁用。测试：「a retry asked after the session became unavailable is not sent」。
+- 刷新规则也有测试：Host 存下改动后等已提交视图；`unchanged` 不等；失败后也等；刷新目录不管结果都等；取消授权不等；安装卡片的改动也等。
+- 变异核对，都在 `mcp-host` 上跑，内存上限 4 GB，峰值都不到 420 MB：
+  - `hooks.ts` 换回提交 2 的原写法：第 1、3 条的 4 个用例失败；
+  - 去掉页面的 `key`：第 1 条「新代次不锁」和第 2 条失败；
+  - 安装卡片的 key 去掉代次：安装卡片的换代用例失败；
+  - 改动的刷新规则改成总是刷新：「unchanged 不等」失败；
+  - 刷新目录改用改动的规则：「不管结果都等」失败；
+  - 取消授权改用发布的规则：「取消授权不等」失败。
+- 新测试判断「没有显示」时只比较有没有（`assertNotShown`、比较布尔值），不把 jsdom 元素交给断言（§10.8「一次变异核对占满内存」）。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。行为测试的断言一行没改。
+- 接线：`scheduled-tasks` 里 §10.3 标给 PR 2 的源码断言 `<McpPage…management={snapshot.mcp}` 改为读 `features/mcp/McpManagement.tsx`，另加一条，断言 App 的 MCP 路由挂的是 `<McpManagement`；`composer-submission` 的安装卡片用例改在 `McpRequests.prototype` 上打桩，多一行加载这个模块。
+- 调用名（D13）：`bridge-client` 20 处，17 个方法名；`composer-submission` 1 处打桩名。
+- 边界测试：R10 的 `App.tsx` 上限 97 → 80。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −200 | −184（7,597 → 7,413） | 提交 1 −6，提交 2 −178 |
+| R10 | 按实际调低 | `App.tsx` 97 → 80 | 17 个 MCP 方法 |
+| 结构 | §4.3：`McpPage` 自己调 hook，props 减到 3 个 | 组装组件 `McpManagement`（4 个 props），视图不变 | 见「视图形态」 |
+| 命令 | §10.1：17 个，都是「提交然后刷新」 | 18 个调用点，三种刷新规则，三个实例 | 见「清点」 |
+| 搜索词 | §7：`PluginNavigation` 持有 | App 持有一个 `pluginQuery` | 见「插件页共用的搜索词」 |
+| 类型化请求 | D13 | `services/requests/mcp.ts`，18 个 | 多一个产品代码不用的 `createStdioServer` |
+| §4.3 的行号 | `App.tsx:7210-7213`、`4833-4846` | 迁移前在 7126 起、4746–4759 | 以代码为准 |
+
+**看到但没改的**（已记入 §13）：
+- 「Retry connection」横幅按钮和授权的「Cancel」在会话不可用时仍显示为可点，现在点了会显示失败（差异 3）。不可用时要不要禁用它们，是页面的规则，本 PR 不改。
+
+**留给后面 PR 的**：
+- `settledValue`（「永不 settle」的约定）现在在定时任务和 MCP 的 `hooks.ts` 里各有一份。第三个用这种视图的功能（PR 3 的 Skill 管理页）来时，考虑移到 `services/react` 作为共享的适配。
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。
+- 每个代码提交跑的定向批次，都在看门狗下（每个进程堆上限 2 GB，整个进程树的工作集超过 14 GB 就杀）：
+  - 提交 1：8 个整页套件加 `mcp-page`、`skills-center`、`scheduled-tasks`，618/618，峰值 7.5 GB；
+  - 提交 2：再加边界两个套件和 `mcp-configuration-input`，723/723，峰值 5.0 GB；
+  - 提交 3：提交 2 的批次去掉 `mcp-configuration-input`、加上 `mcp-host`，725/725，峰值 5.0 GB；
+  - 提交 4：再加 `bridge-client`、`attachment-receive`、`scheduled-tasks-host`、`mcp-configuration-input`，808/808，峰值 5.4 GB。
+- 完整 `npm run test:node`（提交 4）：1,948 个用例，1,938 通过、10 跳过、0 失败，比 #543 合入后的 1,936 多的 12 个就是 `mcp-host`。在看门狗下跑，峰值 7.9 GB，用时 91 秒；跑之前确认过没有别的 `zig`、`node --test` 在跑。
+- `git diff --stat 5f89fcb9..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：组装组件和 `McpRunInstallations` 不渲染元素，加载页、卡片和提示原样。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -1251,7 +1333,8 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 ## 13. 看到但不在本方案范围的问题（实施时别顺手改）
 
 - `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。
-- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8）。
+- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8），MCP 已在 PR 2 改为丢弃（§10.9）。
+- MCP 页面在会话不可用时禁用它的操作，但配置没有生效的横幅里的「Retry connection」和等待授权时的「Cancel」不看 `disabled`（PR 2 时发现）。PR 2 之后这两处在不可用时不再发出命令，点了显示失败（§10.9 差异 3）；按钮要不要在不可用时禁用，是页面的规则，PR 2 没改。
 - `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。PR 1 已做：`services/command-timeout.ts`（§10.8）。
 - 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。12-13 已做，见同一处。
 
