@@ -61,7 +61,6 @@ import type {
   NewTaskModelSelectionIntent,
   TaskRunInput,
   TaskWorkspaceIntent,
-  WorkspaceChoice,
   AttachmentThumbnailResult,
   FileDescriptionResult,
   FilePreview,
@@ -95,8 +94,6 @@ import {
   decodeInboxSendResult,
   decodeInboxPeople,
   decodeCatalogRefreshResult,
-  decodeProjectPinResult,
-  decodeWorkspaceRemovalResult,
   decodeHostSignalEvent,
   decodeTaskOpenEvent,
   decodePingResponse,
@@ -109,16 +106,13 @@ import {
   decodeTaskCompletionSeenResult,
   decodeTaskModelSelectionResult,
   decodePersistenceRecoveryResult,
-  decodeWorkspaceChoice,
   decodeFileChangeDiff,
   decodeAttachmentReleaseResult,
   decodeAttachmentAddBegin,
   decodeAttachmentAddAcceptance,
   decodeAttachmentAddResult,
   decodeAttachmentCancelResult,
-  decodeAutomaticWorkspaceRootMutationResult,
   decodeExternalLinkOpenResult,
-  decodeWorkspaceOpenResult,
 } from "../contracts/decode-contracts.ts";
 import { RendererBridgeContractError } from "../contracts/contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
@@ -133,6 +127,7 @@ import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
 import { TaskRequests } from "./requests/tasks.ts";
 import { UpdateRequests } from "./requests/updates.ts";
+import { WorkspaceRequests } from "./requests/workspaces.ts";
 export {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
@@ -229,6 +224,10 @@ export class BridgeClient {
   /** The `metawork.tasks` requests that have moved out of client.ts. */
   readonly tasks = new TaskRequests((command, payload) =>
     this.invoke(command, payload),
+  );
+  /** The `metawork.workspaces` requests. */
+  readonly workspaces = new WorkspaceRequests((command, payload, timeoutMs) =>
+    this.invoke(command, payload, timeoutMs),
   );
   /** The `metawork.skills` requests. */
   readonly skills = new SkillRequests(
@@ -922,18 +921,6 @@ export class BridgeClient {
       sequence,
     );
   }
-  async chooseWorkspace(): Promise<WorkspaceChoice> {
-    // Native file dialogs are user-controlled modal interactions, not bounded
-    // Host work. Their lifetime must not be confused with a wedged command.
-    return decodeWorkspaceChoice(
-      await this.bridge().invoke(commands.chooseWorkspace, {}),
-    );
-  }
-  async addProject(): Promise<WorkspaceChoice> {
-    return decodeWorkspaceChoice(
-      await this.bridge().invoke(commands.addProject, {}),
-    );
-  }
   async setTaskPinned(taskId: string, pinned: boolean) {
     return decodeTaskPinnedResult(
       await this.invoke(commands.setTaskPinned, { taskId, pinned }),
@@ -944,69 +931,6 @@ export class BridgeClient {
     return decodeTaskProjectResult(
       await this.invoke(commands.setTaskProject, { taskId, projectId }),
       taskId,
-    );
-  }
-  async openWorkspace(workspaceId: string, expectedWorkspaceEpoch: string) {
-    return decodeWorkspaceOpenResult(
-      await this.invoke(commands.openWorkspace, {
-        workspaceId,
-        expectedWorkspaceEpoch,
-      }),
-    );
-  }
-  async removeWorkspace(workspaceId: string, expectedWorkspaceEpoch: string) {
-    return decodeWorkspaceRemovalResult(
-      await this.invoke(commands.removeWorkspace, {
-        workspaceId,
-        expectedWorkspaceEpoch,
-      }),
-      workspaceId,
-    );
-  }
-  async removeProject(workspaceId: string, expectedWorkspaceEpoch: string) {
-    return decodeWorkspaceRemovalResult(
-      await this.invoke(commands.removeProject, {
-        workspaceId,
-        expectedWorkspaceEpoch,
-      }),
-      workspaceId,
-    );
-  }
-  async setProjectPinned(
-    workspaceId: string,
-    expectedWorkspaceEpoch: string,
-    pinned: boolean,
-  ) {
-    return decodeProjectPinResult(
-      await this.invoke(commands.setProjectPinned, {
-        workspaceId,
-        expectedWorkspaceEpoch,
-        pinned,
-      }),
-      workspaceId,
-    );
-  }
-  async chooseAutomaticWorkspaceRoot(expectedGeneration: string) {
-    // Native directory pickers are user-controlled modal interactions, so
-    // their lifetime must not be mistaken for a wedged Host command.
-    return decodeAutomaticWorkspaceRootMutationResult(
-      await this.bridge().invoke(commands.chooseAutomaticWorkspaceRoot, {
-        expectedGeneration,
-      }),
-    );
-  }
-  async resetAutomaticWorkspaceRoot(expectedGeneration: string) {
-    return decodeAutomaticWorkspaceRootMutationResult(
-      await this.invoke(commands.resetAutomaticWorkspaceRoot, {
-        expectedGeneration,
-      }),
-    );
-  }
-  async retryAutomaticWorkspaceRoot(expectedGeneration: string) {
-    return decodeAutomaticWorkspaceRootMutationResult(
-      await this.invoke(commands.retryAutomaticWorkspaceRoot, {
-        expectedGeneration,
-      }),
     );
   }
   async handoffSessions(binding: string, account: string, referenced: string) {
@@ -1253,19 +1177,6 @@ export class BridgeClient {
       await this.invoke(commands.cancelCompact, { taskId, operationId }),
       taskId,
       operationId,
-    );
-  }
-  async refreshWorkspaceSkillCatalog(
-    workspaceId: string,
-    expectedWorkspaceEpoch: string,
-  ) {
-    return decodeCatalogRefreshResult(
-      await this.invoke(commands.refreshWorkspaceSkillCatalog, {
-        workspaceId,
-        expectedWorkspaceEpoch,
-      }),
-      "workspaceId",
-      workspaceId,
     );
   }
   async refreshTaskSkillCatalog(taskId: string, expectedBindingEpoch: string) {

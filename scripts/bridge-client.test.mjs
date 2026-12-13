@@ -584,7 +584,7 @@ test("a native Workspace picker remains user-controlled instead of command-timed
     commandTimeoutMs: 5,
   });
 
-  assert.deepEqual(await client.chooseWorkspace(), { selected: false });
+  assert.deepEqual(await client.workspaces.choose(), { selected: false });
 });
 
 test("MCP native approval remains user-controlled instead of command-timed", async () => {
@@ -927,7 +927,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
     reason: null,
   });
   await client.cancelCompact("11", "19");
-  assert.deepEqual(await client.refreshWorkspaceSkillCatalog("7", "29"), {
+  assert.deepEqual(await client.workspaces.refreshSkillCatalog("7", "29"), {
     accepted: true,
     workspaceId: "7",
     reason: null,
@@ -1385,7 +1385,7 @@ test("Workspace opening sends only identity and epoch and decodes shared Host re
       return response;
     }),
   });
-  assert.deepEqual(await client.openWorkspace("1", "7"), fixture.opened);
+  assert.deepEqual(await client.workspaces.open("1", "7"), fixture.opened);
   assert.deepEqual(calls, [
     {
       command: "metawork.workspaces.open",
@@ -1398,7 +1398,7 @@ test("Workspace opening sends only identity and epoch and decodes shared Host re
     "system_open_failed",
   ]) {
     response = fixture[reason];
-    assert.deepEqual(await client.openWorkspace("1", "7"), {
+    assert.deepEqual(await client.workspaces.open("1", "7"), {
       opened: false,
       reason,
     });
@@ -1416,17 +1416,17 @@ test("Workspace opening sends only identity and epoch and decodes shared Host re
   ]) {
     response = invalid;
     await assert.rejects(
-      client.openWorkspace("1", "7"),
+      client.workspaces.open("1", "7"),
       /Invalid Host contract/,
     );
   }
 });
 
 for (const [method, command] of [
-  ["removeWorkspace", "metawork.workspaces.remove"],
+  ["remove", "metawork.workspaces.remove"],
   ["removeProject", "metawork.workspaces.removeProject"],
 ])
-  test(`${method} sends exact identity and epoch and decodes shared Host results`, async () => {
+  test(`workspaces.${method} sends exact identity and epoch and decodes shared Host results`, async () => {
     const fixture = JSON.parse(
       readFileSync(
         new URL("../src/bridge/workspace_removal.fixture", import.meta.url),
@@ -1441,7 +1441,10 @@ for (const [method, command] of [
         return response;
       }),
     });
-    assert.deepEqual(await client[method]("1", "7"), fixture.accepted);
+    assert.deepEqual(
+      await client.workspaces[method]("1", "7"),
+      fixture.accepted,
+    );
     assert.deepEqual(calls, [
       {
         command,
@@ -1450,7 +1453,7 @@ for (const [method, command] of [
     ]);
     for (const result of Object.values(fixture)) {
       response = result;
-      assert.deepEqual(await client[method]("1", "7"), result);
+      assert.deepEqual(await client.workspaces[method]("1", "7"), result);
     }
     for (const invalid of [
       { ...fixture.accepted, workspaceId: "2" },
@@ -1461,7 +1464,10 @@ for (const [method, command] of [
       { ...fixture.accepted, path: "/tmp/project" },
     ]) {
       response = invalid;
-      await assert.rejects(client[method]("1", "7"), /Invalid Host contract/);
+      await assert.rejects(
+        client.workspaces[method]("1", "7"),
+        /Invalid Host contract/,
+      );
     }
   });
 
@@ -1476,7 +1482,10 @@ test("pin commands send exact targets and decode strict Host results", async () 
   });
   assert.deepEqual(await client.setTaskPinned("3", true), response);
   response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
-  assert.deepEqual(await client.setProjectPinned("1", "7", false), response);
+  assert.deepEqual(
+    await client.workspaces.setProjectPinned("1", "7", false),
+    response,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.setPinned",
@@ -1494,7 +1503,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
   );
   response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };
   await assert.rejects(
-    client.setProjectPinned("1", "7", true),
+    client.workspaces.setProjectPinned("1", "7", true),
     /Invalid Host contract/,
   );
 });

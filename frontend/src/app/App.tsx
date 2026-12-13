@@ -2672,7 +2672,7 @@ function AppContent() {
     workspaceBusyRef.current = true;
     setWorkspaceBusy(true);
     try {
-      const result = await client.chooseWorkspace();
+      const result = await client.workspaces.choose();
       await refreshSnapshot();
       if (current() && result.selected) {
         retireUnknownDraftSubmission();
@@ -2732,7 +2732,7 @@ function AppContent() {
     workspaceBusyRef.current = true;
     setWorkspaceBusy(true);
     try {
-      await client.addProject();
+      await client.workspaces.addProject();
       settleOperationFeedback(token, null);
     } catch (error) {
       settleOperationFeedback(
@@ -2849,7 +2849,7 @@ function AppContent() {
       audience,
     );
     try {
-      const result = await client.setProjectPinned(
+      const result = await client.workspaces.setProjectPinned(
         workspace.id,
         workspace.epoch,
         pinned,
@@ -4055,7 +4055,7 @@ function AppContent() {
     );
     try {
       const result = workspace
-        ? await client.refreshWorkspaceSkillCatalog(
+        ? await client.workspaces.refreshSkillCatalog(
             workspace.id,
             workspace.epoch,
           )
@@ -5375,7 +5375,7 @@ function AppContent() {
                     onOpen={
                       composerWorkspace
                         ? () =>
-                            client.openWorkspace(
+                            client.workspaces.open(
                               composerWorkspace.id,
                               composerWorkspace.epoch,
                             )
@@ -5744,17 +5744,18 @@ function AppContent() {
                                 openNewTaskDraft(workspace.id);
                               }}
                               onOpen={() =>
-                                client.openWorkspace(
+                                client.workspaces.open(
                                   workspace.id,
                                   workspace.epoch,
                                 )
                               }
                               onRemove={async () => {
                                 try {
-                                  const result = await client.removeProject(
-                                    workspace.id,
-                                    workspace.epoch,
-                                  );
+                                  const result =
+                                    await client.workspaces.removeProject(
+                                      workspace.id,
+                                      workspace.epoch,
+                                    );
                                   return result.accepted;
                                 } finally {
                                   await refreshSnapshot();

@@ -176,9 +176,11 @@ function hostHarness(ctx) {
       return reply.promise;
     };
   const client = {
-    chooseAutomaticWorkspaceRoot: request("chooseAutomaticWorkspaceRoot"),
-    resetAutomaticWorkspaceRoot: request("resetAutomaticWorkspaceRoot"),
-    retryAutomaticWorkspaceRoot: request("retryAutomaticWorkspaceRoot"),
+    workspaces: {
+      chooseAutomaticRoot: request("workspaces.chooseAutomaticRoot"),
+      resetAutomaticRoot: request("workspaces.resetAutomaticRoot"),
+      retryAutomaticRoot: request("workspaces.retryAutomaticRoot"),
+    },
     instructions: {
       readGlobal: request("instructions.readGlobal"),
       saveGlobal: request("instructions.saveGlobal"),
@@ -342,10 +344,12 @@ test("an automatic workspace root change the Host applied awaits the committed v
       name: text("settings.automatic_workspace.choose"),
     }),
   );
-  assert.deepEqual(app.named("chooseAutomaticWorkspaceRoot")[0].values, ["5"]);
+  assert.deepEqual(app.named("workspaces.chooseAutomaticRoot")[0].values, [
+    "5",
+  ]);
   await act(async () =>
     app
-      .named("chooseAutomaticWorkspaceRoot")[0]
+      .named("workspaces.chooseAutomaticRoot")[0]
       .reply.resolve({ outcome: "cancelled" }),
   );
   assert.equal(app.refreshes.length, 0);
@@ -355,10 +359,10 @@ test("an automatic workspace root change the Host applied awaits the committed v
   assert.equal(reset.disabled, false);
 
   fireEvent.click(reset);
-  assert.deepEqual(app.named("resetAutomaticWorkspaceRoot")[0].values, ["5"]);
+  assert.deepEqual(app.named("workspaces.resetAutomaticRoot")[0].values, ["5"]);
   await act(async () =>
     app
-      .named("resetAutomaticWorkspaceRoot")[0]
+      .named("workspaces.resetAutomaticRoot")[0]
       .reply.resolve({ outcome: "applied" }),
   );
   assert.equal(app.refreshes.length, 1);
@@ -380,7 +384,7 @@ test("a failed automatic workspace root command awaits the committed view, then 
   );
   await act(async () =>
     app
-      .named("chooseAutomaticWorkspaceRoot")[0]
+      .named("workspaces.chooseAutomaticRoot")[0]
       .reply.reject(new Error("lost")),
   );
   assert.equal(app.refreshes.length, 1);
@@ -426,10 +430,10 @@ test("an automatic workspace root command stays in flight while another section 
     name: text("settings.automatic_workspace.choosing"),
   });
   assert.equal(choosing.disabled, true);
-  assert.equal(app.named("chooseAutomaticWorkspaceRoot").length, 1);
+  assert.equal(app.named("workspaces.chooseAutomaticRoot").length, 1);
   await act(async () =>
     app
-      .named("chooseAutomaticWorkspaceRoot")[0]
+      .named("workspaces.chooseAutomaticRoot")[0]
       .reply.resolve({ outcome: "cancelled" }),
   );
   assert.equal(
