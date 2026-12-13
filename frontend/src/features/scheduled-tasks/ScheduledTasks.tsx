@@ -14,6 +14,13 @@ import { useScheduledTaskCommands } from "./hooks.ts";
  * its own, keyed by it, which is what clearing the snapshot at a generation
  * change already did whenever it rendered between the two generations. The
  * result of a command the old page sent never reaches it (hooks.ts).
+ *
+ * The page asks to open a Task with the `onOpenTask` of the render it acted
+ * in: a result link at once, and Run now once the Host has confirmed the
+ * Task it started and the view committed after it. The Task opens only if
+ * the person is still where they acted, the same navigation place, and the
+ * latest snapshot lists it. A Task that a schedule starts on its own is
+ * never opened: nothing here asks.
  */
 export function ScheduledTasks() {
   const { t } = useI18n();
@@ -21,6 +28,8 @@ export function ScheduledTasks() {
   const { generation, unavailable } = useHostSession();
   const navigation = useNavigationActions();
   const commands = useScheduledTaskCommands();
+  // Where the person is as this render shows the page.
+  const place = navigation.currentPlace();
   const scheduledTasks = snapshot?.scheduledTasks;
   return snapshot && scheduledTasks ? (
     <ScheduledTasksPage
@@ -35,9 +44,12 @@ export function ScheduledTasks() {
       onDelete={commands.remove}
       onRecover={() => commands.recover(snapshot.revision)}
       onOpenTask={(taskId) => {
-        // A Task this page's snapshot does not list stays closed.
-        const task = snapshot.taskIndex.find((item) => item.id === taskId);
-        if (!task) return;
+        // Moved since: to another page, Settings or search, even if back.
+        if (navigation.currentPlace() !== place) return;
+        const listed = snapshotStore
+          .get()
+          ?.taskIndex.some((item) => item.id === taskId);
+        if (!listed) return;
         navigation.openTask(taskId);
       }}
     />

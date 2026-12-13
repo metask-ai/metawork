@@ -1196,6 +1196,11 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 用 `NavigationActions.openTask` 打开，不另写跳转。
 - Host 确认之前用户已经离开定时任务页的，不跳过去（不打断用户），在那个 PR 的正文里写明。
 - 测试：点立即运行 → 打开新 Task；自动触发 → 不跳转。
+- **12-13 已做**（`feat(renderer): open the Task that Run now started`，基于 main `e7a9e2ca`，MetaTeam #42453）：
+  - 「Host 确认」指 Host 回复了新 Task 的 id，而且之后提交的视图列出了这个 Task；打开前看的是最新快照（`snapshotStore.get()`），不再看点击那次渲染的快照。
+  - 「已经离开」按现有的导航状态判断：`NavigationActions.currentPlace()` 返回当前页面、设置是否开着、搜索是否开着，这三项和 App 里 `attachmentAudience` 跟踪的相同。App 每个位置只保留一个对象，任一项变了就换新对象，所以离开后又回来也算动过。`ScheduledTasks` 拿点击那次渲染时记下的位置和当前位置比较。另外，等待期间打开了这个页面自己的编辑器或历史的，也不跳。
+  - App.tsx 增加 17 行，没有新增 `client.` 调用，R10 仍是 97。
+  - 测试：容器 5 个，整页 3 个；4 个变异都被拦住。完整 `test:node` 共 1,936 个，1,926 通过、10 跳过、0 失败。
 
 **和方案的差异**：
 
@@ -1248,7 +1253,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。
 - MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8）。
 - `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。PR 1 已做：`services/command-timeout.ts`（§10.8）。
-- 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。
+- 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。12-13 已做，见同一处。
 
 ## 14. 决定（12-12 用户已批准）
 

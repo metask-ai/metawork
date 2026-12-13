@@ -152,6 +152,9 @@ const requestNames = [
  * Host: the test raises its callbacks. The session starts ready in
  * generation "1"; `refreshes` holds each wait for a committed view, which
  * the test ends; `sent` records the commands the client was given.
+ * Navigation records the Tasks it opens; `move(place)` puts the person
+ * somewhere else, as the app layer would on a change of page, Settings or
+ * search.
  */
 async function renderScheduledTasks(ctx, snapshot, replies = {}) {
   const connections = [];
@@ -179,11 +182,17 @@ async function renderScheduledTasks(ctx, snapshot, replies = {}) {
     ),
   };
   const opened = [];
+  let place = {
+    route: "scheduled-tasks",
+    settingsOpen: false,
+    searchOpen: false,
+  };
   const navigation = {
     openTask: (taskId) => opened.push(taskId),
     openNewTaskDraft() {},
     openAppPage() {},
     openSettings() {},
+    currentPlace: () => place,
   };
   snapshotWriter.accept(snapshot);
   render(
@@ -212,7 +221,10 @@ async function renderScheduledTasks(ctx, snapshot, replies = {}) {
   await raise("onGeneration", "1");
   await raise("onSecurityInvalidated", "1", "1");
   await raise("onReady", true);
-  return { raise, refreshes, sent, opened };
+  const move = (next) => {
+    place = next;
+  };
+  return { raise, refreshes, sent, opened, move };
 }
 
 const runNow = () => screen.getByRole("button", { name: "Run now" });
@@ -346,4 +358,127 @@ test("store recovery confirmed after the session became unavailable is not sent"
     ),
   );
   assert.deepEqual(sent, []);
+});
+
+// Run now opens the Task it started (plan §10.8, after migration 1).
+
+/** The snapshot after the Host started Task 9 for the schedule. */
+function startedSnapshot(change = () => undefined) {
+  return scheduleSnapshot((state) => {
+    state.tasks.push({
+      ...structuredClone(fixture.tasks[0]),
+      id: "9",
+      title: "Scheduled run",
+    });
+    change(state);
+  });
+}
+const started = async (id) => ({
+  scheduledTaskId: id,
+  taskId: "9",
+  accepted: true,
+});
+
+/** The Host's reply, then the view committed after it, which lists Task 9. */
+async function confirm(refreshes) {
+  await waitFor(() => assert.equal(refreshes.length, 1));
+  snapshotWriter.accept(startedSnapshot());
+  await act(async () => refreshes[0].resolve());
+}
+
+test("Run now opens the Task it started once the Host has confirmed it", async (ctx) => {
+  const { refreshes, opened } = await renderScheduledTasks(
+    ctx,
+    scheduleSnapshot(),
+    { runNow: started },
+  );
+  fireEvent.click(runNow());
+  // Not on the click, and not on the reply alone: the committed view first.
+  assert.deepEqual(opened, []);
+  await waitFor(() => assert.equal(refreshes.length, 1));
+  assert.deepEqual(opened, []);
+  await confirm(refreshes);
+  assert.deepEqual(opened, ["9"]);
+});
+
+test("Run now confirmed after the person moved opens nothing", async (ctx) => {
+  for (const elsewhere of [
+    { route: "skills", settingsOpen: false, searchOpen: false },
+    { route: "scheduled-tasks", settingsOpen: true, searchOpen: false },
+    { route: "scheduled-tasks", settingsOpen: false, searchOpen: true },
+    // Left and came back: a place of its own, though equal.
+    { route: "scheduled-tasks", settingsOpen: false, searchOpen: false },
+  ]) {
+    const { refreshes, opened, move } = await renderScheduledTasks(
+      ctx,
+      scheduleSnapshot(),
+      { runNow: started },
+    );
+    fireEvent.click(runNow());
+    move(elsewhere);
+    await confirm(refreshes);
+    assert.deepEqual(opened, [], JSON.stringify(elsewhere));
+    cleanup();
+    snapshotWriter.clear();
+  }
+});
+
+test("Run now confirmed while a schedule is open in the editor leaves it open", async (ctx) => {
+  const { refreshes, opened } = await renderScheduledTasks(
+    ctx,
+    scheduleSnapshot(),
+    { runNow: started },
+  );
+  fireEvent.click(runNow());
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  await confirm(refreshes);
+  assert.deepEqual(opened, []);
+  assert.ok(screen.getByRole("dialog"));
+});
+
+test("a run the schedule starts on its own opens nothing", async (ctx) => {
+  const { sent, opened } = await renderScheduledTasks(ctx, scheduleSnapshot());
+  await act(async () =>
+    snapshotWriter.accept(
+      startedSnapshot((state) => {
+        state.scheduledTasks[0].occurrences = [
+          // Started by its timer, not by the person.
+          {
+            plannedAtUnixSeconds: "1799996400",
+            triggeredAtUnixSeconds: "1799996400",
+            source: "timer",
+            result: "submitted",
+            taskId: "9",
+            reason: null,
+            taskOutcome: null,
+            taskCause: null,
+            unapprovedSteps: false,
+            awaitingApproval: false,
+          },
+        ];
+      }),
+    ),
+  );
+  assert.deepEqual(sent, []);
+  assert.deepEqual(opened, []);
+});
+
+test("a Run now the Host refuses opens nothing and says why", async (ctx) => {
+  const { refreshes, opened } = await renderScheduledTasks(
+    ctx,
+    scheduleSnapshot(),
+    {
+      runNow: async () => {
+        throw new Error("rejected");
+      },
+    },
+  );
+  fireEvent.click(runNow());
+  await waitFor(() => assert.equal(refreshes.length, 1));
+  await act(async () => refreshes[0].resolve());
+  assert.deepEqual(opened, []);
+  assert.equal(
+    document.querySelector(".scheduled-error")?.textContent,
+    "MetaWork could not complete this schedule change.",
+  );
 });

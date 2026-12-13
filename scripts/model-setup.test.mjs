@@ -86,6 +86,7 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { ScheduledTaskRequests } = await vite.ssrLoadModule(
   "/src/services/requests/scheduled-tasks.ts",
 );
+const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -363,6 +364,164 @@ test("schedule timeout refreshes canonical state once without replaying the muta
   assert.ok(reads > before);
   assert.equal(mutations, 1);
   assert.ok(screen.getByRole("dialog", { name: "New schedule" }));
+});
+
+// Run now opens the Task it started (plan §10.8, after migration 1).
+
+/** A schedule state with the fixture's project and Task, and one schedule. */
+function runNowState() {
+  const snapshot = customModels();
+  snapshot.workspaces = structuredClone(fixture.workspaces);
+  snapshot.tasks = structuredClone(fixture.tasks);
+  Object.assign(snapshot.capabilities, {
+    scheduledTasks: true,
+    scheduledTaskPersistence: true,
+    scheduledTaskPersistenceHealth: "ready",
+  });
+  const model = snapshot.models.customProviders[0].models[0];
+  snapshot.scheduledTasks = [
+    {
+      id: "8",
+      epoch: "1",
+      title: "Review",
+      titleRedacted: false,
+      approvalMode: "manual",
+      enabled: true,
+      health: "ready",
+      failureReason: null,
+      admission: "runnable",
+      binding: {
+        status: "bound",
+        modelRef: { sourceId: "custom-1", modelId: model.id },
+        sourceGeneration: "1",
+        protocol: "openai_chat_completions",
+      },
+      input: { kind: "text", text: "Review every line", redacted: false },
+      recurrence: {
+        kind: "interval",
+        startAtUnixSeconds: "1800000000",
+        everySeconds: "3600",
+      },
+      nextRunAtUnixSeconds: "1800000000",
+      occurrences: [],
+    },
+  ];
+  return snapshot;
+}
+
+/**
+ * Run now as the Host answers it: Task 9 starts and the reply names it.
+ * The reply waits for `answer()`.
+ */
+function runNowHost(ctx, snapshot) {
+  let answer;
+  const replied = new Promise((resolve) => {
+    answer = resolve;
+  });
+  ctx.mock.method(ScheduledTaskRequests.prototype, "runNow", async (id) => {
+    await replied;
+    snapshot.tasks.push({
+      ...structuredClone(fixture.tasks[0]),
+      id: "9",
+      title: "Scheduled run",
+    });
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return { scheduledTaskId: id, taskId: "9", accepted: true };
+  });
+  return {
+    /**
+     * The reply, then the view committed after it, which lists Task 9, and
+     * one more turn for what the page does with it.
+     */
+    async confirm() {
+      await act(async () => answer());
+      await waitFor(() =>
+        assert.equal(
+          snapshotStore.get()?.taskIndex.some((task) => task.id === "9"),
+          true,
+          "the committed view lists Task 9",
+        ),
+      );
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    },
+  };
+}
+
+const openedTask = (id) =>
+  document.querySelector(
+    `.task-list [data-task-id="${id}"][aria-current="page"]`,
+  ) !== null;
+
+test("Run now opens the Task it started once the Host has confirmed it", async (ctx) => {
+  const snapshot = runNowState();
+  await renderApp(ctx, snapshot);
+  const host = runNowHost(ctx, snapshot);
+  fireEvent.click(screen.getByRole("button", { name: "Scheduled tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  assert.equal(openedTask("9"), false);
+  assert.ok(screen.getByRole("button", { name: "New" }), "still on the page");
+  await host.confirm();
+  assert.equal(openedTask("9"), true, "Task 9 opened");
+  assert.equal(
+    screen.queryByRole("button", { name: "New" }) === null,
+    true,
+    "the scheduled tasks page is still shown",
+  );
+});
+
+test("Run now confirmed after the person went to another page leaves them there", async (ctx) => {
+  const snapshot = runNowState();
+  await renderApp(ctx, snapshot);
+  const host = runNowHost(ctx, snapshot);
+  fireEvent.click(screen.getByRole("button", { name: "Scheduled tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  fireEvent.click(screen.getByRole("button", { name: "Plugins" }));
+  await waitFor(() =>
+    assert.equal(
+      screen.queryByRole("button", { name: "Run now" }) === null,
+      true,
+      "the scheduled tasks page is still shown",
+    ),
+  );
+  await host.confirm();
+  assert.equal(openedTask("9"), false, "Task 9 opened");
+  assert.equal(
+    screen.queryByRole("button", { name: "Run now" }) === null,
+    true,
+    "back on the scheduled tasks page",
+  );
+});
+
+test("Run now confirmed while Settings is open leaves the person on the page", async (ctx) => {
+  const snapshot = runNowState();
+  await renderApp(ctx, snapshot);
+  const host = runNowHost(ctx, snapshot);
+  const user = userEvent.setup({ document });
+  fireEvent.click(screen.getByRole("button", { name: "Scheduled tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  await user.click(
+    screen.getByRole("button", {
+      name: "Sign in · Account and application menu",
+    }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Settings", exact: true }),
+  );
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  await host.confirm();
+  fireEvent.keyDown(settings, { key: "Escape" });
+  await waitFor(() =>
+    assert.equal(
+      screen.queryByRole("dialog", { name: "Settings" }) === null,
+      true,
+      "Settings closed",
+    ),
+  );
+  assert.equal(openedTask("9"), false, "Task 9 opened");
+  assert.ok(
+    screen.getByRole("button", { name: "Run now" }),
+    "the scheduled tasks page",
+  );
 });
 
 test("notification selects a real Task after canonical refresh and ignores old generations", async (ctx) => {

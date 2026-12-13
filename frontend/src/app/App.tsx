@@ -297,6 +297,7 @@ import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { PendingScopes } from "../stores/pendingScopes.ts";
 import type {
   NavigationActions,
+  NavigationPlace,
   SettingsFocusTarget,
   ShellRoute,
 } from "../stores/navigation.ts";
@@ -3541,10 +3542,25 @@ function AppContent() {
       settingsRestoreFocus.current = null;
     });
   }
+  // Where the person is: one object per place, replaced when the page,
+  // Settings or search changes (stores/navigation.ts).
+  const navigationPlace = useRef<NavigationPlace>({
+    route,
+    settingsOpen,
+    searchOpen,
+  });
+  if (
+    navigationPlace.current.route !== route ||
+    navigationPlace.current.settingsOpen !== settingsOpen ||
+    navigationPlace.current.searchOpen !== searchOpen
+  )
+    navigationPlace.current = { route, settingsOpen, searchOpen };
   // The navigation features may ask for. Its implementation stays here until
   // the navigation PR moves it to app/navigation.ts; the provided object is
   // stable and calls the functions of the latest render.
-  const navigation = useRef<NavigationActions | null>(null);
+  const navigation = useRef<Omit<NavigationActions, "currentPlace"> | null>(
+    null,
+  );
   navigation.current = {
     openTask,
     openNewTaskDraft,
@@ -3558,6 +3574,7 @@ function AppContent() {
         navigation.current?.openNewTaskDraft(projectId),
       openAppPage: (route) => navigation.current?.openAppPage(route),
       openSettings: (target) => navigation.current?.openSettings(target),
+      currentPlace: () => navigationPlace.current,
     }),
     [],
   );
