@@ -76,15 +76,12 @@ import {
 } from "./completion-receipt.ts";
 import {
   attentionStatus,
-  beginFeedback,
   clearSecurityFeedback,
   dismissFeedback,
   observeFeedback,
   quietStatus,
   resetFeedback,
   selectCommandBarFeedback,
-  settleFeedback,
-  type FeedbackToken,
   type ShellStatus,
   type StatusAudience,
 } from "../stores/feedback-state.ts";
@@ -109,7 +106,7 @@ import { AboutSettingsContent } from "../features/account/AboutSettingsContent.t
 import type { UpdateControls } from "../features/account/update-actions.ts";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
-import { accountFeedback } from "../features/account/account-feedback.ts";
+import { useAccountCommands } from "../features/account/hooks.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
 import { SettingsPage } from "../features/settings/SettingsPage.tsx";
 import {
@@ -545,15 +542,11 @@ function AppContent() {
   const stopFeedbackController = useRef(
     new TaskStopFeedbackController(setStopFeedback),
   );
-  const accountFeedbackRequest = useRef({
-    serial: 0,
-    awaitingSync: false,
-    unknown: null as { observation: string | null } | null,
-    observed: false,
-    attemptId: null as string | null,
-    lastObservation: null as string | null,
-  });
-  const [accountBusy, setAccountBusy] = useState(false);
+  // The account's operations and their feedback; other features observe
+  // them in flight through the shared keys.
+  const account = useAccountCommands(feedbackWriter.update);
+  const accountBusy = useHostCommandPending("account");
+  const accountCancelBusy = useHostCommandPending("account.cancel");
   // The model configuration commands: custom providers, the catalog
   // refresh, the defaults. One at a time, under the shared key other
   // features watch; useHostCommand owns their generation checks.
@@ -614,7 +607,6 @@ function AppContent() {
   );
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
   const [reasoningEffortPending, setReasoningEffortPending] = useState(false);
-  const [accountCancelBusy, setAccountCancelBusy] = useState(false);
   const {
     generation: bridgeGeneration,
     ready: bridgeReady,
@@ -672,8 +664,6 @@ function AppContent() {
   const pendingTaskDraftRetention = useRef(new Set<string>());
   const taskPendingScopes = useRef(new PendingScopes());
   const cancelPendingTasks = useRef(new PendingScopes());
-  const accountBusyRef = useRef<object | null>(null);
-  const accountCancelBusyRef = useRef<object | null>(null);
   const workspaceBusyRef = useRef(false);
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
   const taskInformationTrigger = useRef<HTMLButtonElement>(null);
@@ -940,67 +930,6 @@ function AppContent() {
     settle: settleOperationFeedback,
     observeLocal: observeLocalFeedback,
   } = feedbackWriter;
-  function observeAccountFeedback(
-    account: AppSnapshot["account"],
-    announce: boolean,
-    force = false,
-  ) {
-    if (accountFeedbackRequest.current.awaitingSync) return;
-    // The person's own command answers through the attempt its receipt
-    // names: nothing is its result until that attempt ends, and once it has
-    // ended its result is reported even when it is the failure shown before.
-    let shown = account;
-    const requested = accountFeedbackRequest.current.attemptId;
-    if (requested !== null) {
-      const attempt =
-        account.attempt?.id === requested ? account.attempt : null;
-      if (!attempt?.outcome) {
-        if (announce) return;
-      } else {
-        accountFeedbackRequest.current.attemptId = null;
-        shown = {
-          ...account,
-          errorCode: attempt.errorCode,
-          safeDiagnostic: attempt.safeDiagnostic,
-        };
-        force = true;
-      }
-    }
-    const observation = JSON.stringify([shown.errorCode, shown.safeDiagnostic]);
-    const unknown = accountFeedbackRequest.current.unknown;
-    if (unknown) {
-      if (unknown.observation === null) {
-        unknown.observation = observation;
-        return;
-      }
-      if (unknown.observation === observation) return;
-      // A changed recent fact is observable without attributing it to this request.
-      accountFeedbackRequest.current.unknown = null;
-      force = true;
-    }
-    if (
-      !force &&
-      accountFeedbackRequest.current.lastObservation === observation
-    )
-      return;
-    accountFeedbackRequest.current.lastObservation = observation;
-    const result = accountFeedback(shown);
-    updateFeedbackState((current) =>
-      observeFeedback(
-        current,
-        "account:operation",
-        "result",
-        result
-          ? attentionStatus(
-              result.id,
-              { scope: "account" },
-              { diagnostic: result.diagnostic },
-            )
-          : null,
-        announce,
-      ),
-    );
-  }
   function resetFeedbackContext() {
     stopFeedbackController.current.reset();
     taskPendingScopes.current.clear();
@@ -1021,25 +950,9 @@ function AppContent() {
     );
     cancelPendingTasks.current.clear();
     setCancelPending({});
-    resetAccountFeedback();
     updateFeedbackState(resetFeedback);
   }
-  function resetAccountFeedback() {
-    accountFeedbackRequest.current = {
-      serial: accountFeedbackRequest.current.serial + 1,
-      awaitingSync: false,
-      unknown: null,
-      observed: false,
-      attemptId: null,
-      lastObservation: null,
-    };
-    accountBusyRef.current = null;
-    accountCancelBusyRef.current = null;
-    setAccountBusy(false);
-    setAccountCancelBusy(false);
-  }
   function invalidateFeedbackSecurity() {
-    resetAccountFeedback();
     stopFeedbackController.current.clearDiagnostics();
     updateFeedbackState(clearSecurityFeedback);
   }
@@ -2245,13 +2158,13 @@ function AppContent() {
         break;
       case "login":
         finishModelSetupIntroduction();
-        void runAccountCommand(() => client.beginLogin());
+        account.beginLogin();
         break;
       case "cancel":
-        void cancelAccountOperation();
+        account.cancel();
         break;
       case "confirm":
-        void runAccountCommand(() => client.retryAccountRefresh());
+        account.retryRefresh();
         break;
       case "refresh":
         {
@@ -2395,12 +2308,10 @@ function AppContent() {
             previous.historyEpoch !== next.historyEpoch)
         )
           inputHistoryReader.clear();
+        // Accepting runs the store's listeners at once, the account's
+        // feedback among them (features/account/hooks.ts): it observes the
+        // snapshot here, before the steps below.
         snapshotWriter.accept(next);
-        observeAccountFeedback(
-          next.account,
-          accountFeedbackRequest.current.observed,
-        );
-        accountFeedbackRequest.current.observed = true;
         publishApprovalObservations(
           approvalRequestsRef.current.observe(next, generation),
         );
@@ -2833,153 +2744,6 @@ function AppContent() {
       return next;
     });
   }
-  async function runAccountCommand(
-    invoke: () => Promise<
-      import("../contracts/contracts.ts").AccountCommandResult
-    >,
-    cancelling = false,
-  ) {
-    if (
-      bridgeUnavailable ||
-      (cancelling ? accountCancelBusyRef.current : accountBusyRef.current)
-    )
-      return false;
-    const pending = {};
-    if (cancelling) {
-      accountCancelBusyRef.current = pending;
-      setAccountCancelBusy(true);
-    } else {
-      accountBusyRef.current = pending;
-      setAccountBusy(true);
-    }
-    const request = ++accountFeedbackRequest.current.serial;
-    const epoch = feedbackStore.get().epoch;
-    const current = () =>
-      request === accountFeedbackRequest.current.serial &&
-      epoch === feedbackStore.get().epoch;
-    accountFeedbackRequest.current.awaitingSync = true;
-    accountFeedbackRequest.current.unknown = null;
-    accountFeedbackRequest.current.attemptId = null;
-    let token: FeedbackToken;
-    function startCycle(id: ShellStatus["id"]) {
-      const started = beginFeedback(
-        feedbackStore.get(),
-        "account:operation",
-        quietStatus(id, { scope: "account" }),
-      );
-      token = started.token;
-      updateFeedbackState(() => started.state);
-    }
-    startCycle("account.feedback.sending");
-    try {
-      const result = await invoke();
-      if (!current()) return false;
-      if (!result.accepted) {
-        await refreshSnapshot().catch(() => undefined);
-        if (!current()) return false;
-        accountFeedbackRequest.current.awaitingSync = false;
-        const latest = snapshotStore.get();
-        if (latest) observeAccountFeedback(latest.account, false, true);
-        startCycle("account.feedback.sending");
-        updateFeedbackState((state) =>
-          settleFeedback(
-            state,
-            token,
-            attentionStatus(
-              result.errorCode === "generation_mismatch"
-                ? "account.options_updated"
-                : "account.command_rejected",
-              { scope: "account" },
-            ),
-          ),
-        );
-        return false;
-      }
-      accountFeedbackRequest.current.attemptId = result.attemptId;
-      accountFeedbackRequest.current.lastObservation = null;
-      startCycle("account.feedback.received");
-      try {
-        await refreshSnapshot();
-        if (!current()) return false;
-        accountFeedbackRequest.current.awaitingSync = false;
-        const latest = snapshotStore.get();
-        if (latest) observeAccountFeedback(latest.account, true, true);
-      } catch {
-        // Acceptance remains acceptance. The connection owns the sync failure.
-        if (current()) accountFeedbackRequest.current.awaitingSync = false;
-      }
-      return true;
-    } catch {
-      if (!current()) return false;
-      accountFeedbackRequest.current.awaitingSync = false;
-      const observedAccount = snapshotStore.get()?.account;
-      accountFeedbackRequest.current.unknown = {
-        observation: observedAccount
-          ? JSON.stringify([
-              observedAccount.errorCode,
-              observedAccount.safeDiagnostic,
-            ])
-          : accountFeedbackRequest.current.lastObservation,
-      };
-      updateFeedbackState((state) =>
-        settleFeedback(
-          state,
-          token,
-          attentionStatus("account.feedback.unknown", { scope: "account" }),
-        ),
-      );
-      await refreshSnapshot().catch(() => undefined);
-      return false;
-    } finally {
-      if (
-        (cancelling ? accountCancelBusyRef.current : accountBusyRef.current) ===
-        pending
-      ) {
-        if (cancelling) {
-          accountCancelBusyRef.current = null;
-          setAccountCancelBusy(false);
-        } else {
-          accountBusyRef.current = null;
-          setAccountBusy(false);
-        }
-      }
-    }
-  }
-  async function openAccountRecharge() {
-    if (bridgeUnavailable || accountBusyRef.current) return;
-    const pending = {};
-    accountBusyRef.current = pending;
-    setAccountBusy(true);
-    const started = beginFeedback(
-      feedbackStore.get(),
-      "account:recharge",
-      quietStatus("account.feedback.sending", { scope: "account" }),
-    );
-    updateFeedbackState(() => started.state);
-    const finish = (failed: boolean) =>
-      updateFeedbackState((state) =>
-        settleFeedback(
-          state,
-          started.token,
-          failed
-            ? attentionStatus("account.recharge_open_failed", {
-                scope: "account",
-              })
-            : null,
-        ),
-      );
-    try {
-      const result = await client.openAccountRecharge();
-      finish(!result.accepted);
-    } catch {
-      finish(true);
-    } finally {
-      if (accountBusyRef.current === pending) {
-        accountBusyRef.current = null;
-        setAccountBusy(false);
-      }
-    }
-  }
   async function runExecutionCommand(
     invoke: () => Promise<{
       accepted: boolean;
@@ -3183,16 +2947,6 @@ function AppContent() {
     } finally {
       endTaskPendingOperation(scope, generation);
     }
-  }
-  async function cancelAccountOperation() {
-    if (
-      viewSyncFailed ||
-      !bridgeReady ||
-      accountCancelBusyRef.current ||
-      !snapshot.account.actions.cancel
-    )
-      return;
-    await runAccountCommand(() => client.cancelAccountOperation(), true);
   }
   function beginDraftContextChange() {
     const session = submissionSessions.current.get(
@@ -6260,14 +6014,10 @@ function AppContent() {
             disabled={bridgeUnavailable || accountBusy}
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
             onOpenSettings={openSettings}
-            onBeginLogin={() =>
-              void runAccountCommand(() => client.beginLogin())
-            }
-            onRetryRefresh={() =>
-              void runAccountCommand(() => client.retryAccountRefresh())
-            }
-            onCancel={() => void cancelAccountOperation()}
-            onLogout={() => void runAccountCommand(() => client.logout())}
+            onBeginLogin={account.beginLogin}
+            onRetryRefresh={account.retryRefresh}
+            onCancel={account.cancel}
+            onLogout={account.logout}
             onFeedback={feedback.suggest}
           />
         </div>
@@ -6703,7 +6453,7 @@ function AppContent() {
                 client.retryAutomaticWorkspaceRoot(expectedGeneration),
               )
             }
-            onCancel={() => void cancelAccountOperation()}
+            onCancel={account.cancel}
             onCreateCustomProvider={(input) =>
               runExecutionCommand(() => client.createCustomProvider(input))
             }
@@ -6766,17 +6516,11 @@ function AppContent() {
                 ),
               )
             }
-            onBeginLogin={() =>
-              void runAccountCommand(() => client.beginLogin())
-            }
-            onRetryRefresh={() =>
-              void runAccountCommand(() => client.retryAccountRefresh())
-            }
-            onRefreshAccountSummary={() =>
-              void runAccountCommand(() => client.refreshAccountSummary())
-            }
-            onOpenRecharge={() => void openAccountRecharge()}
-            onLogout={() => void runAccountCommand(() => client.logout())}
+            onBeginLogin={account.beginLogin}
+            onRetryRefresh={account.retryRefresh}
+            onRefreshAccountSummary={account.refreshSummary}
+            onOpenRecharge={account.openRecharge}
+            onLogout={account.logout}
           />
         ) : null
       }
@@ -6975,7 +6719,7 @@ function AppContent() {
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
-                  onOpen: () => void openAccountRecharge(),
+                  onOpen: account.openRecharge,
                 }}
                 onPreviewFile={openFilePreview}
                 loadRunTools={loadRunTools}

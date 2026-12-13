@@ -1340,11 +1340,8 @@ test("timed-out mutations resync from Host state without automatic replay", asyn
     app,
     /instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/,
   );
-  assert.match(app, /async function cancelAccountOperation\(\)/);
-  assert.doesNotMatch(
-    app,
-    /runAccountCommand\(\(\) => client\.cancelAccountOperation\(\)\)/,
-  );
+  // A cancellation keeps a slot of its own: account-host.test.mjs, "a
+  // cancellation is sent while an operation is in flight, one at a time".
 });
 
 test("product CSS never overrides foundation popup geometry", async () => {

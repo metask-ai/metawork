@@ -93,6 +93,8 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
+const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 test.beforeEach(() => {
@@ -709,5 +711,62 @@ test("an old Account reply after security reset cannot release a newer Account b
       screen.getByRole("button", { name: "Sign in with Metask" }).disabled,
       false,
     ),
+  );
+});
+
+test("the account observes a snapshot as it is accepted, before the commit that shows it", async (ctx) => {
+  const app = await setup(ctx);
+  const task = structuredClone(fixture.tasks[0]);
+  const shown = () =>
+    document.querySelector(`[data-task-id="${task.id}"]`) !== null;
+  assert.equal(shown(), false);
+  let observed = null;
+  const stop = feedbackStore.subscribe(() => {
+    if (
+      observed ||
+      feedbackStore.get().entries["account:operation"]?.id !==
+        "account.feedback.rate_limited"
+    )
+      return;
+    observed = {
+      revision: snapshotStore.get()?.revision ?? null,
+      shown: shown(),
+    };
+  });
+  try {
+    app.snapshot.tasks = [task];
+    app.snapshot.account.errorCode = "metask_rate_limited";
+    await app.publish();
+    await waitFor(() => assert.equal(shown(), true));
+  } finally {
+    stop();
+  }
+  // Observed with its snapshot accepted, before any commit showed that
+  // snapshot: the feedback renders in the same commit as the snapshot.
+  assert.deepEqual(observed, {
+    revision: app.snapshot.revision,
+    shown: false,
+  });
+});
+
+test("opening Account settings sends no account command", async (ctx) => {
+  const invoked = [];
+  const invoke = BridgeClient.prototype.invoke;
+  ctx.mock.method(
+    BridgeClient.prototype,
+    "invoke",
+    function (command, ...rest) {
+      invoked.push(command);
+      return invoke.call(this, command, ...rest);
+    },
+  );
+  const app = await setup(ctx);
+  await app.openAccount();
+  await screen.findByRole("button", { name: "Sign in with Metask" });
+  await app.closeSettings();
+  assert.equal(app.controls.attempts, 0);
+  assert.deepEqual(
+    invoked.filter((command) => command.startsWith("metawork.account.")),
+    [],
   );
 });
