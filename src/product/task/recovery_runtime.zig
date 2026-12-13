@@ -619,12 +619,22 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
         } else .target
     else if (task.runtime.hasClosingSession() and !task.runtime.discarding_restore) .closing else .detached;
     const started_ms = job.log_started_ms;
+    // The intent the attempt was for: a rebind's target, not the original
+    // its failure restored.
+    const attempt_revision = if (job.rebind) |rebind| rebind.selection_revision else job.attempt.execution.model_intent_revision;
     task.runtime.restore_job = null;
     task.runtime.active_operation = .none;
     if (!job.deinit()) {
         self.recovery_poisoned = true;
         task.runtime.last_restore_failure = .candidate_cleanup_failed;
     }
+    // A failed attempt ends here (a rebind's before its target was
+    // confirmed, or a restore's). The messages that waited through it keep
+    // their place, and none asks for a restore to this intent again: the
+    // failed attempt is never retried unasked.
+    if (task.runtime.last_restore_failure != null or rebind_failure != null) for (task.input_submissions.items) |*record| {
+        if (record.state == .waiting) record.restore_failed_revision = attempt_revision;
+    };
     if (self.log_sink) |sink| {
         const product_failure = task.runtime.last_restore_failure orelse rebind_failure;
         const cause: recovery_job.LogCause = if (product_failure == .candidate_cleanup_failed)

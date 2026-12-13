@@ -16891,6 +16891,34 @@ const RecoveryContract = struct {
         return task.runtime.restore_job == null;
     }
 
+    fn firstInputLeftWaiting(task: *task_state.Task) bool {
+        return task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting;
+    }
+
+    /// Failed messages the Snapshot offers to send again, with `reason`.
+    fn retryableFailures(self: *RecoveryContract, task_id: u64, reason: []const u8) !usize {
+        const bytes = try std.testing.allocator.alloc(u8, 512 * 1024);
+        defer std.testing.allocator.free(bytes);
+        const snapshot = try self.control.writeAggregateFixture(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer parsed.deinit();
+        var id_buffer: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "{d}", .{task_id});
+        var count: usize = 0;
+        for (parsed.value.object.get("tasks").?.array.items) |item| {
+            if (!std.mem.eql(u8, item.object.get("id").?.string, id)) continue;
+            for (item.object.get("inputSubmissions").?.array.items) |record| {
+                const fields = record.object;
+                if (!std.mem.eql(u8, fields.get("state").?.string, "failed")) continue;
+                const value = fields.get("reason").?;
+                if (value != .string or !std.mem.eql(u8, value.string, reason)) continue;
+                const retry = fields.get("retryAvailable") orelse continue;
+                if (retry == .bool and retry.bool) count += 1;
+            }
+        }
+        return count;
+    }
+
     /// Passes until the target's restore is queued, then waits for the
     /// worker to enter the held Core restore, which wakes no one.
     fn waitRestoreEntered(self: *RecoveryContract, task: *task_state.Task) !void {
@@ -17059,9 +17087,21 @@ test "recovery contract: one failed attempt ends the restore, never retried or r
     const restores = RecoveryContract.counter("checkpoint_restores");
     // AgentCore fails the restore: that is the attempt's result.
     fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    fake_core.armControlledRestore();
     _ = try c.control.restoreTaskConversation(task_id, epoch);
+    fake_core.waitUntilRestoreEntered();
+    // A message arrives while it restores; it waits for the Session.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("during-restore", task_id, .{ .text = "Send this once the Session is back." })).outcome);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    fake_core.releaseControlledRestore();
     try c.waitUntil(task, RecoveryContract.settled);
+    try c.waitUntil(task, RecoveryContract.firstInputLeftWaiting);
     try std.testing.expect(task.runtime.last_restore_failure != null);
+    // The message does not start a restore of its own: it fails as a
+    // capped preparation does, and the user can send it again.
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(usize, 1), try c.retryableFailures(task_id, "binding_unavailable"));
     try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
     try std.testing.expectEqual(epoch, task.durable.binding_epoch);
     try std.testing.expectEqual(generation, task.durable.execution_generation);
@@ -17251,7 +17291,60 @@ test "recovery contract: a rebind counts its own route, a detached restore needs
     try std.testing.expect(task.runtime.hasAttachedSession());
 }
 
-test "recovery contract: a failure before the target is confirmed keeps the intent and the queued input, and restores the original once (PA §4.6)" {
+test "recovery contract: a message's rebind that keeps failing is attempted once, the messages behind it do not try again, and the user's retry rebinds once more (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const runs = RecoveryContract.counter("run_calls");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    // Every restore on the target's protocol fails; the original's does not.
+    fake_core.failRestoresOfProtocol(wire.OPENAI_PROTOCOL_RESPONSES);
+    // The first message's admission rebinds; the second waits behind it.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("first", task.durable.id, .{ .text = "first" })).outcome);
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("second", task.durable.id, .{ .text = "second" })).outcome);
+    // A bounded wait: a rebind retried unasked would restore again, wake
+    // after wake.
+    var wait = c.wake_loop.begin();
+    var wakes: usize = 0;
+    while (true) : (try wait.next()) {
+        try c.wake_loop.drain(&c.control);
+        if (RecoveryContract.counter("checkpoint_restores") > restores + 2) return error.TestUnexpectedResult;
+        if (task.input_submissions.items[0].state != .waiting and task.input_submissions.items[1].state != .waiting) break;
+        wakes += 1;
+        if (wakes > 1_000) return error.TestUnexpectedResult;
+    }
+    // One attempt: the target once, the original once. Both messages are
+    // kept as failed ones the user can send again; the intent is kept.
+    try std.testing.expectEqual(restores + 2, RecoveryContract.counter("checkpoint_restores"));
+    for (task.input_submissions.items[0..2]) |record| {
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, record.reason.?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), try c.retryableFailures(task.durable.id, "binding_unavailable"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(restores + 2, RecoveryContract.counter("checkpoint_restores"));
+    // The user sends the first again, and the target restores now: one
+    // rebind more, and the message runs once, on the target.
+    fake_core.failRestoresOfProtocol(null);
+    try std.testing.expectEqual(.accepted, (try c.control.retryTaskInput(task.durable.id, "first", "first-again")).outcome);
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.restore_job == null and t.durable.runs[1] != null;
+        }
+    }.done);
+    try std.testing.expectEqual(restores + 3, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
+}
+
+test "recovery contract: a failure before the target is confirmed keeps the intent and the queued input for a retry, and restores the original once (PA §4.6)" {
     var c: RecoveryContract = undefined;
     try c.init(.{});
     defer c.deinit();
@@ -17279,8 +17372,11 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     };
     const ended: Ended = .{ .task = task, .attempt = attempt };
     try c.waitUntil(&ended, Ended.done);
+    try c.waitUntil(task, RecoveryContract.firstInputLeftWaiting);
     // That attempt is over: the original configuration came back once, and
-    // the intent and the message are kept.
+    // the intent is kept. The message waited through it: it does not ask for
+    // this rebind again, and is kept as a failed message the user can send
+    // again.
     try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
     try std.testing.expect(task.runtime.hasAttachedSession());
     try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
@@ -17288,14 +17384,18 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     try std.testing.expectEqual(generation, task.durable.execution_generation);
     try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
     try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
-    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(usize, 1), try c.retryableFailures(task.durable.id, "binding_unavailable"));
     try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
-    // Today the waiting message's own admission asks for the rebind again:
-    // a new attempt of its own, not a retry of the one that failed. That
-    // one succeeds, and the message runs once, on the target.
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    // The user's retry rebinds once more. That one succeeds, and the
+    // message runs once, on the target.
+    try std.testing.expectEqual(.accepted, (try c.control.retryTaskInput(task.durable.id, "during-rebind", "during-rebind-again")).outcome);
     try c.waitUntil(task, struct {
         fn done(t: *task_state.Task) bool {
-            return t.runtime.restore_job == null and t.input_submissions.items.len == 0 and t.durable.runs[1] != null;
+            return t.runtime.restore_job == null and t.durable.runs[1] != null;
         }
     }.done);
     try std.testing.expectEqual(@as(usize, 3), RecoveryContract.counter("checkpoint_restores"));

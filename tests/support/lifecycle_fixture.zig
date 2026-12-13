@@ -628,6 +628,9 @@ pub const FakeCore = struct {
     forced_checkpoint_describe_status: ?u32 = null,
     description_poisoned: bool = false,
     forced_checkpoint_restore_status: ?u32 = null,
+    /// Every checkpoint restore of this protocol fails until cleared: a
+    /// target that keeps failing while the original still restores.
+    failing_restore_protocol: ?u32 = null,
     forced_prompt_status: ?u32 = null,
     /// Every profile with a section containing this text is refused with
     /// INVALID_ARGUMENT, as Core refuses a whole profile for one bad section.
@@ -976,6 +979,12 @@ pub const FakeCore = struct {
         self.lock();
         defer self.unlock();
         self.forced_checkpoint_restore_status = status;
+    }
+
+    pub fn failRestoresOfProtocol(self: *FakeCore, protocol: ?u32) void {
+        self.lock();
+        defer self.unlock();
+        self.failing_restore_protocol = protocol;
     }
 
     pub fn forceNextCheckpointRestoreDegraded(self: *FakeCore) void {
@@ -1892,7 +1901,8 @@ pub fn sessionRestore(
     fake_core.checkpoint_restores += 1;
     fake_core.last_restored_provider_kind_code = host.provider_kind_code;
     fake_core.last_restored_protocol_kind_code = host.protocol_kind_code;
-    const forced_status = fake_core.forced_checkpoint_restore_status;
+    const forced_status = fake_core.forced_checkpoint_restore_status orelse
+        if (fake_core.failing_restore_protocol != null and fake_core.failing_restore_protocol == host.protocol_kind_code) wire.STATUS_CORE_ERROR else null;
     fake_core.forced_checkpoint_restore_status = null;
     const restore_degraded = fake_core.forced_checkpoint_restore_degraded;
     fake_core.forced_checkpoint_restore_degraded = false;

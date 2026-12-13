@@ -1278,6 +1278,15 @@ fn need(self: *Runtime, admission: *Admission, work: protocol.Work) protocol.Ste
     return .{ .need = .{ .ticket = ticket, .work = work } };
 }
 
+/// Whether a queued message waited through a failed rebind to the Task's
+/// current intent.
+fn restoreFailedFor(self: *Runtime, admission: *const Admission) bool {
+    if (admission.origin != .queued) return false;
+    const index = queuedIndex(self, admission) orelse return false;
+    const task = find(self, admission.task_id) orelse return false;
+    return input_queue.restoreFailedFor(task, &task.input_submissions.items[index]);
+}
+
 /// Where a queued message is now, or null once it left the queue.
 fn queuedIndex(self: *Runtime, admission: *const Admission) ?usize {
     const task = find(self, admission.task_id) orelse return null;
@@ -1402,7 +1411,16 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                     return null;
                 },
                 .keep => admission.stage = if (admission.stage == .binding) .gate else .continuation_skills,
-                .renew, .set_model, .rebind, .restore => return need(self, admission, .{ .resolve_binding = .{} }),
+                .rebind => if (restoreFailedFor(self, admission)) {
+                    // This message waited through a rebind to this intent
+                    // that failed before its target was confirmed. It fails
+                    // as a capped preparation does (`binding_unavailable`)
+                    // and keeps its retry; the user's retry, a new message
+                    // or another intent rebinds once more.
+                    refuse(self, admission, error.ExecutionUnavailable, out);
+                    return null;
+                } else return need(self, admission, .{ .resolve_binding = .{} }),
+                .renew, .set_model, .restore => return need(self, admission, .{ .resolve_binding = .{} }),
             }
         },
         .continuation_skills, .skills => {

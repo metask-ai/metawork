@@ -11976,6 +11976,90 @@ test "Task logs every wait reason of a message once and stops when it leaves the
     try std.testing.expectEqual(1, records.count);
 }
 
+test "a message that waited through a failed rebind to the Task's intent does not ask for it again" {
+    // PA §4.6: one failed attempt ends the rebind. A message that waited
+    // through it fails as a capped preparation does, keeping its retry; a
+    // message marked for an older intent asks for the binding again.
+    const Harness = struct {
+        authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+
+        fn facts(self: *const @This()) protocol.TaskFacts {
+            return .{
+                .shutting_down = false,
+                .authority = self.authority,
+                // The intent's target is on another route: a rebind.
+                .binding = .{ .target = .{
+                    .source_id = models_contract.metask_source_id,
+                    .model_id = "target-model",
+                    .protocol = .anthropic_messages,
+                    .base_url = "https://synthetic.invalid/v1",
+                    .declared = .{},
+                    .source_generation = 1,
+                } },
+                .workspace = .available,
+                .history_blocked = false,
+                .checkpoint_detach_open = true,
+                .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+            };
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    var source_id = "metask".*;
+    var model_id = "target-model".*;
+    task_fixture.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = models_contract.metask_source_id, .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+            .api_key = "synthetic-key",
+        }),
+    } };
+    defer {
+        task.runtime.execution().?.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    // The installed execution is the intent before this one.
+    task.runtime.execution().?.model_intent_revision = 3;
+    var harness: Harness = .{};
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &harness, .redact_fn = Harness.ignoreRedaction, .release_projection_bytes_fn = Harness.ignoreBytes },
+        .workspace_order = .{ .context = &harness, .manual = false, .recent_order = 0, .apply_fn = Harness.ignoreOrder, .rollback_fn = Harness.ignoreOrder },
+    };
+    _ = try runtime.receiveInput(1, "waited", .{ .text = "send after the rebind" }, projection.effects());
+    _ = try runtime.receiveInput(1, "older", .{ .text = "marked for an older intent" }, projection.effects());
+    task.input_submissions.items[0].restore_failed_revision = 4;
+    task.input_submissions.items[1].restore_failed_revision = 3;
+    const facts = harness.facts();
+    // The first message waited through the failed rebind to revision 4: it
+    // fails with the capped preparation's reason and keeps its retry.
+    switch (runtime.step(1, &facts, leaves)) {
+        .need => return error.TestUnexpectedResult,
+        .idle, .progressed => {},
+    }
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+    // The next one was marked for revision 3: it asks for the binding.
+    const step = runtime.step(1, &facts, leaves);
+    try std.testing.expectEqual(protocol.Work.resolve_binding, std.meta.activeTag(step.need.work));
+    _ = runtime.settle(step.need.ticket, .{ .binding = .{ .refused = error.TaskBusy } }, leaves);
+}
+
 test "Task queue logs a message's waits as they change and nothing after its Run starts" {
     // Drives the queue through the protocol as Control's driver does, with
     // scripted outcomes in place of the other owners.
