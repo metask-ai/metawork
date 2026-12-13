@@ -47,7 +47,10 @@ pub const RunSlot = struct {
     video: ?product_task.OwnedVideoExecution = null,
     delivery: ?product_task.OwnedFileDelivery = null,
     instructions: ?product_instructions.Preparation = null,
-    file_readers: ?product_task.FileReaderPreparation = null,
+    /// The Workspace root a Run's file readers read under. The driver
+    /// attaches Control's reader to it when it lends Task its leaves: the
+    /// table's state holds no Control.
+    file_readers_root: ?[]const u8 = null,
     staged: Runtime.StagedTaskInput = .{},
     acceptance: control.AttachmentRunAcceptanceContext = undefined,
     run_acceptance: product_task.RunAcceptanceEffect = .{},
@@ -238,7 +241,7 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
 /// The leaf capabilities a step or a settle is lent.
 fn taskLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
     var operation = self.taskRuntimeOperationEffects();
-    operation.file_readers = slot.file_readers;
+    if (slot.file_readers_root) |root| operation.file_readers = self.taskFileReaders(root);
     operation.run_acceptance = slot.run_acceptance;
     return .{
         .operation = operation,

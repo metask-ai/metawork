@@ -5234,7 +5234,7 @@ pub const Runtime = struct {
         defer if (delivery) |*value| value.deinit();
         run_effects.image_execution = &image;
         run_effects.file_delivery = &delivery;
-        run_effects.file_readers = .{ .context = self, .workspace_root = image_workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
+        run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
         run_effects.model_target = binding.modelTarget();
         run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
         // A scheduled Task always runs in its own Automatic Workspace, so only
@@ -9613,7 +9613,7 @@ pub const Runtime = struct {
             break :video prepared;
         };
         slot.delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(workspace) else null;
-        slot.file_readers = .{ .context = self, .workspace_root = workspace.canonical_root, .prepare_fn = @import("file_readers.zig").prepare };
+        slot.file_readers_root = workspace.canonical_root;
         slot.instructions = try self.prepareRunInstructions(task_id, workspace, false);
         if (slot.staged.borrow != null) {
             slot.acceptance = .{
@@ -9662,7 +9662,7 @@ pub const Runtime = struct {
         slot.instructions = null;
         if (slot.staged.borrow) |*borrow| borrow.rollback();
         slot.staged.borrow = null;
-        slot.file_readers = null;
+        slot.file_readers_root = null;
         slot.run_acceptance = .{};
         slot.workspace_order = null;
         slot.lent = false;
@@ -10245,6 +10245,11 @@ pub const Runtime = struct {
             credential,
             self.scheduleRedaction(),
         ) or rewrote;
+    }
+
+    /// A Run's file readers under `root`, lent to Task with its leaves.
+    pub fn taskFileReaders(self: *Runtime, root: []const u8) task_runtime.FileReaderPreparation {
+        return .{ .context = self, .workspace_root = root, .prepare_fn = @import("file_readers.zig").prepare };
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {
