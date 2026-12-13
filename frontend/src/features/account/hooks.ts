@@ -23,6 +23,7 @@ import { feedbackStore } from "../../stores/feedback.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { snapshotStore } from "../../stores/snapshot.ts";
 import { accountFeedback } from "./account-feedback.ts";
+import type { UpdateControls } from "./update-actions.ts";
 
 /** The Host requests of the account: the narrow port this feature uses. */
 type AccountHost = Pick<
@@ -334,5 +335,58 @@ export function useAccountCommands(
     logout: () => runAccountCommand(() => client.logout()),
     cancel: cancelAccountOperation,
     openRecharge: openAccountRecharge,
+  };
+}
+
+/** The Host requests of updates: the narrow port this feature uses. */
+type UpdateHost = Pick<
+  BridgeClient,
+  | "checkUpdates"
+  | "openUpdateDownload"
+  | "prepareUpdateInstall"
+  | "cancelUpdateInstall"
+  | "restartToInstallUpdate"
+  | "openUpdateWebsite"
+>;
+
+/**
+ * The update commands the account menu and About offer. Each command but
+ * the website's awaits the committed view after its result, and a refresh
+ * that fails fails the action. The view keeps what is in flight and resets
+ * it when `disabled` or `generation` changes.
+ */
+export function useUpdateControls(): UpdateControls {
+  const client: UpdateHost = useHostClient();
+  const { unavailable, generation, refresh } = useHostSession();
+  return {
+    disabled: unavailable,
+    generation,
+    check: async () => {
+      const result = await client.checkUpdates();
+      await refresh();
+      return result.outcome === "accepted";
+    },
+    download: async (version) => {
+      const result = await client.openUpdateDownload(version);
+      await refresh();
+      return result.outcome === "accepted";
+    },
+    install: async (version) => {
+      const result = await client.prepareUpdateInstall(version);
+      await refresh();
+      return result.outcome === "accepted";
+    },
+    cancel: async (version) => {
+      const result = await client.cancelUpdateInstall(version);
+      await refresh();
+      return result.outcome === "accepted";
+    },
+    restart: async (version) => {
+      const result = await client.restartToInstallUpdate(version);
+      await refresh();
+      return result.outcome === "accepted";
+    },
+    website: async () =>
+      (await client.openUpdateWebsite()).outcome === "opened",
   };
 }

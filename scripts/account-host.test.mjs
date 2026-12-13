@@ -47,7 +47,7 @@ const { useHostCommandPending } = await vite.ssrLoadModule(
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
-const { useAccountCommands } = await vite.ssrLoadModule(
+const { useAccountCommands, useUpdateControls } = await vite.ssrLoadModule(
   "/src/features/account/hooks.ts",
 );
 const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
@@ -125,10 +125,16 @@ async function renderAccount(ctx) {
     "logout",
     "cancelAccountOperation",
     "openAccountRecharge",
+    "checkUpdates",
+    "openUpdateDownload",
+    "prepareUpdateInstall",
+    "cancelUpdateInstall",
+    "restartToInstallUpdate",
+    "openUpdateWebsite",
   ])
-    client[name] = () => {
+    client[name] = (...values) => {
       const reply = deferred();
-      sent.push({ name, reply });
+      sent.push({ name, values, reply });
       return reply.promise;
     };
   let renders = 0;
@@ -137,6 +143,7 @@ async function renderAccount(ctx) {
       renders++;
       return {
         account: useAccountCommands(feedbackWriter.update),
+        updates: useUpdateControls(),
         busy: useHostCommandPending("account"),
         cancelBusy: useHostCommandPending("account.cancel"),
       };
@@ -424,4 +431,58 @@ test("the recharge page reports only a failure to open, and awaits no committed 
   );
   assert.equal(recharge(), undefined);
   assert.equal(app.refreshes.length, 0);
+});
+
+test("each update command but the website awaits the committed view; a failed one fails the action", async (ctx) => {
+  const app = await renderAccount(ctx);
+  assert.equal(app.view.result.current.updates.disabled, false);
+  assert.equal(app.view.result.current.updates.generation, "1");
+  const updates = app.view.result.current.updates;
+  const commands = [
+    ["check", [], "checkUpdates"],
+    ["download", ["0.4.0"], "openUpdateDownload"],
+    ["install", ["0.4.0"], "prepareUpdateInstall"],
+    ["cancel", ["0.4.0"], "cancelUpdateInstall"],
+    ["restart", ["0.4.0"], "restartToInstallUpdate"],
+  ];
+  for (const [index, [action, values, request]] of commands.entries()) {
+    let result;
+    await act(async () => {
+      result = updates[action](...values);
+    });
+    assert.equal(app.sent[index].name, request);
+    assert.deepEqual(app.sent[index].values, values);
+    await act(async () =>
+      app.sent[index].reply.resolve({ outcome: "accepted" }),
+    );
+    assert.equal(app.refreshes.length, index + 1);
+    await act(async () => app.refreshes[index].resolve());
+    assert.equal(await result, true);
+  }
+  let refused;
+  await act(async () => {
+    // Taken at once, so its rejection is handled.
+    refused = updates.check().then(
+      () => "resolved",
+      (error) => error,
+    );
+  });
+  await act(async () => app.sent.at(-1).reply.resolve({ outcome: "stale" }));
+  const failure = new Error("sync failed");
+  await act(async () => app.refreshes.at(-1).reject(failure));
+  assert.equal(await refused, failure);
+  let website;
+  const refreshesBefore = app.refreshes.length;
+  await act(async () => {
+    website = updates.website();
+  });
+  assert.equal(app.sent.at(-1).name, "openUpdateWebsite");
+  await act(async () => app.sent.at(-1).reply.resolve({ outcome: "opened" }));
+  // Opening the website awaits no committed view.
+  assert.equal(app.refreshes.length, refreshesBefore);
+  assert.equal(await website, true);
+  await app.raise("onReady", false);
+  assert.equal(app.view.result.current.updates.disabled, true);
+  await app.raise("onGeneration", "2");
+  assert.equal(app.view.result.current.updates.generation, "2");
 });

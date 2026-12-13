@@ -103,10 +103,12 @@ import { Input } from "../components/ui/input.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { AboutSettingsContent } from "../features/account/AboutSettingsContent.tsx";
-import type { UpdateControls } from "../features/account/update-actions.ts";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
-import { useAccountCommands } from "../features/account/hooks.ts";
+import {
+  useAccountCommands,
+  useUpdateControls,
+} from "../features/account/hooks.ts";
 import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
 import { SettingsPage } from "../features/settings/SettingsPage.tsx";
 import {
@@ -547,6 +549,7 @@ function AppContent() {
   const account = useAccountCommands(feedbackWriter.update);
   const accountBusy = useHostCommandPending("account");
   const accountCancelBusy = useHostCommandPending("account.cancel");
+  const updateControls = useUpdateControls();
   // The model configuration commands: custom providers, the catalog
   // refresh, the defaults. One at a time, under the shared key other
   // features watch; useHostCommand owns their generation checks.
@@ -5687,37 +5690,6 @@ function AppContent() {
           : previewMatchesTarget && filePreviewViewState
             ? filePreviewViewState.selected.displayPath
             : t("file_preview.title");
-  const updateControls: UpdateControls = {
-    disabled: bridgeUnavailable,
-    generation: bridgeGeneration,
-    check: async () => {
-      const result = await client.checkUpdates();
-      await refreshSnapshot();
-      return result.outcome === "accepted";
-    },
-    download: async (version) => {
-      const result = await client.openUpdateDownload(version);
-      await refreshSnapshot();
-      return result.outcome === "accepted";
-    },
-    install: async (version) => {
-      const result = await client.prepareUpdateInstall(version);
-      await refreshSnapshot();
-      return result.outcome === "accepted";
-    },
-    cancel: async (version) => {
-      const result = await client.cancelUpdateInstall(version);
-      await refreshSnapshot();
-      return result.outcome === "accepted";
-    },
-    restart: async (version) => {
-      const result = await client.restartToInstallUpdate(version);
-      await refreshSnapshot();
-      return result.outcome === "accepted";
-    },
-    website: async () =>
-      (await client.openUpdateWebsite()).outcome === "opened",
-  };
   const shell = (
     <AppShell
       taskTitle={
