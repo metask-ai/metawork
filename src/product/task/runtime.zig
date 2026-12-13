@@ -2816,7 +2816,7 @@ pub const Runtime = struct {
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
-            run_admission.releaseOutcome(outcome, &out);
+            run_admission.releaseOutcome(outcome, if (leaves.recovery) |recovery| recovery.agent_runtime else null, &out);
         } else run_admission.admissionSettle(self, admission.?, outcome, leaves, &out);
         @memcpy(self.settled_effects[0..out.effect_count], out.effects[0..out.effect_count]);
         return .{
@@ -10653,6 +10653,131 @@ test "a rejected restore candidate is scrubbed of its credential, then loses it,
     try std.testing.expectEqual(task_attachment.AttachedHealth.session_poisoned, task.runtime.liveConst().?.health);
 }
 
+test "a restore attempt that ends gives back its Task's quiescent Run effects as it settles" {
+    // The attempt's lease was the Task's last. An ended Run's frozen effects
+    // and scrub credentials go back as the attempt settles, not at the next
+    // lifecycle sweep: the attempt may settle after this pass's sweep (a
+    // rebind's close settled in it), and during shutdown no later pass runs.
+    const Observer = struct {
+        task: *task_state.Task,
+        redactions: usize = 0,
+        saw_credential: bool = false,
+        saw_handover: bool = false,
+        fn redact(context: *anyopaque, credential: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.redactions += 1;
+            self.saw_credential = std.mem.eql(u8, credential, "candidate-secret");
+            self.saw_handover = self.task.runtime.attachment != .detached or self.task.runtime.close_requested;
+        }
+        fn prepareRelease(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn releaseBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn notify(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    // A Run that ended, published and drained: only the restore's lease
+    // keeps its execution.
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "retained input")};
+    task.durable.runs = &runs;
+    const run = &runs[0].?;
+    run.execution = try std.testing.allocator.create(task_state.RunExecution);
+    run.execution.?.* = .{};
+    defer if (run.execution) |execution| std.testing.allocator.destroy(execution);
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    var observer: Observer = .{ .task = &task };
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var operation = projection.effects();
+    operation.release = .{ .context = &observer, .redact_all_fn = Observer.redact, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
+    const port = agent.RuntimePort.testUnreachableBorrow();
+    const leaves: Leaves = .{
+        .operation = operation,
+        .redaction = .{ .context = &observer, .redact_fn = Observer.ignoreRedaction, .release_projection_bytes_fn = Observer.releaseBytes },
+        .workspace_order = .{ .context = &observer, .manual = false, .recent_order = 0, .apply_fn = Observer.ignoreOrder, .rollback_fn = Observer.ignoreOrder },
+        .recovery = .{ .agent_runtime = port, .durable_budget = null },
+        .settle_restores = .{ .approval_executor = undefined, .approval_notifier = undefined, .persistence = .{} },
+    };
+    // A plain restore whose worker returned a candidate holding a credential.
+    var lease = try task.runtime.worker_leases.acquire();
+    const job = try std.testing.allocator.create(recovery_job.Job);
+    job.* = .{
+        .allocator = std.testing.allocator,
+        .runtime = port,
+        .store = null,
+        .notifier = .{ .notify_fn = Observer.notify },
+        .checkpoint_limits = std.mem.zeroes(agent.CheckpointLimits),
+        .attempt = .{
+            .attempt_id = 1,
+            .task_id = 1,
+            .binding_epoch = task.durable.binding_epoch,
+            .workspace_id = 1,
+            .workspace_epoch = 0,
+            .workspace_kind = .manual,
+            .checkpoint = null,
+            .run_id_floor = 0,
+            .compact_id_floor = 0,
+            .ui_request_id_floor = 0,
+            .workspace = try recovery_job.OwnedWorkspaceBinding.init(std.testing.allocator, "root", "", "", .explicitly_trusted),
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+            .source_execution_generation = 7,
+            .target_execution_generation = 8,
+            .task_model = try std.testing.allocator.dupe(u8, "installed-model"),
+            .protocol = .openai_responses,
+            .permission_mode = .default,
+            .shell_policy = .sandboxed,
+        },
+        .lease = lease.take(),
+        .outcome = .{ .candidate = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .report = null,
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+        } },
+    };
+    job.state.store(.completed, .release);
+    task.runtime.restore_job = job;
+    task.runtime.active_operation = .{ .restore = .{ .id = 1 } };
+    defer {
+        if (task.runtime.live()) |live| live.execution.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    // The owners answer that the Workspace moved: the candidate is rejected.
+    const ticket: protocol.Ticket = .{ .task_id = 1, .unit = .recovery, .binding_epoch = task.durable.binding_epoch, .serial = 1 };
+    runtime.attempt_awaiting = ticket;
+    const settled = recovery_runtime.attemptSettle(&runtime, ticket, .{ .restore_inputs = .{ .checked = .{
+        .shutting_down = false,
+        .workspace = .{ .canonical_root = "root", .kind = .manual, .identity_exact = false, .automatic_owner_exact = true },
+        .target_current = null,
+        .provider_authorized = true,
+        .filters = null,
+    } } }, leaves).?;
+    try std.testing.expect(settled.published);
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expect(!task.runtime.worker_leases.hasLive());
+    // Given back in this settle.
+    try std.testing.expect(run.execution == null);
+}
+
 test "what a restore's stale outcome carries is released once" {
     // A ticket no admission, command or attempt awaits any more: `settle`
     // only releases the candidate and filters the outcome hands back. The
@@ -10698,6 +10823,16 @@ test "what a restore's stale outcome carries is released once" {
         try std.testing.expect(!settled.published and !settled.changes.durable);
         try std.testing.expectEqual(@as(usize, 0), settled.effects.len);
         try std.testing.expect(task.runtime.restore_job == null);
+        // An attempt's recheck no step awaits is only released too.
+        const rechecked = runtime.settle(.{ .task_id = 1, .unit = unit, .binding_epoch = 1, .serial = 99 }, .{ .restore_inputs = .{ .checked = .{
+            .shutting_down = false,
+            .workspace = .{ .canonical_root = "root", .kind = .manual, .identity_exact = true, .automatic_owner_exact = true },
+            .target_current = null,
+            .provider_authorized = true,
+            .filters = .unavailable,
+        } } }, leaves);
+        try std.testing.expect(!rechecked.published and !rechecked.changes.durable);
+        try std.testing.expectEqual(@as(usize, 0), rechecked.effects.len);
     }
 }
 

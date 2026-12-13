@@ -1385,6 +1385,7 @@ pub fn attemptSettle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.
     self.attempt_awaiting = null;
     var settling: Settling = .{ .leaves = leaves, .settle = leaves.settle_restores.? };
     const task = find(self, ticket.task_id).?;
+    const restoring = task.runtime.restore_job != null;
     switch (outcome) {
         .restore_inputs => |result| switch (result) {
             .checked => |answer| {
@@ -1398,6 +1399,12 @@ pub fn attemptSettle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.
         .persist => |result| settleWrite(self, task, result, &settling),
         else => unreachable,
     }
+    // The attempt's lease was the Task's last: its ended Runs give back their
+    // frozen effects and scrub credentials in this pass, as the lifecycle
+    // pass's own sweep would, also when it settles after that sweep (a
+    // rebind's close settled in it) and during shutdown, where no later wake
+    // runs.
+    if (restoring and task.runtime.restore_job == null) self.releaseQuiescentRunEffects(leaves.operation.release);
     var count: usize = 0;
     if (settling.sync.mcp_refresh_needed) {
         self.settled_effects[0] = .recover_expired_mcp_catalog;
@@ -1455,13 +1462,7 @@ fn settleWrite(self: *Runtime, task: *task_state.Task, result: protocol.PersistR
 /// What a stale restore outcome carries back is released.
 pub fn releaseAttemptOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort) void {
     switch (outcome) {
-        .restore_inputs => |result| switch (result) {
-            .checked => |answer| {
-                var check: Check = .{ .answer = answer };
-                if (port) |value| check.release(value);
-            },
-            else => releaseRestoreInputs(result),
-        },
+        .restore_inputs => |result| releaseRestoreInputs(result, port),
         .persist => |result| switch (result) {
             .capture => |candidate| {
                 var input: approval_job.HistoryInput = .{ .candidate = candidate };
@@ -1808,7 +1809,9 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
 }
 
 /// What a restore's outcome carries back when its ticket is stale.
-pub fn releaseRestoreInputs(result: protocol.RestoreInputsResult) void {
+/// What gathered or rechecked inputs hand back when no one takes them. A
+/// recheck's narrowed Skill inputs go back to the Agent that narrowed them.
+pub fn releaseRestoreInputs(result: protocol.RestoreInputsResult, port: ?agent.RuntimePort) void {
     switch (result) {
         .ready => |ready| {
             var inputs = ready;
@@ -1816,8 +1819,10 @@ pub fn releaseRestoreInputs(result: protocol.RestoreInputsResult) void {
             if (inputs.capabilities) |*capabilities| capabilities.deinit() catch {};
         },
         .refused => {},
-        // Only an attempt asks again, and its settle releases what it took.
-        .checked => unreachable,
+        .checked => |answer| {
+            var check: Check = .{ .answer = answer };
+            if (port) |value| check.release(value);
+        },
     }
 }
 

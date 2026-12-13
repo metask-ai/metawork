@@ -1809,7 +1809,7 @@ fn submitRun(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Out) v
 }
 
 /// A ticket that no longer names a need: release what the outcome carries.
-pub fn releaseOutcome(outcome: protocol.Outcome, out: *Out) void {
+pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: *Out) void {
     switch (outcome) {
         .binding => |result| switch (result) {
             .candidate => |value| {
@@ -1820,8 +1820,8 @@ pub fn releaseOutcome(outcome: protocol.Outcome, out: *Out) void {
         },
         .mcp => |result| if (result == .replace) out.effect(.discard_mcp_reference),
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
-        .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result),
-        .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, null),
+        .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
+        .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
         .skills => {},
     }
 }
