@@ -6,7 +6,8 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, createRef, useLayoutEffect, useState } from "react";
 import { createServer } from "vite";
-import { emptyModelMetadata } from "../frontend/src/stores/model-declaration.ts";
+import { emptyModelMetadata } from "../frontend/src/features/models/model-declaration.ts";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -128,11 +129,9 @@ const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(
   "/src/features/models/ModelSetup.tsx",
 );
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { suggestChatCompletionsEndpoint } = await vite.ssrLoadModule(
-  "/src/features/settings/model-connection.ts",
+  "/src/features/models/model-connection.ts",
 );
 
 const { GlobalSearch } = await vite.ssrLoadModule(
@@ -1970,7 +1969,7 @@ test("model dialog feedback is visible: defined error color, invalid borders and
     readFileSync(new URL(`../frontend/src/${file}`, import.meta.url), "utf8");
   const stylesheet = read("index.css");
   const definitions = `${read("styles/metask-tokens.css")}\n${stylesheet}`;
-  const form = read("features/settings/CustomModelsSettings.tsx");
+  const form = read("features/models/CustomModelsSettings.tsx");
   const tokens = new Set(form.match(/--ui-[a-z0-9-]+/gu));
   assert.ok(tokens.has("--ui-content-error"));
   for (const token of tokens)

@@ -49,7 +49,7 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 const { AccountUsageHeatmap } = await vite.ssrLoadModule(
-  "/src/features/settings/AccountUsageHeatmap.tsx",
+  "/src/features/account/AccountUsageHeatmap.tsx",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");

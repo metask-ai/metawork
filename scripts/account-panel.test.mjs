@@ -7,6 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -14,16 +15,14 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { ConnectionFailureScreen } = await vite.ssrLoadModule(
   "/src/features/connection/ConnectionFailureScreen.tsx",
 );
 const { formatAccountDecimal, formatAccountSyncedAt } =
-  await vite.ssrLoadModule("/src/features/settings/account-summary-format.ts");
+  await vite.ssrLoadModule("/src/features/account/account-summary-format.ts");
 const { buildUsageCalendar } = await vite.ssrLoadModule(
-  "/src/features/settings/AccountUsageHeatmap.tsx",
+  "/src/features/account/AccountUsageHeatmap.tsx",
 );
 const { accountErrorMessageId } = await vite.ssrLoadModule(
   "/src/i18n/account-error.ts",

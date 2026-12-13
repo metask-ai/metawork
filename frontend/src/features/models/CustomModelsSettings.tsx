@@ -30,12 +30,12 @@ import {
   suggestChatCompletionsEndpoint,
 } from "./model-connection.ts";
 import { isStaleHostCommand } from "../../services/react/settled-value.ts";
-import { declareImageInput } from "../../stores/model-declaration.ts";
+import { declareImageInput } from "./model-declaration.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,
   ModelEditPart,
-} from "../../stores/custom-model-edit.ts";
+} from "./custom-model-edit.ts";
 
 function ModelAction({
   label,

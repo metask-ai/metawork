@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Ref } from "react";
+import { useState, type Ref } from "react";
 import type {
   GlobalInstructionsSaveOutcome,
   GlobalInstructionsSaveResult,
@@ -6,19 +6,32 @@ import type {
 } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 
-export type GlobalInstructionsActions = {
-  read: () => Promise<GlobalInstructionsView>;
-  save: (
-    expectedRevision: string,
-    text: string,
-  ) => Promise<GlobalInstructionsSaveResult>;
+/**
+ * The global instructions file as the Host reads it for the editor
+ * (features/instructions/hooks.ts).
+ */
+export type GlobalInstructionsFile = {
+  /** The last read the Host answered: a new object for each read, or null. */
+  read: { view: GlobalInstructionsView } | null;
+  /** A read is awaited: the first one, or one asked for again. */
+  loading: boolean;
+  /** The last read failed. */
+  failed: boolean;
+  /** Reads the file again. */
+  reload(): void;
 };
 
-type Load =
-  | { status: "loading" }
-  | { status: "failed" }
-  | { status: "loaded"; view: GlobalInstructionsView };
+/**
+ * Saves the edited text when the file still has `expectedRevision`. A result
+ * of an older generation or security epoch rejects with
+ * StaleHostCommandError, which the editor shows nothing for.
+ */
+export type GlobalInstructionsSave = (
+  expectedRevision: string,
+  text: string,
+) => Promise<GlobalInstructionsSaveResult>;
 
 type Notice =
   | { kind: "saved" }
@@ -71,46 +84,37 @@ const failureMessages: Record<
  * overwrites it.
  */
 export function GlobalInstructionsSettings({
-  actions,
+  file,
+  save: saveFile,
   disabled,
   headingRef,
 }: {
-  actions: GlobalInstructionsActions;
+  file: GlobalInstructionsFile;
+  save: GlobalInstructionsSave;
   disabled: boolean;
   headingRef?: Ref<HTMLHeadingElement>;
 }) {
   const { t } = useI18n();
-  const [load, setLoad] = useState<Load>({ status: "loading" });
-  const [draft, setDraft] = useState("");
-  const [saved, setSaved] = useState("");
+  const [read, setRead] = useState(file.read);
+  // What the editor shows of the file: the last read, or what a save wrote.
+  const [shown, setShown] = useState(file.read?.view ?? null);
+  const [draft, setDraft] = useState(file.read?.view.text ?? "");
+  const [saved, setSaved] = useState(file.read?.view.text ?? "");
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const generation = useRef(0);
-
-  const reload = useCallback(async () => {
-    const current = ++generation.current;
-    setLoad({ status: "loading" });
-    try {
-      const view = await actions.read();
-      if (current !== generation.current) return;
-      setLoad({ status: "loaded", view });
-      setDraft(view.text ?? "");
-      setSaved(view.text ?? "");
+  // Each read the Host answers replaces what the editor shows, the draft
+  // and the notice with it.
+  if (file.read !== read) {
+    setRead(file.read);
+    if (file.read) {
+      setShown(file.read.view);
+      setDraft(file.read.view.text ?? "");
+      setSaved(file.read.view.text ?? "");
       setNotice(null);
-    } catch {
-      if (current !== generation.current) return;
-      setLoad({ status: "failed" });
     }
-  }, [actions]);
+  }
 
-  useEffect(() => {
-    void reload();
-    return () => {
-      generation.current += 1;
-    };
-  }, [reload]);
-
-  const view = load.status === "loaded" ? load.view : null;
+  const view = file.loading || file.failed ? null : shown;
   const editable =
     view !== null && (view.state === "ready" || view.state === "absent");
   // What a save would write: the edited text in the file's own line breaks.
@@ -128,16 +132,13 @@ export function GlobalInstructionsSettings({
     setNotice(null);
     const text = outgoing;
     try {
-      const result = await actions.save(expectedRevision, text);
+      const result = await saveFile(expectedRevision, text);
       if (result.outcome === "saved") {
-        setLoad({
-          status: "loaded",
-          view: {
-            ...view,
-            state: "ready",
-            text,
-            revision: result.revision,
-          },
+        setShown({
+          ...view,
+          state: "ready",
+          text,
+          revision: result.revision,
         });
         setSaved(text);
         setNotice({ kind: "saved" });
@@ -146,7 +147,9 @@ export function GlobalInstructionsSettings({
       } else {
         setNotice({ kind: "failed", outcome: result.outcome });
       }
-    } catch {
+    } catch (error) {
+      // A result of an older generation or security epoch shows nothing.
+      if (isStaleHostCommand(error)) return;
       setNotice({ kind: "failed", outcome: "transport" });
     } finally {
       setSaving(false);
@@ -171,10 +174,10 @@ export function GlobalInstructionsSettings({
               {view.path}
             </code>
           ) : null}
-          {load.status === "loading" ? (
+          {file.loading ? (
             <p role="status">{t("settings.instructions.loading")}</p>
           ) : null}
-          {load.status === "failed" ? (
+          {file.failed ? (
             <div className="settings-instructions-notice" role="alert">
               <p className="settings-instructions-error">
                 {t("settings.instructions.load_failed")}
@@ -183,7 +186,7 @@ export function GlobalInstructionsSettings({
                 variant="secondary"
                 size="sm"
                 disabled={disabled}
-                onClick={() => void reload()}
+                onClick={() => file.reload()}
               >
                 {t("settings.instructions.reload")}
               </Button>
@@ -265,7 +268,7 @@ export function GlobalInstructionsSettings({
                   variant="secondary"
                   size="sm"
                   disabled={disabled || saving}
-                  onClick={() => void reload()}
+                  onClick={() => file.reload()}
                 >
                   {t("settings.instructions.reload")}
                 </Button>

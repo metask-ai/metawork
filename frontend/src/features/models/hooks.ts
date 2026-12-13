@@ -17,7 +17,7 @@ import { settledValue } from "../../services/react/settled-value.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,
-} from "../../stores/custom-model-edit.ts";
+} from "./custom-model-edit.ts";
 import {
   attentionStatus,
   type FeedbackToken,

@@ -1,9 +1,11 @@
-import type { CustomProviderView, Protocol } from "../contracts/contracts.ts";
+import type {
+  CustomProviderView,
+  Protocol,
+} from "../../contracts/contracts.ts";
 
 /**
  * The edit of one user-added model: what the Models settings ask for and
- * what the models feature, which sends its commands, answers. Both sides
- * read these, so they live here (plan §3.4).
+ * what the edit, which sends its commands, answers.
  */
 export type ModelEditPart = "address" | "api_key" | "model_id" | "image_input";
 export type CustomModelEditInput = {
