@@ -2108,12 +2108,14 @@ test("App late send result preserves another Task's draft and focus", async (ctx
 
 test("App composes MCP installation cards only into their owning Task and Run", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { active: true });
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { McpRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/mcp.ts",
+  );
   const user = userEvent.setup({ document });
   const calls = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "cancelMcpInstallation",
+    McpRequests.prototype,
+    "cancelInstallation",
     async (...args) => {
       calls.push(args);
       return { outcome: "unchanged", desiredGeneration: "9" };

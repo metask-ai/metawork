@@ -64,10 +64,6 @@ import type {
   FileActionState,
   RunProcessPage,
   ViewScope,
-  McpHttpConnectionInput,
-  McpHttpDraftHeader,
-  McpSecretSlot,
-  McpStdioConnectionInput,
   ApprovalMode,
   Protocol,
   NewTaskModelSelectionIntent,
@@ -138,15 +134,6 @@ import {
   decodeSkillEnablementResult,
   decodeSkillExportResult,
   decodeSkillDetailResult,
-  decodeMcpMutationResult,
-  decodeMcpCreateResult,
-  decodeMcpRefreshResult,
-  decodeMcpConfigurationApplyResult,
-  decodeMcpConnectionTestResult,
-  decodeMcpHttpDraftProbeResult,
-  decodeMcpHttpDraftAddResult,
-  decodeMcpAuthorizationResult,
-  decodeMcpAuthorizationCancelResult,
   decodeFileChangeDiff,
   decodeAttachmentReleaseResult,
   decodeAttachmentAddBegin,
@@ -164,6 +151,7 @@ import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
+import { McpRequests } from "./requests/mcp.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 export {
   RendererBridgeContractError,
@@ -237,6 +225,10 @@ export class BridgeClient {
   /** The `metawork.scheduledTasks` requests. */
   readonly scheduledTasks = new ScheduledTaskRequests((command, payload) =>
     this.invoke(command, payload),
+  );
+  /** The `metawork.mcp` requests. */
+  readonly mcp = new McpRequests((command, payload, timeoutMs) =>
+    this.invoke(command, payload, timeoutMs),
   );
   constructor(options: BridgeClientOptions = {}) {
     this.bridgeOverride = options.bridge;
@@ -1172,203 +1164,6 @@ export class BridgeClient {
         state,
         expectedCatalogRevision,
         expectedSelectionRevision,
-      }),
-    );
-  }
-  async cancelMcpInstallation(serverId: string, installationRevision: string) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpCancelInstallation, {
-        serverId,
-        installationRevision,
-      }),
-    );
-  }
-
-  async createMcpStdioServer(
-    expectedDesiredGeneration: string,
-    input: McpStdioConnectionInput,
-  ) {
-    return decodeMcpCreateResult(
-      await this.invoke(commands.mcpCreateStdioServer, {
-        expectedDesiredGeneration,
-        ...input,
-      }),
-    );
-  }
-  async probeMcpHttpDraft(
-    expectedDesiredGeneration: string,
-    displayName: string,
-    endpoint: string,
-  ) {
-    return decodeMcpHttpDraftProbeResult(
-      await this.invoke(
-        commands.mcpProbeHttpDraft,
-        {
-          expectedDesiredGeneration,
-          displayName,
-          endpoint,
-        },
-        0,
-      ),
-    );
-  }
-
-  async verifyAndAddMcpHttpDraft(
-    expectedDesiredGeneration: string,
-    displayName: string,
-    endpoint: string,
-    headers: McpHttpDraftHeader[],
-  ) {
-    return decodeMcpHttpDraftAddResult(
-      await this.invoke(
-        commands.mcpVerifyAndAddHttpDraft,
-        { expectedDesiredGeneration, displayName, endpoint, headers },
-        0,
-      ),
-    );
-  }
-
-  async createMcpHttpServer(
-    expectedDesiredGeneration: string,
-    input: McpHttpConnectionInput,
-  ) {
-    return decodeMcpCreateResult(
-      await this.invoke(commands.mcpCreateHttpServer, {
-        expectedDesiredGeneration,
-        ...input,
-      }),
-    );
-  }
-  async updateMcpStdioConnection(
-    expectedDesiredGeneration: string,
-    serverId: string,
-    input: McpStdioConnectionInput,
-  ) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpUpdateStdioConnection, {
-        expectedDesiredGeneration,
-        serverId,
-        ...input,
-      }),
-    );
-  }
-  async updateMcpHttpConnection(
-    expectedDesiredGeneration: string,
-    serverId: string,
-    input: McpHttpConnectionInput,
-  ) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpUpdateHttpConnection, {
-        expectedDesiredGeneration,
-        serverId,
-        ...input,
-      }),
-    );
-  }
-  async renameMcpServer(
-    expectedDesiredGeneration: string,
-    serverId: string,
-    displayName: string,
-  ) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpRenameServer, {
-        expectedDesiredGeneration,
-        serverId,
-        displayName,
-      }),
-    );
-  }
-  async setMcpServerEnabled(
-    expectedDesiredGeneration: string,
-    serverId: string,
-    enabled: boolean,
-  ) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpSetServerEnabled, {
-        expectedDesiredGeneration,
-        serverId,
-        enabled,
-      }),
-    );
-  }
-  async approveMcpConnection(
-    expectedDesiredGeneration: string,
-    serverId: string,
-  ) {
-    return decodeMcpMutationResult(
-      await this.bridge().invoke(commands.mcpApproveConnection, {
-        expectedDesiredGeneration,
-        serverId,
-      }),
-    );
-  }
-  async captureMcpSecret(
-    expectedDesiredGeneration: string,
-    serverId: string,
-    slot: McpSecretSlot,
-    secret: string,
-  ) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpCaptureSecret, {
-        expectedDesiredGeneration,
-        serverId,
-        slot,
-        secret,
-      }),
-    );
-  }
-  async authorizeMcpOAuth(expectedDesiredGeneration: string, serverId: string) {
-    return decodeMcpAuthorizationResult(
-      await this.invoke(commands.mcpAuthorizeOAuth, {
-        expectedDesiredGeneration,
-        serverId,
-      }),
-    );
-  }
-  async cancelMcpAuthorization(operationId: string) {
-    return decodeMcpAuthorizationCancelResult(
-      await this.invoke(commands.mcpCancelAuthorization, { operationId }),
-    );
-  }
-  async setMcpAllowedTools(
-    expectedDesiredGeneration: string,
-    serverId: string,
-    toolNames: string[],
-  ) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpSetAllowedTools, {
-        expectedDesiredGeneration,
-        serverId,
-        toolNames,
-      }),
-    );
-  }
-  async removeMcpServer(expectedDesiredGeneration: string, serverId: string) {
-    return decodeMcpMutationResult(
-      await this.invoke(commands.mcpRemoveServer, {
-        expectedDesiredGeneration,
-        serverId,
-      }),
-    );
-  }
-  async refreshMcpCatalog() {
-    return decodeMcpRefreshResult(
-      await this.invoke(commands.mcpRefreshCatalog, {}),
-    );
-  }
-  async applyMcpConfiguration(serverId?: string) {
-    return decodeMcpConfigurationApplyResult(
-      await this.invoke(
-        commands.mcpApplyConfiguration,
-        serverId === undefined ? {} : { serverId },
-      ),
-    );
-  }
-  async testMcpConnection(expectedDesiredGeneration: string, serverId: string) {
-    return decodeMcpConnectionTestResult(
-      await this.invoke(commands.mcpTestConnection, {
-        expectedDesiredGeneration,
-        serverId,
       }),
     );
   }
