@@ -5,8 +5,8 @@ import type {
   TaskView,
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
-import type { BridgeClient } from "../../services/client.ts";
 import { useHostCommand } from "../../services/react/host-command.ts";
+import type { TaskRequests } from "../../services/requests/tasks.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
 import {
   isStaleHostCommand,
@@ -32,8 +32,12 @@ import {
 import { useUiResponseStates } from "./useUiResponseStates.ts";
 
 /** The approval requests the feature sends (plan §4.2, a narrow port). */
-type ApprovalHost = Pick<BridgeClient, "setApprovalMode" | "respondUi">;
-type ApprovalModeResult = Awaited<ReturnType<ApprovalHost["setApprovalMode"]>>;
+type ApprovalHost = {
+  tasks: Pick<TaskRequests, "setApprovalMode" | "respondUi">;
+};
+type ApprovalModeResult = Awaited<
+  ReturnType<ApprovalHost["tasks"]["setApprovalMode"]>
+>;
 
 /**
  * The command bar's operation feedback, as the approvals write it: a mode
@@ -203,7 +207,7 @@ export function useApprovals(
       // and the session was available above.
       const result = await settledValue(
         command.run(() =>
-          client.setApprovalMode(
+          client.tasks.setApprovalMode(
             intent.taskId,
             targetMode,
             intent.bindingEpoch,
@@ -261,7 +265,7 @@ export function useApprovals(
     const identity = uiRequestIdentity(task.id, pending);
     if (!beginUiResponse(identity)) return;
     try {
-      await client.respondUi(
+      await client.tasks.respondUi(
         task.id,
         pending.runId,
         pending.requestId,
