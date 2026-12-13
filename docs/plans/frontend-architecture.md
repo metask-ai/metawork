@@ -756,7 +756,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 4 | **12-13 已做，实施记录见 §10.11。** 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370（实际 −284：账号反馈的显示和设置页的接线仍在 App，见 §10.11） |
 | 5 | **12-13 已做，实施记录见 §10.12。** 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580（实际 −277：设置页里模型那一节的接线、输入框的模型 props、Task 的模型选择和 `runModelSetupAction` 的跨功能分派仍在 App，见 §10.12） |
 | 6 | **12-13 已做，实施记录见 §10.13。** 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层；实际 −139：到 `d4ad0f4c` 这个元素只剩 138 行，归档的任务列表状态、T4 那一行、账号和模型命令的实例仍由 App 传，见 §10.13） |
-| 7 | 审批 | 必须在审批第 2 步之后。约 115 行 | −115 |
+| 7 | **12-13 已做，实施记录见 §10.14。** 审批 | 必须在审批第 2 步之后。约 115 行 | −115（实际 −125：回答权限请求也属于审批，一起搬了；换代时清空请求那一步仍由中枢调用，见 §10.14） |
 | 8 | 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250 |
 | 9 | 导航、搜索、通知、快捷键、完成回执 | 把 `NavigationActions` 的实现从 App.tsx 移到 `app/navigation.ts`，`GlobalSearch` 的状态归 search | −350 ~ −450 |
 | 10 | 任务列表 | 改名、归档、删除的对话框；历史恢复提示；登记 key `task:<id>` | −700 ~ −780 |
@@ -808,6 +808,8 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 - `app-navigation`、`feedback-coordination`、`skills-center`（command-bar-status）
 - `edit-custom-model`、`new-task-model-selection`、`task-model-selection`、`output-edit`（conversation-files）
 - `task-completion-receipt`、`task-stop-feedback`、`attachment-removal`、`host-settings`
+
+**PR 7（审批）**：上表没有标给它的源码文本断言，核对过也没有读审批代码的源码断言。只改了 2 处调用名（D13）：`task-approval-mode` 改调 `client.tasks.setApprovalMode`，`task-panel` 改在 `TaskRequests.prototype` 上打桩 `setApprovalMode`（§10.14）。
 
 **写死路径的地方**：
 - `text-context-menu.test.mjs:23` 按 `/src/app/App.tsx` 打桩，`renderer-errors.test.mjs:34` 按 `/src/main.tsx` 打桩。所以 `main.tsx` 要一直从 `./app/App.tsx` 导入。
@@ -1798,6 +1800,138 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
 - `git diff --stat d4ad0f4c..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：外壳和各视图渲染的是原来那几段 JSX，只是分进了不同的组件；组装组件和组合页不渲染元素。
 
+### 10.14 功能迁移 7 实施记录：审批（12-13，基于 main `9d9356c7`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `test(renderer): pin the approval commands as the whole App runs them`：新测试文件 `approvals-host`，经整页 App 钉住 main 的规则。只加测试，在 main 的 App 上 13/13 通过；后面的提交不改它的断言。
+2. `refactor(renderer): move the approval commands out of App`：纯搬动。审批模式切换、它的「刷新状态」、权限请求的回答，连同进行中状态和反馈，进 `features/approvals/hooks.ts` 的 `useApprovals`；中枢里审批的两步改成快照 store 的同步监听。R10：46 → 44。
+3. `refactor(renderer): send the approval mode change through useHostCommand`：模式切换改走 `useHostCommand`，结果经 `settledValue`；`approvals-host` 加一条安全代次的用例（在 main 的 App 上也通过）。
+4. `refactor(renderer): move the approval requests into services/requests`：D13，`services/requests/tasks.ts` 的 `TaskRequests`，`metawork.tasks` 命名空间先搬这两个请求。
+5. `test(renderer): read the Task's own approval menu, and test each reader apart`：变异核对发现的测试问题（见「变异核对」），改后仍在 main 的 App 上通过。
+6. 本节、§10.1 第 7 行、§10.3、§13。
+
+**清点**（核对 main `9d9356c7` 的 App 代码）：
+- 审批的 Host 命令 2 个，都在 `metawork.tasks` 下：`setApprovalMode`（Task 的审批模式切换，`setTaskApprovalMode` 2626）、`respondUi`（回答权限请求，`respondUi` 4480）。另有不发命令的 `refreshTaskApprovalMode`（菜单里的「刷新状态」：等一次已提交视图，Host 没有显示修改中就放掉请求，2666）和发布观察结果的 `publishApprovalObservations`（2601）。
+- 进行中状态两份，都属于审批：模式切换的请求登记 `TaskApprovalRequests`（591 的 ref 和 state），回答的阶段和锁 `useUiResponseStates`（614）。
+- 反馈：模式切换在 `permission:<taskId>` 上 begin，只在被拒时 settle；被接受、响应丢失时都不 settle，等观察到 Host 的结果时用 `observeLocal` 替换。回答没有命令栏反馈，阶段显示在审批面板里。
+- 代次判断：模式切换靠请求登记。中枢在 `onGeneration` 里 `reset(generation)`（2298），续体用 `requests.current(intent)` 判断，换代、请求已被观察结束、被「刷新状态」放掉都算不是当前；观察只收当前代次的快照（`observe(next, generation)`）。回答没有代次判断（见「回答为什么不走 useHostCommand」）。
+- 方案行号：§7 的 `onSnapshot`（2462-2571）在 main `9d9356c7` 是 2151-2245；§6 没给审批的行号。以代码为准。
+
+**结构**：
+- `useApprovals(feedback, generationNow)`：App 持有唯一实例，在 `useAccountCommands` 之后调用（见「中枢」），把各部分传给视图：`ApprovalModeMenu` 的 `request`、`onSelect`、`onRefresh`，任务视图的 `onRespond`，`renderPendingUi` 里 `ApprovalPanel` 的 `responsePhase`。视图和它们的 props 不变。请求要跨任务视图的挂载保留，每份快照接纳时也要观察，所以实例挂在 App 上，和账号同理（§10.11）。
+- 对外：`taskMutationPending(task)`（§6）；`request`、`setMode`、`refreshMode`、`responsePhase`、`respond` 给审批自己的视图；`startGeneration` 给中枢。
+- 端口：请求 `{ tasks: Pick<TaskRequests, "setApprovalMode" | "respondUi"> }`；反馈 `ApprovalFeedback`（`begin`、`settle`、`observeLocal`），App 传反馈 store 的写入方（R8，先例 PR 5 的 `ModelFeedback`）；`GenerationNow`，App 传 `hostConnection.generation`（见「中枢」）。
+- 留在 App 的：新任务草稿选的审批模式 `newTaskApprovalOverride`（见读方表）；`ApprovalModeMenu`、`NewTaskApprovalModeMenu`、`ApprovalPanel` 的 JSX（输入框和任务视图的 slot，属于组合）；`focusPendingRequest`（导航，PR 9）。
+
+**读方核对**（逐一核对 main `9d9356c7`）：
+
+| 读的是什么 | 读方 | main 行号 | 现在 | 处理 |
+|---|---|---|---|---|
+| `taskMutationPending`（审批请求 `approvalRequests` 加 Host 的 `approvalChange`，再和任务列表的 `taskPending` 合起来）→ `taskMutationDisabled` | 输入框移除附件的守卫 `removeAttachment` | 1790-1796、3940 | `App.tsx:1774-1777`、`3834` | 审批那一半改读 `approvals.taskMutationPending(activeTask)`；`taskPending`（`task:<id>`）归 PR 10。用例：两种原因各一条（「…holds the Composer's attachment removal」） |
+| 同上 | 斜杠命令 `/compact` 是否可用（`resolveSlashCommandStates`，`features/composer/slash.ts:370`） | 4748 | `App.tsx:4622` | 同上。用例：两种原因各一条（「…holds the Task's other mutations」）；Host 的修改进行中时，Host 本来就把 `compactBlocker` 设为 busy |
+| `approvalRequests[activeTask.id]` | 审批模式菜单 `ApprovalModeMenu` 的 `request` | 5127 | `App.tsx:5001` | 审批自己的视图，`approvals.request(id)` |
+| `uiResponseStates` | 审批面板 `ApprovalPanel` 的 `responsePhase` | 6323 | `App.tsx:6198` | 审批自己的视图，`approvals.responsePhase(…)` |
+| 快照里的 `task.approvalChange`（Host 事实，不是审批功能的状态） | `TaskContent` 的 `canEdit`（`features/tasks/TaskContent.tsx:780`）、`ApprovalModeMenu.tsx:71`、`mode-state.ts` | — | 不变 | 读快照，不经审批功能 |
+| 快照里的 `task.pendingUi`（Host 事实） | `focusPendingRequest`（通知跳转后聚焦请求） | 2465 | 不变 | 导航，PR 9 |
+| 新任务草稿选的审批模式 `newTaskApprovalOverride`（草稿状态，不是进行中） | 建 Task 的两处（交接 3369、提交 3419）、打开草稿和交接时清空（2376、3126、3432）、`NewTaskApprovalModeMenu`（5120） | 同左 | 不变 | 归输入框和交接（PR 12–15） |
+
+审批自己的视图之外，别的功能今天只经 `taskMutationPending` 读审批的状态，就是前两行，都改了，没有漏的。和 §6 表「`approvalRequests`：审批功能对外提供 `taskMutationPending`」一致；D4 的 key 清单不变。
+
+**快照接纳中枢里审批那两步**：
+- main 的 `onSnapshot` 里审批有两步：第一步「观察 UI 响应」`observeUiResponseSnapshot(next)`，在收窄历史、清输入历史之前；接纳之后的「审批观察」`publishApprovalObservations(observe(next, generation))` 加 `setApprovalRequests`。§7 的清单里这两步都在（「观察 UI 响应」「审批观察」）。
+- 现在两步合成 `useApprovals` 里的一个快照 store 监听（`features/approvals/hooks.ts:169`），在 `snapshotWriter.accept` 里同步执行：先观察回答，再观察请求。依赖的先后顺序写在代码注释里：
+  1. 接纳之后：观察到「失败」时读 store 里这个 Task 的 `approvalResult`，要的就是这份快照。
+  2. 同步、渲染之前：观察改的状态和这份快照在同一批渲染；回答的 `begin` 用最新接纳的快照判断请求还在不在，面板还没重新渲染时点下去的回答也按它判断。
+  3. 在账号的监听之后：两者都写命令栏，后写的那次播报才是读出来的那次，和中枢原来「账号反馈 → 审批观察」的顺序一样。顺序靠订阅次序：App 先调 `useAccountCommands`、再调 `useApprovals`，两个订阅都在 layout effect 里，依赖都不变，不会重新订阅。App 的调用处也写了注释。
+  4. 回答的观察原来排第一，在收窄历史、清输入历史之前。那两步只动历史请求和输入历史，回答的观察只动回答的状态，互不读写，挪到接纳时不改结果。
+- **换代那一步留在中枢**：`onGeneration` 里调 `approvals.startGeneration(generation)`（原来的 `reset` 加 `setApprovalRequests({})`），位置不变。没有照账号的做法改成「store 清空时重置」：store 在换代和安全代次失效时都会清空，审批请求却只随换代清空，安全代次失效时保留（main 就是这样，用例「a new security epoch keeps a change in flight…」），store 分不出这两种；store 本来就空的时候换代也不会通知。
+- 观察要知道这份快照属于哪个代次（`observe(snapshot, generation)`），store 不带代次。App 把 `hostConnection.generation` 作为端口 `GenerationNow` 传进来：provider 在调中枢的 `onGeneration` 之前更新它，AppConnection 只为当前代次投递快照，所以接纳时它就是中枢原来拿到的那个 `generation`。
+- 测试（`approvals-host`，都看 DOM，都在 main 的 App 上通过）：
+  - 「a request is observed as its snapshot is accepted, before the commit that shows it」：请求结束、反馈被替换的那一刻，store 已经是这份快照，而同一份快照带来的新标题还没出现在 DOM 里，菜单仍显示「切换中」。
+  - 「an answer to a request the accepted snapshot no longer has is not sent, even before that snapshot renders」：在同一个 act 里先接纳不再有这个请求的快照，再点仍显示着的「Allow once」，不发出。
+  - 「the approval step follows the account's: its announcement is the one read」：一份快照同时让账号失败、让请求被别的修改取代，写入顺序是先账号后审批，读屏播报区的文字是审批的。
+
+**刷新规则**（逐个核对 main `9d9356c7`，新实现一致；`approvals-host` 每条都有用例）：
+
+| 命令 | main 的写法 | 规则 | 新实现 |
+|---|---|---|---|
+| 模式切换：被接受 | `requests.accept` → `setApprovalRequests` → `await refreshSnapshot()`，不吞错 | 先把请求改成「等快照」，再等已提交视图；等待失败转「要同步」，再等一次（吞错） | `useHostCommand()` 不带选项，`settledValue` 取结果，刷新照原样写在调用里 |
+| 模式切换：被拒 | `requests.reject`，settle「被拒」，再等已提交视图 | 先显示被拒、放开菜单，再等 | 同上 |
+| 模式切换：抛错（响应丢失、超时） | `requests.requireSync` → `await refreshSnapshot().catch()` | 不当成被拒，只刷新，不重发 | 同上 |
+| 模式切换：请求已不是当前（换代、已被观察结束、已被「刷新状态」放掉） | `requests.current(intent)` 为假就返回 | 不刷新，不写反馈 | 同上；换代时 `settledValue` 先以 `StaleHostCommandError` 拒绝，同样返回 |
+| 「刷新状态」 | 等已提交视图（不吞错，失败归连接）；Host 没有显示修改中就放掉请求，显示「未确认」 | 不发命令 | 照搬 |
+| 回答权限请求 | 被接受：阶段「等快照」，再等已提交视图（吞错）；抛错：阶段「失败」，再等已提交视图（吞错） | 先改阶段再等 | 照搬，不走 `useHostCommand` |
+
+`useHostCommand` 的 `refresh` 选项做不到模式切换的顺序：它在交回结果之前就等视图，那时请求还是「发送中」，等待途中读到的快照里 Host 的失败不会算这个请求的（观察只认「等快照」或已经见过修改中的请求）；它还吞掉等待失败，被接受之后读不到视图就不会转「要同步」。`feedback` 选项每个结果都 settle，这里只有被拒才 settle。所以照原样写在调用里。
+
+**回答为什么不走 `useHostCommand`**：
+- main 的回答不按代次过滤，回答的状态换代也不清：换代后才回来的结果照样把阶段改成「等快照」或「失败」，「失败」可以再答，「等快照」等快照里请求消失。
+- 走 `useHostCommand` 的话，换代后的结果是 `stale`，看不出成没成功，阶段停在「发送中」，面板一直锁着；新代次的快照里只要这个请求还在，就答不了。改成「换代清空回答」又要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，这是 UI 的响应规则，本 PR 不改。
+- 所以回答照原样搬，守卫 `viewSyncFailed || !bridgeReady` 换成同一个会话的 `unavailable`（两者相同）。记进 §13。
+
+**视图形态**：§10.8 第 3 条的两种都不贴，照 PR 4 账号的做法（§10.11）。
+- `ApprovalModeMenu`、`ApprovalPanel` 本来就不持有命令的忙闲，也不 await 结果：菜单收 `request` 和无返回值的 `onSelect`、`onRefresh`，面板收 `responsePhase` 和 `respond`。忙闲来自审批功能的请求登记和回答状态（相当于 b 的「忙闲由命令一方给」），用不着「回调返回 Promise、视图自管忙闲」（a）。
+- 不按代次 key 重挂：视图不持有属于某个代次的命令状态，请求登记在换代时由 `startGeneration` 清空。
+- 视图的 props 和它们的测试都没改。
+- `settledValue`：模式切换的结果经它交回功能自己的续体，过期时以 `StaleHostCommandError` 拒绝，`catch` 认出后返回。没有视图 await 审批命令的结果，所以没有视图要认它。
+
+**代次语义差异**（D9）：**没有**，描述用户可见行为的断言一行没改。
+- 模式切换原来就按代次丢弃：中枢换代时清空请求登记，续体的 `requests.current(intent)` 为假就返回，不刷新、不写反馈。`useHostCommand` 在同一时刻判为 `stale`（provider 在调中枢的 `onGeneration` 之前换代次）。用例「a change accepted / lost in a newer generation reads no committed view and shows nothing」在 main 和本分支上都通过。
+- 安全代次失效不清请求，`useHostCommand` 默认只按代次划界，和原来一样（用例「a new security epoch keeps a change in flight, and its acceptance still counts」，main 上也通过）。
+- 「会话不可用」：模式切换原来看 App 渲染时的 `bridgeUnavailable`，回答看 `viewSyncFailed || !bridgeReady`，现在看同一次渲染里会话的 `unavailable`，值相同。
+- 核对过的结构变化，都不改用户看到的行为：
+  1. 审批观察在 `accept` 里随监听执行，原来紧跟在它后面；回答的观察从中枢第一步挪到接纳时（见上）。
+  2. 换代时清空请求的 `setApprovalRequests({})` 从 `snapshotWriter.clear()` 之后挪到之前：同一个回调，同一批渲染。
+  3. 模式切换多经一层 `useHostCommand`：它的 `pending` 在 App 上多一次 setState，和请求登记的 setState 同一批；`call` 在 `run` 里同步发出，命令和点击仍在同一轮。
+
+**变异核对**，15 处，都在 `approvals-host` 上跑（每个测试限时 30 秒，每个进程堆上限 2 GB，看门狗峰值都不到 0.7 GB）。13 处被拦住，2 处按预期拦不住：
+- 中枢那一步：监听换成渲染之后的 `useLayoutEffect`、换成 `useEffect`（各拦住 2 条：请求在接纳时观察、面板还没重新渲染时的回答）；审批在账号之前订阅（拦住「the approval step follows the account's」）；监听不再观察回答（拦住「an answer to a request the accepted snapshot no longer has…」）；观察带错的代次（4 条）。
+- 换代：中枢不调 `startGeneration`（6 条，含两条「newer generation」）；改成每次 store 清空都清请求，安全代次失效也算（4 条，含「a new security epoch keeps…」）。
+- `taskMutationPending`：不看本 Renderer 的请求（2 条）；不看 Host 的修改（1 条，附件移除）。
+- 模式切换：被接受后读不到视图时吞错（1 条）；先等视图再改请求（5 条）；被接受也 settle 反馈（1 条）。
+- 回答：失败时不记「失败」（1 条）。
+- 拦不住的 2 处：去掉 `isStaleHostCommand` 的判断；模式切换不经 `useHostCommand`、直接调 client。两者都只影响换代后才回来的结果，而请求登记在同一时刻已被 `startGeneration` 清空，续体的 `requests.current(intent)` 照样返回。这就是上面说的「没有 D9 差异」：过期结果被丢了两次，用户看到的一样。
+- 第一轮变异发现测试自己的两处问题，已在提交 5 修好：
+  - 新任务草稿也有一个同名的「Approval mode」菜单，重连后 Task 不再打开，两条「newer generation」用例读到的其实是草稿的菜单（「中枢不调 `startGeneration`」时它们照样通过）。改为按 Task 的 id 找菜单，新代次里重新打开 Task。
+  - Host 在修改进行中本来就把 `compactBlocker` 设为 busy，「不看 Host 的修改」在 `/compact` 上看不出来，只有附件移除看得出（第一轮这处没拦住）。改为两个读方、两种原因各测一条。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
+- 调用名（D13，提交 4）：`task-approval-mode`「approval command is strict, identity-bound…」里 `client.setApprovalMode` → `client.tasks.setApprovalMode`；`task-panel`「App switches the current Task only after Host commits…」的打桩从 `BridgeClient.prototype` 改到 `TaskRequests.prototype`，多两行加载这个模块。
+- 边界测试：R10 的 `App.tsx` 上限 46 → 44。
+- 新测试：`approvals-host` 17 个（提交 1 的 13 个，提交 3 的 1 个；提交 5 把读方的一条拆成两条、加附件移除两条）。整页 App 上跑，`AppConnection` 的 `start`、`stop`、`refresh` 打桩，由测试发出它的回调（照 `scheduled-tasks-host` 的写法），两个审批命令在 client 的传输层按命令名回答，所以四个提交上用的是同一个文件。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −115 | −125（6,588 → 6,463），都在提交 2 | 回答权限请求（`respondUi` 和回答的状态）也属于审批，一起搬了；新增接线约 8 行 |
+| R10 | 按实际调低 | `App.tsx` 46 → 44 | `setApprovalMode`、`respondUi` |
+| 中枢 | §7：属于功能的那一步改成同步订阅 | 两步观察改成同步订阅；换代时的清空留在中枢的 `onGeneration`，经 `startGeneration` | store 分不出换代和安全代次失效，见「中枢」 |
+| 类型化请求 | D13：按命名空间搬 | `services/requests/tasks.ts` 先只有这两个 | `metawork.tasks` 有 24 个命令，分属任务列表、任务面板、Run、输入框、交接，没有哪个 PR 会整个接手它，各自的 PR 把自己的带过来。PR 6 让 `metawork.workspaces` 留在 `client.ts` 等 PR 8 整个搬，情况不同 |
+| `useHostCommand` | §10.1：改用 | 模式切换用，回答不用 | 见「回答为什么不走 useHostCommand」 |
+| 对外接口 | §6：`taskMutationPending` | 函数 `taskMutationPending(task)` | App 拿当前 Task 调它，再和任务列表的 `taskPending` 合起来 |
+| 新端口 | 没写 | `GenerationNow` | 见「中枢」 |
+
+**看到但没改的**（已记入 §13）：
+- 回答不按连接代次过滤，回答状态换代也不清（见「回答为什么不走 useHostCommand」）。
+
+**留给后面 PR 的**：
+- `metawork.tasks` 其余 22 个请求随任务列表（PR 10）、任务面板（PR 11）、Run 和输入框（PR 13–15）搬进 `TaskRequests`。
+- `GenerationNow` 目前只有审批用。以后再有功能要「此刻的代次」，考虑由 `services/react` 给一个只读的读法，代替 app 层传端口。
+- 换代那一步还在中枢里。快照 store 以后如果区分「换代」和「安全代次失效」两种清空（或带上代次），可以改成监听。
+
+**检查**（代码和测试在 `d5e68525` 上量）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。`tsc` 和边界测试（R3、R7、R8、R10）每个提交都单独过。
+- `approvals-host` 也在 main 的前端上跑过（`git checkout 9d9356c7 -- frontend/src`，跑完还原）：提交 1 的 13 条、提交 3 加的 1 条、提交 5 之后的 17 条都通过，说明它钉的就是 main 的规则。
+- 每个代码提交上跑的定向批次，都在看门狗下（每个进程堆上限 2 GB，整个进程树的工作集超过 12 GB 就杀），每个测试限时 180 秒：
+  - 提交 2：8 个整页套件，加 `approvals-host`、`approval-layout`、`approval-state`、`permission-diagnostics`、`task-approval-mode`、`composer-render`、`composer-controls`、`composer-slash`、两个边界套件、`feedback-store`、`store-bindings`、`host-command`、`account-host`：895/895，峰值 4.88 GB；
+  - 提交 3：8 个整页套件，加 `approvals-host`、`task-approval-mode`、`approval-state`、`host-command`、`frontend-boundaries`：568/568，峰值 4.41 GB；
+  - 提交 4：提交 2 的批次去掉 `feedback-store`、`store-bindings`、`account-host`，加 `bridge-client`、`attachment-receive`、`app-contract`、`app-store`、`app-navigation`：1,075/1,075，峰值 4.91 GB。
+- 完整 `npm run test:node`（提交 5）：2,066 个用例，2,056 通过、10 跳过、0 失败；比 #550 合入后的 2,049 多 17 个，就是 `approvals-host`。在看门狗下跑（上限 14 GB），峰值 7.69 GB，用时 98 秒。
+- 每次跑测试前，脚本都先真正等到机器上没有 `zig`、`node --test` 在跑才开始；这几次开始时都已空闲。
+- `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
+- `git diff --stat 9d9356c7..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：视图和它们的 props 没改，App 渲染的 JSX 只是状态和回调换成了 `approvals` 的。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -1837,6 +1971,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 全局指令的读和存不按连接代次过滤：换代后才回来的读取结果或保存结果照样显示（编辑器自己的序号只在重读和卸载时加一）；client 在 `HostProvider` 的生命期里不变，重连后编辑器也不重读。保存靠修订号 CAS，不会写错文件（PR 6 时发现，main 上就是这样）。**已处理**：PR 6 的提交 6 改走 `useHostRead` / `useHostCommand`，五条 D9 差异见 §10.13。
 - 自动工作目录的三个命令（选目录、恢复默认、重试）不走 `useHostCommand`，换代后才回来的结果不丢：只要那时快照里根目录的代次和发出时相同，失败照样显示「命令失败」（PR 6 时发现，main 上就是这样）。建议 PR 8 把 `metawork.workspaces` 搬进 `services/requests/` 时一起改，按 D9 列出并配测试。
 - 测试里传了设置页从来不收的 props：`account-panel` 的 `permissionProfiles`、`onSetDefaultPermissionProfile`，`composer-controls` 的 `onRefresh` 和 `initialSection: "permissions"`（没有这一节，页面什么都不显示）。都是已删功能留下的，不影响结果（PR 6 时发现，没动）。
+- 权限请求的回答（`respondUi`）不按连接代次过滤，回答的状态（`useUiResponseStates`：阶段和锁）换代也不清：换代后才回来的结果照样改面板的阶段，例如旧连接上的发送失败在新代次里显示「失败」、可以再答；旧连接上被接受的回答在新代次里仍显示「等快照」、仍锁着，直到快照里请求消失（PR 7 时发现，main 上就是这样）。PR 7 照原样搬，没有走 `useHostCommand`：过期结果不再改状态的话，阶段会停在「发送中」、面板一直锁着。按 D9 改要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，属于审批的 UI 响应规则，交给审批机制的后续步骤（§10.14）。
 
 ## 14. 决定（12-12 用户已批准）
 
