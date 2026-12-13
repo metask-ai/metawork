@@ -23,6 +23,7 @@ import { Menu } from "../../components/ui/menu.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 
 type Asset = SkillManagementView["assets"][number];
 type ImportKind = "package" | "directory";
@@ -135,14 +136,24 @@ function SkillContent({
     null,
   );
   const requested = useRef(false);
+  // Bumped to read again when a read came back for an older generation.
+  const [attempt, setAttempt] = useState(0);
   const installId =
     asset.managementState === "recovery_required" ? null : asset.installId;
 
   useEffect(() => {
     if (!installId || requested.current) return;
     requested.current = true;
-    void onDetail(installId).then(setDetail, () => setDetail("error"));
-  }, [installId, onDetail]);
+    void onDetail(installId).then(setDetail, (caught: unknown) => {
+      if (!isStaleHostCommand(caught)) {
+        setDetail("error");
+        return;
+      }
+      // Nothing of an older generation is shown: read it in this one.
+      requested.current = false;
+      setAttempt((current) => current + 1);
+    });
+  }, [installId, onDetail, attempt]);
 
   if (!installId) return null;
 
@@ -409,7 +420,9 @@ export function SkillsPage({
         asset.selectionRevision,
       );
       if (!result.applied) setEnablementFailure(failure);
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setEnablementFailure(failure);
     } finally {
       setEnablementBusy(false);
@@ -535,7 +548,9 @@ export function SkillsPage({
         return;
       }
       setPreview(chosen);
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       if (audience === importAudience.current) {
         setImportOpen(true);
         setError(t("skills.error.preview"));
@@ -572,7 +587,9 @@ export function SkillsPage({
       setPreview(null);
       setSource("personal");
       closeDialog();
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       if (audience === importAudience.current) {
         previewRef.current = null;
         setPreview(null);
@@ -597,7 +614,9 @@ export function SkillsPage({
         return;
       }
       if (close) closeDialog();
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setError(t("skills.error.mutation"));
     } finally {
       setBusy(false);
@@ -620,7 +639,9 @@ export function SkillsPage({
         return;
       }
       setNotice(t("skills.exported", { file: result.fileName }));
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setError(t("skills.error.export"));
     } finally {
       setBusy(false);

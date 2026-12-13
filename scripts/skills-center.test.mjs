@@ -312,8 +312,16 @@ test("Skills route uses canonical management and enablement commands", async () 
     join(process.cwd(), "frontend/src/features/skills/SkillsPage.tsx"),
     "utf8",
   );
-  assert.match(app, /managementSkills\.view\?\.management/);
-  assert.match(app, /commitSkillMutation/);
+  const management = await readFile(
+    join(process.cwd(), "frontend/src/features/skills/SkillsManagement.tsx"),
+    "utf8",
+  );
+  // The route mounts the feature's page, which shows what the management
+  // reader reads. Its commands' refresh rules are behavior tests in
+  // skills-host.test.mjs.
+  assert.match(app, /route === "skills" \? \(\s*<SkillsManagement/);
+  assert.match(management, /useSkillScope\(\s*"management"/);
+  assert.match(management, /scope\.view\?\.management/);
   for (const command of [
     "chooseImport",
     "install",
