@@ -453,6 +453,33 @@ test("a change lost in a newer generation reads no committed view and shows noth
     reply.reject(new Error("the old connection ended")),
   ));
 
+test("a new security epoch keeps a change in flight, and its acceptance still counts", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [setModeCommand]: () => reply.promise },
+  });
+  await chooseMode(/Full access/);
+  // The Host replaced its content in the same generation: the store is
+  // cleared, and the next snapshot comes with the new epoch.
+  app.snapshot.securityEpoch = "2";
+  await app.raise("onSecurityInvalidated", "2", "1");
+  await app.publish();
+  await waitFor(() => assert.equal(modeTrigger().disabled, true));
+  assert.equal(modeStatus(), t("permission.change.pending"));
+  await act(async () => reply.resolve(accepted()));
+  await app.refreshed(1);
+  Object.assign(app.source, {
+    approvalMode: "full_access",
+    approvalRevision: "2",
+    approvalResult: { revision: "2", outcome: "completed", reason: null },
+  });
+  await app.publish();
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(modeStatus(), null);
+  assert.equal(modeTrigger().disabled, false);
+  assert.equal(feedbackStore.get().entries["permission:3"], undefined);
+});
+
 // The approval step of snapshot acceptance (plan §7): it observes the
 // request as the snapshot is accepted, before the commit that shows that
 // snapshot, and after the account's step.

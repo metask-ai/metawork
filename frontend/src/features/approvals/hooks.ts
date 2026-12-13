@@ -6,7 +6,12 @@ import type {
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
 import type { BridgeClient } from "../../services/client.ts";
+import { useHostCommand } from "../../services/react/host-command.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
+import {
+  isStaleHostCommand,
+  settledValue,
+} from "../../services/react/settled-value.ts";
 import {
   attentionStatus,
   type FeedbackToken,
@@ -28,6 +33,7 @@ import { useUiResponseStates } from "./useUiResponseStates.ts";
 
 /** The approval requests the feature sends (plan §4.2, a narrow port). */
 type ApprovalHost = Pick<BridgeClient, "setApprovalMode" | "respondUi">;
+type ApprovalModeResult = Awaited<ReturnType<ApprovalHost["setApprovalMode"]>>;
 
 /**
  * The command bar's operation feedback, as the approvals write it: a mode
@@ -83,6 +89,14 @@ export function useApprovals(
 ): Approvals {
   const client: ApprovalHost = useHostClient();
   const { unavailable, refresh } = useHostSession();
+  // The mode change, in the generation it was sent in. Without the
+  // `refresh` and `feedback` options: an acceptance updates the request
+  // before the committed view is awaited, so the snapshot read on the way
+  // observes a request already waiting for it; a view that cannot be read
+  // after an acceptance asks to synchronize; and only a rejection settles
+  // the feedback, which the Host's change, once observed, replaces.
+  // Not `exclusive`: the requests allow one change per Task.
+  const command = useHostCommand<ApprovalModeResult>();
   const approvalRequestsRef = useRef(new TaskApprovalRequests());
   const [approvalRequests, setApprovalRequests] = useState(
     approvalRequestsRef.current.view(),
@@ -185,11 +199,17 @@ export function useApprovals(
     });
     setApprovalRequests(requests.view());
     try {
-      const result = await client.setApprovalMode(
-        intent.taskId,
-        targetMode,
-        intent.bindingEpoch,
-        intent.revision,
+      // Busy and unavailable do not occur: the instance is not exclusive,
+      // and the session was available above.
+      const result = await settledValue(
+        command.run(() =>
+          client.setApprovalMode(
+            intent.taskId,
+            targetMode,
+            intent.bindingEpoch,
+            intent.revision,
+          ),
+        ),
       );
       if (!requests.current(intent)) return;
       if (result.accepted) requests.accept(intent, result.approvalRevision);
@@ -205,8 +225,10 @@ export function useApprovals(
       }
       setApprovalRequests(requests.view());
       await refresh();
-    } catch {
-      if (!requests.current(intent)) return;
+    } catch (error) {
+      // An older generation's result: the new one started with no request
+      // (startGeneration), and nothing of this one is shown.
+      if (isStaleHostCommand(error) || !requests.current(intent)) return;
       requests.requireSync(intent);
       setApprovalRequests(requests.view());
       // A lost response is not a rejection. Refresh only; never replay the intent.
