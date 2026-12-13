@@ -134,7 +134,7 @@ test("Account summary refresh uses the exact empty revision-one command", async 
       return { accepted: true, errorCode: "none", attemptId: "19" };
     }),
   });
-  assert.deepEqual(await client.refreshAccountSummary(), {
+  assert.deepEqual(await client.account.refreshSummary(), {
     accepted: true,
     errorCode: "none",
     attemptId: "19",
@@ -152,7 +152,7 @@ test("Account recharge opens through one fixed empty-payload command", async () 
       return { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
-  assert.deepEqual(await client.openAccountRecharge(), {
+  assert.deepEqual(await client.account.openRecharge(), {
     accepted: true,
     errorCode: "none",
     attemptId: null,
@@ -546,7 +546,7 @@ test("a wedged mutation times out once and is never replayed by the Bridge clien
   });
 
   await assert.rejects(
-    client.beginLogin(),
+    client.account.beginLogin(),
     (error) =>
       error instanceof BridgeCommandTimeoutError &&
       error.command === "metawork.account.beginLogin",
@@ -563,7 +563,7 @@ test("Account refresh retry uses one explicit empty-payload command", async () =
     }),
   });
 
-  assert.deepEqual(await client.retryAccountRefresh(), {
+  assert.deepEqual(await client.account.retryRefresh(), {
     accepted: true,
     errorCode: "none",
     attemptId: null,

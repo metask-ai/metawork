@@ -267,10 +267,12 @@ export function HostProvider(props: {
         securityEpoch: securityEpochRef.current,
       }),
       feedback: () => feedbackRef.current,
-      isPending: (at, key) => isPending(pendingRef.current, at, key),
-      beginPending: (at, key) =>
-        write(beginPending(pendingRef.current, at, key)),
-      endPending: (at, key) => write(endPending(pendingRef.current, at, key)),
+      isPending: (at, key) =>
+        isPending(pendingRef.current, at.generation, key, at.securityEpoch),
+      beginPending: (generation, key, securityEpoch) =>
+        write(beginPending(pendingRef.current, generation, key, securityEpoch)),
+      endPending: (generation, key, securityEpoch) =>
+        write(endPending(pendingRef.current, generation, key, securityEpoch)),
     };
   }, []);
 

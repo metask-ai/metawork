@@ -90,9 +90,6 @@ import {
   assertTaskArchived,
   assertTaskFlag,
   assertUiResponseAccepted,
-  decodeAccountCommandResult,
-  decodeUpdateCommandResult,
-  decodeUpdateWebsiteResult,
   decodeInboxCommandResult,
   decodeInboxConversationPage,
   decodeInboxTaskDetail,
@@ -138,9 +135,11 @@ import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
+import { AccountRequests } from "./requests/account.ts";
 import { McpRequests } from "./requests/mcp.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
+import { UpdateRequests } from "./requests/updates.ts";
 export {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
@@ -209,6 +208,14 @@ export class BridgeClient {
     (command, payload) => this.invoke(command, payload),
     () => this.attachmentConnection?.generation,
     this.previewImages,
+  );
+  /** The `metawork.account` requests. */
+  readonly account = new AccountRequests((command, payload) =>
+    this.invoke(command, payload),
+  );
+  /** The `metawork.updates` requests. */
+  readonly updates = new UpdateRequests((command, payload) =>
+    this.invoke(command, payload),
   );
   /** The `metawork.scheduledTasks` requests. */
   readonly scheduledTasks = new ScheduledTaskRequests((command, payload) =>
@@ -358,36 +365,6 @@ export class BridgeClient {
       (command, payload) => this.invoke(command, payload),
       scope,
       this.viewCache,
-    );
-  }
-  async checkUpdates() {
-    return decodeUpdateCommandResult(
-      await this.invoke(commands.updatesCheck, {}),
-    );
-  }
-  async openUpdateDownload(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.invoke(commands.updatesOpenDownload, { expectedVersion }),
-    );
-  }
-  async prepareUpdateInstall(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.invoke(commands.updatesPrepareInstall, { expectedVersion }),
-    );
-  }
-  async cancelUpdateInstall(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.invoke(commands.updatesCancelInstall, { expectedVersion }),
-    );
-  }
-  async restartToInstallUpdate(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.invoke(commands.updatesRestartToInstall, { expectedVersion }),
-    );
-  }
-  async openUpdateWebsite() {
-    return decodeUpdateWebsiteResult(
-      await this.invoke(commands.updatesOpenWebsite, {}),
     );
   }
   /** The user's retry: every delay goes and MetaTeam is asked at once. */
@@ -1042,31 +1019,6 @@ export class BridgeClient {
       }),
     );
   }
-  async beginLogin() {
-    return decodeAccountCommandResult(
-      await this.invoke(commands.accountBeginLogin, {}),
-    );
-  }
-  async cancelAccountOperation() {
-    return decodeAccountCommandResult(
-      await this.invoke(commands.accountCancelOperation, {}),
-    );
-  }
-  async retryAccountRefresh() {
-    return decodeAccountCommandResult(
-      await this.invoke(commands.accountRetryRefresh, {}),
-    );
-  }
-  async refreshAccountSummary() {
-    return decodeAccountCommandResult(
-      await this.invoke(commands.accountRefreshSummary, {}),
-    );
-  }
-  async openAccountRecharge() {
-    return decodeAccountCommandResult(
-      await this.invoke(commands.accountOpenRecharge, {}),
-    );
-  }
   async refreshModelsCatalog() {
     return decodeExecutionCommandResult(
       await this.invoke(commands.modelsRefreshCatalog, {}),
@@ -1216,11 +1168,6 @@ export class BridgeClient {
   }) {
     return decodeExecutionCommandResult(
       await this.invoke(commands.customModelRemove, input),
-    );
-  }
-  async logout() {
-    return decodeAccountCommandResult(
-      await this.invoke(commands.accountLogout, {}),
     );
   }
   async handoffSessions(binding: string, account: string, referenced: string) {

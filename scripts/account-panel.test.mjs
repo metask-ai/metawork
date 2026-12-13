@@ -55,6 +55,10 @@ const appSource = readFileSync(
   new URL("../frontend/src/app/App.tsx", import.meta.url),
   "utf8",
 );
+const accountCommandsSource = readFileSync(
+  new URL("../frontend/src/features/account/hooks.ts", import.meta.url),
+  "utf8",
+);
 
 test.after(async () => vite.close());
 
@@ -606,19 +610,12 @@ test("Models without a persistence capability do not offer destructive reset", (
 
 test("Execution commands never enter the Account busy or error scope", () => {
   assert.doesNotMatch(
-    appSource,
+    accountCommandsSource,
     /runAccountCommand\(\(\) =>\s*client\.(?:refreshModelsCatalog|configureMetaskSelection|selectModelsDefault|createCustomProvider|updateCustomProvider|replaceCustomProviderCredential|removeCustomProvider|testCustomModel)/,
   );
   assert.match(
     appSource,
     /runExecutionCommand\(\(\) =>\s*client\.createCustomProvider/,
-  );
-});
-
-test("opening Account settings has no hidden catalog mutation", () => {
-  assert.doesNotMatch(
-    appSource,
-    /function openSettings[\s\S]*?runAccountCommand\(\(\) => client\.refreshAccountCatalog\(\)\)[\s\S]*?function closeSettings/,
   );
 });
 

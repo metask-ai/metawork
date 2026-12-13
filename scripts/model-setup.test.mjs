@@ -86,6 +86,9 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { ScheduledTaskRequests } = await vite.ssrLoadModule(
   "/src/services/requests/scheduled-tasks.ts",
 );
+const { AccountRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/account.ts",
+);
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -262,14 +265,14 @@ async function renderApp(
       accepted: true,
       settings: { ...hostSettings },
     }),
-    beginLogin: async () => {
+    "account.beginLogin": async () => {
       calls.login++;
       snapshot.account.state = "authorizing";
       snapshot.account.actions.cancel = true;
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       return { accepted: true, errorCode: "none", attemptId: "login-1" };
     },
-    cancelAccountOperation: async () => {
+    "account.cancelOperation": async () => {
       calls.cancel++;
       snapshot.account.state = "signed_out";
       snapshot.account.actions.cancel = false;
@@ -293,7 +296,13 @@ async function renderApp(
       throw new Error("Unexpected selection");
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("account."))
+      ctx.mock.method(
+        AccountRequests.prototype,
+        name.slice("account.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   const element = createElement(
     I18nContext.Provider,
     {
@@ -1162,7 +1171,7 @@ test("an unconfirmed login offers one retry that waits out the attempt underway"
     fixture.models.defaultSelection,
   );
   let retries = 0;
-  ctx.mock.method(BridgeClient.prototype, "retryAccountRefresh", async () => {
+  ctx.mock.method(AccountRequests.prototype, "retryRefresh", async () => {
     retries++;
     state.account.actions.retry = false;
     state.revision = String(BigInt(state.revision) + 1n);

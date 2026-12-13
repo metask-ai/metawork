@@ -130,6 +130,95 @@ test("the pending registry counts by key and generation", () => {
   assert.equal(isPending(odd, "1", "task:a"), false);
 });
 
+test("an entry fenced by a security epoch counts only in that epoch", () => {
+  let entries = beginPending(noPending, "1", "account", "1");
+  // Its generation and epoch, asked for, count it; another epoch does not.
+  assert.equal(isPending(entries, "1", "account", "1"), true);
+  assert.equal(isPending(entries, "1", "account", "2"), false);
+  assert.equal(isPending(entries, "2", "account", "1"), false);
+  // Asked without an epoch, only entries fenced by their generation count.
+  assert.equal(isPending(entries, "1", "account"), false);
+  // One fenced by its generation alone counts in any epoch of it.
+  entries = beginPending(entries, "1", "account.cancel");
+  assert.equal(isPending(entries, "1", "account.cancel", "2"), true);
+  assert.equal(isPending(entries, "1", "account.cancel"), true);
+  // Each ends its own entry.
+  entries = endPending(entries, "1", "account", "2");
+  assert.equal(isPending(entries, "1", "account", "1"), true);
+  entries = endPending(entries, "1", "account", "1");
+  entries = endPending(entries, "1", "account.cancel");
+  assert.equal(entries.size, 0);
+});
+
+test("a call fenced by the security epoch is stale once it moves, and what it holds ends at once", async (ctx) => {
+  const { view, raise, refreshes } = await renderCommands(ctx, () => ({
+    command: useHostCommand({
+      exclusive: true,
+      refresh: true,
+      fence: "securityEpoch",
+    }),
+    shared: useHostCommandPending("account"),
+  }));
+  const old = deferred();
+  let oldOutcome;
+  await act(async () => {
+    oldOutcome = view.result.current.command.run(() => old.promise, {
+      key: "account",
+    });
+  });
+  assert.equal(view.result.current.command.pending, true);
+  assert.equal(view.result.current.shared, true);
+  await raise("onSecurityInvalidated", "2", "1");
+  // The new epoch starts with nothing in flight, before the old call ends.
+  assert.equal(view.result.current.command.pending, false);
+  assert.equal(view.result.current.shared, false);
+  // So the key holds no new call back.
+  const next = deferred();
+  let nextOutcome;
+  await act(async () => {
+    nextOutcome = view.result.current.command.run(() => next.promise, {
+      key: "account",
+    });
+  });
+  assert.equal(view.result.current.shared, true);
+  // The old call's end neither shows nor releases the new one.
+  await act(async () => old.resolve("old"));
+  assert.deepEqual(await oldOutcome, { kind: "stale" });
+  assert.equal(refreshes.length, 0);
+  assert.equal(view.result.current.command.pending, true);
+  assert.equal(view.result.current.shared, true);
+  await act(async () => next.resolve("new"));
+  await act(async () => refreshes[0].resolve());
+  assert.deepEqual(await nextOutcome, { kind: "settled", value: "new" });
+  assert.equal(view.result.current.shared, false);
+});
+
+test("a call fenced by its generation alone outlives a security epoch", async (ctx) => {
+  const { view, raise } = await renderCommands(ctx, () => ({
+    command: useHostCommand({ exclusive: true }),
+    shared: useHostCommandPending("models.configuration"),
+  }));
+  const reply = deferred();
+  let outcome;
+  await act(async () => {
+    outcome = view.result.current.command.run(() => reply.promise, {
+      key: "models.configuration",
+    });
+  });
+  await raise("onSecurityInvalidated", "2", "1");
+  assert.equal(view.result.current.command.pending, true);
+  assert.equal(view.result.current.shared, true);
+  assert.deepEqual(
+    await view.result.current.command.run(async () => "again", {
+      key: "models.configuration",
+    }),
+    { kind: "busy" },
+  );
+  await act(async () => reply.resolve("done"));
+  assert.deepEqual(await outcome, { kind: "settled", value: "done" });
+  assert.equal(view.result.current.shared, false);
+});
+
 test("a command settles with its result, pending meanwhile, called at once", async (ctx) => {
   const { view } = await renderCommands(ctx, () => useHostCommand());
   const reply = deferred();

@@ -14,9 +14,19 @@ export type HostRuntime = {
   fence(): HostFence;
   /** The command bar port the app layer wired in, if any. */
   feedback(): HostFeedbackPort | null;
-  isPending(generation: string, key: string): boolean;
-  beginPending(generation: string, key: string): void;
-  endPending(generation: string, key: string): void;
+  /** Whether `key` is in flight at `at` (pending-registry.ts). */
+  isPending(at: HostFence, key: string): boolean;
+  /** `securityEpoch` is null for a call fenced by its generation alone. */
+  beginPending(
+    generation: string,
+    key: string,
+    securityEpoch: string | null,
+  ): void;
+  endPending(
+    generation: string,
+    key: string,
+    securityEpoch: string | null,
+  ): void;
 };
 
 export const HostRuntimeContext = createContext<HostRuntime | null>(null);

@@ -204,7 +204,7 @@ export const storeProviders = {
  * syntax tree: member accesses whose object is `client` (or `….client`).
  */
 export const clientMemberCaps = {
-  "app/App.tsx": 70,
+  "app/App.tsx": 58,
   "app/edit-custom-model.ts": 3,
   "app/host-settings.ts": 2,
   "app/legacy-handoff-drafts-import.ts": 2,
