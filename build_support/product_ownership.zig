@@ -22,7 +22,8 @@
 //!       G1. The public declarations of each file.
 //!   control --runtime <file> --task <field> --aggregates <field=file,...>
 //!       G1, G5, G8. The fields of the Control Runtime; the Task methods
-//!       Control production code calls through its Task field; and every line
+//!       Control production code calls through its Task field, and where
+//!       each call is (`taskCallSites`); and every line
 //!       where Control production code reads an aggregate's own field or a
 //!       record nested inside what a Task query returned.
 //!   reach [--runtime <file> --task <field> --aggregates <field=file,...>
@@ -42,9 +43,12 @@
 //!       G1. Every `@import` in non-test code of a module Control may not
 //!       hold (`--modules`), or of a file under one of `--directories`
 //!       (Task's own files, which only Task's module may import).
-//!   handle --field <name> --allowed <file>
+//!   handle --field <name> --allowed <file> [--runtime <file> --task <field>
+//!          --aggregates <field=file,...> --holders <types>]
 //!       G4. Every read of the execution table's handle into Control, a
-//!       field access or `@field` of `<name>`, outside `<file>`.
+//!       field access or `@field` of `<name>`, outside `<file>`; with a
+//!       Control scope, also Control stored as a value into a value of one
+//!       of `<holders>` (the execution table's state).
 //!   history --store <file:Type> --modules <names> --methods <names>
 //!           --fields <names> --writers <file,...>
 //!       Only the history writer writes or reads back history (§4.2, PR 1).
@@ -425,6 +429,30 @@ fn structFields(gpa: Allocator, file: *const File, name: []const u8) !?[]const F
 
 const Field = struct { name: []const u8, type_text: []const u8, line: usize };
 
+/// The declared type of every field of every named container in `files`,
+/// by container name: what `ctx.field` holds, for calls through it.
+const ContainerFields = std.StringHashMapUnmanaged(std.StringHashMapUnmanaged([]const u8));
+
+fn containerFields(gpa: Allocator, files: []File) !ContainerFields {
+    var map: ContainerFields = .empty;
+    for (files) |*file| {
+        const tree = &file.tree;
+        const outline = try Outline.of(gpa, file);
+        for (outline.containers) |named| {
+            var buffer: [2]Node.Index = undefined;
+            const container = tree.fullContainerDecl(&buffer, named.node) orelse continue;
+            const entry = try map.getOrPut(gpa, named.name);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            for (container.ast.members) |member| {
+                const field = tree.fullContainerField(member) orelse continue;
+                const type_expr = field.ast.type_expr.unwrap() orelse continue;
+                try entry.value_ptr.put(gpa, tree.tokenSlice(field.ast.main_token), tree.getNodeSource(type_expr));
+            }
+        }
+    }
+    return map;
+}
+
 const Aggregate = struct {
     field: []const u8,
     fields: []const Field,
@@ -608,6 +636,8 @@ fn bindingOf(context: Context, bindings: *const Bindings, node: Node.Index) ?Bin
 
 const ControlReport = struct {
     task_calls: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    /// Where each Task call is: its method name in `detail`.
+    task_call_sites: std.ArrayList(Violation) = .empty,
     reads: std.ArrayList(Violation) = .empty,
 };
 
@@ -764,6 +794,7 @@ fn controlReads(gpa: Allocator, files: []File, scope: *const ControlScope, repor
                             const entry = try report.task_calls.getOrPut(gpa, tree.tokenSlice(method));
                             if (!entry.found_existing) entry.value_ptr.* = 0;
                             entry.value_ptr.* += 1;
+                            try report.task_call_sites.append(gpa, .{ .file = file.path, .line = file.line(method), .detail = tree.tokenSlice(method) });
                         }
                     },
                     .field_access => {
@@ -813,6 +844,9 @@ const Where = union(enum) {
 
 const Target = struct { name: []const u8, where: Where };
 
+/// A function taken as a value, and the line that takes it.
+const Taken = struct { target: Target, line: usize };
+
 /// A call of a Task method that changes Task's state, from Control.
 const TaskMutation = struct { file: *const File, token: TokenIndex, name: []const u8 };
 
@@ -858,7 +892,7 @@ fn topLevelWhere(gpa: Allocator, file: *const File) !std.StringHashMapUnmanaged(
 }
 
 /// Names and declared types of a function's parameters and typed locals.
-fn declaredTypes(gpa: Allocator, tree: *const Ast, f: Named, nodes: []const Node.Index) !std.StringHashMapUnmanaged([]const u8) {
+fn declaredTypes(gpa: Allocator, tree: *const Ast, f: Named, nodes: []const Node.Index, this: ?[]const u8) !std.StringHashMapUnmanaged([]const u8) {
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;
     var one: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&one, tree.nodeData(f.node).node_and_node[0]).?;
@@ -866,7 +900,8 @@ fn declaredTypes(gpa: Allocator, tree: *const Ast, f: Named, nodes: []const Node
     while (params.next()) |param| {
         const name_token = param.name_token orelse continue;
         if (param.type_expr) |type_expr| {
-            try map.put(gpa, tree.tokenSlice(name_token), tree.getNodeSource(type_expr));
+            const text = tree.getNodeSource(type_expr);
+            try map.put(gpa, tree.tokenSlice(name_token), if (std.mem.indexOf(u8, text, "@This()") != null) (this orelse text) else text);
         } else if (param.anytype_ellipsis3) |token| if (tree.tokenTag(token) == .keyword_anytype)
             try map.put(gpa, tree.tokenSlice(name_token), "anytype");
     }
@@ -875,7 +910,8 @@ fn declaredTypes(gpa: Allocator, tree: *const Ast, f: Named, nodes: []const Node
             const var_decl = tree.fullVarDecl(node).?;
             const name = tree.tokenSlice(var_decl.ast.mut_token + 1);
             if (var_decl.ast.type_node.unwrap()) |type_node| {
-                try map.put(gpa, name, tree.getNodeSource(type_node));
+                const text = tree.getNodeSource(type_node);
+                try map.put(gpa, name, if (std.mem.indexOf(u8, text, "@This()") != null) (this orelse text) else text);
             } else if (var_decl.ast.init_node.unwrap()) |init| {
                 // A local container: its functions are called through its name.
                 if (isContainer(tree.nodeTag(init))) {
@@ -898,6 +934,8 @@ const CallSite = struct {
     top_level: *const std.StringHashMapUnmanaged(Where),
     types: *const std.StringHashMapUnmanaged([]const u8),
     control_fields: []const Field,
+    /// Field types of the package's containers (`ctx.field.f()`).
+    fields: *const ContainerFields,
     /// Task methods that change Task's state, comma-separated.
     task_mutations: []const u8,
 };
@@ -910,9 +948,18 @@ fn taskMutation(site: CallSite, call_node: Node.Index) ?[]const u8 {
     const call = tree.fullCall(&one, call_node) orelse return null;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
     const lhs, const name_token = tree.nodeData(call.ast.fn_expr).node_and_token;
-    const base = bindingOf(c, site.bindings, lhs) orelse return null;
-    if (base != .aggregate or !std.mem.eql(u8, base.aggregate, c.scope.task_field)) return null;
     const name = tree.tokenSlice(name_token);
+    if (bindingOf(c, site.bindings, lhs)) |base| {
+        if (base != .aggregate or !std.mem.eql(u8, base.aggregate, c.scope.task_field)) return null;
+        return if (inCommaList(site.task_mutations, name)) name else null;
+    }
+    // Control reached through a context's field (`batch.control.task.x()`,
+    // or a local taken from it): its Task field by Control's declared type.
+    if (tree.nodeTag(lhs) != .field_access) return null;
+    const owner, const field_token = tree.nodeData(lhs).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(field_token), c.scope.task_field)) return null;
+    const container = exprContainer(site, owner) orelse return null;
+    if (!std.mem.eql(u8, container, "Runtime")) return null;
     return if (inCommaList(site.task_mutations, name)) name else null;
 }
 
@@ -927,6 +974,27 @@ fn callTarget(site: CallSite, call_node: Node.Index) ?Target {
     var one: [1]Node.Index = undefined;
     const call = tree.fullCall(&one, call_node) orelse return null;
     return calleeTarget(site, call.ast.fn_expr);
+}
+
+/// The container an expression's declared type names: a parameter or typed
+/// local (`ctx: *Context`), and a field of one by its declared type
+/// (`ctx.control`, `ctx.slot.order`). Null when the type is not known.
+fn exprContainer(site: CallSite, node: Node.Index) ?[]const u8 {
+    const tree = &site.file.tree;
+    switch (tree.nodeTag(node)) {
+        .identifier => {
+            const type_text = site.types.get(tree.tokenSlice(tree.nodeMainToken(node))) orelse return null;
+            return typeContainer(type_text);
+        },
+        .field_access => {
+            const lhs, const name_token = tree.nodeData(node).node_and_token;
+            const owner = exprContainer(site, lhs) orelse return null;
+            const fields = site.fields.get(owner) orelse return null;
+            const type_text = fields.get(tree.tokenSlice(name_token)) orelse return null;
+            return typeContainer(type_text);
+        },
+        else => return null,
+    }
 }
 
 /// `@field(x, "name")`: whatever `x` is, a function of that name.
@@ -970,9 +1038,19 @@ fn calleeTarget(site: CallSite, callee: Node.Index) ?Target {
                     return null;
                 },
                 .field_access => {
-                    const c = site.context orelse return null;
+                    // A field of a value whose type the package declares:
+                    // the field's declared type names the callee's container
+                    // (`ctx.control.drive()` with `control: *Runtime`).
+                    const by_type: ?[]const u8 = exprContainer(site, lhs);
+                    const c = site.context orelse {
+                        const container = by_type orelse return null;
+                        return .{ .name = name, .where = .{ .container = container } };
+                    };
                     const owner, const field_token = tree.nodeData(lhs).node_and_token;
-                    const binding = bindingOf(c, site.bindings, owner) orelse return null;
+                    const binding = bindingOf(c, site.bindings, owner) orelse {
+                        const container = by_type orelse return null;
+                        return .{ .name = name, .where = .{ .container = container } };
+                    };
                     if (binding != .control) return null;
                     const field = tree.tokenSlice(field_token);
                     // Another owner's aggregate leaves the package.
@@ -1064,14 +1142,16 @@ fn mutatingMethods(gpa: Allocator, file: *const File, container: []const u8) ![]
     return names.toOwnedSlice(gpa);
 }
 
-fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const ControlScope, task_mutations: []const u8, out: *std.ArrayList(Violation)) !void {
+fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const ControlScope, task_mutations: []const u8, out: *std.ArrayList(Violation), lent: ?*std.ArrayList(Violation)) !void {
     var decls: std.ArrayList(Decl) = .empty;
     var calls: std.ArrayList(std.ArrayList(Target)) = .empty;
+    var values: std.ArrayList(std.ArrayList(Taken)) = .empty;
     var mutations: std.ArrayList(std.ArrayList([]const u8)) = .empty;
     const control_fields: []const Field = if (scope) |s| blk: {
         var runtime_file = try File.load(gpa, io, s.runtime_path);
         break :blk (try structFields(gpa, &runtime_file, "Runtime")) orelse &.{};
     } else &.{};
+    const fields = try containerFields(gpa, files);
     for (files) |*file| {
         const outline = try Outline.of(gpa, file);
         const groups = try outline.nodesByFunction(gpa, &file.tree);
@@ -1092,23 +1172,42 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
             var bindings: Bindings = .empty;
             const context: ?Context = if (scope) |s| .{ .tree = &file.tree, .scope = s, .returns = &returns.? } else null;
             if (context) |c| try bindFunction(gpa, file, &names.?, c, f, &bindings, group.items);
-            const types = try declaredTypes(gpa, &file.tree, f, group.items);
-            const site: CallSite = .{ .file = file, .context = context, .bindings = &bindings, .top_level = &top_level, .types = &types, .control_fields = control_fields, .task_mutations = task_mutations };
+            var types = try declaredTypes(gpa, &file.tree, f, group.items, if (outline.innermostContainer(f.span.first)) |c| c.name else null);
+            const site: CallSite = .{ .file = file, .context = context, .bindings = &bindings, .top_level = &top_level, .types = &types, .control_fields = control_fields, .fields = &fields, .task_mutations = task_mutations };
+            // A local taken from a field (`const control = batch.control;`)
+            // has the field's declared type.
+            for (group.items) |node| switch (file.tree.nodeTag(node)) {
+                .simple_var_decl, .local_var_decl, .aligned_var_decl => {
+                    const var_decl = file.tree.fullVarDecl(node).?;
+                    if (var_decl.ast.type_node != .none) continue;
+                    const init = var_decl.ast.init_node.unwrap() orelse continue;
+                    if (file.tree.nodeTag(init) != .field_access) continue;
+                    const container = exprContainer(site, init) orelse continue;
+                    try types.put(gpa, file.tree.tokenSlice(var_decl.ast.mut_token + 1), container);
+                },
+                else => {},
+            };
             var list: std.ArrayList(Target) = .empty;
+            var taken: std.ArrayList(Taken) = .empty;
             var changes: std.ArrayList([]const u8) = .empty;
             const consumed = try consumedNodes(gpa, &file.tree, group.items);
             for (group.items) |node| {
                 switch (file.tree.nodeTag(node)) {
                     .call, .call_comma, .call_one, .call_one_comma => {},
                     // A function taken as a value (`const f = Runtime.sync;`,
-                    // `.{ .run = sync }`) may be called anywhere: an edge.
+                    // `.{ .run = sync }`) is lent: whoever holds it may call
+                    // it in the middle of their own work, so it is a root of
+                    // its own (below). Taking it calls nothing.
                     .field_access, .identifier => {
                         if (consumed.contains(node)) continue;
-                        try list.append(gpa, calleeTarget(site, node) orelse continue);
+                        const target = calleeTarget(site, node) orelse continue;
+                        try taken.append(gpa, .{ .target = target, .line = file.line(file.tree.firstToken(node)) });
                         continue;
                     },
                     .builtin_call_two, .builtin_call_two_comma => {
-                        try list.append(gpa, fieldBuiltinTarget(&file.tree, node) orelse continue);
+                        const target = fieldBuiltinTarget(&file.tree, node) orelse continue;
+                        if (consumed.contains(node)) continue;
+                        try taken.append(gpa, .{ .target = target, .line = file.line(file.tree.firstToken(node)) });
                         continue;
                     },
                     else => continue,
@@ -1117,6 +1216,7 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
                 try list.append(gpa, callTarget(site, node) orelse continue);
             }
             try calls.append(gpa, list);
+            try values.append(gpa, taken);
             try mutations.append(gpa, changes);
         }
     }
@@ -1134,6 +1234,53 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
             for (candidates.items) |j| if (targetMatches(gpa, target, decls.items[j])) try targets.append(gpa, j);
         }
         try edges.append(gpa, targets);
+    }
+    // A function taken as a value is lent: whoever holds it may call it in
+    // the middle of their own work. It is a root, unless it is marked as a
+    // top-level entry the Application calls from its main loop
+    // (`entry-port`) or as one only Control's own components call
+    // (`control-internal`).
+    for (values.items, 0..) |list, from| for (list.items) |taken| {
+        const candidates = by_name.get(taken.target.name) orelse continue;
+        for (candidates.items) |j| {
+            if (!targetMatches(gpa, taken.target, decls.items[j])) continue;
+            const decl = &decls.items[j];
+            if (hasMarker(decl.file, decl.named.node, "entry-port") or hasMarker(decl.file, decl.named.node, "control-internal")) continue;
+            // Lending a reentry root lets its holder run it on the spot:
+            // that is the violation, where it is taken.
+            if (decl.target) {
+                try out.append(gpa, .{
+                    .file = decls.items[from].file.path,
+                    .line = taken.line,
+                    .detail = try std.fmt.allocPrint(gpa, "{s} lends {s}", .{ decls.items[from].named.name, decl.named.name }),
+                });
+                continue;
+            }
+            decl.root = true;
+        }
+    };
+    if (lent) |report| {
+        // Every package function taken as a value, once, with where.
+        const reported = try gpa.alloc(bool, decls.items.len);
+        @memset(reported, false);
+        for (values.items, 0..) |list, from| for (list.items) |taken| {
+            const target = taken.target;
+            const candidates = by_name.get(target.name) orelse continue;
+            for (candidates.items) |j| {
+                if (!targetMatches(gpa, target, decls.items[j]) or reported[j]) continue;
+                reported[j] = true;
+                const decl = decls.items[j];
+                const kind: []const u8 = if (hasMarker(decl.file, decl.named.node, "owner-callback"))
+                    "owner-callback"
+                else if (hasMarker(decl.file, decl.named.node, "entry-port"))
+                    "entry-port"
+                else if (hasMarker(decl.file, decl.named.node, "control-internal"))
+                    "control-internal"
+                else
+                    "unclassified";
+                try report.append(gpa, .{ .file = decl.file.path, .line = decl.file.line(decl.named.span.first), .detail = try std.fmt.allocPrint(gpa, "{s} {s} (taken in {s})", .{ kind, decl.named.name, decls.items[from].named.name }) });
+            }
+        };
     }
     for (decls.items, 0..) |decl, start| {
         if (!decl.root) continue;
@@ -1338,6 +1485,67 @@ fn handleReads(gpa: Allocator, files: []File, field: []const u8, allowed: []cons
                 .line = file.line(name_token),
                 .detail = try std.fmt.allocPrint(gpa, "reads .{s}", .{field}),
             });
+        }
+    }
+}
+
+/// Control stored in the execution table's state: an assignment to (or an
+/// initialization of) a value whose declared type is one of `holders`
+/// (`RunSlot`, `ExecContext`), whose right side uses the Control binding (or
+/// an alias of it) as a value rather than as a receiver or field base.
+/// Behind an `*anyopaque` the type checks cannot see it.
+fn controlStored(gpa: Allocator, files: []File, scope: *const ControlScope, holders: []const u8, out: *std.ArrayList(Violation)) !void {
+    for (files) |*file| {
+        const tree = &file.tree;
+        const names = try FileNames.of(gpa, file, scope);
+        const outline = try Outline.of(gpa, file);
+        const returns = try returnsOf(gpa, file, &names, outline);
+        const groups = try outline.nodesByFunction(gpa, tree);
+        const context: Context = .{ .tree = tree, .scope = scope, .returns = &returns };
+        for (outline.functions, groups) |f, group| {
+            if (file.inTest(f.span.first)) continue;
+            var bindings: Bindings = .empty;
+            try bindFunction(gpa, file, &names, context, f, &bindings, group.items);
+            const types = try declaredTypes(gpa, tree, f, group.items, if (outline.innermostContainer(f.span.first)) |c| c.name else null);
+            for (group.items) |node| {
+                const holder: ?[]const u8, const value: Node.Index = switch (tree.nodeTag(node)) {
+                    .assign => blk: {
+                        const lhs, const rhs = tree.nodeData(node).node_and_node;
+                        const token = tree.firstToken(lhs);
+                        if (tree.tokenTag(token) != .identifier) continue;
+                        const type_text = types.get(tree.tokenSlice(token)) orelse continue;
+                        break :blk .{ typeContainer(type_text), rhs };
+                    },
+                    .simple_var_decl, .local_var_decl, .aligned_var_decl => blk: {
+                        const var_decl = tree.fullVarDecl(node).?;
+                        const type_node = var_decl.ast.type_node.unwrap() orelse continue;
+                        const init = var_decl.ast.init_node.unwrap() orelse continue;
+                        break :blk .{ typeContainer(tree.getNodeSource(type_node)), init };
+                    },
+                    else => continue,
+                };
+                const name = holder orelse continue;
+                if (!inCommaList(holders, name)) continue;
+                var token = tree.firstToken(value);
+                const last = tree.lastToken(value);
+                while (token <= last) : (token += 1) {
+                    if (tree.tokenTag(token) != .identifier) continue;
+                    const binding = bindings.get(tree.tokenSlice(token)) orelse continue;
+                    if (binding != .control) continue;
+                    if (token + 1 <= last and tree.tokenTag(token + 1) == .period) continue;
+                    if (token > 0 and tree.tokenTag(token - 1) == .period) continue;
+                    // The execution table's handle is made from Control by
+                    // the one constructor for it; the handle is what is stored.
+                    if (token >= 2 and tree.tokenTag(token - 1) == .l_paren and tree.tokenTag(token - 2) == .identifier and
+                        std.mem.eql(u8, tree.tokenSlice(token - 2), "handle")) continue;
+                    try out.append(gpa, .{
+                        .file = file.path,
+                        .line = file.line(token),
+                        .detail = try std.fmt.allocPrint(gpa, "stores Control into a {s} in {s}", .{ name, f.name }),
+                    });
+                    break;
+                }
+            }
         }
     }
 }
@@ -1755,6 +1963,8 @@ pub fn main(init: std.process.Init) !void {
                 try w.print(":{d}", .{count});
             }
             try w.writeAll("},");
+            try out.violations("taskCallSites", report.task_call_sites.items);
+            try w.writeByte(',');
             try out.violations("reads", report.reads.items);
         } else {
             var list: std.ArrayList(Violation) = .empty;
@@ -1771,8 +1981,11 @@ pub fn main(init: std.process.Init) !void {
             var task_file = try File.load(gpa, io, path);
             break :blk try mutatingMethods(gpa, &task_file, "Runtime");
         } else "";
-        try reachability(gpa, io, files.items, if (scope) |*s| s else null, task_mutations, &list);
+        var lent: std.ArrayList(Violation) = .empty;
+        try reachability(gpa, io, files.items, if (scope) |*s| s else null, task_mutations, &list, &lent);
         try out.violations("violations", list.items);
+        try w.writeByte(',');
+        try out.violations("lent", lent.items);
     } else if (std.mem.eql(u8, command, "dispositions")) {
         var list: std.ArrayList(Violation) = .empty;
         try dispositionElses(gpa, files.items, &list);
@@ -1784,6 +1997,10 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, command, "handle")) {
         var list: std.ArrayList(Violation) = .empty;
         try handleReads(gpa, files.items, options.get("field") orelse return error.Usage, options.get("allowed") orelse return error.Usage, &list);
+        if (options.get("runtime")) |runtime| {
+            const scope = try parseScope(gpa, io, runtime, options.get("task") orelse return error.Usage, options.get("aggregates") orelse "");
+            try controlStored(gpa, files.items, &scope, options.get("holders") orelse return error.Usage, &list);
+        }
         try out.violations("violations", list.items);
     } else if (std.mem.eql(u8, command, "history")) {
         const port = options.get("store") orelse return error.Usage;

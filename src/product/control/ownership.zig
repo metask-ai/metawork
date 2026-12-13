@@ -164,7 +164,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "admissionInFlight", .category = .protocol },
     .{ .name = "authorityQuery", .category = .protocol },
     .{ .name = "hasInputWork", .category = .protocol },
-    .{ .name = "noteCredentialsLearned", .category = .protocol },
     .{ .name = "requestMcpStep", .category = .protocol },
     .{ .name = "requestRun", .category = .protocol },
     .{ .name = "settle", .category = .protocol },
@@ -291,6 +290,7 @@ pub const task_port = [_]PortMethod{
     // Commands that hand out a prepared transaction holding Task's record
     // (PreparedUiResponse, PreparedCompact): G1 does not admit them as
     // commands until their units move to the protocol.
+    .{ .name = "noteCredentialsLearned", .category = .other },
     .{ .name = "respondUi", .category = .other },
     .{ .name = "startCompact", .category = .other },
     .{ .name = "abandonSessionsInRouteRange", .category = .other },

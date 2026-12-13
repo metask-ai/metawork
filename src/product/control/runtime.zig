@@ -7859,6 +7859,7 @@ pub const Runtime = struct {
         return self.snapshot.writeRange(self.snapshotStorage(), self.io, self.projection_security_epoch, read_id, output, offset, length);
     }
 
+    // guard: control-internal
     fn writeViewBlock(self: *Runtime, writer: *std.Io.Writer, request: ViewRequest, kind: view_cache.Kind, text: *const view_read.Text) (Error || error{InvalidViewRequest})!void {
         const workspace_context: WorkspaceViewContext = .{ .runtime = self, .text = text };
         switch (kind) {
@@ -8415,7 +8416,9 @@ pub const Runtime = struct {
 
     /// The same drain as the barrier after the join, run while the join
     /// waits. A projection error is the Run's own and is recorded there, as
-    /// it is in the barrier.
+    /// it is in the barrier. Lent only to Control's own executor, during
+    /// Control's own shutdown, on this thread.
+    // guard: control-internal
     fn consumeAgentEventsWhileJoining(context: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.drainAgentEvents() catch {};
@@ -10926,6 +10929,7 @@ pub const Runtime = struct {
         return self.task_runtime.holdsMetaskCredential();
     }
 
+    // guard: entry-port
     fn renewMetaskExecutionCredentials(context: *anyopaque, generation: u64, credential: []const u8) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (!self.currentCredentialGeneration(generation)) return;
@@ -10934,6 +10938,7 @@ pub const Runtime = struct {
         if (changed) self.bumpRevision();
     }
 
+    // guard: entry-port
     fn retireAccountToken(context: *anyopaque, token: []const u8) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.retireProjectionCredential(token);

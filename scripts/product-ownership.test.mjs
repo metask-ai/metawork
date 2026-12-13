@@ -48,11 +48,12 @@ const RATCHET = {
   // allowlist.
   portCommands: 26,
   portQueries: 91,
-  portProtocol: 10,
-  portOther: 72,
-  // G4: paths from the execution table or an owner callback that change
-  // Task's state, each through a G4_EXCEPTIONS entry.
-  g4ExceptionPaths: 39,
+  portProtocol: 9,
+  portOther: 73,
+  // G4: paths from the execution table, an owner callback or any function
+  // Control lends as a value that change Task's state, each through a
+  // G4_EXCEPTIONS entry.
+  g4ExceptionPaths: 50,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -65,13 +66,58 @@ const G4_EXCEPTIONS = {
   restoreForQueuedInput: "restore_legacy",
   rebindForInput: "restore_legacy",
   // Schedule's launch callback opens a Task and starts its occurrence. S7
-  // moves occurrence creation into the protocol.
+  // moves occurrence creation into the protocol; PR 5 makes the launch two
+  // steps.
   scheduleTaskLaunch: "schedule_launch",
-  // The history store's credential sync scrubs Task's preserved history
-  // through Control's callback. Task already scrubs it in `settle` for what
-  // the execution table learned; the store repeats it, idempotently. Moving
-  // that maintenance behind Task is open (reported with PR 2a).
+  // Callbacks Task's own effects lend to Control and Control runs into Task
+  // again (the Task -> Control -> Task chains, §2.4). Approval effects: PR 3.
+  startApprovalRecovery: "approval_callbacks",
+  retireRecoveryCheckpoint: "approval_callbacks",
+  // Recovery effects: PR 2b.
+  taskRuntimeRecoveryAuthority: "recovery_callbacks",
+  refreshModelRestoreCapabilities: "recovery_callbacks",
+  // Release effects, and Workspace removal releasing a Task's Session:
+  // PR 4 (S8).
+  releaseTaskRuntimeSession: "release_callbacks",
+  redactTaskRuntimeProducts: "release_callbacks",
+  prepareTaskRuntimeCredentialRelease: "release_callbacks",
+  // Another owner's credential walk that Control answers by scrubbing every
+  // Task: Models' resident provider keys, Account's tokens. PR 4 (S8).
+  admitProviderKey: "credential_callbacks",
+  scrubAccountToken: "credential_callbacks",
+  // The history store's credential sync before a write scrubs Task's
+  // preserved history through Control's callback. Every Task already scrubbed
+  // what the execution table learned when the driver handed it on, before
+  // `settle`; the store repeats it, idempotently. Moving that maintenance
+  // behind Task is open (PR 4 proposed).
   scrubPreservedHistory: "history_scrub",
+};
+
+// G1: the protocol is the driver's. A method registered as `protocol` is
+// called only from control/task_driver.zig; a call elsewhere is listed here
+// with the file and why.
+const PROTOCOL_CALLERS = "src/product/control/task_driver.zig";
+const PROTOCOL_EXCEPTIONS = {};
+
+// Task calls of `protocol` methods outside the driver and the exceptions.
+function protocolCallsOutsideDriver(sites, port, driver, exceptions) {
+  return sites.filter(
+    (site) =>
+      port.get(site.detail) === "protocol" &&
+      site.file !== driver &&
+      !(exceptions[site.detail] ?? []).includes(site.file),
+  );
+}
+
+// G4: every function Control takes as a value is lent, so it is a root,
+// except those named here: entry ports the Application calls from its main
+// loop as top-level entries, and functions only Control's own components call
+// on Control's own stack.
+const NOT_LENT = {
+  renewMetaskExecutionCredentials: "entry-port",
+  retireAccountToken: "entry-port",
+  consumeAgentEventsWhileJoining: "control-internal",
+  writeViewBlock: "control-internal",
 };
 
 // G8: the command entries that are thin today, each marked
@@ -548,6 +594,58 @@ test("every Task method Control calls is registered in the Task Port by category
   assertRatchet("portOther", counts.other, list("other"));
 });
 
+test("G1 rejects a protocol method called outside the driver", () => {
+  const directory = `${fixtures}/control`;
+  const file = `${directory}/runtime.zig`;
+  const { taskCallSites } = guard(
+    "control",
+    controlScope(file, "task_runtime", {
+      mcp: `${directory}/mcp.zig`,
+      task_runtime: `${directory}/task.zig`,
+    }),
+    [file],
+  );
+  // Registered as protocol, `sendInput` is called from a command here.
+  const port = new Map([
+    ["sendInput", "protocol"],
+    ["modelFacts", "query"],
+    ["setApprovalMode", "command"],
+  ]);
+  const outside = protocolCallsOutsideDriver(
+    taskCallSites,
+    port,
+    `${directory}/driver.zig`,
+    {},
+  );
+  assert.deepEqual(
+    [...new Set(outside.map((site) => site.detail))],
+    ["sendInput"],
+  );
+  assert.deepEqual(
+    protocolCallsOutsideDriver(taskCallSites, port, `${directory}/driver.zig`, {
+      sendInput: [file],
+    }),
+    [],
+  );
+});
+
+test("only the Task driver calls Task's protocol (G1)", () => {
+  const { taskCallSites } = controlGuard();
+  const outside = protocolCallsOutsideDriver(
+    taskCallSites,
+    taskPort(),
+    PROTOCOL_CALLERS,
+    PROTOCOL_EXCEPTIONS,
+  );
+  assert.deepEqual(outside, [], describe(outside));
+  // The guard sees the driver's own calls, or it proves nothing.
+  assert.ok(
+    taskCallSites.some(
+      (site) => site.file === PROTOCOL_CALLERS && site.detail === "settle",
+    ),
+  );
+});
+
 test("G1 rejects a Task-internal import however it is named", () => {
   const file = `${fixtures}/boundary/imports.zig`;
   const { violations } = guard(
@@ -587,12 +685,15 @@ test("G4 reports every path from the execution table or an owner callback to a r
     describe(violations),
   );
   assert.deepEqual(violations.map((v) => v.detail).sort(), [
+    "admit -> syncLifecycle",
     "executeRestore -> refreshAfterRestore -> settle -> syncLifecycle",
     "executeThroughAlias -> syncLifecycle",
     "executeThroughAnytype -> relay -> stop",
+    "executeThroughContext -> drive",
     "executeThroughField -> drive",
     "executeThroughLocalType -> run -> sendInput",
-    "executeThroughValue -> syncLifecycle",
+    "executeThroughValue lends syncLifecycle",
+    "lentUnmarked -> sendInput",
     "scheduleLaunch -> sendInput",
   ]);
 });
@@ -624,7 +725,7 @@ test("G4 reports every path from the execution table to a Task method that chang
 });
 
 test("the execution table and owner callbacks reach no reentry root and change Task only through registered exceptions (G4)", () => {
-  const { violations } = guard(
+  const { violations, lent } = guard(
     "reach",
     {
       ...controlScope(
@@ -637,6 +738,17 @@ test("the execution table and owner callbacks reach no reentry root and change T
     zigTree("src/product/control"),
   );
   const hops = (v) => v.detail.split(" -> ");
+  const marked = Object.fromEntries(
+    lent
+      .map((v) => v.detail.split(" "))
+      .filter(([kind]) => kind === "entry-port" || kind === "control-internal")
+      .map(([kind, name]) => [name, kind]),
+  );
+  assert.deepEqual(
+    marked,
+    NOT_LENT,
+    "a function lent as a value is a G4 root unless NOT_LENT names it",
+  );
   const reentry = violations.filter((v) => !hops(v).at(-1).startsWith("task."));
   assert.deepEqual(reentry, [], describe(reentry));
   const unregistered = violations.filter(
@@ -651,6 +763,28 @@ test("the execution table and owner callbacks reach no reentry root and change T
     );
   }
   assertRatchet("g4ExceptionPaths", violations.length, describe(violations));
+});
+
+test("G4 rejects Control stored in the execution table's state", () => {
+  const directory = `${fixtures}/boundary`;
+  const file = `${directory}/control.zig`;
+  const { violations } = guard(
+    "handle",
+    {
+      field: "opaque_control",
+      allowed: `${directory}/handle.zig`,
+      ...controlScope(file, "task_runtime", {
+        task_runtime: `${fixtures}/reach/task.zig`,
+      }),
+      holders: "RunSlot,ExecContext",
+    },
+    [file],
+  );
+  assert.deepEqual(
+    reportedLines(violations, file),
+    expectedLines(file, "G4"),
+    describe(violations),
+  );
 });
 
 test("G4 rejects a read of the execution table's handle outside its forwarders", () => {
@@ -675,6 +809,12 @@ test("only the forwarders turn the execution table's handle into Control (G4)", 
     {
       field: "opaque_control",
       allowed: "src/product/control/exec_resources.zig",
+      ...controlScope(
+        "src/product/control/runtime.zig",
+        "task_runtime",
+        CONTROL_AGGREGATES,
+      ),
+      holders: "RunSlot,ExecContext",
     },
     zigTree("src/product/control"),
   );
