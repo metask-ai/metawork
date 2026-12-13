@@ -5,7 +5,7 @@
 
 const task_events = @import("events.zig");
 const input_queue = @import("input_queue.zig");
-const recovery_runtime = @import("recovery_runtime.zig");
+pub const recovery_runtime = @import("recovery_runtime.zig");
 const run_admission = @import("run_admission.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -563,6 +563,15 @@ pub const Leaves = struct {
     operation: OperationEffects,
     redaction: RedactionEffects,
     workspace_order: WorkspaceOrderEffect,
+    /// What a restore's start is lent beyond the operation's leaves.
+    recovery: ?RecoveryLeaves = null,
+};
+
+/// The Agent a restore's bounded job runs against, and the durable budget
+/// its Session opens with.
+pub const RecoveryLeaves = struct {
+    agent_runtime: agent.RuntimePort,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget,
 };
 
 pub const RunError = agent.Error || std.mem.Allocator.Error || error{
@@ -1250,7 +1259,9 @@ pub const LifecycleEffects = struct {
 pub const ProjectionAuthorityQuery = protocol.ProjectionAuthorityQuery;
 pub const ProjectionAuthority = protocol.ProjectionAuthority;
 
-pub const RecoveryAdmissionEffects = recovery_runtime.RecoveryAdmissionEffects;
+pub const RestoreOrigin = recovery_runtime.RestoreOrigin;
+pub const RestoreEnd = recovery_runtime.RestoreEnd;
+pub const runtimeAdmission = recovery_runtime.runtimeAdmission;
 
 pub const ProjectionEffects = struct {
     now_ms: ?u64 = null,
@@ -1422,6 +1433,10 @@ pub const Runtime = struct {
     /// outlives the pass that began it.
     admissions: std.ArrayList(run_admission.Admission) = .empty,
     protocol_serial: u64 = 0,
+    /// The user's restore, a compaction's rebind or an approval change's
+    /// restore while the driver admits it. How it ended is the command's
+    /// result.
+    restore_command: ?recovery_runtime.CommandRestore = null,
     /// What the explicit command's admission came to, for the command.
     command_result: ?run_admission.CommandResult = null,
     settled_effects: [8]protocol.LeafEffect = undefined,
@@ -1525,7 +1540,7 @@ pub const Runtime = struct {
             !authority.workspace_identity_exact or !authority.automatic_owner_exact or !authority.authority_stable)
             return error.ApprovalUnavailable;
         if (!task.runtime.hasAttachedSession() and
-            (authority.execution_admission != .available or authority.runtime_admission != .available))
+            (authority.execution_admission != .available or runtimeAdmission(authority) != .available))
             return error.ApprovalUnavailable;
         if ((current.profile() != target.profile() or !task.runtime.hasAttachedSession()) and !authority.checkpoint_store_ready)
             return error.ApprovalUnavailable;
@@ -1552,11 +1567,11 @@ pub const Runtime = struct {
         expected_binding_epoch: u64,
         expected_revision: u64,
         target: task_state.ApprovalMode,
-        effects: RecoveryAdmissionEffects,
+        authority: ProjectionAuthority,
     ) ApprovalError!u64 {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (task.read_only_history != null) return error.TaskClosing;
-        const revision = try self.approvalChangeRevision(task, expected_binding_epoch, expected_revision, target, effects.authority(projectionAuthorityQuery(task)));
+        const revision = try self.approvalChangeRevision(task, expected_binding_epoch, expected_revision, target, authority);
         if (revision == task.durable.approval_revision) return revision;
         const previous_approval_order = task.pendingApprovalOrder(task.runtime.active_run_id);
         defer notePendingApprovalGroupChange(task, previous_approval_order);
@@ -2752,6 +2767,8 @@ pub const Runtime = struct {
 
     /// The one way Task's input units advance.
     pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
+        if (self.restore_command) |*command| if (command.admission.task_id == task_id)
+            return recovery_runtime.commandStep(self, command, facts, leaves);
         var out: run_admission.Out = .{};
         const result = input_queue.queueStep(self, task_id, facts, leaves, &out);
         std.debug.assert(out.effect_count == 0);
@@ -2768,6 +2785,7 @@ pub const Runtime = struct {
     /// The one way what Control did for a need comes back. A ticket that no
     /// longer names the unit's need only releases what the outcome carries.
     pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: Leaves) protocol.Settled {
+        if (ticket.unit == .recovery) if (recovery_runtime.commandSettle(self, ticket, outcome, leaves)) |settled| return settled;
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
@@ -2782,10 +2800,32 @@ pub const Runtime = struct {
         };
     }
 
-    /// An explicit command asks for a Run; the driver's pass for this Task
-    /// admits it and `takeCommandResult` reports how.
-    pub fn requestRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, skill: ?task_state.SkillReference) void {
-        return input_queue.requestRun(self, task_id, expected_binding_epoch, skill);
+    /// What an explicit command asks Task to admit at once.
+    pub const Command = union(enum) {
+        /// A Run, with the Skill the command names.
+        run: ?task_state.SkillReference,
+        /// A restore: the user's, a compaction's rebind or an approval
+        /// change's.
+        restore: RestoreOrigin,
+    };
+
+    /// An explicit command asks for a Run or a restore; the driver's pass
+    /// for this Task admits it and `takeCommandResult` reports how.
+    pub fn requestCommand(self: *Runtime, task_id: u64, expected_binding_epoch: u64, command: Command) void {
+        switch (command) {
+            .run => |skill| input_queue.requestRun(self, task_id, expected_binding_epoch, skill),
+            .restore => |origin| recovery_runtime.requestRestore(self, task_id, expected_binding_epoch, origin),
+        }
+    }
+
+    /// What refuses the user's restore before any lifecycle pass.
+    pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?anyerror {
+        return recovery_runtime.userRestoreBlocker(self, task_id, shutting_down);
+    }
+
+    /// What an approval change's restore came to, for the change.
+    pub fn approvalRecoveryOutcome(self: *const Runtime, end: CommandResult) ApprovalRecoveryOutcome {
+        return recovery_runtime.approvalRecoveryOutcome(self, end);
     }
 
     /// Test seam: only the MCP step of a Run's admission, which ends there.
@@ -7268,10 +7308,6 @@ pub const Runtime = struct {
         return recovery_runtime.captureModelRebindInputs(self, task_id);
     }
 
-    pub fn recoveryStartFacts(self: *const Runtime, task_id: u64, expected_binding_epoch: u64, effects: RecoveryAdmissionEffects) error{ UnknownTask, BindingEpochMismatch, RecoveryUnavailable, SessionCapacity, McpRestoreBusy }!RecoveryStartFacts {
-        return recovery_runtime.recoveryStartFacts(self, task_id, expected_binding_epoch, effects);
-    }
-
     pub fn startRecovery(self: *Runtime, task_id: u64, input: RecoveryStartInput) RecoveryStartError!u64 {
         return recovery_runtime.startRecovery(self, task_id, input);
     }
@@ -7362,7 +7398,7 @@ pub const Runtime = struct {
                 .continuation = .{ .unavailable = if (task.runtime.last_restore_failure != null) .session_recovery_failed else .session_recovery_required },
                 .recovery_available = !external.shutting_down and !task.durable.archived and task.read_only_history == null and
                     external.task_persistence_ready and external.checkpoint_store_ready and external.workspace_identity_exact and
-                    external.automatic_owner_exact and external.authority_stable and external.runtime_admission == .available,
+                    external.automatic_owner_exact and external.authority_stable and runtimeAdmission(external) == .available,
             };
         }
         return task_recovery.project(self.recoveryAdmissionFacts(task, external));
@@ -11143,7 +11179,7 @@ test "pending model rebind never hides poisoned or closing attachment truth" {
         .execution_admission = .available,
         .workspace_identity_exact = true,
         .automatic_owner_exact = true,
-        .runtime_admission = .available,
+        .restore_capacity = .{ .admission = .available },
         .authority_stable = true,
         .model_selection_availability = .available,
         .model_rebind_required = true,
@@ -11162,12 +11198,6 @@ test "pending model rebind never hides poisoned or closing attachment truth" {
 }
 
 test "approval intent CAS, no-op, delegation commit and history authority stay distinct" {
-    const Harness = struct {
-        fn authority(context: *anyopaque, _: ProjectionAuthorityQuery) ProjectionAuthority {
-            const facts: *const ProjectionAuthority = @ptrCast(@alignCast(context));
-            return facts.*;
-        }
-    };
     var runtime = try Runtime.init(std.testing.allocator, 1 + approval_job.max_operations);
     defer runtime.deinitStorage();
     var task_fixture: task_state.Task = .{
@@ -11196,8 +11226,7 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     defer runtime.tasks[0] = null;
 
     const task = runtime.find(1).?;
-    var authority = ProjectionAuthority{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .runtime_admission = .available, .authority_stable = true, .model_selection_availability = .available };
-    const effects = RecoveryAdmissionEffects{ .context = &authority, .authority_fn = Harness.authority };
+    var authority = ProjectionAuthority{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available };
     const generation = task.runtime.permission_review.generation;
     var mode_buffer: [3]task_state.ApprovalMode = undefined;
     try std.testing.expectEqualSlices(task_state.ApprovalMode, &.{ .manual, .auto_review, .full_access }, runtime.availableApprovalModes(task, authority, &mode_buffer));
@@ -11212,16 +11241,16 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     authority.shutting_down = false;
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(generation, task.runtime.permission_review.generation);
-    try std.testing.expectEqual(@as(u64, 1), try runtime.beginApprovalChange(1, 1, 1, .manual, effects));
+    try std.testing.expectEqual(@as(u64, 1), try runtime.beginApprovalChange(1, 1, 1, .manual, authority));
     try std.testing.expectEqual(generation, task.runtime.permission_review.generation);
     try std.testing.expect(task.approval_change == null);
-    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 2, 1, .auto_review, effects));
-    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, effects));
-    try std.testing.expectEqual(@as(u64, 2), try runtime.beginApprovalChange(1, 1, 1, .auto_review, effects));
+    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 2, 1, .auto_review, authority));
+    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, authority));
+    try std.testing.expectEqual(@as(u64, 2), try runtime.beginApprovalChange(1, 1, 1, .auto_review, authority));
     try std.testing.expect(task_policy.hasActiveOperation(task));
     try std.testing.expect(!task.durable.permission_review_delegated);
     try std.testing.expectEqual(@as(usize, 0), runtime.availableApprovalModes(task, authority, &mode_buffer).len);
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 1, .manual, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 1, .manual, authority));
     task.approval_change.?.phase = .mode_commit;
     const prepared = try runtime.prepareApprovalCommit(1);
     try std.testing.expect(task.durable.permission_review_delegated);
@@ -11258,7 +11287,7 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
         task.runtime.permission_review.phase = .reviewing;
         task.runtime.permission_review.identity = old_review;
         try std.testing.expect(task.runtime.permission_review.matches(old_review));
-        try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 2, .manual, effects));
+        try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 2, .manual, authority));
         try std.testing.expectEqual(.needs_user, task.runtime.permission_review.phase);
         try std.testing.expectEqual(@as(u64, 7), task.runtime.permission_review.settled_request_id);
         try std.testing.expect(!runtime.finishPermissionReview(old_review, .{ .cause = .reviewer_concern }));
@@ -11275,10 +11304,10 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     // A -> B -> A returns to the same mode, but an old intent remains stale,
     // including an otherwise harmless no-op or delayed duplicate.
     const settled_generation = task.runtime.permission_review.generation;
-    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 1, .manual, effects));
-    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, effects));
-    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 0, 3, .auto_review, effects));
-    try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 3, .manual, effects));
+    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 1, .manual, authority));
+    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, authority));
+    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 0, 3, .auto_review, authority));
+    try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 3, .manual, authority));
     try std.testing.expectEqual(settled_generation, task.runtime.permission_review.generation);
     const ready_authority = authority;
     const invalid = enum { shutdown, persistence, workspace, automatic_owner, unstable, checkpoint, execution, runtime };
@@ -11298,10 +11327,10 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
             },
             .runtime => {
                 task.runtime.attachment = .{ .detached = .cold_start };
-                authority.runtime_admission = .unavailable;
+                authority.restore_capacity = .{ .admission = .unavailable };
             },
         }
-        try std.testing.expectError(error.ApprovalUnavailable, runtime.beginApprovalChange(1, 1, 3, .full_access, effects));
+        try std.testing.expectError(error.ApprovalUnavailable, runtime.beginApprovalChange(1, 1, 3, .full_access, authority));
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(@as(u64, 3), task.durable.approval_revision);
         try std.testing.expectEqual(settled_generation, task.runtime.permission_review.generation);
@@ -11309,21 +11338,21 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     }
     authority = ready_authority;
     task.durable.archived = true;
-    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.durable.archived = false;
     task.deletion = .deleting;
-    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.deletion = .idle;
     task.runtime.active_operation = .{ .compact = 7 };
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.runtime.active_operation = .{ .restore = .{ .id = 7 } };
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.runtime.active_operation = .none;
     runtime.permission_reviews_closed = true;
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     runtime.permission_reviews_closed = false;
     task.durable.permission_interaction = .noninteractive;
-    try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.beginApprovalChange(1, 1, 3, .full_access, effects));
+    try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.beginApprovalChange(1, 1, 3, .full_access, authority));
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(settled_generation, task.runtime.permission_review.generation);
 }
@@ -11779,11 +11808,10 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     // Drives the queue through the protocol as Control's driver does, with
     // scripted outcomes in place of the other owners.
     const Harness = struct {
-        authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .runtime_admission = .available, .authority_stable = true, .model_selection_availability = .available },
+        authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
         history_blocked: bool = false,
         admission: union(enum) { retry: anyerror, admitted: u64 } = .{ .retry = error.TaskBusy },
-        restores: usize = 0,
-        // Admission installs the restore or the real Run before it answers.
+        // Admission installs the real Run before it answers.
         task: ?*task_state.Task = null,
         runs: []?task_state.RunRecord = &.{},
         runtime: ?*Runtime = null,
@@ -11796,16 +11824,12 @@ test "Task queue logs a message's waits as they change and nothing after its Run
                 .binding = .{ .installed_available = true },
                 .workspace = .available,
                 .history_blocked = self.history_blocked,
+                .checkpoint_detach_open = true,
                 .workspace_catalog = .{ .refused = error.CatalogUnavailable },
             };
         }
         fn answer(self: *@This(), work: protocol.Work) protocol.Outcome {
             switch (work) {
-                .restore_legacy => {
-                    self.restores += 1;
-                    self.task.?.runtime.active_operation = .{ .restore = .{ .id = 8 } };
-                    return .{ .restore_legacy = .started };
-                },
                 .prepare_skills => switch (self.admission) {
                     .retry => |err| return .{ .skills = .{ .refused = err } },
                     .admitted => |id| {
@@ -11897,11 +11921,12 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     // Back to an earlier reason is a change too.
     try Check.logged(&harness, &records, leaves, "task_busy");
 
-    // The message starts a Session restore once and then waits for it.
+    // A message whose Session has to come back first waits while MCP
+    // applies its configuration, and asks for no restore meanwhile (D3).
     harness.authority.model_rebind_required = true;
+    harness.authority.restore_capacity = .{ .admission = .mcp_busy };
     try Check.logged(&harness, &records, leaves, "session_recovering");
-    try std.testing.expectEqual(1, harness.restores);
-    task.runtime.active_operation = .none;
+    harness.authority.restore_capacity = .{ .admission = .available };
     harness.authority.model_rebind_required = false;
 
     var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "")};

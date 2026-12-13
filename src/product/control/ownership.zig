@@ -165,7 +165,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "authorityQuery", .category = .protocol },
     .{ .name = "hasInputWork", .category = .protocol },
     .{ .name = "requestMcpStep", .category = .protocol },
-    .{ .name = "requestRun", .category = .protocol },
+    .{ .name = "requestCommand", .category = .protocol },
     .{ .name = "settle", .category = .protocol },
     .{ .name = "step", .category = .protocol },
     .{ .name = "takeCommandResult", .category = .protocol },
@@ -211,6 +211,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "checkIdleRunTarget", .category = .query },
     .{ .name = "checkInputTarget", .category = .query },
     .{ .name = "checkStopInputs", .category = .query },
+    .{ .name = "approvalRecoveryOutcome", .category = .query },
     .{ .name = "committedModelRef", .category = .query },
     .{ .name = "containsExecutionCredential", .category = .query },
     .{ .name = "continuationAvailable", .category = .query },
@@ -235,7 +236,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "mediaReadable", .category = .query },
     .{ .name = "messageFile", .category = .query },
     .{ .name = "modelFacts", .category = .query },
-    .{ .name = "modelRebindFacts", .category = .query },
     .{ .name = "modelSelectionScope", .category = .query },
     .{ .name = "needsCurrentSkillCatalog", .category = .query },
     .{ .name = "needsDeferredMetaskCredential", .category = .query },
@@ -248,9 +248,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "permissionReviewCurrent", .category = .query },
     .{ .name = "projectHasTasks", .category = .query },
     .{ .name = "recoveryReleaseRoute", .category = .query },
-    .{ .name = "recoveryStartFacts", .category = .query },
     .{ .name = "redactWithExecutionCredentialsNoFail", .category = .query },
-    .{ .name = "restoreAdmissionDetached", .category = .query },
     .{ .name = "restoreSkillFacts", .category = .query },
     .{ .name = "retainedTaskCount", .category = .query },
     .{ .name = "retainsCredential", .category = .query },
@@ -278,6 +276,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "testRestoreCancellationRequested", .category = .query },
     .{ .name = "unattendedRunActive", .category = .query },
     .{ .name = "unattendedWaitingOnUser", .category = .query },
+    .{ .name = "userRestoreBlocker", .category = .query },
     .{ .name = "visitExecutionCredentials", .category = .query },
     .{ .name = "waitsForMetask", .category = .query },
     .{ .name = "workspaceFileTaskMatches", .category = .query },
@@ -301,7 +300,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "beginSendInputOperation", .category = .other },
     .{ .name = "cancelPreparedPermissionReview", .category = .other },
     .{ .name = "cancelWaitingInputsForShutdown", .category = .other },
-    .{ .name = "captureModelRebindInputs", .category = .other },
     .{ .name = "cleanupFileChangeStoreNoFail", .category = .other },
     .{ .name = "clearRetained", .category = .other },
     .{ .name = "completeFileChangeArtifact", .category = .other },
@@ -354,7 +352,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "settleScheduledContinuation", .category = .other },
     .{ .name = "settleTerminalOutputAfterEventDrain", .category = .other },
     .{ .name = "startOccurrence", .category = .other },
-    .{ .name = "startRecovery", .category = .other },
     .{ .name = "startUnattendedWaits", .category = .other },
     .{ .name = "stopEventDelivery", .category = .other },
     .{ .name = "submitInput", .category = .other },
@@ -394,7 +391,6 @@ const task_capabilities = [_]type{
     product_task.DeletionEffects,
     product_task.LifecycleEffects,
     product_task.RecoveryEffects,
-    product_task.RecoveryAdmissionEffects,
     product_task.PermissionReviewEffects,
     product_task.ApprovalExecutor,
     product_task.ApprovalNotifier,
@@ -535,7 +531,8 @@ fn childTypes(comptime T: type) []const type {
 /// descending into `stops`.
 pub fn reachableTypes(comptime roots: []const type, comptime stops: []const type) []const type {
     comptime {
-        @setEvalBranchQuota(1_000_000);
+        // A restore's outcome reaches the Agent's port and what it hands out.
+        @setEvalBranchQuota(20_000_000);
         var seen: []const type = &.{};
         var queue: []const type = roots;
         while (queue.len > 0) {

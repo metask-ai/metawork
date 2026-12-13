@@ -3041,9 +3041,15 @@ test("Product Task kernels have one physical home without taking the executor", 
     projection,
     /\.task_runtime\.(?:advanceWaitingInput|submitWaitingInput|inputContinuation|pendingInput)\(/,
   );
+  // A queued message's restore and the user's go through Task's one
+  // admission (PR 2b).
   assert.match(
-    read("src/product/control/exec_resources.zig"),
-    /fn restoreForQueuedInput\([^\n]*\{\s*const self = [^\n]*\n\s*return self\.admitUserTaskConversationRestore\(/,
+    read("src/product/task/run_admission.zig"),
+    /recovery_runtime\.restoreStep\(/,
+  );
+  assert.match(
+    projection,
+    /fn restoreTaskConversation\([\s\S]*?task_driver\.driveRestore\(self, task_id, expected_binding_epoch, \.user\)/,
   );
   const modelAuthority = projection.match(
     /fn taskModelIntentAuthority\([^\n]*\{([\s\S]*?)\n    \}/,
@@ -3055,7 +3061,7 @@ test("Product Task kernels have one physical home without taking the executor", 
     /\.task_runtime\.find\([^\n]*\.source_generation\s*=/,
   );
   const restoreCoordination = projection.match(
-    /fn prepareTaskRestoreFilters\([\s\S]*?\n    (?:pub )?fn beginTaskModelRebind\(/,
+    /fn prepareTaskRestoreFilters\([\s\S]*?\n    \}\n/,
   );
   assert.ok(restoreCoordination);
   assert.doesNotMatch(

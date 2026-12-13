@@ -418,7 +418,7 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
                 // D3 (§7 Q1): while MCP applies its configuration the
                 // Agent admits no restore. The message waits; MCP's apply
                 // ends with a wake, and the next pass restores.
-                if (authority.runtime_admission == .busy) return waitStep(self, task_id, index, .session_recovering);
+                if (runtime.runtimeAdmission(authority) == .busy) return waitStep(self, task_id, index, .session_recovering);
                 if (beginInputPreparation(self, task_id, index)) {
                     const key = run_admission.OperationKey.of(task.input_submissions.items[index].submission.operationId());
                     const admission = run_admission.beginAdmission(self, task_id, .{ .queued = key }, task.durable.binding_epoch, .restore);

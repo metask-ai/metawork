@@ -105,9 +105,65 @@ pub fn driveCommand(self: *Runtime, task_id: u64, expected_binding_epoch: u64, i
     self.task_driver.driving = true;
     defer self.task_driver.driving = false;
     defer publishScheduleChanges(self);
-    self.task_runtime.requestRun(task_id, expected_binding_epoch, input.skillReference());
+    self.task_runtime.requestCommand(task_id, expected_binding_epoch, .{ .run = input.skillReference() });
     _ = driveTask(self, task_id, 1, input);
     return self.task_runtime.takeCommandResult().?;
+}
+
+/// A restore a command asks for: the user's, or a compaction's rebind. Task
+/// admits it in this one pass, and the command reports how it ended.
+// guard: reentry-root
+pub fn driveRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, origin: product_task.RestoreOrigin) product_task.CommandResult {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    defer publishScheduleChanges(self);
+    self.task_runtime.requestCommand(task_id, expected_binding_epoch, .{ .restore = origin });
+    return admitRestore(self, task_id);
+}
+
+/// Transitional (PR 3 removes it with the approval callbacks): an approval
+/// change's restore, asked for by Task's approval sync through its callback,
+/// goes through the same one admission. It is not a driver entry: it admits
+/// only this restore, and the guard counts it among the approval callbacks'
+/// exceptions.
+pub fn admitApprovalRestore(self: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    self.task_runtime.requestCommand(task_id, binding_epoch, .{ .restore = .{ .approval = revision } });
+    return admitRestore(self, task_id);
+}
+
+/// Steps the restore a command asked for to its end.
+fn admitRestore(self: *Runtime, task_id: u64) product_task.CommandResult {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    while (true) {
+        if (self.task_runtime.takeCommandResult()) |result| return result;
+        const facts = taskFacts(self, task_id);
+        switch (self.task_runtime.step(task_id, &facts, taskLeaves(self, &slot))) {
+            .idle => {},
+            .progressed => |progress| {
+                if (progress.changes.durable) self.history_writer.noteDurableChange();
+                self.bumpRevision();
+            },
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, taskLeaves(self, &slot));
+                releaseCatalogOffer(self, &slot);
+                applySettled(self, task_id, settled, &slot);
+            },
+        }
+    }
 }
 
 /// Test seam: the MCP step of a Run's admission, without the Run.
@@ -213,13 +269,14 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
             .execution_admission = .unavailable,
             .workspace_identity_exact = false,
             .automatic_owner_exact = false,
-            .runtime_admission = .unavailable,
+            .restore_capacity = .{ .admission = .unavailable },
             .authority_stable = false,
             .model_selection_availability = .task_unavailable,
         },
         .binding = null,
         .workspace = .{ .refused = error.UnknownTask },
         .history_blocked = history_writer.blockedFor(self),
+        .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = .{ .refused = error.UnknownTask },
     };
     return .{
@@ -231,6 +288,7 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
         else |err|
             .{ .refused = err },
         .history_blocked = history_writer.blockedFor(self),
+        .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = if (self.workspaceCatalog(query.workspace_id)) |catalog|
             .{ .projection = catalog }
         else |err|
@@ -247,6 +305,7 @@ fn taskLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
         .operation = operation,
         .redaction = self.taskRedactionEffects(),
         .workspace_order = slot.workspace_order orelse self.ignoredWorkspaceOrder(),
+        .recovery = .{ .agent_runtime = self.agent_runtime.*, .durable_budget = control.durable_budget },
     };
 }
 
@@ -271,7 +330,15 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
             else |err|
                 .{ .failed = err } },
         },
-        .restore_legacy => |restore| .{ .restore_legacy = restoreLegacy(context, need.ticket, restore) },
+        .gather_restore_inputs => |request| .{ .restore_inputs = if (exec_resources.gatherRestoreInputs(context.control, task_id, request.candidate, request.captured, .{
+            .workspace_id = request.workspace_id,
+            .workspace_epoch = request.workspace_epoch,
+            .source_execution_generation = request.source_execution_generation,
+            .recheck_mcp = request.recheck_mcp,
+        }, context.slot)) |inputs|
+            .{ .ready = inputs }
+        else |err|
+            .{ .refused = err } },
     };
 }
 
@@ -331,36 +398,6 @@ fn resolveBinding(context: *ExecContext, task_id: u64) protocol.BindingResult {
     const candidate = exec_resources.resolveCandidate(context.control, task_id) catch |err| return .{ .refused = err };
     context.slot.learn(candidate.input().projectedKey());
     return .{ .candidate = .{ .value = candidate } };
-}
-
-// guard: exec-table
-fn restoreLegacy(context: *ExecContext, ticket: protocol.Ticket, restore: protocol.RestoreLegacy) protocol.RestoreLegacyResult {
-    // Today's entries report MCP holding restores back as unavailable. For
-    // a queued message it is asked first, so the fact reaches Task as MCP's
-    // own refusal (D3); the entries themselves are unchanged.
-    const queued = switch (restore) {
-        .conversation => true,
-        .rebind => |rebind| rebind.continuation_source_id == null,
-    };
-    if (queued and exec_resources.mcpHoldsRestores(context.control)) {
-        if (restore == .rebind) {
-            var candidate = restore.rebind.candidate;
-            candidate.deinit();
-        }
-        return .{ .refused = error.McpRestoreBusy };
-    }
-    switch (restore) {
-        .conversation => {
-            _ = exec_resources.restoreForQueuedInput(context.control, ticket.task_id, ticket.binding_epoch) catch |err| return .{ .refused = err };
-            return .started;
-        },
-        .rebind => |rebind| {
-            var candidate = rebind.candidate;
-            defer candidate.deinit();
-            _ = exec_resources.rebindForInput(context.control, ticket.task_id, ticket.binding_epoch, &candidate, rebind.continuation_source_id) catch |err| return .{ .refused = err };
-            return .started;
-        },
-    }
 }
 
 // ---------------------------------------------------------------- leaf effects

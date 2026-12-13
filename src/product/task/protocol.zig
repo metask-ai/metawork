@@ -17,6 +17,7 @@ const product_skill = @import("metawork_product_skill");
 const task_state = @import("product_task_state");
 const task_attachment = @import("product_task_attachment");
 const task_recovery = @import("product_task_recovery");
+const recovery_job = @import("product_task_recovery_job");
 const task_view = @import("product_task_view");
 const product_instructions = @import("metawork_product_instructions").source;
 
@@ -53,10 +54,11 @@ pub const Work = union(enum) {
     prepare_mcp_reference: McpMembership,
     resolve_binding: BindingRequest,
     gather_run_resources: RunResourceRequest,
+    /// What a restore takes from other owners before Task starts it: the
+    /// Workspace binding, the narrowed capability filters and an execution
+    /// generation.
+    gather_restore_inputs: RestoreRequest,
     persist: Persist,
-    /// Transitional (PR 2b removes it): the restore a queued message or a
-    /// continuation asks for goes through today's restore entry unchanged.
-    restore_legacy: RestoreLegacy,
 };
 
 pub const Outcome = union(enum) {
@@ -64,8 +66,8 @@ pub const Outcome = union(enum) {
     mcp: McpReferenceResult,
     binding: BindingResult,
     run_resources: RunResourcesResult,
+    restore_inputs: RestoreInputsResult,
     persist: PersistResult,
-    restore_legacy: RestoreLegacyResult,
 };
 
 /// What `settle` hands back to Control: what changed, and the leaf effects
@@ -122,6 +124,8 @@ pub const TaskFacts = struct {
     workspace: WorkspaceRun,
     /// The history writer cannot take this Task's work now.
     history_blocked: bool,
+    /// The history writer lets a Session be detached for a checkpoint now.
+    checkpoint_detach_open: bool,
     /// The Skill catalog of the Task's Workspace, as Skill answers it.
     workspace_catalog: WorkspaceCatalog,
 };
@@ -156,13 +160,26 @@ pub const ProjectionAuthority = struct {
     execution_admission: task_recovery.ExecutionAdmission,
     workspace_identity_exact: bool,
     automatic_owner_exact: bool,
-    runtime_admission: task_recovery.RuntimeAdmission,
+    /// What the Agent answers about one more Session for this Task. Whether
+    /// that is enough is Task's to decide.
+    restore_capacity: RestoreCapacity,
     authority_stable: bool,
     model_selection_availability: task_view.ModelSelectionAvailability,
     model_rebind_required: bool = false,
     /// What a Metask use may do now, for a Task that uses Metask. Null when
     /// no Account governs the use.
     metask_gate: ?MetaskGate = null,
+};
+
+/// The Agent's answer about restoring one more Session for a Task now.
+pub const RestoreCapacity = struct {
+    /// Counting the route the Task's own rebind would release.
+    admission: Admission,
+    /// With capacity reached: releasing the idle Session the Task
+    /// collection would yield (`idleReleaseRouteId`) makes room.
+    releasable: bool = false,
+
+    pub const Admission = enum { available, mcp_busy, capacity_reached, unavailable };
 };
 
 /// One Account sample and the Models answer for the account it follows:
@@ -222,14 +239,21 @@ pub const Persist = enum {
     projection_before_submit,
 };
 
-pub const RestoreLegacy = union(enum) {
-    /// Today's user restore entry, for a queued message.
-    conversation,
-    /// Today's rebind entry, with the candidate the binding need produced.
-    rebind: struct {
-        candidate: models_contract.OwnedSourceCandidate,
-        continuation_source_id: ?u64,
-    },
+/// What a restore asks of other owners. Its owned values go to Control and
+/// come back in `RestoreInputs`; on a refusal Control releases them.
+pub const RestoreRequest = struct {
+    /// The candidate the binding need resolved for the Task's intent.
+    candidate: models_contract.OwnedSourceCandidate,
+    /// What the Session restores with, as Task captured it. Null when there
+    /// is nothing to narrow.
+    captured: ?agent.SessionRestoreInputs,
+    workspace_id: u64,
+    workspace_epoch: u64,
+    /// The new execution generation follows this one.
+    source_execution_generation: u64,
+    /// A queued message's restore asks MCP again whether it holds restores
+    /// back (D3): what it answers there is MCP's own refusal.
+    recheck_mcp: bool,
 };
 
 // ---------------------------------------------------------------- outcomes
@@ -323,8 +347,34 @@ pub const PersistResult = union(enum) {
     failed: anyerror,
 };
 
-pub const RestoreLegacyResult = union(enum) {
-    started,
-    /// The restore entry's error as it returned it.
+pub const RestoreInputsResult = union(enum) {
+    ready: RestoreInputs,
+    /// The owner's own refusal (Workspace, Models, Account, Skill, MCP,
+    /// Agent). Control released what the request handed it.
     refused: anyerror,
+};
+
+/// What a restore starts with. The slices are lent for `settle`.
+pub const RestoreInputs = struct {
+    candidate: models_contract.OwnedSourceCandidate,
+    /// The captured inputs and the filters Control narrowed from them.
+    capabilities: ?recovery_job.RestoreCapabilities,
+    workspace: RestoreWorkspace,
+    canonical_user_home: []const u8,
+    execution_generation: u64,
+    /// The intent's authority in Models when Control resolved it.
+    authority: IntentAuthority,
+};
+
+pub const RestoreWorkspace = struct {
+    id: u64,
+    canonical_root: []const u8,
+    trust: enum { explicitly_trusted, temporary },
+    kind: enum { manual, automatic },
+};
+
+pub const IntentAuthority = struct {
+    source_id: []const u8,
+    selection_revision: u64,
+    catalog_generation: u64,
 };

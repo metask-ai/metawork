@@ -7,8 +7,7 @@
 //! needs of Control is one function below, a one-line forwarder to the
 //! Control function that does it. Guards: only this file reads the handle;
 //! no forwarder reaches a reentry root (drive, lifecycle sync, a command
-//! entry) except the restore entries, registered as the transitional
-//! `restore_legacy` exception that PR 2b removes.
+//! entry).
 
 const control = @import("runtime.zig");
 const Runtime = control.Runtime;
@@ -18,6 +17,7 @@ const task_driver = @import("task_driver.zig");
 const product_task = @import("metawork_product_task");
 const protocol = product_task.protocol;
 const models_contract = @import("metawork_product_models_contract");
+const agent = @import("metawork_agent_contract");
 
 /// Control, as the execution table holds it: nothing to call on.
 pub const Handle = struct { opaque_control: *anyopaque };
@@ -66,27 +66,8 @@ pub fn commitBeforeSubmit(h: Handle) Error!void {
     return self.history_writer.commitBestEffort();
 }
 
-/// Whether MCP applying its configuration holds a restore back now: what
-/// today's restore entries would report as `RecoveryUnavailable` for a
-/// queued message.
 // guard: exec-table
-pub fn mcpHoldsRestores(h: Handle) bool {
+pub fn gatherRestoreInputs(h: Handle, task_id: u64, candidate: models_contract.OwnedSourceCandidate, captured: ?agent.SessionRestoreInputs, scope: Runtime.RestoreScope, slot: *task_driver.RunSlot) Error!protocol.RestoreInputs {
     const self = controlOf(h);
-    return self.mcpHoldsRestores();
-}
-
-/// Transitional (`restore_legacy`, PR 2b removes it): today's restore entry
-/// for a queued message, unchanged.
-// guard: exec-table
-pub fn restoreForQueuedInput(h: Handle, task_id: u64, binding_epoch: u64) Error!u64 {
-    const self = controlOf(h);
-    return self.admitUserTaskConversationRestore(task_id, binding_epoch);
-}
-
-/// Transitional (`restore_legacy`, PR 2b removes it): today's rebind entry
-/// for a message's or a continuation's Run, unchanged.
-// guard: exec-table
-pub fn rebindForInput(h: Handle, task_id: u64, binding_epoch: u64, candidate: *const models_contract.OwnedSourceCandidate, continuation_source_id: ?u64) Error!u64 {
-    const self = controlOf(h);
-    return self.beginTaskModelRebind(task_id, binding_epoch, candidate, continuation_source_id, null);
+    return self.gatherTaskRestoreInputs(task_id, candidate, captured, scope, slot);
 }

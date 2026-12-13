@@ -31,9 +31,9 @@ const RATCHET = {
   // G3: function types in Task code outside registered capabilities. PR 2a
   // removed the input queue's seven callback fields and its four parameter
   // callbacks (57 -> 46).
-  taskCallbacks: 46,
+  taskCallbacks: 45,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 199,
+  taskMethodsCalledByControl: 196,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned.
   controlInternalReads: 63,
@@ -47,24 +47,19 @@ const RATCHET = {
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
   portCommands: 26,
-  portQueries: 91,
+  portQueries: 90,
   portProtocol: 9,
-  portOther: 73,
+  portOther: 71,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry.
-  g4ExceptionPaths: 50,
+  g4ExceptionPaths: 23,
 };
 
 // G4: functions through which the execution table or an owner callback may
 // still change Task's state, and the change that removes each. They never
 // excuse a path to a reentry root (the driver, lifecycle sync, a command).
 const G4_EXCEPTIONS = {
-  // Today's restore entries, for a queued message's restore or rebind
-  // (`restore_legacy`). PR 2b moves restore into the protocol.
-  restoreLegacy: "restore_legacy",
-  restoreForQueuedInput: "restore_legacy",
-  rebindForInput: "restore_legacy",
   // Schedule's launch callback opens a Task and starts its occurrence. S7
   // moves occurrence creation into the protocol; PR 5 makes the launch two
   // steps.
@@ -253,7 +248,7 @@ const TASK_EXPORTS = [
   "ProjectionEffects",
   "ProcessPage",
   "ProcessPageState",
-  "RecoveryAdmissionEffects",
+  "RestoreOrigin",
   "RecoveryWorkspaceTrust",
   "ProjectedText",
   "TextProjection",

@@ -78,7 +78,7 @@ pub const ProjectionAuthority = runtime.ProjectionAuthority;
 pub const ProjectionEffects = runtime.ProjectionEffects;
 pub const ProcessPage = runtime.ProcessPage;
 pub const ProcessPageState = runtime.ProcessPageState;
-pub const RecoveryAdmissionEffects = runtime.RecoveryAdmissionEffects;
+pub const RestoreOrigin = runtime.RestoreOrigin;
 pub const RecoveryWorkspaceTrust = runtime.RecoveryWorkspaceTrust;
 pub const ProjectedText = runtime.ProjectedText;
 pub const TextProjection = runtime.TextProjection;
@@ -156,6 +156,7 @@ pub const testing = if (builtin.is_test) struct {
     pub const attachment_module = attachment;
     pub const deletion_module = deletion;
     pub const view_module = view;
+    pub const recovery_runtime_module = runtime.recovery_runtime;
 } else struct {};
 
 pub const SendInputResult = runtime.SendInputResult;

@@ -15257,10 +15257,10 @@ test "a credential the execution table registers is gone from every Task before 
     }
 }
 
-test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal, without today's entry (D3)" {
+test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal (D3)" {
     // The facts said MCP admitted restores; the apply started before the
-    // execution table ran. The table asks again before today's restore
-    // entry, which would report it as unavailable and fail the message.
+    // execution table gathered the restore's inputs. The table asks again,
+    // and Task gets MCP's own refusal, which a queued message waits on.
     fake_core.reset();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15303,12 +15303,29 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
         runtime.sessions_mutex.unlock(std.testing.io);
     }
     const attempts_before = control.task_runtime.next_restore_attempt_id;
+    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+        std.testing.allocator,
+        .metask,
+        .anthropic_messages,
+        try std.testing.allocator.dupe(u8, "fixture-model"),
+        try std.testing.allocator.dupe(u8, models_contract.metask_anthropic_messages_url),
+        1,
+        try std.testing.allocator.dupe(u8, "fixture-secret"),
+        "",
+    );
     const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
         .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
-        .work = .{ .restore_legacy = .conversation },
+        .work = .{ .gather_restore_inputs = .{
+            .candidate = candidate,
+            .captured = null,
+            .workspace_id = task.durable.workspace_id,
+            .workspace_epoch = task.durable.workspace_epoch,
+            .source_execution_generation = task.durable.execution_generation,
+            .recheck_mcp = true,
+        } },
     });
-    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_legacy.refused);
-    // Today's entry was not called: no restore started.
+    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_inputs.refused);
+    // Nothing was gathered for a start: no restore started.
     try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
     // And Task's disposition for it is to wait, as `startWaitingInput` does
     // when the facts already say so.
