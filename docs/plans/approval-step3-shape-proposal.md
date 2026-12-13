@@ -44,7 +44,7 @@
 | 结论 | Task：记录的 `state` 加 `review.outcome` | 已有、已落盘、已投影 | 只改 Renderer |
 | 理由 | Task：`review.reason`，已经过 Host 文本投影和脱敏 | 同上 | Renderer 按纯文本显示，注明来源是审核模型 |
 | 耗时 | Task：`PermissionReviewState.Observation` | 只在开日志时记，只进日志 | 不论有没有日志，都用单调时钟记开始；结束时把 `duration_ms` 写进 `Audit` |
-| 花费 | Task：`review.Outcome` 带的 usage | 丢弃 | `Audit` 加 `usage{input, output, cache_read, cache_creation}`。失败里凡是收到过模型回复的（`invalid_output`、`output_limit`、`incomplete_output`），`review.zig` 也带回 usage；超时、取消、连接失败没有，界面写「花费未知」 |
+| 花费 | Task：`review.Outcome` 带的 usage | 丢弃 | `Audit` 加 `usage{input, output, cache_read, cache_creation}`。失败里凡是收到过模型回复的（`invalid_output`、`output_limit`、`incomplete_output`），`review.zig` 也带回 usage；超时、取消发生在回复到达之后的也带（评审轮补充），回复之前就结束的和连接失败没有，界面写「花费未知」 |
 | 审核中已用时 | Task：进行中的审核 | 没有 | 投影 `permissionReviewStartedAtUnixMs`（墙钟，Control 传入，和第 8 步计时器同一来源；只在进程内，不落盘）；Renderer 据此每秒刷新显示 |
 
 **花费的单位**：本地只有 token 数。Metask 的价格表只有图片和视频，自定义服务没有价格，所以先显示 token（「1.2k tokens」）。要显示金额，等第 5 步的 Metask 审核模型由后端返回本次计费。见待决 3。

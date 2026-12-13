@@ -1019,7 +1019,7 @@ test "Control permission reviewer preserves cancelled timeout facts without acce
         try waitReviewerJobDone(&scenario.control);
         for (scenario.control.permission_jobs) |entry| if (entry) |job| {
             job.cancellation.request();
-            if (timeout) job.outcome = .{ .failure = .timeout };
+            if (timeout) job.outcome = .{ .failure = .{ .timeout = null } };
         };
         scenario.control.syncLifecycle();
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -1512,7 +1512,7 @@ test "Task permission review failures and needs-user retain the original manual 
         cause: product_task.testing.attachment_module.PermissionReviewState.Cause,
     };
     for ([_]Case{
-        .{ .outcome = .{ .failure = .timeout }, .cause = .timeout },
+        .{ .outcome = .{ .failure = .{ .timeout = null } }, .cause = .timeout },
         .{ .outcome = .{ .failure = .{ .completion = .malformed_response } }, .cause = .invalid_response },
         .{ .outcome = .{ .failure = .{ .completion = .unsupported_response } }, .cause = .invalid_response },
         .{ .outcome = .{ .failure = .{ .completion = .{ .provider_rejected = .{ .status = 503, .category = .provider_failure } } } }, .cause = .call_failed },
@@ -1599,7 +1599,7 @@ fn expectReviewSpent(review: product_task.testing.attachment_module.PermissionRe
 }
 
 test "automatic review keeps how long each decision took and what its model reported, in the record and the view" {
-    const Case = enum { allow_once, deny, needs_user, invalid_reply, timeout };
+    const Case = enum { allow_once, deny, needs_user, invalid_reply, timeout, late_timeout };
     for (std.enums.values(Case)) |case| {
         var clock: ReviewClock = .{};
         const scenario = try ReviewScenario.initWithConfiguration(clock.configuration());
@@ -1618,7 +1618,9 @@ test "automatic review keeps how long each decision took and what its model repo
             .deny => reviewSpending(.deny, "Sends data out."),
             .needs_user => reviewSpending(.needs_user, "Needs the user's word."),
             .invalid_reply => .{ .failure = .{ .invalid_output = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
-            .timeout => .{ .failure = .timeout },
+            .timeout => .{ .failure = .{ .timeout = null } },
+            // The reply had arrived when the deadline passed: it was paid for.
+            .late_timeout => .{ .failure = .{ .timeout = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
         };
         var commit = ReviewCommit{};
         const answered = try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
@@ -1634,7 +1636,7 @@ test "automatic review keeps how long each decision took and what its model repo
             .allow_once => "allow_once",
             .deny => "deny",
             .needs_user => "needs_user",
-            .invalid_reply, .timeout => "failed",
+            .invalid_reply, .timeout, .late_timeout => "failed",
         }, @tagName(review.outcome));
         if (case == .timeout) {
             // No reply arrived: nothing was reported as used.

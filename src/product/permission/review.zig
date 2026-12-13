@@ -70,15 +70,19 @@ pub const Failure = union(enum) {
     output_limit: completion.Usage,
     incomplete_output: completion.Usage,
     out_of_memory,
-    cancelled,
-    timeout,
-    watchdog_unavailable,
+    /// Cancelled, out of time, or without the watchdog that bounds the call:
+    /// with the usage of a reply that had already arrived, which was paid
+    /// for, and null when none had.
+    cancelled: ?completion.Usage,
+    timeout: ?completion.Usage,
+    watchdog_unavailable: ?completion.Usage,
     completion: completion.Failure,
 
     /// What the model reported using, when it replied at all.
     pub fn usage(self: Failure) ?completion.Usage {
         return switch (self) {
             .invalid_output, .output_limit, .incomplete_output => |value| value,
+            .cancelled, .timeout, .watchdog_unavailable => |value| value,
             else => null,
         };
     }
@@ -297,8 +301,8 @@ pub fn review(
     deadline: std.Io.Clock.Timestamp,
 ) Outcome {
     if (deadline.clock != .awake) return .{ .failure = .invalid_input };
-    if (cancellation.isRequested()) return .{ .failure = .cancelled };
-    if (expired(io, deadline)) return .{ .failure = .timeout };
+    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = null } };
+    if (expired(io, deadline)) return .{ .failure = .{ .timeout = null } };
     var encoded = encodeInput(allocator, input) catch |err| return .{ .failure = switch (err) {
         error.NotDelegated => .not_delegated,
         error.InvalidInput => .invalid_input,
@@ -306,11 +310,11 @@ pub fn review(
         error.OutOfMemory => .out_of_memory,
     } };
     defer encoded.deinit();
-    if (cancellation.isRequested()) return .{ .failure = .cancelled };
-    if (expired(io, deadline)) return .{ .failure = .timeout };
+    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = null } };
+    if (expired(io, deadline)) return .{ .failure = .{ .timeout = null } };
     var watchdog = Watchdog{ .io = io, .deadline = deadline, .cancellation = cancellation };
     const thread = std.Thread.spawn(.{}, Watchdog.run, .{&watchdog}) catch
-        return .{ .failure = .watchdog_unavailable };
+        return .{ .failure = .{ .watchdog_unavailable = null } };
     const messages = [_]completion.Message{.{ .role = .user, .text = encoded.bytes[0..encoded.len] }};
     var outcome = owner.complete(.{
         .system = policy,
@@ -328,10 +332,16 @@ pub fn review(
         },
         .failure => {},
     };
-    if (watchdog.timed_out.load(.acquire)) return .{ .failure = .timeout };
-    if (watchdog.failed.load(.acquire)) return .{ .failure = .watchdog_unavailable };
-    if (cancellation.isRequested()) return .{ .failure = .cancelled };
-    if (expired(io, deadline)) return .{ .failure = .timeout };
+    // A reply that arrived before the call ran out of time or was cancelled
+    // was still paid for.
+    const replied: ?completion.Usage = switch (outcome) {
+        .result => |value| value.usage,
+        .failure => null,
+    };
+    if (watchdog.timed_out.load(.acquire)) return .{ .failure = .{ .timeout = replied } };
+    if (watchdog.failed.load(.acquire)) return .{ .failure = .{ .watchdog_unavailable = replied } };
+    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = replied } };
+    if (expired(io, deadline)) return .{ .failure = .{ .timeout = replied } };
     const result = switch (outcome) {
         .failure => |failure| return .{ .failure = .{ .completion = failure } },
         .result => |value| value,
@@ -343,8 +353,8 @@ pub fn review(
         error.OutputLimit => .{ .output_limit = result.usage },
         error.OutOfMemory => .out_of_memory,
     } };
-    if (cancellation.isRequested()) return .{ .failure = .cancelled };
-    if (expired(io, deadline)) return .{ .failure = .timeout };
+    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = result.usage } };
+    if (expired(io, deadline)) return .{ .failure = .{ .timeout = result.usage } };
     return .{ .suggestion = suggestion };
 }
 
@@ -646,9 +656,9 @@ test "review preflight rejects cancellation expired deadline missing delegation 
     defer owner.deinit();
     var cancelled = owner.newCancellation();
     cancelled.request();
-    try std.testing.expectEqual(Failure.cancelled, review(std.testing.allocator, std.testing.io, owner, test_input, &cancelled, testDeadline(2000)).failure);
+    try std.testing.expectEqual(Failure{ .cancelled = null }, review(std.testing.allocator, std.testing.io, owner, test_input, &cancelled, testDeadline(2000)).failure);
     var token = owner.newCancellation();
-    try std.testing.expectEqual(Failure.timeout, review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(-1)).failure);
+    try std.testing.expectEqual(Failure{ .timeout = null }, review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(-1)).failure);
     var input = test_input;
     input.host.delegated = false;
     try std.testing.expectEqual(Failure.not_delegated, review(std.testing.allocator, std.testing.io, owner, input, &token, testDeadline(2000)).failure);
@@ -712,7 +722,7 @@ test "deadline cancels blocked Completion and returns only after transport exit"
     defer owner.deinit();
     var token = owner.newCancellation();
     const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(100));
-    try std.testing.expectEqual(Failure.timeout, outcome.failure);
+    try std.testing.expectEqual(Failure{ .timeout = null }, outcome.failure);
     try std.testing.expect(fake.observed_cancellation and fake.exited);
     try std.testing.expectEqual(@as(usize, 1), fake.signals.load(.acquire));
 }
@@ -735,7 +745,7 @@ test "caller cancellation settles blocked Completion and suppresses late success
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{ &fake, &token });
     const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000));
     thread.join();
-    try std.testing.expectEqual(Failure.cancelled, outcome.failure);
+    try std.testing.expectEqual(Failure{ .cancelled = null }, outcome.failure);
     try std.testing.expect(fake.exited and fake.observed_cancellation);
     const wire = try providerResponse("{\"decision\":\"allow_once\",\"reason\":\"ok\"}", "end_turn");
     defer std.testing.allocator.free(wire);
@@ -744,7 +754,31 @@ test "caller cancellation settles blocked Completion and suppresses late success
     defer late_owner.deinit();
     var late_token = late_owner.newCancellation();
     late.cancel_on_response = &late_token;
-    try std.testing.expectEqual(Failure.cancelled, review(std.testing.allocator, std.testing.io, late_owner, test_input, &late_token, testDeadline(2000)).failure);
+    // Completion itself drops a reply that lands after the cancellation, so
+    // no usage reaches the review here.
+    try std.testing.expectEqual(Failure{ .cancelled = null }, review(std.testing.allocator, std.testing.io, late_owner, test_input, &late_token, testDeadline(2000)).failure);
+}
+
+test "a failure reports the usage of a reply that had already arrived, and none without one" {
+    const replied: completion.Usage = .{ .input_tokens = 3, .output_tokens = 5 };
+    for ([_]Failure{
+        .{ .timeout = replied },
+        .{ .cancelled = replied },
+        .{ .watchdog_unavailable = replied },
+        .{ .invalid_output = replied },
+        .{ .output_limit = replied },
+        .{ .incomplete_output = replied },
+    }) |failure| try std.testing.expectEqual(replied, failure.usage().?);
+    for ([_]Failure{
+        .{ .timeout = null },
+        .{ .cancelled = null },
+        .{ .watchdog_unavailable = null },
+        .not_delegated,
+        .invalid_input,
+        .input_limit,
+        .out_of_memory,
+        .{ .completion = .cancelled },
+    }) |failure| try std.testing.expect(failure.usage() == null);
 }
 
 test "input and decoder release every allocation on failure" {
