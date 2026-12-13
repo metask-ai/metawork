@@ -755,7 +755,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 3 | **12-13 已做，实施记录见 §10.10。** Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200（实际 −125：「使用 Skill」的跨功能回调和目录刷新的状态仍由 app 持有，见 §10.10） |
 | 4 | **12-13 已做，实施记录见 §10.11。** 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370（实际 −284：账号反馈的显示和设置页的接线仍在 App，见 §10.11） |
 | 5 | **12-13 已做，实施记录见 §10.12。** 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580（实际 −277：设置页里模型那一节的接线、输入框的模型 props、Task 的模型选择和 `runModelSetupAction` 的跨功能分派仍在 App，见 §10.12） |
-| 6 | 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层） |
+| 6 | **12-13 已做，实施记录见 §10.13。** 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层；实际 −139：到 `d4ad0f4c` 这个元素只剩 138 行，归档的任务列表状态、T4 那一行、账号和模型命令的实例仍由 App 传，见 §10.13） |
 | 7 | 审批 | 必须在审批第 2 步之后。约 115 行 | −115 |
 | 8 | 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250 |
 | 9 | 导航、搜索、通知、快捷键、完成回执 | 把 `NavigationActions` 的实现从 App.tsx 移到 `app/navigation.ts`，`GlobalSearch` 的状态归 search | −350 ~ −450 |
@@ -792,7 +792,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `frontend-boundaries:248` | 历史持久化降级时的提示 | 10 |
 | `frontend-boundaries:256` | `setDraftWorkspaceById…kind: "explicit"`、`onSelectTask={(id) => { openTask(id)` | 8、10 |
 | `frontend-boundaries:267` | `composerWorkspaceId`、`selectedTaskSummary` | 15 |
-| `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6 |
+| `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6、9（D 不用改；6 已做：用例现在在 `:1030`，读外壳的几条随外壳改读 `app/settings/SettingsPage.tsx`，读 App 的四条守的是导航状态，PR 6 不搬，照样成立，随导航的实现搬到 `app/navigation.ts` 时在 PR 9 改，见 §10.13） |
 | `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4（已做：取消的两条改成 `account-host` 的行为测试「an operation holds `account` and a cancellation `account.cancel`, one of each at a time」；超时那条守的是 App 里的 `reconcileCommandTimeout`，不是账号，留在 App，见 §10.11） |
 | `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4（`:619` 已做：改成 `feedback-interaction` 的行为测试「opening Account settings sends no account command」；`:607` 的第一条随 `runAccountCommand` 改读 `features/account/hooks.ts`，见 §10.11。第二条 PR 5 已做：改成 `models-host` 的行为测试「a configuration command holds models.configuration, not account, and one runs at a time」；第一条的正则随 D13 改为 `client\.models\.`，见 §10.12） |
 | `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 15（PR 5 没动输入框的模型 props，断言照样成立，见 §10.12） |
@@ -1505,7 +1505,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 
 **留给后面 PR 的**：
 - 更新命令改走 `useHostCommand` 和 `settledValue`。会带来两条 D9 差异，要随那个 PR 列出并配测试：会话不可用时不发出；换代后才回来的结果用具名错误拒绝，`useUpdateActions` 的 `catch` 要认出它。
-- 设置页里账号反馈的显示（`accountFeedbackEntries`、关掉、诊断）随 PR 6 交给账号功能导出的 section。
+- 设置页里账号反馈的显示（`accountFeedbackEntries`、关掉、诊断）随 PR 6 交给账号功能导出的 section。**12-13 已做**：`features/account/AccountSettings.tsx`，关掉经 `AccountCommands.dismissFeedback`，见 §10.13。
 - `AccountFeedbackWrite` 给的是整个反馈 store 的 `update`。反馈 store 以后如果按功能给写入口，可以收窄到账号自己的条目。
 - `account-panel:607` 的第二条（`runExecutionCommand(() => client.createCustomProvider`）仍归 PR 5。账号的端口只有 `account` 命名空间，类型上已经碰不到模型命令。
 
@@ -1611,7 +1611,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 | App.tsx 减少 | −450 ~ −580 | −277（7,004 → 6,727） | 提交 2 −273，提交 3 −4。设置页模型那一节的接线（约 20 行，PR 6）、输入框的模型 props（PR 15）、`selectModelForTask`（PR 10）、`runModelSetupAction` 的跨功能分派（约 35 行，§7）仍在 App；新增 hook 调用约 20 行 |
 | R10 | 按实际调低 | `App.tsx` 58 → 51；`app/edit-custom-model.ts` 3 → 出表 | App 的 7 个模型方法；编辑的 3 个随文件搬走 |
 | `edit-custom-model.ts` | §3.3：进 `features/models/hooks.ts` | `features/models/edit-custom-model.ts` | 独立的纯函数，测试按路径加载它，只改路径 |
-| 共享模块 | 没写 | `stores/model-declaration.ts`、`stores/custom-model-edit.ts` | 见「共享层」，PR 6 后可搬回 |
+| 共享模块 | 没写 | `stores/model-declaration.ts`、`stores/custom-model-edit.ts` | 见「共享层」，PR 6 后可搬回（**12-13 已搬回** `features/models`，§10.13） |
 | 目录刷新的反馈 | §5.3：经命令栏端口 | 经 App 传入的 `begin`/`settle` 端口 | 要在命令发出前 begin，见「结构」 |
 | 结构 | §4.3：视图自己调 hook | 设置页仍由 App 组合，传 hook 的结果 | 设置页是 app 层组合页，PR 6 再改 |
 | §10.3 `new-task-model-selection:270` | 5 或 15 | 15 | 输入框的模型 props 本 PR 不动 |
@@ -1622,7 +1622,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - `metaskProvider`（§13 第一条）在 App 里输入框的模型 props 那一段，本 PR 没搬到，仍未使用。
 
 **留给后面 PR 的**：
-- PR 6：设置页模型那一节（重置确认框、`credentials_retained` 提示、`CustomModelsSettings`、`model-connection.ts`）由模型功能导出，`executionDisabled` 和这几个回调的接线离开 App；`stores/model-declaration.ts`、`stores/custom-model-edit.ts` 随之搬回 `features/models`。
+- PR 6：设置页模型那一节（重置确认框、`credentials_retained` 提示、`CustomModelsSettings`、`model-connection.ts`）由模型功能导出，`executionDisabled` 和这几个回调的接线离开 App；`stores/model-declaration.ts`、`stores/custom-model-edit.ts` 随之搬回 `features/models`。**12-13 已做**：`features/models/ModelSettingsContent.tsx`（视图）和 `ModelSettings.tsx`（接线），两个模块在 `features/models/`，见 §10.13。
 - PR 15：输入框的模型 props 和 `new-task-model-selection:270` 的源码断言；`metaskProvider`。
 
 **检查**（HEAD 为本节所在提交）：
@@ -1635,6 +1635,131 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 完整 `npm run test:node`（提交 4）：2,012 个用例，2,002 通过、10 跳过、0 失败。比 #547 合入后的 1,997 多 15 个，就是 `models-host`。在看门狗下跑（上限 14 GB），峰值 7.82 GB，用时 93 秒；跑之前确认过没有别的 `zig`、`node --test` 在跑。
 - `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
 - `git diff --stat b24125ea..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：`ModelSetupNotices` 渲染原来那段 JSX，视图的 props 没改。
+
+### 10.13 功能迁移 6 实施记录：设置页（12-13，基于 main `d4ad0f4c`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `refactor(renderer): move the Settings page to app/settings`：纯搬动。`features/settings/SettingsPage.tsx` 原样移到 `app/settings/`，只改导入路径。
+2. `refactor(renderer): give the Settings section views to their features`：纯搬动 9 个文件（见「结构」），`features/settings/` 不再存在。两个过渡文件 `stores/model-declaration.ts`、`stores/custom-model-edit.ts` 搬回 `features/models`（§10.12「共享层」；§13 没有这两个文件的条目，§10.12 的两处已标为已搬回）。
+3. `refactor(renderer): compose the Settings page from the features' sections`：外壳只收 slot；各 section 的视图和接线归各自的功能；App 只渲染 `<Settings>`，传它独有的东西。新测试文件 `settings-host`。R10：51 → 46。`transition-compatibility.md` 里 T4 那一行改指 `app/settings/Settings.tsx` 的 `legacyImport`。
+4. `refactor(renderer): move the instructions requests into services/requests`：D13 的第七个命名空间 `services/requests/instructions.ts`。
+5. 本节、§10.1 第 6 行、§10.3、§10.11 和 §10.12 的「留给后面 PR 的」、§13。
+
+**结构**（D8：外壳在 app，section 归功能）：
+
+| 位置 | 归属 | 视图（props 驱动） | 组装（读会话、共享登记、store） | App 传进来的 |
+|---|---|---|---|---|
+| 外壳 | app | `app/settings/SettingsPage.tsx` | — | 打开时的焦点目标、关闭 |
+| 组合 | app | — | `app/settings/Settings.tsx`：把各功能的 section 放进外壳的 slot | 见下 |
+| 通用：显示语言 | app（locale 由 `app/provider.tsx` 装上） | `app/settings/GeneralSettings.tsx` | — | — |
+| 通用：旧凭据导入（T4） | legacy-import | `LegacyImportSettingsRow`（不变） | — | 这一行本身：T4 守卫只许 App 导入它（`transition-compatibility.md`） |
+| 通用：自动工作目录 | workspaces（Host 命名空间 `metawork.workspaces`） | `features/workspaces/AutomaticWorkspaceRootSetting.tsx` | 状态 `useAutomaticWorkspaceRootSetting`（同一文件），命令 `features/workspaces/hooks.ts` 的 `useAutomaticWorkspaceRootCommands`，都由组合页调用 | — |
+| 通用：自动错误报告 | feedback | `features/feedback/AutomaticErrorReportsSettings.tsx` | — | 开关的值和 setter（App 的 `useFeedbackReports`） |
+| 账号 | account | `features/account/AccountSettingsContent.tsx`；用量 `AccountUsageSummary.tsx`、`AccountUsageHeatmap.tsx`、`account-summary-format.ts` | `features/account/AccountSettings.tsx`：账号反馈的显示、关掉、诊断，`disabled`、`accountDisabled`、`cancelDisabled` | App 持有的 `useAccountCommands` 实例 |
+| 模型 | models | `features/models/ModelSettingsContent.tsx`：重置确认框、`credentials_retained` 提示、`CustomModelsSettings.tsx`（`model-connection.ts`、`model-declaration.ts`、`custom-model-edit.ts`） | `features/models/ModelSettings.tsx`：`executionDisabled`、`modelContext`、6 个回调 | App 持有的 `useModelConfiguration` 实例 |
+| 全局指令 | instructions（新功能，Host 命名空间 `metawork.instructions`） | `features/instructions/GlobalInstructionsSettings.tsx` | `features/instructions/GlobalInstructions.tsx` 和 `hooks.ts` 的 `useGlobalInstructions` | — |
+| 归档 | tasks | `features/tasks/ArchivedTasks.tsx` | `features/tasks/ArchivedTaskSettings.tsx`：每个 Task 的本地反馈诊断，`synchronized` | 任务列表的状态和命令（查询词、进行中、错误、恢复、删除，归 PR 10） |
+| 关于 | account | `AboutSettingsContent`（已有，不变） | — | App 的 `updateControls`、`openExternalLink` |
+
+- 外壳只剩：对话框、返回、导航、当前是哪一节、切节后标题的焦点和滚动、Esc。它不导入任何功能，section 都是 slot：`general`、`account`、`models`、`about` 放在外壳的标题下；`instructions` 和 `archived` 自带标题（原来就是这样），`instructions` 是一个收标题 ref 的函数，外壳切到这一节时聚焦它。
+- 组合页 `Settings`（App 渲染的就是它）收 App 独有的东西：App 渲染的快照、账号和模型命令的唯一实例、更新控制、任务列表的归档状态和命令、T4 那一行、自动错误报告的开关、外部链接、焦点目标和关闭。它自己只读会话的 `unavailable`（自动工作目录那一行的 `disabled`）。
+- 各功能的组装组件读自己要的：会话（`useHostSession`）、共享登记（`useHostCommandPending`）、反馈 store（`useStore(feedbackStore)`）。原来这些值由 App 读出再经 props 传下来；现在同一个 Context、同一个 store，在同一次提交里渲染。
+- 视图都还是 props 驱动，测试经 `scripts/test-support/settings-page.mjs` 把原来的一组 props 分给外壳和各视图（见「测试改动」）。
+
+**归属怎么定的**：§7 和 §10.1 列了 section，没写全局指令和自动工作目录归谁。按 D13 的 owner（Host 命名空间）定：
+- 全局指令走 `metawork.instructions`，没有现成的功能拥有它，新建 `features/instructions`（编辑器、组装组件、`hooks.ts`）。
+- 自动工作目录走 `metawork.workspaces`，归 `features/workspaces`（PR 8 的 owner）。这个命名空间有 10 个请求，本 PR 只用到 3 个，请求先留在 `client.ts`，功能的端口写 `Pick<BridgeClient, 3 个方法>`，PR 8 把命名空间整个搬进 `services/requests/`。
+- 「隐私与诊断」里的自动错误报告开关不在任务说明的清单里。它是 `features/feedback` 的设置（`FeedbackReports` 的 `AutomaticErrorReportsSetting`），放在外壳里就是外壳持有功能的内容，所以一起交给 feedback，只是搬 JSX。
+- 显示语言属于 app：locale 由 `app/provider.tsx` 装上，没有功能拥有它。
+
+**自动工作目录那一行的状态挂在组合页上**：
+- 原来「进行中」「失败」两个状态和三个按钮的 ref 在 `SettingsPage` 里，整页开着就一直在：选目录的命令在途时切到别的节再切回来，按钮仍显示进行中的文字、仍禁用，失败提示也还在。
+- 如果放进这一行自己，切节就卸载，回来能再点一次，同时发出两个命令。所以状态和规则写在 workspaces 的 `useAutomaticWorkspaceRootSetting`，由组合页调用，生命期和原来一样是整页。和迁移 3 的目录刷新同理（§10.10）。
+- 测试：`settings-host`「an automatic workspace root command stays in flight while another section shows」；变异「状态挂在这一行」被拦住。
+- 换代的 effect 原来在外壳里排在三个外壳 effect 之后，现在在外壳的父组件里，子组件的 effect 先跑，相对顺序不变。
+
+**快照从哪里读**：组合页收 App 渲染的快照（props），不改读 `snapshotStore`。换代和安全失效后 store 是空的，App 用占位快照，设置页照样开着、显示占位内容；改读 store 就得另给一份占位。账号、模型、自动工作目录、归档、关于读的字段都和原来是同一个对象。
+
+**设置页的打开、关闭、焦点恢复**：`settingsOpen`、`settingsFocus`、`settingsRestoreFocus`、`openSettings`、`closeSettings` 都留在 App，归 PR 9（导航）。组合页只收 `focusTarget` 和 `onBack`，和原来外壳收的一样。
+- §10.3 的 `frontend-boundaries:287`（现在在 `:1030`，「Settings is a full content overlay that preserves the App mount」）：读外壳的几条（`role="dialog"`、`aria-modal`、返回、导航图标的顺序、没有工作区设置）随外壳改读 `app/settings/SettingsPage.tsx`；读 App 的四条（`settingsOpen` 的 `useState`、`settingsRestoreFocus` 的 ref 和焦点恢复、`overlay={ settingsOpen ?`）守的是导航状态，本 PR 不搬，照样成立，留给 PR 9。
+
+**账号反馈的显示**（PR 4 留下的，§10.11）：
+- 原来 App 读反馈 store，筛出 `audience.scope === "account"` 且没关掉的条目，渲染成 `FeedbackNotice`；关掉时直接写反馈 store，再把焦点放回 `#settings-account h2`；诊断展开在有账号诊断时显示。
+- 现在在 `features/account/AccountSettings.tsx`：读同一个 store，关掉经 `AccountCommands.dismissFeedback(key, cycle)` 写，它用的就是 `useAccountCommands` 已经拿着的写入端口（App 传进去的反馈 store 的 `update`），和原来调用的是同一个函数。账号条目只有账号功能写（6 处，都在 `features/account/hooks.ts`），关掉自己的条目也是它的事。
+
+**代次语义差异**（D9）：**没有**，描述用户可见行为的断言一行没改。
+- 账号、模型用的仍是 App 持有的同一个实例，规则不变。
+- 全局指令和自动工作目录是纯搬动，没有改走 `useHostCommand` / `useHostRead`（改了会带来 D9 差异，见 §13）。
+- 核对过的结构变化，都不改用户看到的行为：
+  1. 会话（`unavailable`、`ready`、`viewSyncFailed`、`generation`）和共享登记（`account`、`account.cancel`、`models.configuration`）原来由 App 读出经 props 传下来，现在由各组装组件读：同一个 Context、同一份登记，在同一次提交里渲染。
+  2. 反馈 store 原来由 App 读，现在由账号和归档的组装组件读：同一个 store，`useStore` 在写入方的批次里渲染（§10.7）。
+  3. 全局指令的 `{ read, save }` 原来在 App 里按 client 记忆，现在在指令这一节里按 client 记忆。编辑器只在这一节打开时挂载，挂载时本来就读一次；client 在 `HostProvider` 的生命期里不变，两者都不会多读。
+  4. 自动工作目录那一行的换代 effect 换了组件，相对顺序不变（见上）。
+  5. 语言选项的 `useMemo` 从外壳移到通用分区，纯计算。
+
+**新测试**（`scripts/settings-host.test.mjs`，16 个）：在一个不连 Host 的 `HostProvider` 下渲染 App 用的组合页 `Settings`，账号和模型的命令用真实的 hook 实例，钉住离开 App 的接线：
+- 自动工作目录：Host 应用了的改动等已提交视图，取消不等；失败也等，等完才显示失败；会话不可用时不发出、直接答 `false`；命令在途时切节再回来仍在途。
+- 全局指令：经 Host 读和存（存带读到的修订号）；会话不可用时编辑器禁用。
+- 模型：重置带快照的修订号；别的视图发起的配置命令在途时这一节禁用；会话不可用时禁用；换代后表单换新（打开的对话框关掉）。
+- 账号：只显示账号自己的反馈，关掉后焦点回到这一节的标题；只有账号的条目带诊断时才显示诊断；`account` 在途或会话不可用时操作禁用；`account.cancel` 在途时取消禁用。
+- 归档：每个 Task 只显示它自己的本地反馈的诊断；会话不可用时显示未同步。
+- 判断「没有显示」都比较布尔值，不把 DOM 元素交给断言；等待都用 `waitFor`（上限 5 秒，`renderer-testing-library.mjs`）。
+
+**变异核对**，21 处，都在 `settings-host` 上跑（每个测试限时 30 秒，每个进程堆上限 2 GB）：
+- 自动工作目录 5 处：不可用时照样发出、应用后不等视图、取消也等视图、失败后不等视图、状态挂在这一行而不是整页；
+- 全局指令 2 处：编辑器不看会话、存的两个参数对调；
+- 模型 4 处：不看 `models.configuration`、表单不按代次 key、重置带错修订号、不看会话；
+- 账号 8 处：关掉后不聚焦标题、关掉的条目照样显示、别的受众的条目也显示、任何受众的诊断都显示、不看 `account`、取消不看 `account.cancel`、不看会话、`dismissFeedback` 什么都不写；
+- 归档 2 处：非本地反馈的诊断也显示、不看会话。
+- 第一轮 19 处被拦住，2 处漏掉：「模型不看会话」没有用例，补了「the Models section waits for the session」；「关掉后不聚焦标题」被外壳切节时的聚焦掩盖，用例改成先等切节的聚焦落定、再把焦点放到关掉按钮上。另外「不可用时照样发出」让那个用例去等一个永不结束的回复，后面 12 个用例跟着失败，改成先看有没有发出、再等结果。补完重跑这 3 处，都只拦住对应的那一个用例。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
+- 路径（提交 1、2）：
+  - 外壳：`account-menu`、`account-panel`、`composer-controls`、`models-host` 改从 `app/settings/` 加载；`architecture-boundaries` 读 `app/settings/SettingsPage.tsx`；`frontend-boundaries` 的「Settings is a full content overlay」读 `app/settings/SettingsPage.tsx`，T4 守卫的合成违规样例改用 `app/settings/SettingsPage.tsx` 这个路径和它会写的导入。
+  - 账号用量：`account-heatmap`、`account-panel` 改从 `features/account/` 加载 `AccountUsageHeatmap.tsx`、`account-summary-format.ts`。
+  - 模型：`architecture-boundaries`、`composer-controls` 读 `features/models/CustomModelsSettings.tsx`；`bridge-client`、`composer-controls`、`edit-custom-model` 从 `features/models/` 加载 `model-declaration.ts`；`composer-controls`、`edit-custom-model` 从 `features/models/` 加载 `model-connection.ts`。
+  - 全局指令：`global-instructions-settings` 改从 `features/instructions/` 加载。
+- 接线（提交 3）：
+  - 新文件 `scripts/test-support/settings-page.mjs`：返回一个组件，收原来外壳的那一组 props，按 `Settings.tsx` 的组法分给外壳和各功能的视图（自动工作目录的状态同样挂在整页）。`account-menu`、`account-panel`、`composer-controls`、`models-host` 各改 2 行：加载这个辅助、用它代替原来的 `SettingsPage`。它们的 `createElement(SettingsPage, {…})` 和断言都没动，`composer-controls` 经设置页 props 驱动表单的十几个用例也一样。
+  - `architecture-boundaries`「Product Models owns custom providers independently of Account」：拼在一起检查的设置页源码多加 `features/models/ModelSettingsContent.tsx`（模型那一节从外壳搬到了这里），断言不变。
+  - 边界测试：R10 的 `App.tsx` 上限 51 → 46。
+- 调用名（D13，提交 4）：只有新文件 `settings-host` 里 2 个（`instructions.readGlobal`、`instructions.saveGlobal`）；现有测试没有调用这两个方法。
+- 新测试：`settings-host` 16 个。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −250 | −139（6,727 → 6,588），都在提交 3 | 方案估的「`SettingsPage` 的 JSX 约 190 行」是 PR 4、5 之前的；到 `d4ad0f4c` App 里这个元素是 138 行，换成 31 行的 `<Settings>`，另删全局指令 9 行、自动工作目录 15 行、账号反馈条目 6 行、`executionBusy` 1 行。App 仍传归档的任务列表状态（PR 10）、T4 那一行、账号和模型命令的实例 |
+| R10 | 按实际调低 | `App.tsx` 51 → 46 | 全局指令 2 个、自动工作目录 3 个 |
+| 结构 | §7：外壳移到 `app/settings/`，各 section 由功能导出 | 外壳 `SettingsPage`、组合页 `Settings`、通用分区 `GeneralSettings` 都在 `app/settings/`；每个功能一个 props 驱动的视图加一个组装组件 | 视图保持 props 驱动，现有测试只改接线 |
+| 全局指令、自动工作目录 | 没写归属 | instructions（新功能）、workspaces | 按 D13 的 owner，见「归属怎么定的」 |
+| 自动错误报告开关 | 没提 | feedback | 同上 |
+| 自动工作目录的请求 | D13 随功能 PR 搬 | 留在 `client.ts` | 命名空间 10 个请求，PR 8 整个搬 |
+| 类型化请求 | D13 | `services/requests/instructions.ts`，2 个 | 命名空间整个搬了 |
+| 打开、关闭、焦点恢复 | §10.3：D、6 | 留在 App | 导航，归 PR 9 |
+
+**看到但没改的**（已记入 §13）：
+- 全局指令的读和存不按连接代次过滤：换代后才回来的读取结果或保存结果照样显示（编辑器自己的序号只在重读和卸载时加一）；client 在 `HostProvider` 的生命期里不变，重连后编辑器也不重读。保存靠修订号 CAS，不会写错文件。本 PR 是纯搬动。
+- 自动工作目录的三个命令不走 `useHostCommand`：换代后才回来的失败，只要 Host 的根目录代次没变，就照样显示「命令失败」。归 PR 8，和 `metawork.workspaces` 搬进 `services/requests/` 一起，按 D9 列出并配测试。
+- 测试里传了设置页从来不收的 props：`account-panel` 的 `permissionProfiles`、`onSetDefaultPermissionProfile`；`composer-controls` 的 `onRefresh` 和 `initialSection: "permissions"`（没有这一节，页面什么都不显示）。都是已删功能留下的，不影响结果，本 PR 不动。
+
+**留给后面 PR 的**：
+- PR 8：`metawork.workspaces` 整个搬进 `services/requests/`，自动工作目录的命令改走 `useHostCommand`（D9 差异见上）。
+- PR 9：设置页的打开、关闭、焦点恢复随 `NavigationActions` 的实现搬到 `app/navigation.ts`；`frontend-boundaries:1030` 读 App 的四条随之改写。
+- PR 10：归档那一节的任务列表状态和命令（查询词、进行中、错误、恢复、删除）离开 App；`ArchivedTaskSettings` 改为自己取。
+- 全局指令改走 `useHostRead` / `useHostCommand`：没有排进 §10.1 的哪个 PR，等定了再做（D9 差异见上）。
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。`tsc` 和边界测试每个提交都单独过。
+- 每个代码提交上跑的定向批次，都在看门狗下（每个进程堆上限 2 GB，整个进程树的工作集超过 12 GB 就杀），每个测试限时 180 秒：
+  - 提交 1：边界两个套件、`account-menu`、`account-panel`、`composer-controls`、`models-host`，304/304，峰值 2.78 GB；8 个整页套件 506/506，峰值 3.93 GB；
+  - 提交 2：再加 `account-heatmap`、`bridge-client`、`edit-custom-model`、`global-instructions-settings` 和 8 个整页套件，871/871，峰值 4.87 GB；
+  - 提交 3：提交 2 的批次加 `settings-host`、`account-host`、`i18n`、`host-command`、`store-bindings`，928/928，峰值 5.11 GB；
+  - 提交 4：`settings-host`、边界两个套件、`bridge-client`、`global-instructions-settings`、`attachment-receive`、`account-panel`、`composer-controls`、`models-host` 和 8 个整页套件，867 个里 1 个失败，是 `settings-host` 自己的夹具里一处调用名漏改，改后 16/16；峰值 4.70 GB。这一批开始时 Product PR 2b 的会话正在跑 Zig，重叠了一段，没有失败；之后的完整运行都等它跑完才开始。
+- 完整 `npm run test:node`（提交 4）：2,040 个用例，2,030 通过、10 跳过、0 失败；本分支新增的只有 `settings-host` 的 16 个，其他文件的用例数没变。在看门狗下跑（上限 14 GB），峰值 7.66 GB，用时 95 秒；开始前确认没有别的 `zig`、`node --test` 在跑。
+- `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
+- `git diff --stat d4ad0f4c..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：外壳和各视图渲染的是原来那几段 JSX，只是分进了不同的组件；组装组件和组合页不渲染元素。
 
 ## 11. 长期文档要改的地方（问题 9）
 
@@ -1672,6 +1797,9 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 任务里的「Retry model refresh」按钮（`modelInputBlocker === "models_catalog_failed"`）只看会话是否可用，不看 `models.configuration`：另一个配置命令在途时点它，刷新不会发出，命令栏却显示目录刷新失败；输入框里同样的「重试」在途时是禁用的（PR 5 时发现，main 上就是这样，PR 5 照原样保留，见 §10.12）。按钮要不要在途时禁用，是这个页面的规则。
 - 改模型的多步编辑（改地址、换 API Key、替换模型）中途换代时，后面的步骤仍在新连接上读视图、发命令，靠 Host 的修订号 CAS 保证不改错；`useHostCommand` 只丢最终结果（PR 5 时发现，main 上就是这样，见 §10.12）。要不要在换代时停下后面的步骤，是编辑的业务规则。
 - `frontend-boundaries`「timed-out mutations resync from Host state without automatic replay」里读 App 的那条正则 `/instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/` 跨整个文件匹配：文件里只要有一处超时判断，后面随便哪里有一处刷新就通过，`reconcileCommandTimeout` 不再刷新也拦不住（PR 4 时发现，main 上就是这样）。它守的是任务命令的超时处理，建议在搬任务命令的 PR（10）里改成行为测试。PR 4 没改。
+- 全局指令的读和存不按连接代次过滤：换代后才回来的读取结果或保存结果照样显示（编辑器自己的序号只在重读和卸载时加一）；client 在 `HostProvider` 的生命期里不变，重连后编辑器也不重读。保存靠修订号 CAS，不会写错文件（PR 6 时发现，main 上就是这样，PR 6 是纯搬动，见 §10.13）。改走 `useHostRead` / `useHostCommand` 要按 D9 列出差异；§10.1 没有排这件事。
+- 自动工作目录的三个命令（选目录、恢复默认、重试）不走 `useHostCommand`，换代后才回来的结果不丢：只要那时快照里根目录的代次和发出时相同，失败照样显示「命令失败」（PR 6 时发现，main 上就是这样）。建议 PR 8 把 `metawork.workspaces` 搬进 `services/requests/` 时一起改，按 D9 列出并配测试。
+- 测试里传了设置页从来不收的 props：`account-panel` 的 `permissionProfiles`、`onSetDefaultPermissionProfile`，`composer-controls` 的 `onRefresh` 和 `initialSection: "permissions"`（没有这一节，页面什么都不显示）。都是已删功能留下的，不影响结果（PR 6 时发现，没动）。
 
 ## 14. 决定（12-12 用户已批准）
 
