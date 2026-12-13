@@ -20817,8 +20817,10 @@ test "approval unknown commit is read back by the writer without retrying or qua
         const task = control.testTask(3).?;
         _ = commitTerminal(&task.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
         finalizeTestTerminalEvents(&control);
-        _ = try control.setApprovalMode(3, .auto_review, task.durable.binding_epoch, 1);
+        // Admission queues the mode commit at once: configure its outcome
+        // first, so the worker's read of it cannot race this test.
         history.result = .outcome_unknown;
+        _ = try control.setApprovalMode(3, .auto_review, task.durable.binding_epoch, 1);
         for (0..2000) |_| {
             control.syncLifecycle();
             if (task.approval_change.?.phase == .outcome_unknown) break;
