@@ -19186,7 +19186,7 @@ fn expectBashProcessGroups(control: *Runtime, expected_counts: []const i64, expe
     }
 }
 
-test "Product view groups commands across approval audit entries and splits at user denials" {
+test "Product view groups commands across approval audit entries and splits at every denial" {
     var control = try testRuntime();
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
@@ -19221,7 +19221,24 @@ test "Product view groups commands across approval audit entries and splits at u
         control.bumpRevision();
         try expectBashProcessGroups(&control, &.{ 1, 2 }, commands.len);
     }
+    // A step the reviewer or MetaWork's own policy denied did not run
+    // either: it gets its own line, so the group splits there too.
+    record.state = .denied;
     record.answered_by = .reviewer;
+    control.bumpRevision();
+    try expectBashProcessGroups(&control, &.{ 1, 2 }, commands.len);
+    record.answered_by = .policy;
+    record.policy_basis = .hard_limit;
+    control.bumpRevision();
+    try expectBashProcessGroups(&control, &.{ 1, 2 }, commands.len);
+    // What ran stays inside its group, whoever allowed it.
+    record.state = .allowed_once;
+    record.answered_by = .reviewer;
+    record.policy_basis = null;
+    control.bumpRevision();
+    try expectBashProcessGroups(&control, &.{3}, commands.len);
+    record.answered_by = .policy;
+    record.policy_basis = .grant;
     control.bumpRevision();
     try expectBashProcessGroups(&control, &.{3}, commands.len);
 }

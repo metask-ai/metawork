@@ -1524,14 +1524,18 @@ pub const UiRecord = struct {
     detail_truncated: bool = false,
     redacted: bool = false,
 
-    pub fn isUserDenial(self: *const UiRecord) bool {
-        return self.answered_by == .user and (self.state == .denied or self.state == .denied_session);
+    /// The step did not run because someone or something said no: the
+    /// user, the reviewer, or MetaWork's own policy (a hard limit or a
+    /// remembered denial).
+    pub fn isDenial(self: *const UiRecord) bool {
+        return self.answered_by != null and (self.state == .denied or self.state == .denied_session);
     }
 
-    /// The conversation shows a line at this record, so the Run's process
-    /// groups split there: a user's denial, or a step nobody answered.
+    /// The conversation shows a line of its own at this record, so the Run's
+    /// process groups split there: a step that did not run, whoever denied
+    /// it, or a step nobody answered. Steps that ran stay inside their group.
     pub fn splitsProcessGroup(self: *const UiRecord) bool {
-        return self.isUserDenial() or self.state == .unanswered;
+        return self.isDenial() or self.state == .unanswered;
     }
 
     pub fn detailSlice(self: *const UiRecord) []const u8 {
