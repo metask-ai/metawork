@@ -1030,10 +1030,9 @@ test("Settings is a full content overlay that preserves the App mount", async ()
     readFile(resolve(sourceRoot, "stores", "navigation.ts"), "utf8"),
     readFile(resolve(sourceRoot, "index.css"), "utf8"),
   ]);
-  assert.match(
-    app,
-    /const \[settingsOpen, setSettingsOpen\] = useState\(false\)/,
-  );
+  // Whether Settings is open is navigation state (stores/navigation.ts);
+  // that it opens over the page and keeps it is navigation-host's
+  // "Settings opens over the page and keeps it mounted…".
   assert.match(
     app,
     /settingsRestoreFocus = useRef<HTMLElement \| null>\(null\)/,

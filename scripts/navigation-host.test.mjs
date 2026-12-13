@@ -112,6 +112,9 @@ const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+const { ScheduledTaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/scheduled-tasks.ts",
+);
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -840,4 +843,73 @@ test("a completion is not marked while Settings or search covers it, or the new 
   await app.publish();
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
   assert.equal(app.sent.length, 2);
+});
+
+test("a page reads where the person is in the very render that shows it", async (ctx) => {
+  // The schedules page renders again with the App each time search opens
+  // and closes over it, and remembers the place its latest render showed.
+  // Run now from the render after search closed opens the Task it started
+  // only if that render read the place it showed, where the person still
+  // is: a read of the place committed before it would be the one with
+  // search open, and the person would seem to have moved.
+  const app = await renderApp(ctx);
+  Object.assign(app.snapshot.capabilities, {
+    scheduledTasks: true,
+    scheduledTaskPersistence: true,
+    scheduledTaskPersistenceHealth: "ready",
+  });
+  app.snapshot.scheduledTasks = [
+    {
+      id: "8",
+      epoch: "1",
+      title: "Review",
+      titleRedacted: false,
+      approvalMode: "manual",
+      enabled: true,
+      health: "ready",
+      failureReason: null,
+      admission: "runnable",
+      binding: {
+        status: "bound",
+        modelRef: { sourceId: "custom-1", modelId: "model" },
+        sourceGeneration: "1",
+        protocol: "openai_chat_completions",
+      },
+      input: { kind: "text", text: "Review every line", redacted: false },
+      recurrence: {
+        kind: "interval",
+        startAtUnixSeconds: "1800000000",
+        everySeconds: "3600",
+      },
+      nextRunAtUnixSeconds: "1800000000",
+      occurrences: [],
+    },
+  ];
+  await app.publish();
+  const answer = deferred();
+  ctx.mock.method(ScheduledTaskRequests.prototype, "runNow", async (id) => {
+    await answer.promise;
+    return { scheduledTaskId: id, taskId: "9", accepted: true };
+  });
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: t("scheduled.title") })),
+  );
+  await app.publish();
+  await screen.findByRole("button", { name: "Run now" });
+  await keyboard("k");
+  const input = await screen.findByRole("combobox", {
+    name: t("search.title"),
+  });
+  fireEvent.keyDown(input, { key: "Escape" });
+  await waitFor(() => assertNotShown(searchDialog(), "Search"));
+  const before = app.refreshes.length;
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Run now" })),
+  );
+  app.snapshot.tasks.push(idleTask("9", "Scheduled run"));
+  await act(async () => answer.resolve());
+  await waitFor(() => assert.equal(app.refreshes.length, before + 1));
+  await app.publish();
+  await act(async () => app.refreshes.at(-1).resolve());
+  await waitFor(() => assert.ok(openedTask("9"), "Task 9 opened"));
 });

@@ -278,12 +278,13 @@ import {
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { PendingScopes } from "../stores/pendingScopes.ts";
-import type {
-  NavigationActions,
-  NavigationPlace,
-  SettingsFocusTarget,
-  ShellRoute,
+import {
+  navigationStore,
+  type NavigationActions,
+  type SettingsFocusTarget,
+  type ShellRoute,
 } from "../stores/navigation.ts";
+import { navigationWriter } from "../stores/navigation-writer.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { modelOptionId } from "../stores/new-task-model-selection.ts";
 import {
@@ -306,6 +307,10 @@ import {
   useReasoningEffort,
 } from "../features/models/hooks.ts";
 import { useHostSettings } from "./host-settings.ts";
+/** Whether the snapshot has an inbox; none before the first one. */
+function snapshotHasInbox(snapshot: AppSnapshot | null) {
+  return (snapshot?.inbox.state ?? "unavailable") !== "unavailable";
+}
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -433,17 +438,25 @@ function AppContent() {
   const [taskArchiveErrors, setTaskArchiveErrors] = useState<
     Record<string, string>
   >({});
-  const [route, setRoute] = useState<ShellRoute>("workbench");
+  // Where the person is (stores/navigation.ts). The navigation below writes
+  // it, never while rendering.
+  const {
+    place: { route, settingsOpen, searchOpen },
+    settingsFocus,
+  } = useStore(navigationStore);
+  /** Shows a main page; the inbox only while the snapshot has one. */
+  function setRoute(next: ShellRoute) {
+    navigationWriter.setRoute(
+      next === "inbox" && !snapshotHasInbox(snapshotStore.get())
+        ? "workbench"
+        : next,
+    );
+  }
   const inboxAvailable = appState.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
-  if (inboxOpen && !inboxAvailable) setRoute("workbench");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRestoreFocus = useRef<HTMLElement | null>(null);
-  const [settingsFocus, setSettingsFocus] =
-    useState<SettingsFocusTarget>("title");
-  const [searchOpen, setSearchOpen] = useState(false);
   const [searchSelection, setSearchSelection] = useState<string | null>(null);
   const [searchSelectionUnavailable, setSearchSelectionUnavailable] =
     useState(false);
@@ -476,7 +489,7 @@ function AppContent() {
           : null);
       searchFocusDestination.current = "opener";
       setSearchSelectionUnavailable(false);
-      setSearchOpen(true);
+      navigationWriter.setSearchOpen(true);
     },
     [searchOpen],
   );
@@ -484,7 +497,7 @@ function AppContent() {
     (destination: "opener" | "external" | { taskId: string }) => {
       searchFocusDestination.current = destination;
       setSearchSelection(null);
-      setSearchOpen(false);
+      navigationWriter.setSearchOpen(false);
       setSearchQuery("");
       setSearchHostQuery("");
       setSearchCursor(null);
@@ -604,6 +617,21 @@ function AppContent() {
   // request. Called after useAccountCommands: the snapshot store calls
   // their listeners in that order, the order of the acceptance hub.
   const approvals = useApprovals(feedbackWriter, hostConnection.generation);
+  // The inbox page leaves with the inbox, as the snapshot that ends it is
+  // accepted (or cleared), so the render that shows that snapshot shows the
+  // workbench. It only moves the page; the order among the store's
+  // listeners does not matter to it.
+  useLayoutEffect(() => {
+    const leaveInbox = () => {
+      if (
+        navigationStore.get().place.route === "inbox" &&
+        !snapshotHasInbox(snapshotStore.get())
+      )
+        navigationWriter.setRoute("workbench");
+    };
+    leaveInbox();
+    return snapshotStore.subscribe(leaveInbox);
+  }, []);
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
@@ -1571,7 +1599,7 @@ function AppContent() {
       if (searchOpen) setSearchSelectionUnavailable(true);
       return;
     }
-    setSettingsOpen(false);
+    navigationWriter.closeSettings();
     closeGlobalSearch({ taskId: searchSelection });
   }, [
     closeGlobalSearch,
@@ -2089,7 +2117,7 @@ function AppContent() {
     const target = notificationTarget;
     const request = notificationRequest.current;
     setNotificationTarget(null);
-    setSettingsOpen(false);
+    navigationWriter.closeSettings();
     modelSetup.hide();
     closeGlobalSearch("external");
     setRoute("workbench");
@@ -2832,29 +2860,15 @@ function AppContent() {
           ? document.activeElement
           : null;
     }
-    setSettingsFocus(target);
-    setSettingsOpen(true);
+    navigationWriter.openSettings(target);
   }
   function closeSettings() {
-    setSettingsOpen(false);
+    navigationWriter.closeSettings();
     window.requestAnimationFrame(() => {
       settingsRestoreFocus.current?.focus();
       settingsRestoreFocus.current = null;
     });
   }
-  // Where the person is: one object per place, replaced when the page,
-  // Settings or search changes (stores/navigation.ts).
-  const navigationPlace = useRef<NavigationPlace>({
-    route,
-    settingsOpen,
-    searchOpen,
-  });
-  if (
-    navigationPlace.current.route !== route ||
-    navigationPlace.current.settingsOpen !== settingsOpen ||
-    navigationPlace.current.searchOpen !== searchOpen
-  )
-    navigationPlace.current = { route, settingsOpen, searchOpen };
   // The navigation features may ask for. Its implementation stays here until
   // the navigation PR moves it to app/navigation.ts; the provided object is
   // stable and calls the functions of the latest render.
@@ -2874,7 +2888,8 @@ function AppContent() {
         navigation.current?.openNewTaskDraft(projectId),
       openAppPage: (route) => navigation.current?.openAppPage(route),
       openSettings: (target) => navigation.current?.openSettings(target),
-      currentPlace: () => navigationPlace.current,
+      // The store's place: in a render, the one that render shows.
+      currentPlace: () => navigationStore.get().place,
     }),
     [],
   );
