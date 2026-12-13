@@ -1330,7 +1330,7 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
                     input_queue.failWaitingInput(self, admission.task_id, index, .{
                         .reason = failure.reason,
                         .cause = err,
-                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionReleaseFailureTaskId() else null,
+                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionCloseBlockers().close_failed else null,
                     });
                     finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
                 },

@@ -1719,7 +1719,7 @@ pub const Runtime = struct {
             const task = self.find(task_id) orelse return error.UnknownTask;
             // Work that reaches the Session is refused once its close starts.
             // This job only writes history, so the same rule is stated here.
-            if (recipient == .approval and sessionCloseRunning(task)) return error.TaskBusy;
+            if (recipient == .approval and closeStarted(task)) return error.TaskBusy;
             break :leases &task.runtime.worker_leases;
         } else &self.approval_cleanup_leases;
         const slot = try self.approvalJobSlot();
@@ -1973,12 +1973,13 @@ pub const Runtime = struct {
                 return true;
             }
             switch (wait.reason) {
-                .session_close => |blocking_id| if (self.findConst(blocking_id)) |blocking| {
-                    if (sessionClosePending(blocking)) return false;
-                    if (blocking.runtime.close_failed and blocking.runtime.liveConst() != null) {
+                .session_close => |blocking_id| if (self.findConst(blocking_id)) |blocking| switch (sessionState(blocking)) {
+                    .closing => return false,
+                    .close_failed => {
                         self.failApprovalChange(task_id, .recovery_failed, false);
                         return true;
-                    }
+                    },
+                    .none, .live => {},
                 },
                 .mcp_apply => if (effects.mcp_apply_pending_fn(effects.context)) return false,
             }
@@ -1992,23 +1993,25 @@ pub const Runtime = struct {
         return true;
     }
 
-    fn sessionClosePending(task: *const task_state.Task) bool {
-        return task.runtime.close_thread != null or task.runtime.close_requested;
-    }
-
-    /// From the start of a Session close until its result is consumed. A close
-    /// starts only without a live lease and releases the Session only without
-    /// one, so the Task must gain none in between.
-    fn sessionCloseRunning(task: *const task_state.Task) bool {
-        return task.runtime.close_completion.load(.acquire) != .none;
-    }
-
-    pub fn pendingSessionCloseTask(self: *const Runtime) ?u64 {
+    /// The Task collection's answer: the first Session whose close is
+    /// asked for or under way, and the first whose close failed. Session
+    /// pressure waits on the one and fails on the other; an approval
+    /// change's restore waits on the one.
+    pub fn sessionCloseBlockers(self: *const Runtime) SessionCloseBlockers {
+        var result: SessionCloseBlockers = .{};
         for (self.tasks) |entry| {
             const task = entry orelse continue;
-            if (sessionClosePending(task)) return task.durable.id;
+            switch (sessionState(task)) {
+                .closing => if (result.closing == null) {
+                    result.closing = task.durable.id;
+                },
+                .close_failed => if (result.close_failed == null) {
+                    result.close_failed = task.durable.id;
+                },
+                .none, .live => {},
+            }
         }
-        return null;
+        return result;
     }
 
     pub fn markApprovalUnknown(self: *Runtime, task_id: u64, token: ?task_persistence.CommitToken) void {
@@ -2303,7 +2306,7 @@ pub const Runtime = struct {
                 },
                 .baseline_commit, .mode_commit => {
                     if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
-                        sessionCloseRunning(task)) continue;
+                        closeStarted(task)) continue;
                     var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
                         self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
                         changed = true;
@@ -3927,7 +3930,7 @@ pub const Runtime = struct {
     /// Pressure release uses the ordinary close owner, but never cancels work.
     /// The caller retries admission after completion; no operation is replayed.
     pub fn releaseIdleSession(self: *Runtime, except_task_id: ?u64, notifier: task_execution.Notifier) (agent.Error || std.mem.Allocator.Error || std.Thread.SpawnError)!bool {
-        if (self.pendingSessionCloseTask() != null) return false;
+        if (self.sessionCloseBlockers().closing != null) return false;
         var candidate: ?*task_state.Task = null;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
@@ -4067,8 +4070,11 @@ pub const Runtime = struct {
         validate_binding: bool,
     } {
         const task = self.findConst(task_id) orelse return error.UnknownTask;
-        if (task.durable.archived or task.read_only_history != null or task.deletion != .idle or
-            task.runtime.close_failed or task.runtime.close_requested or task.runtime.hasClosingSession()) return error.TaskClosing;
+        if (task.durable.archived or task.read_only_history != null or task.deletion != .idle) return error.TaskClosing;
+        switch (sessionState(task)) {
+            .closing, .close_failed => return error.TaskClosing,
+            .none, .live => {},
+        }
         const attached = task.runtime.attachedConst();
         if (attached) |value| if (value.health != .available) return error.TaskClosing;
         return .{
@@ -5142,13 +5148,6 @@ pub const Runtime = struct {
         return .requested;
     }
 
-    pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
-        for (self.tasks) |entry| if (entry) |task| {
-            if (task.runtime.close_failed and task.runtime.liveConst() != null) return task.durable.id;
-        };
-        return null;
-    }
-
     fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (deleteBlocker(task)) |blocker| switch (blocker) {
@@ -5186,9 +5185,7 @@ pub const Runtime = struct {
                     task.runtime.worker_leases.hasLive(),
                 // A requested close may still be waiting for worker leases;
                 // deletion must not issue a second detach in that interval.
-                .close_operation_running = task.runtime.close_requested or
-                    task.runtime.close_completion.load(.acquire) == .running or
-                    task.runtime.close_thread != null,
+                .close_operation_running = sessionState(task) == .closing,
                 .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
                 .session = session,
                 .has_live_workers = task.runtime.worker_leases.hasLive(),
@@ -8798,6 +8795,42 @@ pub fn freshConversationAllowed(task: *const task_state.Task) bool {
         !task_policy.hasPendingConversationCoverage(task);
 }
 
+/// Whether a Task's Session can take work, or its close is asked for, under
+/// way or failed: the one answer deletion, Session pressure, an approval
+/// change's restore, a resent input, the approval lane's history work and a
+/// Run's admission read (§3: each used to tell it its own way).
+pub const SessionState = union(enum) {
+    /// No Session.
+    none,
+    /// A Session no close is asked of.
+    live,
+    /// Its close is asked for or under way. `started` from the start of its
+    /// worker until its result is taken: the close releases the Session only
+    /// without a live lease, so the Task must gain none in between.
+    closing: struct { started: bool },
+    /// Its close failed: the Session stays, not executable, until an
+    /// explicit retry asks for another close.
+    close_failed,
+};
+
+pub const SessionCloseBlockers = struct { closing: ?u64 = null, close_failed: ?u64 = null };
+
+pub fn sessionState(task: *const task_state.Task) SessionState {
+    const started = task.runtime.close_completion.load(.acquire) != .none;
+    if (task.runtime.close_requested or task.runtime.close_thread != null or started)
+        return .{ .closing = .{ .started = started } };
+    if (task.runtime.close_failed and task.runtime.liveConst() != null) return .close_failed;
+    if (task.runtime.hasClosingSession()) return .{ .closing = .{ .started = false } };
+    return if (task.runtime.liveConst() != null) .live else .none;
+}
+
+fn closeStarted(task: *const task_state.Task) bool {
+    return switch (sessionState(task)) {
+        .closing => |closing| closing.started,
+        .none, .live, .close_failed => false,
+    };
+}
+
 pub fn taskExecutionInput(
     task: *const task_state.Task,
 ) error{ ExecutionUnavailable, ExecutionGenerationMismatch }!models_contract.ConfigInput {
@@ -10755,7 +10788,7 @@ test "approval recovery waits for the observed blocker before admitting one atte
         .start_fn = Harness.start,
         .mcp_apply_pending_fn = Harness.applyingNow,
     };
-    try std.testing.expectEqual(@as(?u64, 2), runtime.pendingSessionCloseTask());
+    try std.testing.expectEqual(@as(?u64, 2), runtime.sessionCloseBlockers().closing);
     try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
     try std.testing.expect(task.approval_result == null and task.approval_change.?.recovery_attempt_id == null);
     try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));

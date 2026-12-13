@@ -571,7 +571,10 @@ pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?
 
 pub fn inputRetryBlockedByClose(self: *const Runtime, task_id: u64) bool {
     const task = findConst(self, task_id) orelse return true;
-    return task.runtime.close_failed or task.runtime.close_requested or task.runtime.hasClosingSession();
+    return switch (runtime.sessionState(task)) {
+        .closing, .close_failed => true,
+        .none, .live => false,
+    };
 }
 
 pub fn finishRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, submission: Submission) void {

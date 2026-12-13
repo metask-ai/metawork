@@ -1620,8 +1620,9 @@ fn sessionPressure(self: *Runtime, except_task_id: u64, facts: *const protocol.T
             return error.SessionReleasing;
         }
     }
-    if (self.pendingSessionCloseTask() != null) return error.SessionReleasing;
-    if (self.sessionReleaseFailureTaskId() != null) return error.SessionReleaseFailed;
+    const blockers = self.sessionCloseBlockers();
+    if (blockers.closing != null) return error.SessionReleasing;
+    if (blockers.close_failed != null) return error.SessionReleaseFailed;
     return error.SessionCapacity;
 }
 
@@ -1865,7 +1866,7 @@ fn endCommand(self: *Runtime, end: RestoreEnd) void {
 pub fn approvalRecoveryOutcome(self: *const Runtime, end: runtime.CommandResult) Runtime.ApprovalRecoveryOutcome {
     return switch (end) {
         .started => .started,
-        .failed => |err| approvalRestoreOutcome(err, if (err == error.SessionReleasing) self.pendingSessionCloseTask() else null),
+        .failed => |err| approvalRestoreOutcome(err, if (err == error.SessionReleasing) self.sessionCloseBlockers().closing else null),
         .published_then_failed => unreachable,
     };
 }

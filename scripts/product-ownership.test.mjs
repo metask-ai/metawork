@@ -33,7 +33,7 @@ const RATCHET = {
   // callbacks (57 -> 46).
   taskCallbacks: 39,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 193,
+  taskMethodsCalledByControl: 192,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned.
   controlInternalReads: 61,
@@ -47,7 +47,7 @@ const RATCHET = {
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
   portCommands: 26,
-  portQueries: 90,
+  portQueries: 89,
   portProtocol: 9,
   portOther: 68,
   // G4: paths from the execution table, an owner callback or any function

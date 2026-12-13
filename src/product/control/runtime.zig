@@ -5266,7 +5266,7 @@ pub const Runtime = struct {
 
     /// Only a Task still owning a live/closing Session can block capacity.
     pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
-        return self.task_runtime.sessionReleaseFailureTaskId();
+        return self.task_runtime.sessionCloseBlockers().close_failed;
     }
 
     fn sessionPressureError(self: *Runtime, except_task_id: ?u64) Error {
@@ -5275,8 +5275,9 @@ pub const Runtime = struct {
             self.bumpRevision();
             return error.SessionReleasing;
         }
-        if (self.task_runtime.pendingSessionCloseTask() != null) return error.SessionReleasing;
-        if (self.sessionReleaseFailureTaskId() != null) return error.SessionReleaseFailed;
+        const blockers = self.task_runtime.sessionCloseBlockers();
+        if (blockers.closing != null) return error.SessionReleasing;
+        if (blockers.close_failed != null) return error.SessionReleaseFailed;
         return error.SessionCapacity;
     }
 
