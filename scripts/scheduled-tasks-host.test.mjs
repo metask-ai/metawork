@@ -48,6 +48,15 @@ const vite = await createServer({
 const { ScheduledTasks } = await vite.ssrLoadModule(
   "/src/features/scheduled-tasks/ScheduledTasks.tsx",
 );
+const { ScheduledTasksPage } = await vite.ssrLoadModule(
+  "/src/features/scheduled-tasks/ScheduledTasksPage.tsx",
+);
+const { useScheduledTaskCommands } = await vite.ssrLoadModule(
+  "/src/features/scheduled-tasks/hooks.ts",
+);
+const { useNavigationActions } = await vite.ssrLoadModule(
+  "/src/stores/react/navigation.ts",
+);
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
@@ -154,9 +163,14 @@ const requestNames = [
  * the test ends; `sent` records the commands the client was given.
  * Navigation records the Tasks it opens; `move(place)` puts the person
  * somewhere else, as the app layer would on a change of page, Settings or
- * search.
+ * search. `view` replaces ScheduledTasks.
  */
-async function renderScheduledTasks(ctx, snapshot, replies = {}) {
+async function renderScheduledTasks(
+  ctx,
+  snapshot,
+  replies = {},
+  view = createElement(ScheduledTasks),
+) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -208,11 +222,7 @@ async function renderScheduledTasks(ctx, snapshot, replies = {}) {
       createElement(
         HostProvider,
         { client },
-        createElement(
-          NavigationProvider,
-          { value: navigation },
-          createElement(ScheduledTasks),
-        ),
+        createElement(NavigationProvider, { value: navigation }, view),
       ),
     ),
   );
@@ -480,5 +490,102 @@ test("a Run now the Host refuses opens nothing and says why", async (ctx) => {
   assert.equal(
     document.querySelector(".scheduled-error")?.textContent,
     "MetaWork could not complete this schedule change.",
+  );
+});
+
+// Without the generation key: the page that sent a command stays mounted
+// in the new generation, and its own cleanup must end what it holds in
+// flight once the old result arrives (plan §10.10, the stale rejection).
+
+/** The page with the feature's commands, as one generation's page. */
+function UnkeyedScheduledTasksPage({ snapshot }) {
+  const commands = useScheduledTaskCommands();
+  const navigation = useNavigationActions();
+  return createElement(ScheduledTasksPage, {
+    snapshot,
+    disabled: false,
+    bridgeUnavailable: false,
+    onCreate: commands.create,
+    onUpdate: commands.update,
+    onSetEnabled: commands.setEnabled,
+    onRunNow: commands.runNow,
+    onDelete: commands.remove,
+    onRecover: () => commands.recover(snapshot.revision),
+    onOpenTask: navigation.openTask,
+  });
+}
+
+function renderUnkeyed(ctx, snapshot, replies) {
+  return renderScheduledTasks(
+    ctx,
+    snapshot,
+    replies,
+    createElement(UnkeyedScheduledTasksPage, { snapshot }),
+  );
+}
+
+test("without the generation key, an older generation's result ends busy, shows nothing and opens no Task", async (ctx) => {
+  const reply = deferred();
+  const { raise, refreshes, opened } = await renderUnkeyed(
+    ctx,
+    scheduleSnapshot(),
+    { runNow: () => reply.promise },
+  );
+  fireEvent.click(runNow());
+  await raise("onGeneration", "2");
+  // The same page: its command is still in flight.
+  assert.equal(runNow().disabled, true);
+  await act(async () =>
+    reply.resolve({
+      scheduledTaskId: "8",
+      taskId: listedTaskId,
+      accepted: true,
+    }),
+  );
+  assert.equal(runNow().disabled, false);
+  assert.equal(refreshes.length, 0);
+  assert.deepEqual(opened, []);
+  assertNotShown(document.querySelector(".scheduled-error"), "an error");
+});
+
+test("without the generation key, an older generation's failure ends busy and shows nothing", async (ctx) => {
+  const reply = deferred();
+  const { raise } = await renderUnkeyed(ctx, scheduleSnapshot(), {
+    runNow: () => reply.promise,
+  });
+  fireEvent.click(runNow());
+  await raise("onGeneration", "2");
+  await act(async () => reply.reject(new Error("rejected late")));
+  assert.equal(runNow().disabled, false);
+  assertNotShown(document.querySelector(".scheduled-error"), "an error");
+});
+
+test("without the generation key, an older generation's store recovery ends its confirmation's busy and shows nothing", async (ctx) => {
+  const reply = deferred();
+  const { raise } = await renderUnkeyed(
+    ctx,
+    scheduleSnapshot((state) => {
+      state.capabilities.scheduledTaskPersistenceHealth = "write_failed";
+      state.capabilities.scheduledTaskRecoveryAvailable = true;
+    }),
+    { recoverStore: () => reply.promise },
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Start with a clean store" }),
+  );
+  const dialog = await screen.findByRole("alertdialog");
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Retain file and reset" }),
+  );
+  assert.ok(within(dialog).getByRole("button", { name: "Recovering…" }));
+  await raise("onGeneration", "2");
+  await act(async () => reply.resolve({ outcome: "recovered" }));
+  const confirm = within(dialog).getByRole("button", {
+    name: "Retain file and reset",
+  });
+  assert.equal(confirm.disabled, false);
+  assert.equal(
+    document.body.textContent.includes("The store could not be replaced."),
+    false,
   );
 });

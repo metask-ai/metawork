@@ -932,12 +932,12 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
     workspaceId: "7",
     reason: null,
   });
-  assert.deepEqual(await client.refreshSkillCatalog(), {
+  assert.deepEqual(await client.skills.refreshCatalog(), {
     accepted: true,
     reason: null,
   });
   assert.deepEqual(
-    await client.setSkillEnabled(
+    await client.skills.setEnabled(
       {
         scope: "project",
         workspaceId: "7",
@@ -1251,15 +1251,15 @@ test("Skill import commands bind targets and revisions without source authority 
       };
     }),
   });
-  await client.chooseSkillImport("package", {
+  await client.skills.chooseImport("package", {
     kind: "project",
     workspaceId: "1",
     workspaceEpoch: "3",
   });
-  await client.prepareSkillImport("7", "2", { kind: "personal" });
-  await client.installSkill("7", "3", "replace_directory");
-  await client.reimportSkill("8", "1", "update");
-  await client.prepareSkillImport("9", "4", null);
+  await client.skills.prepareImport("7", "2", { kind: "personal" });
+  await client.skills.install("7", "3", "replace_directory");
+  await client.skills.reimport("8", "1", "update");
+  await client.skills.prepareImport("9", "4", null);
   const externalUninstall = JSON.parse(
     readFileSync(
       new URL(
@@ -1269,7 +1269,7 @@ test("Skill import commands bind targets and revisions without source authority 
       "utf8",
     ),
   );
-  await client.uninstallExternalSkill(
+  await client.skills.uninstallExternal(
     externalUninstall.skillId,
     externalUninstall.expectedCatalogRevision,
   );

@@ -135,8 +135,12 @@ import {
 } from "../features/approvals/response-state.ts";
 import { useUiResponseStates } from "../features/approvals/useUiResponseStates.ts";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
-import { useSkillScope } from "../features/skills/useSkillScope.ts";
-import { SkillsPage } from "../features/skills/SkillsPage.tsx";
+import {
+  useSkillCatalogRefresh,
+  useSkillScope,
+} from "../features/skills/hooks.ts";
+import { SkillReadFailure } from "../features/skills/SkillReadFailure.tsx";
+import { SkillsManagement } from "../features/skills/SkillsManagement.tsx";
 import { McpManagement } from "../features/mcp/McpManagement.tsx";
 import {
   InboxMain,
@@ -257,8 +261,6 @@ import type {
   TaskRestoreReason,
   RunInputView,
   RunInputSkillView,
-  SkillMutationResult,
-  SkillEnablementResult,
   TaskRunReason,
   SendInputReason,
   TaskModelSelectionReason,
@@ -570,11 +572,6 @@ function AppContent() {
   const handoffRequest = useRef<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
   const composerCatalogRefreshPending = useRef(new Set<string>());
-  const skillRefreshPending = useRef(false);
-  const [skillRefreshRequest, setSkillRefreshRequest] = useState<{
-    busy: boolean;
-    error: string | null;
-  }>({ busy: false, error: null });
   const [attachmentView, setAttachmentView] = useState<AddView | null>(null);
   const [attachmentRemoving, setAttachmentRemoving] = useState(false);
   const attachmentRemoval = useRef(
@@ -1026,8 +1023,6 @@ function AppContent() {
     setCancelPending({});
     resetAccountFeedback();
     updateFeedbackState(resetFeedback);
-    skillRefreshPending.current = false;
-    setSkillRefreshRequest({ busy: false, error: null });
   }
   function resetAccountFeedback() {
     accountFeedbackRequest.current = {
@@ -1969,10 +1964,7 @@ function AppContent() {
     newTaskDraftActive && draftDirectoryId === null;
   const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
   const composerSkills = useSkillScope(
-    client,
     "composer",
-    bridgeGeneration,
-    snapshot.securityEpoch,
     snapshot.capabilities.composerSkillVersion,
     canReadSkills &&
       route === "workbench" &&
@@ -1980,14 +1972,10 @@ function AppContent() {
         composerWorkspace?.authorization === "available"),
     composerWorkspace,
   );
-  const managementSkills = useSkillScope(
-    client,
-    "management",
-    bridgeGeneration,
-    snapshot.securityEpoch,
-    snapshot.capabilities.managementSkillVersion,
-    canReadSkills && route === "skills",
-  );
+  // The Skills page's catalog refresh, held here so that it outlives the
+  // page: it still shows running, or its failure, after the person leaves
+  // the page and comes back.
+  const skillCatalogRefresh = useSkillCatalogRefresh();
   const skillCatalog = composerSkills.catalog;
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
   useEffect(() => {
@@ -4635,7 +4623,7 @@ function AppContent() {
             workspace.id,
             workspace.epoch,
           )
-        : await client.refreshSkillCatalog();
+        : await client.skills.refreshCatalog();
       if (!result.accepted && result.reason !== "catalog_loading") {
         settleOperationFeedback(
           feedbackToken,
@@ -4657,51 +4645,6 @@ function AppContent() {
     } finally {
       composerCatalogRefreshPending.current.delete(key);
     }
-  }
-  async function refreshSkillsPageCatalog() {
-    const generation = bridgeGenerationRef.current;
-    if (skillRefreshPending.current || bridgeUnavailable) return;
-    skillRefreshPending.current = true;
-    setSkillRefreshRequest({ busy: true, error: null });
-    let failure: string | null = null;
-    try {
-      const result = await client.refreshSkillCatalog();
-      if (!result.accepted) failure = t("skills.catalog_refresh_failed");
-      await refreshCommittedView();
-    } catch {
-      await refreshSnapshot().catch(() => undefined);
-      failure = t("skills.catalog_refresh_failed");
-    } finally {
-      if (generation === bridgeGenerationRef.current) {
-        skillRefreshPending.current = false;
-        setSkillRefreshRequest({ busy: false, error: failure });
-      }
-    }
-  }
-  async function commitSkillMutation(
-    mutation: () => Promise<SkillMutationResult>,
-  ): Promise<SkillMutationResult> {
-    try {
-      return await mutation();
-    } finally {
-      await refreshCommittedView();
-    }
-  }
-  async function setPersonalSkillEnabled(
-    skillPolicyKey: string,
-    state: "enabled" | "disabled",
-    expectedCatalogRevision: string,
-    expectedSelectionRevision: string,
-  ): Promise<SkillEnablementResult> {
-    const result = await client.setSkillEnabled(
-      { scope: "personal" },
-      skillPolicyKey,
-      state,
-      expectedCatalogRevision,
-      expectedSelectionRevision,
-    );
-    await refreshCommittedView();
-    return result;
   }
   function runSlashCommand(command: SlashCommandName) {
     switch (command) {
@@ -5483,23 +5426,6 @@ function AppContent() {
         selectedTaskSummary.deletionStatus === "deleting" ||
         selectedTaskSummary.lifecycle === "closing")),
   );
-  function skillReadFailure(scope: typeof composerSkills) {
-    return (
-      scope.error && (
-        <div role="alert" className="projection-note">
-          {t("skills.read_failed")} {t(scope.error)}{" "}
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            onClick={scope.retry}
-          >
-            {t("skills.retry")}
-          </Button>
-        </div>
-      )
-    );
-  }
   const composerFooter = (
     <>
       {activeTask?.sessionCloseRetryAvailable && (
@@ -5596,7 +5522,7 @@ function AppContent() {
           )}
         </div>
       )}
-      {skillReadFailure(composerSkills)}
+      <SkillReadFailure scope={composerSkills} />
       <ComposerFooter
         onOpenConnectors={() => openAppPage("mcp")}
         contextHeader={
@@ -6887,92 +6813,41 @@ function AppContent() {
           />
         </InboxHandoffProvider>
       ) : route === "skills" ? (
-        snapshot.skillManagement ? (
-          <SkillsPage
-            pluginNavigation={
-              <PluginNavigation active="skills" onChange={openAppPage} />
-            }
-            readFailure={skillReadFailure(managementSkills)}
-            management={
-              managementSkills.view?.management ?? {
-                ...snapshot.skillManagement,
-                assets: [],
-              }
-            }
-            sourceDiscovery={managementSkills.view?.sourceDiscovery ?? null}
-            catalog={managementSkills.catalog}
-            query={pluginQuery}
-            refreshRequest={skillRefreshRequest}
-            disabled={bridgeUnavailable}
-            onQuery={setPluginQuery}
-            onRefresh={() => void refreshSkillsPageCatalog()}
-            onSetEnabled={setPersonalSkillEnabled}
-            onUseSkill={(asset) => {
-              if (bridgeUnavailable) return "connection_unavailable";
-              const draft = newTaskDrafts.getDraft(unscopedNewTaskDraftId);
-              const candidate = resolveSlashCandidates({
-                input: {
-                  query: asset.invocationName,
-                  tail: composerDraftText(draft),
-                  explicitSkill: true,
-                },
-                commands: [],
-                catalog: managementSkills.catalog,
-                skillsOnly: true,
-              }).find(
-                (item) =>
-                  item.kind === "skill" &&
-                  item.skillPolicyKey === asset.skillPolicyKey,
-              );
-              if (
-                !candidate ||
-                candidate.kind !== "skill" ||
-                !candidate.enabled
-              )
-                return "skill_unavailable";
-              const next = draftWithSkillCandidate(draft, candidate);
-              if (!composerDraftWithinLimits(next)) return "draft_too_large";
-              newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
-              openNewTaskDraft(null);
-              return "opened";
-            }}
-            onChooseImport={(kind, target) =>
-              client.chooseSkillImport(kind, target)
-            }
-            onDiscardImport={(previewId, revision) =>
-              client.prepareSkillImport(previewId, revision, null)
-            }
-            onInstall={(previewId, revision, confirmation) =>
-              commitSkillMutation(() =>
-                client.installSkill(previewId, revision, confirmation),
-              )
-            }
-            onReimport={(previewId, revision, confirmation) =>
-              commitSkillMutation(() =>
-                client.reimportSkill(previewId, revision, confirmation),
-              )
-            }
-            onUninstall={(target) =>
-              commitSkillMutation(() =>
-                "installId" in target
-                  ? client.uninstallSkill(target.installId)
-                  : client.uninstallExternalSkill(
-                      target.skillId,
-                      target.expectedCatalogRevision,
-                    ),
-              )
-            }
-            onRetry={(installId) =>
-              commitSkillMutation(() =>
-                client.retrySkillVerification(installId),
-              )
-            }
-            onExport={(installId) => client.exportSkill(installId)}
-            onDetail={(installId) => client.skillDetail(installId)}
-          />
-        ) : (
-          <PluginLoadingPage active="skills" onChange={openAppPage} />
-        )
+        <SkillsManagement
+          pluginNavigation={
+            <PluginNavigation active="skills" onChange={openAppPage} />
+          }
+          loading={<PluginLoadingPage active="skills" onChange={openAppPage} />}
+          query={pluginQuery}
+          onQuery={setPluginQuery}
+          covered={settingsOpen}
+          catalogRefresh={skillCatalogRefresh}
+          onUseSkill={(asset, catalog) => {
+            if (bridgeUnavailable) return "connection_unavailable";
+            const draft = newTaskDrafts.getDraft(unscopedNewTaskDraftId);
+            const candidate = resolveSlashCandidates({
+              input: {
+                query: asset.invocationName,
+                tail: composerDraftText(draft),
+                explicitSkill: true,
+              },
+              commands: [],
+              catalog,
+              skillsOnly: true,
+            }).find(
+              (item) =>
+                item.kind === "skill" &&
+                item.skillPolicyKey === asset.skillPolicyKey,
+            );
+            if (!candidate || candidate.kind !== "skill" || !candidate.enabled)
+              return "skill_unavailable";
+            const next = draftWithSkillCandidate(draft, candidate);
+            if (!composerDraftWithinLimits(next)) return "draft_too_large";
+            newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
+            openNewTaskDraft(null);
+            return "opened";
+          }}
+        />
       ) : route === "mcp" ? (
         <McpManagement
           pluginNavigation={

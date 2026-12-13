@@ -31,7 +31,13 @@ export function ConfirmationNotice({
   actionAvailable: boolean;
   disabled: boolean;
   className: string;
-  onConfirm: () => Promise<string | null>;
+  /**
+   * Resolves to null when done, which closes the dialog; to a message to
+   * show; or to undefined when there is nothing to show, a result that
+   * belongs to a view that has passed, which leaves the dialog as it is. A
+   * rejection shows `failureMessage`.
+   */
+  onConfirm: () => Promise<string | null | undefined>;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -44,7 +50,7 @@ export function ConfirmationNotice({
     try {
       const message = await onConfirm();
       if (message === null) setConfirming(false);
-      else setError(message);
+      else if (message !== undefined) setError(message);
     } catch {
       setError(failureMessage);
     } finally {

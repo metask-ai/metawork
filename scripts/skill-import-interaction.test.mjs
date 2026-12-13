@@ -83,6 +83,9 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const { SkillRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/skills.ts",
+);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
@@ -103,14 +106,14 @@ test("Recovery-required details skip moving files and keep exact Retry and keybo
   recovery.canRetry = true;
   const retries = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "retrySkillVerification",
+    SkillRequests.prototype,
+    "retry",
     (installId) =>
       new Promise((resolve) => retries.push({ installId, resolve })),
   );
   const detail = ctx.mock.method(
-    BridgeClient.prototype,
-    "skillDetail",
+    SkillRequests.prototype,
+    "detail",
     async () => {
       throw new Error("Recovery must not read a moving target");
     },
@@ -188,8 +191,8 @@ test("Skill details show the description and safely format the readable body", a
     '<iframe src="https://example.invalid/embed"></iframe>',
   ].join("\r\n");
   const detail = ctx.mock.method(
-    BridgeClient.prototype,
-    "skillDetail",
+    SkillRequests.prototype,
+    "detail",
     async () => ({
       available: true,
       definition,
@@ -269,8 +272,8 @@ test("Skill details keep removal and chat actions in the footer and management i
     value.skillManagement.assets = [asset];
   });
   const setEnabled = ctx.mock.method(
-    BridgeClient.prototype,
-    "setSkillEnabled",
+    SkillRequests.prototype,
+    "setEnabled",
     async () => {
       snapshot.revision = "50";
       snapshot.capabilities.managementSkillVersion = "50";
@@ -286,13 +289,13 @@ test("Skill details keep removal and chat actions in the footer and management i
     },
   );
   const exportSkill = ctx.mock.method(
-    BridgeClient.prototype,
-    "exportSkill",
+    SkillRequests.prototype,
+    "export",
     async () => ({ exported: true, fileName: "review.skill", reason: null }),
   );
   const choose = ctx.mock.method(
-    BridgeClient.prototype,
-    "chooseSkillImport",
+    SkillRequests.prototype,
+    "chooseImport",
     async () => ({ status: "cancelled" }),
   );
   const user = userEvent.setup({ document });
@@ -342,8 +345,8 @@ test("Skill uninstall confirms outside the scrolling body and focuses Cancel", a
   );
   Object.assign(asset, { managementState: "ready", canUninstall: true });
   const uninstall = ctx.mock.method(
-    BridgeClient.prototype,
-    "uninstallSkill",
+    SkillRequests.prototype,
+    "uninstall",
     async () => ({
       accepted: true,
       installId: asset.installId,
@@ -398,8 +401,8 @@ test("Personal external Skills can be uninstalled without an install record", as
     await readFile("src/product/skill/external_personal.fixture", "utf8"),
   );
   const uninstall = ctx.mock.method(
-    BridgeClient.prototype,
-    "uninstallExternalSkill",
+    SkillRequests.prototype,
+    "uninstallExternal",
     async () => ({
       accepted: true,
       installId: "07070707070707070707070707070707",
@@ -444,7 +447,7 @@ test("A late enablement failure stays with the Skill that initiated it", async (
     skillPolicyKey: "pptx",
   };
   const { promise, reject } = Promise.withResolvers();
-  ctx.mock.method(BridgeClient.prototype, "setSkillEnabled", () => promise);
+  ctx.mock.method(SkillRequests.prototype, "setEnabled", () => promise);
   await fixture(ctx, (snapshot) => {
     snapshot.skillManagement.assets = [builtin, other];
   });
@@ -591,7 +594,7 @@ async function fixture(ctx, configure = () => {}) {
       delete state.skillManagement.personalSourceDiscovery;
       return productStateFixture(state, scope);
     },
-    readSkillScope: async (_generation, _epoch, reader, target) => {
+    "skills.readScope": async (_generation, _epoch, reader, target) => {
       if (!target) return null;
       const workspace = snapshot.workspaces.find(
         (item) => item.id === target.workspaceId,
@@ -614,12 +617,18 @@ async function fixture(ctx, configure = () => {}) {
             : null,
       });
     },
-    refreshSkillCatalog: () =>
+    "skills.refreshCatalog": () =>
       new Promise((resolve) => refreshes.push({ args: ["personal"], resolve })),
     refreshWorkspaceSkillCatalog: (...args) =>
       new Promise((resolve) => refreshes.push({ args, resolve })),
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("skills."))
+      ctx.mock.method(
+        SkillRequests.prototype,
+        name.slice("skills.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,
@@ -679,8 +688,8 @@ test("Skills management stays personal with an authorized work directory", async
     ),
   );
   const change = ctx.mock.method(
-    BridgeClient.prototype,
-    "setSkillEnabled",
+    SkillRequests.prototype,
+    "setEnabled",
     async () => ({ applied: true, selectionRevision: "4", reason: null }),
   );
   await fixture(ctx, (snapshot) => {
@@ -817,20 +826,16 @@ test("Import uses the personal scope, retains busy confirmation and shows Host v
   const choices = [],
     commits = [];
   const prepared = importPreparation();
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "chooseSkillImport",
-    async (...args) => {
-      choices.push(args);
-      return prepared;
-    },
-  );
-  ctx.mock.method(BridgeClient.prototype, "prepareSkillImport", async () => ({
+  ctx.mock.method(SkillRequests.prototype, "chooseImport", async (...args) => {
+    choices.push(args);
+    return prepared;
+  });
+  ctx.mock.method(SkillRequests.prototype, "prepareImport", async () => ({
     status: "cancelled",
   }));
   ctx.mock.method(
-    BridgeClient.prototype,
-    "installSkill",
+    SkillRequests.prototype,
+    "install",
     (...args) => new Promise((resolve) => commits.push({ args, resolve })),
   );
   const { snapshot } = await fixture(ctx);
@@ -896,7 +901,7 @@ test("Personal import warns before taking precedence over a same-name built-in S
       "utf8",
     ),
   );
-  ctx.mock.method(BridgeClient.prototype, "chooseSkillImport", async () =>
+  ctx.mock.method(SkillRequests.prototype, "chooseImport", async () =>
     importPreparation({
       effect: "create",
       installId: null,
@@ -904,8 +909,8 @@ test("Personal import warns before taking precedence over a same-name built-in S
     }),
   );
   const install = ctx.mock.method(
-    BridgeClient.prototype,
-    "installSkill",
+    SkillRequests.prototype,
+    "install",
     async () => ({
       accepted: false,
       installId: null,
@@ -927,10 +932,10 @@ test("Personal import warns before taking precedence over a same-name built-in S
 
 test("A same-name unmanaged folder requires explicit replacement confirmation", async (ctx) => {
   const commits = [];
-  ctx.mock.method(BridgeClient.prototype, "chooseSkillImport", async () =>
+  ctx.mock.method(SkillRequests.prototype, "chooseImport", async () =>
     importPreparation({ effect: "replace_directory", installId: null }),
   );
-  ctx.mock.method(BridgeClient.prototype, "installSkill", async (...args) => {
+  ctx.mock.method(SkillRequests.prototype, "install", async (...args) => {
     commits.push(args);
     return {
       accepted: false,
@@ -969,19 +974,15 @@ test("A same-name unmanaged folder requires explicit replacement confirmation", 
 
 test("A project import preview is discarded without offering confirmation", async (ctx) => {
   const discards = [];
-  ctx.mock.method(BridgeClient.prototype, "chooseSkillImport", async () =>
+  ctx.mock.method(SkillRequests.prototype, "chooseImport", async () =>
     importPreparation({
       scope: { kind: "project", workspaceId: "1", workspaceEpoch: "1" },
     }),
   );
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "prepareSkillImport",
-    async (...args) => {
-      discards.push(args);
-      return { status: "cancelled" };
-    },
-  );
+  ctx.mock.method(SkillRequests.prototype, "prepareImport", async (...args) => {
+    discards.push(args);
+    return { status: "cancelled" };
+  });
   await fixture(ctx);
   const user = userEvent.setup({ document });
   await chooseImportMenu(user);
@@ -998,18 +999,14 @@ test("Late picker results are discarded after leaving the Skills page", async (c
   const choices = [],
     discards = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "chooseSkillImport",
+    SkillRequests.prototype,
+    "chooseImport",
     (...args) => new Promise((resolve) => choices.push({ args, resolve })),
   );
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "prepareSkillImport",
-    async (...args) => {
-      discards.push(args);
-      return { status: "cancelled" };
-    },
-  );
+  ctx.mock.method(SkillRequests.prototype, "prepareImport", async (...args) => {
+    discards.push(args);
+    return { status: "cancelled" };
+  });
   await fixture(ctx);
   const user = userEvent.setup({ document });
   await chooseImportMenu(user);
@@ -1029,15 +1026,15 @@ test("Late picker results are discarded after leaving the Skills page", async (c
 
 test("Lost import response resyncs without replay and removes the consumed confirmation", async (ctx) => {
   let commits = 0;
-  ctx.mock.method(BridgeClient.prototype, "chooseSkillImport", async () =>
+  ctx.mock.method(SkillRequests.prototype, "chooseImport", async () =>
     importPreparation({
       scope: { kind: "personal", workspaceId: null, workspaceEpoch: null },
     }),
   );
-  ctx.mock.method(BridgeClient.prototype, "prepareSkillImport", async () => ({
+  ctx.mock.method(SkillRequests.prototype, "prepareImport", async () => ({
     status: "cancelled",
   }));
-  ctx.mock.method(BridgeClient.prototype, "installSkill", async () => {
+  ctx.mock.method(SkillRequests.prototype, "install", async () => {
     commits++;
     throw new Error("response lost");
   });

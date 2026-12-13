@@ -28,6 +28,7 @@ import { cn, controlFocus } from "../../components/ui/utils.ts";
 import { type MessageId, useI18n } from "../../i18n/context.ts";
 import { persistenceRecoveryErrorMessageId } from "../../i18n/persistence-recovery.ts";
 import { BridgeCommandTimeoutError } from "../../services/command-timeout.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 
 import {
   ScheduleRecurrencePicker,
@@ -522,6 +523,8 @@ export function ScheduledTasksPage({
       closeEditor();
       setQuery("");
     } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setError(
         t(
           caught instanceof BridgeCommandTimeoutError
@@ -543,6 +546,9 @@ export function ScheduledTasksPage({
     try {
       await run();
     } catch (caught) {
+      // A result of an older generation: nothing of it is shown, and
+      // nothing after its await ran.
+      if (isStaleHostCommand(caught)) return;
       setError(
         t(
           caught instanceof BridgeCommandTimeoutError
@@ -719,7 +725,14 @@ export function ScheduledTasksPage({
             }
             disabled={bridgeUnavailable}
             onConfirm={async () => {
-              const result = await onRecover();
+              let result: Awaited<ReturnType<typeof onRecover>>;
+              try {
+                result = await onRecover();
+              } catch (caught) {
+                // A result of an older generation: nothing to show.
+                if (isStaleHostCommand(caught)) return undefined;
+                throw caught;
+              }
               return result.outcome === "recovered"
                 ? null
                 : t(persistenceRecoveryErrorMessageId(result.outcome));

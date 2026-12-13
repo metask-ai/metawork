@@ -752,7 +752,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | D | **12-12 已做，实施记录见 §10.7。** `useHostCommand`、`useHostRead` 加共享登记，各带单元测试（§5.3、§5.4）；`stores/feedback`（由 `command-bar-status.ts` 移来，带上状态和 `begin`/`settle`）；`stores/navigation` 加上 `NavigationActions` 的 Context，实现暂时仍在 App 里 | 每个功能组都调 `beginOperationFeedback`/`settleOperationFeedback`（17 处）。导航接口先定下来，后面的功能就不用先接 props 再改一遍 | −250 ~ −300（实际 −38：本 PR 不搬调用点，见 §10.7） |
 | 1 | **12-12 已做，实施记录见 §10.8。** 定时任务 | 最小：6 个命令，没有自己的状态，对外只有 `openTask`。用它验证 C 和 D 好不好用 | −60（实际 −62） |
 | 2 | **12-13 已做，实施记录见 §10.9。** MCP | 17 个命令，内部耦合低（实际是 18 个调用点、三种刷新规则，见 §10.9）。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200（实际 −184） |
-| 3 | Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200 |
+| 3 | **12-13 已做，实施记录见 §10.10。** Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200（实际 −125：「使用 Skill」的跨功能回调和目录刷新的状态仍由 app 持有，见 §10.10） |
 | 4 | 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370 |
 | 5 | 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580 |
 | 6 | 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层） |
@@ -797,7 +797,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4 |
 | `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 5 或 15 |
 | `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management；已做，改读 `McpManagement.tsx`，见 §10.9）、9 |
-| `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3 |
+| `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3（已做：改读 `features/skills/SkillsManagement.tsx`，另断言 App 的 Skill 路由挂的是 `<SkillsManagement`；`commitSkillMutation` 的刷新规则改成 `skills-host` 的行为测试，见 §10.10） |
 | `task-completion-receipt:71` | `setCompletionAcknowledgementFailure(key)`、`task: newTaskDraftActive ? null : activeTask` | 9 |
 
 其他影响：
@@ -1293,7 +1293,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 「Retry connection」横幅按钮和授权的「Cancel」在会话不可用时仍显示为可点，现在点了会显示失败（差异 3）。不可用时要不要禁用它们，是页面的规则，本 PR 不改。
 
 **留给后面 PR 的**：
-- `settledValue`（「永不 settle」的约定）现在在定时任务和 MCP 的 `hooks.ts` 里各有一份。第三个用这种视图的功能（PR 3 的 Skill 管理页）来时，考虑移到 `services/react` 作为共享的适配。
+- `settledValue`（「永不 settle」的约定）现在在定时任务和 MCP 的 `hooks.ts` 里各有一份。第三个用这种视图的功能（PR 3 的 Skill 管理页）来时，考虑移到 `services/react` 作为共享的适配。**12-13 已处理**：迁移 3 的第一个提交把它移到 `services/react/settled-value.ts`，过期结果改为用具名错误拒绝（§10.10）。
 
 **检查**（HEAD 为本节所在提交）：
 - `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。
@@ -1304,6 +1304,101 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
   - 提交 4：再加 `bridge-client`、`attachment-receive`、`scheduled-tasks-host`、`mcp-configuration-input`，808/808，峰值 5.4 GB。
 - 完整 `npm run test:node`（提交 4）：1,948 个用例，1,938 通过、10 跳过、0 失败，比 #543 合入后的 1,936 多的 12 个就是 `mcp-host`。在看门狗下跑，峰值 7.9 GB，用时 91 秒；跑之前确认过没有别的 `zig`、`node --test` 在跑。
 - `git diff --stat 5f89fcb9..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：组装组件和 `McpRunInstallations` 不渲染元素，加载页、卡片和提示原样。
+
+### 10.10 功能迁移 3 实施记录：Skill 管理页（12-13，基于 main `eeda0abe`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `refactor(renderer): reject a stale Host command by name, from services/react`：12-13 用户定的过期语义（见下「过期结果改为具名错误」），定时任务和 MCP 两处改用共享实现。
+2. `refactor(renderer): read the Skill scopes through useHostRead`：`useSkillScope`（输入框和管理页共用的 Skill 目录读取）改建在 `useHostRead` 上，搬进 `features/skills/hooks.ts`。
+3. `refactor(renderer): move the Skill management page out of App`：管理页的命令、读取和目录刷新进 `features/skills`，改用 `useHostCommand`；三条代次语义差异的测试（新文件 `skills-host`）。R10：80 → 70。
+4. `refactor(renderer): move the Skill requests into services/requests`：D13 的第三个命名空间 `services/requests/skills.ts`。
+5. 本节、§10.1 第 3 行、§10.3、§10.9、§13。
+
+**过期结果改为具名错误（12-13 用户定，提交 1）**：
+- 原来定时任务和 MCP 的 `hooks.ts` 各有一份 `settledValue`，遇到 `stale` 返回一个永不结束的 Promise。两个页面都把忙闲清理放在 `finally` 里，过期时 `finally` 不执行，现在不出错全靠按代次 key 整页重挂（§13）。
+- 改为 `services/react/settled-value.ts`：`settledValue` 遇到 `stale` 用 `StaleHostCommandError` 拒绝，照 `AbortError` 的做法用判断函数 `isStaleHostCommand` 认出它。类没有继承 `MetaWorkError`：那个基类的名字清单由 Zig 生成（`rendererOwnedErrorNames`），加名字要改 Zig；视图都会接住它，不会作为未处理的错误上报。
+- 视图的 `catch` 遇到它直接返回，不显示错误，`finally` 照常执行：定时任务页的提交和各操作（「立即运行」不再打开 Task）；MCP 页的探测、保存、服务器改动、授权、测试连接、取消授权、刷新目录、应用配置，安装卡片的存凭据和取消。两处不只是 `finally`：MCP 测试连接的「测试中」请求状态不在 `finally` 里，过期时清掉；`mutateServer` 过期时按「没有发起」返回 `undefined`，删除后的关面板不会执行。
+- 共享组件 `ConfirmationNotice` 不能导入 `services/`（R5），所以它的 `onConfirm` 多一种返回值：`undefined` 表示没有要显示的，结束忙闲、对话框保持原样。定时任务页的「重置存储」确认遇到过期时返回它。
+- 按代次 key 重挂保留，它负责 D9「换代时丢弃草稿」，和清理是两件事。有 key 时用户看到的行为不变。
+- 测试：在测试里用功能自己的 hook、不带 key 渲染定时任务页、MCP 页和安装卡片，检查换代后旧结果或旧失败回来时忙闲清零、不显示错误、不打开 Task（`scheduled-tasks-host` 3 个、`mcp-host` 3 个）；`host-command` 1 个，覆盖值、错误、具名拒绝和不可用。
+
+**结构**：
+- `SkillsPage.tsx`（视图）的 props 不变。
+- `SkillsManagement.tsx`（组装）：用 `useStore(snapshotStore)` 读快照，用 `useHostSession()` 取 `generation`、`unavailable`，在「会话可用、已有快照、没有被覆盖层盖住」时读管理范围，再调 `useSkillManagementCommands()`；页面以 `key={generation}` 挂载。app 传 7 个 props：插件导航、加载页、搜索词和它的 setter、设置页是否盖住页面（`covered`）、目录刷新（见下）、「使用 Skill」。原来 App 里的 `snapshot.skillManagement ? … : 加载页` 也搬进来。
+- `SkillReadFailure.tsx`：读取失败的提示和重试，原来是 App 的 `skillReadFailure()`，输入框和管理页共用，DOM 不变。
+- `hooks.ts`：窄端口 `Pick<BridgeClient, "skills">`。`useSkillScope`（输入框由 app 调，管理页由组装组件调）、`useSkillManagementCommands`、`useSkillCatalogRefresh`。
+- `services/requests/skills.ts`：`SkillRequests`，12 个请求按命令名起名。`readScope` 原来在 client 上有按读者排队的状态和「连接代次已变就返回 null」的判断，随它一起搬，client 把自己的连接代次以 getter 传进去。选导入和导出原来直接调 `bridge().invoke`，现在走超时为 0 的 `invoke`，和 MCP 的批准一样，完全相同。
+- 输入框里的 Skill 目录不动：App 仍调 `useSkillScope("composer", …)` 再传给输入框，输入框的「刷新目录」仍在 App，只把调用名改成 `client.skills.refreshCatalog()`。
+
+**视图形态：沿用迁移 1、2 的做法**（§10.8 第 3 条 a：回调返回 Promise，页面自己管忙闲，按代次 key 重挂）。理由：
+- 页面的进行中状态不是一个值：导入、卸载、重试、导出共用 `busy`，启用另有 `enablementBusy`，导入还有自己的受众计数 `importAudience`（关对话框、离开页面就作废在途的选择结果并释放预览）。`command.pending` 按实例算，对不上这些区域，受众计数也替代不了。
+- 页面在 `disabled` 变化时清掉忙闲和导入，在卸载时释放预览，这些都是页面自己的规则。
+- `skills-center` 的用例全部经 props 静态渲染页面，`skill-import-interaction` 经整页 App 驱动，改收 outcome 要改夹具，又不换来行为上的好处。
+- 页面的全部状态（对话框、预览、确认框、提示）都属于一个连接代次，按代次 key 换页正好是「新代次里没有旧结果、没有旧忙闲」。有了提交 1，不靠 key 时旧结果也会结束忙闲。
+
+**目录刷新的状态仍由 app 持有**：
+- 原来 App 里的 `skillRefreshRequest`（进行中、错误）跨页面保留：刷新途中离开 Skill 页再回来，仍显示「刷新中」、按钮仍禁用；失败提示也留着；`skillRefreshPending` 保证同时只有一个。换代时由中枢清掉。
+- 放进组装组件的话，切页就卸载，这三点都会变（回来能再点一次，会并发两个刷新）。所以命令、状态和规则写在 `features/skills` 的 `useSkillCatalogRefresh`，由 app 调用、把结果传给页面，和输入框的 Skill 目录一样。代价是这份状态的实例挂在 App 的组件上。另一种做法是功能导出一个 provider 由 app 放在外壳上，机制更多，本 PR 不加。
+- 换代：进行中用 `command.pending`（按代次记账）；错误记下它所在的代次，渲染时只显示当前代次的，和中枢在换代时清空是同一帧。
+- 失败文字在失败时翻译好存下，和原来一样（之后切语言，提示仍是原来的语言）。
+
+**刷新规则**（逐个核对 main `eeda0abe` 的 App 代码，新实现一致；`skills-host` 有测试）：
+
+| 命令 | main 的写法 | 规则 | 新实例 |
+|---|---|---|---|
+| 安装、重新导入、卸载（含外部 Skill）、重试校验 | `commitSkillMutation`：`try { return await mutation(); } finally { await refreshCommittedView(); }` | 结果后、失败后都等已提交视图 | `{ refresh: true, refreshOnError: true }` |
+| 启用、停用 | `setPersonalSkillEnabled`：调用后 `await refreshCommittedView()`，抛错时不等 | 结果后等，失败后不等 | `{ refresh: true }` |
+| 选择导入、导出、读详情 | 直接调 client | 不等 | `{}` |
+| 丢弃预览（`prepareSkillImport(…, null)`） | 直接调 client，页面 `.catch(() => {})` | 不等 | 不走 `useHostCommand`，照原样发出（见下） |
+| 刷新目录 | `refreshSkillsPageCatalog`：在途或不可用就返回；结果后（接受与否）等，抛错后也等；不接受或抛错显示失败；`finally` 里同代次才清进行中、写错误 | 结果后、失败后都等；同时一个 | `{ exclusive: true, refresh: true, refreshOnError: true }` |
+
+- 丢弃预览是释放 Host 为这次导入准备的东西，和 `useHostRead` 的 `release` 一样：之后没有要显示的东西，不需要代次判断；经 `useHostCommand` 的话，会话不可用时不发出，Host 就留着预览。所以照原样直接发。
+- 管理范围的读取：main 是 `canReadSkills && route === "skills"`，`canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen`。组装组件只在 Skill 页挂载，「已有快照」用 store 里的快照是否为空（和 `snapshotLoaded` 在同一个回调里变），「设置页盖住」由 app 传 `covered`。
+
+**`useSkillScope` 改建在 `useHostRead` 上（提交 2）**：
+- key 是读取目标（个人，或项目和它的 epoch）；读者版本变了就重读；释放用最后一次读取的 fence。和原来的受众比较、`dirty` 循环、释放订阅一一对应。
+- 安全代次原来取渲染快照的 `securityEpoch`，现在取会话的（§10.7 要核对的那一点）。两者只在不读的时候不同：一个代次的第一份快照之前（快照占位 `"1"`，会话 `"0"`），以及安全失效之后、新快照之前（中枢清空快照和会话换安全代次在同一个回调里）。读取要求已有快照，所以每次读取带的安全代次和原来相同。用一个本地探针（不提交）在整页 App 上记录启动、进入 Skill 页、安全代次加一、读者版本加一这几步的每次读取和释放，main 和本分支对比，见「检查」。
+
+**代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/skills-host.test.mjs`）：
+1. 换代后才回来的结果和失败不再进页面，也不再等已提交视图。原来旧页面照样显示（只要没被卸载），而且会在新代次里再读一次快照。目录刷新原来已经按代次丢弃结果，但仍会在新代次里等一次已提交视图，现在不等。测试：「a result that arrives in a newer generation is dropped: no refresh, nothing in flight」「a failure that arrives in a newer generation shows nothing」「a catalog refresh that ends in a newer generation reads no committed view and shows nothing」。
+2. 换代后总是换一个新页面：打开的导入关掉，预览由旧页面卸载时释放。原来只要两个代次之间渲染过一次清空后的快照（`skillManagement` 为空，显示加载页），页面就已经卸载重挂，和现在一样。测试：「a new generation shows a page of its own: an open import closes and its preview is released」，以及第 1 条测试里的「新代次的页面没有在途」。
+3. Host 为已经过去的代次准备好的导入，由 hook 释放。原来旧页面的续体发现受众变了就释放；现在页面拿不到过期结果，改由 hook 在拒绝之前释放，Host 侧的效果相同。测试：「an import the Host prepared for an older generation is released, not shown」。
+- 会话不可用时的判断（迁移 2 的差异 3）在这里没有能碰到的入口：不可用时管理范围不读，资产列表变空，打开的对话框随之关掉，刷新和导入按钮禁用，main 也是这样。
+- 目录刷新的错误按代次显示，和中枢在换代时清空一致，不算差异；测试：「a catalog refresh failure belongs to its generation」。
+- 不带 key 时：卸载的过期结果不会关掉对话框，忙闲照样结束；详情读取遇到过期结果会在当前代次重读，而不是一直显示「加载中」。测试：两个 `without the generation key` 用例。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。行为测试的断言一行没改。
+- 接线：`skills-center` 里 §10.3 标给 PR 3 的源码断言改为读 `features/skills/SkillsManagement.tsx`，另加一条，断言 App 的 Skill 路由挂的是 `<SkillsManagement`；`commitSkillMutation` 的刷新规则改成 `skills-host` 的行为测试。`composer-submission`、`skill-import-interaction`、`task-panel`、`run-error-report` 的整页夹具里，搬走的请求用 `"skills.<名字>"` 作键，循环把它们打桩到 `SkillRequests.prototype`，每个文件多一行加载这个模块。
+- 调用名（D13）：`bridge-client` 8 处，7 个方法名；`composer-submission` 原型打桩 6 处、夹具键 1 处；`skill-import-interaction` 原型打桩 24 处、夹具键 2 处；`task-panel` 夹具键 3 处；`run-error-report` 夹具键 1 处。
+- 边界测试：R10 的 `App.tsx` 上限 80 → 70。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −170 ~ −200 | −125（7,413 → 7,288） | 提交 2 −6，提交 3 −119。「使用 Skill」把 Skill 放进新任务草稿，牵涉输入框的草稿和导航，是跨功能协调（§7），约 30 行留在 App；目录刷新的状态由 app 持有（见上），加上组装组件的挂载约 15 行 |
+| R10 | 按实际调低 | `App.tsx` 80 → 70 | 10 个管理页方法；`refreshSkillCatalog` 输入框还在用，提交 4 起记作 `client.skills` |
+| 结构 | §4.3：页面自己调 hook | 组装组件 `SkillsManagement`（7 个 props），视图不变 | 见「视图形态」 |
+| 进行中状态 | §6：归功能 | 目录刷新的状态由 app 调功能的 hook 持有 | 跨页面保留（见上） |
+| 过期结果 | 迁移 1、2：永不 settle | 具名错误拒绝 | 12-13 用户定 |
+| 共享组件 | 不动 | `ConfirmationNotice` 的 `onConfirm` 可以返回 `undefined` | 它不能认出过期错误（R5） |
+
+**看到但没改的**：没有新的。§13 里 `settledValue` 那条已处理。
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。`tsc` 和边界测试每个提交都单独过。
+- 每个代码提交上跑的定向批次（8 个整页套件，加 `skills-center`、`scheduled-tasks`、`scheduled-tasks-host`、`mcp-page`、`mcp-host`、`mcp-configuration-input`、`host-command`、`host-read`、`bridge-client` 和两个边界套件，提交 3 起加 `skills-host`），在看门狗下（每个进程堆上限 2 GB，整个进程树的工作集超过 12 GB 就杀）：提交 1 808/808，峰值 8.6 GB；提交 2 808/808，峰值 5.2 GB；提交 3 823/823，峰值 5.6 GB；提交 4 见下面的完整运行。提交 4 上另跑过一次更宽的批次（再加 `store-bindings`、`attachment-receive`、`app-connection`、`output-action`、`task-approval-mode`、`updates-contract`、`user-feedback`），917 个里 5 个失败，都是新测试自己的写法（一处未处理的拒绝、Base UI 开关没有 `disabled` 属性、插件页的「Add」按钮要有插件导航才叫这个名字），已改，现有测试全部通过，峰值 5.8 GB。
+- 变异核对，13 处，在 `skills-host`、`scheduled-tasks-host`、`mcp-host`、`host-command` 上跑，每个测试限时 60 秒，峰值 1.4 GB，全部被拦住：
+  - `settledValue` 换回永不结束：10 个用例失败（不带 key 的 8 个、`host-command` 的具名拒绝、过期预览的释放）；
+  - Skill 页去掉 key：「新代次换新页面」失败；
+  - 定时任务页和 MCP 页去掉 key：只有「新代次那一帧就没有在途」和「草稿随换代丢掉」4 个失败，不带 key 的用例都通过，说明去掉 key 以后，旧结果回来时忙闲照样结束；和上一条合起来，就是「去掉 key 忙闲不卡住」靠的是提交 1，不是 key；
+  - 改动规则失败后不等：「失败的重试也等」失败；启用规则失败后也等：「启用失败后不等」失败；请求规则改成要等：8 个失败；
+  - 不释放过期的预览：对应用例失败；页面自己持有目录刷新：「目录刷新跨页面保留」失败；刷新失败不按代次：「失败属于它的代次」失败；详情遇到过期显示错误：「过期的详情在新代次重读」失败；
+  - 视图把过期当失败显示：5 个不带 key 的用例失败；`ConfirmationNotice` 把 `undefined` 当失败：重置存储的不带 key 用例失败；测试连接过期后不清请求：对应用例失败。
+- 安全代次探针（本地，不提交）：整页 App 上记录启动、进入 Skill 页、安全代次加一、读者版本加一这几步的每次读取和释放，main（`eeda0abe` 的 `frontend/src`）和本分支的序列逐条相同：`1 1 composer 个人` → 进 Skill 页 → `1 1 composer 释放`、`1 1 management 个人` → 安全代次 2 → `1 1 management 释放`、`1 2 management 个人` → 版本 2 → `1 2 management 个人`。
+- 完整 `npm run test:node`（提交 4）：1,982 个用例，1,972 通过、10 跳过、0 失败；新增 22 个（`skills-host` 15、`scheduled-tasks-host` 3、`mcp-host` 3、`host-command` 1）。在看门狗下跑，峰值 8.9 GB，用时 100 秒；每次跑重型测试前都确认过没有别的 `zig`、`node --test` 在跑（Product PR 2a 的会话一直在分批跑 Zig 测试，都在它的空档里跑）。
+- 测试和 `zig fmt` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删。
+- `git diff --stat eeda0abe..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：组装组件不渲染元素，`SkillReadFailure` 渲染原来那段 JSX。
 
 ## 11. 长期文档要改的地方（问题 9）
 
@@ -1333,7 +1428,8 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 ## 13. 看到但不在本方案范围的问题（实施时别顺手改）
 
 - `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。
-- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8），MCP 已在 PR 2 改为丢弃（§10.9）。
+- MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8），MCP 已在 PR 2 改为丢弃（§10.9），Skill 已在 PR 3 改为丢弃（§10.10）。
+- `settledValue` 遇到过期结果时返回一个永不结束的 Promise（PR 1、PR 2 的约定）。两个页面都把忙闲清理放在 `finally` 里（定时任务页的 `setBusy(false)`，MCP 页 8 处，安装卡片也有），过期时这些 `finally` 都不执行，不出错全靠「按代次 key 整页重挂」把旧组件卸掉（12-13 评审方提醒，核实属实）。12-13 用户定改为用具名错误拒绝，放在 PR 3 的第一个提交。**已处理**，见 §10.10。
 - MCP 页面在会话不可用时禁用它的操作，但配置没有生效的横幅里的「Retry connection」和等待授权时的「Cancel」不看 `disabled`（PR 2 时发现）。PR 2 之后这两处在不可用时不再发出命令，点了显示失败（§10.9 差异 3）；按钮要不要在不可用时禁用，是页面的规则，PR 2 没改。
 - `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。PR 1 已做：`services/command-timeout.ts`（§10.8）。
 - 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。12-13 已做，见同一处。

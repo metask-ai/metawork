@@ -47,6 +47,9 @@ const { useHostCommand, useHostCommandPending } = await vite.ssrLoadModule(
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
+const { settledValue, isStaleHostCommand } = await vite.ssrLoadModule(
+  "/src/services/react/settled-value.ts",
+);
 
 test.afterEach(() => cleanup());
 test.after(async () => {
@@ -203,6 +206,53 @@ test("a result from an older generation is stale, and its pending is gone at onc
   assert.deepEqual(await outcome, { kind: "stale" });
   // Begun, never settled: the generation change reset the feedback.
   assert.deepEqual(calls, [["begin", "task-archive:a", "task"]]);
+});
+
+test("a view awaits a command's value or error, and a stale result rejects by name", async (ctx) => {
+  const { view, raise } = await renderCommands(ctx, () => useHostCommand());
+  // What settledValue gave, taken at once, so no rejection goes unhandled.
+  const settle = (call) =>
+    settledValue(view.result.current.run(call)).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+  let result;
+  await act(async () => {
+    result = settle(async () => "done");
+  });
+  assert.deepEqual(await result, { value: "done" });
+  const refused = new Error("refused");
+  await act(async () => {
+    result = settle(async () => {
+      throw refused;
+    });
+  });
+  assert.equal((await result).error, refused);
+  assert.equal(isStaleHostCommand(refused), false);
+
+  const reply = deferred();
+  await act(async () => {
+    result = settle(() => reply.promise);
+  });
+  await raise("onGeneration", "2");
+  await act(async () => reply.resolve("late"));
+  // Rejected, never left pending: the view's cleanup runs on it.
+  const { error } = await Promise.race([
+    result,
+    new Promise((done) =>
+      setTimeout(() => done({ error: "still pending" }), 1000),
+    ),
+  ]);
+  assert.equal(isStaleHostCommand(error), true);
+  assert.equal(error.name, "StaleHostCommandError");
+
+  await raise("onViewSyncFailed", true);
+  await act(async () => {
+    result = settle(async () => "not sent");
+  });
+  const unavailable = await result;
+  assert.ok("error" in unavailable);
+  assert.equal(isStaleHostCommand(unavailable.error), false);
 });
 
 test("exclusive returns busy while one is in flight in this generation", async (ctx) => {

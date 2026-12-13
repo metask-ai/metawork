@@ -1,10 +1,4 @@
 import type { Locale } from "../platform/local-preferences.ts";
-import type {
-  SkillReadScope,
-  SkillReader,
-  SkillImportTarget,
-  SkillImportEffect,
-} from "../contracts/contracts.ts";
 import { PreviewImagePool } from "./preview-image-pool.ts";
 import {
   decodeLegacyCredentials,
@@ -43,7 +37,6 @@ import {
   type WireNewDraft,
 } from "../contracts/drafts.ts";
 import {
-  decodeSkillScope,
   decodeRunProcessPage,
   decodeFileActionResult,
   decodeFileActionCancel,
@@ -114,7 +107,6 @@ import {
   decodeCatalogRefreshResult,
   decodeProjectPinResult,
   decodeWorkspaceRemovalResult,
-  decodeSkillCatalogRefreshResult,
   decodeHostSignalEvent,
   decodeTaskOpenEvent,
   decodePingResponse,
@@ -129,11 +121,6 @@ import {
   decodeTaskApprovalModeResult,
   decodePersistenceRecoveryResult,
   decodeWorkspaceChoice,
-  decodeSkillImportPreview,
-  decodeSkillMutationResult,
-  decodeSkillEnablementResult,
-  decodeSkillExportResult,
-  decodeSkillDetailResult,
   decodeFileChangeDiff,
   decodeAttachmentReleaseResult,
   decodeAttachmentAddBegin,
@@ -153,6 +140,7 @@ import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
 import { McpRequests } from "./requests/mcp.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
+import { SkillRequests } from "./requests/skills.ts";
 export {
   RendererBridgeContractError,
   type RendererBridgeContractErrorCode,
@@ -229,6 +217,11 @@ export class BridgeClient {
   /** The `metawork.mcp` requests. */
   readonly mcp = new McpRequests((command, payload, timeoutMs) =>
     this.invoke(command, payload, timeoutMs),
+  );
+  /** The `metawork.skills` requests. */
+  readonly skills = new SkillRequests(
+    (command, payload, timeoutMs) => this.invoke(command, payload, timeoutMs),
+    () => this.attachmentConnection?.generation,
   );
   constructor(options: BridgeClientOptions = {}) {
     this.bridgeOverride = options.bridge;
@@ -1049,124 +1042,6 @@ export class BridgeClient {
       }),
     );
   }
-  private skillImportTarget(target: SkillImportTarget) {
-    return {
-      kind: target.kind,
-      workspaceId: target.kind === "project" ? target.workspaceId : null,
-      expectedWorkspaceEpoch:
-        target.kind === "project" ? target.workspaceEpoch : null,
-      installId: target.kind === "reimport" ? target.installId : null,
-    };
-  }
-  async chooseSkillImport(
-    kind: "package" | "directory",
-    target: SkillImportTarget,
-  ) {
-    return decodeSkillImportPreview(
-      await this.bridge().invoke(commands.chooseSkillImport, {
-        kind,
-        target: this.skillImportTarget(target),
-      }),
-    );
-  }
-  async prepareSkillImport(
-    previewId: string,
-    preparationRevision: string,
-    target: SkillImportTarget | null,
-  ) {
-    return decodeSkillImportPreview(
-      await this.invoke(commands.prepareSkillImport, {
-        previewId,
-        preparationRevision,
-        target: target === null ? null : this.skillImportTarget(target),
-      }),
-    );
-  }
-  async installSkill(
-    previewId: string,
-    preparationRevision: string,
-    confirmation: SkillImportEffect,
-  ) {
-    return decodeSkillMutationResult(
-      await this.invoke(commands.installSkill, {
-        previewId,
-        preparationRevision,
-        confirmation,
-      }),
-    );
-  }
-  async reimportSkill(
-    previewId: string,
-    preparationRevision: string,
-    confirmation: SkillImportEffect,
-  ) {
-    return decodeSkillMutationResult(
-      await this.invoke(commands.reimportSkill, {
-        previewId,
-        preparationRevision,
-        confirmation,
-      }),
-    );
-  }
-  async uninstallSkill(installId: string) {
-    return decodeSkillMutationResult(
-      await this.invoke(commands.uninstallSkill, { installId }),
-    );
-  }
-  async uninstallExternalSkill(
-    skillId: string,
-    expectedCatalogRevision: string,
-  ) {
-    return decodeSkillMutationResult(
-      await this.invoke(commands.uninstallExternalSkill, {
-        skillId,
-        expectedCatalogRevision,
-      }),
-    );
-  }
-  async retrySkillVerification(installId: string) {
-    return decodeSkillMutationResult(
-      await this.invoke(commands.retrySkill, { installId }),
-    );
-  }
-  async exportSkill(installId: string) {
-    return decodeSkillExportResult(
-      await this.bridge().invoke(commands.exportSkill, { installId }),
-    );
-  }
-  async skillDetail(installId: string) {
-    return decodeSkillDetailResult(
-      await this.invoke(commands.skillDetail, { installId }),
-    );
-  }
-  async setSkillEnabled(
-    target:
-      | {
-          scope: "personal";
-        }
-      | {
-          scope: "project";
-          workspaceId: string;
-          expectedWorkspaceEpoch: string;
-        },
-    skillPolicyKey: string,
-    state: "inherit" | "enabled" | "disabled",
-    expectedCatalogRevision: string,
-    expectedSelectionRevision: string,
-  ) {
-    return decodeSkillEnablementResult(
-      await this.invoke(commands.setSkillEnabled, {
-        scope: target.scope,
-        workspaceId: target.scope === "project" ? target.workspaceId : null,
-        expectedWorkspaceEpoch:
-          target.scope === "project" ? target.expectedWorkspaceEpoch : null,
-        skillPolicyKey,
-        state,
-        expectedCatalogRevision,
-        expectedSelectionRevision,
-      }),
-    );
-  }
   async beginLogin() {
     return decodeAccountCommandResult(
       await this.invoke(commands.accountBeginLogin, {}),
@@ -1610,36 +1485,6 @@ export class BridgeClient {
       operationId,
     );
   }
-  private skillReads: Partial<Record<SkillReader, Promise<unknown>>> = {};
-  readSkillScope(
-    generation: string,
-    securityEpoch: string,
-    reader: SkillReader,
-    scope: SkillReadScope | null,
-  ) {
-    // Release, switch and acquire in renderer order, including across async SDK invocations.
-    const next = (this.skillReads[reader] ?? Promise.resolve()).then(
-      async () => {
-        if (this.attachmentConnection?.generation !== generation) return null;
-        const result = await this.invoke(commands.readSkillScope, {
-          generation,
-          securityEpoch,
-          reader,
-          scope:
-            scope?.kind === "project" ? "workspace" : (scope?.kind ?? "closed"),
-          workspaceId: scope?.kind === "project" ? scope.workspaceId : null,
-          expectedWorkspaceEpoch:
-            scope?.kind === "project" ? scope.workspaceEpoch : null,
-        });
-        return scope ? decodeSkillScope(result, scope, reader) : null;
-      },
-    );
-    this.skillReads[reader] = next.then(
-      () => {},
-      () => {},
-    );
-    return next;
-  }
   async refreshWorkspaceSkillCatalog(
     workspaceId: string,
     expectedWorkspaceEpoch: string,
@@ -1651,11 +1496,6 @@ export class BridgeClient {
       }),
       "workspaceId",
       workspaceId,
-    );
-  }
-  async refreshSkillCatalog() {
-    return decodeSkillCatalogRefreshResult(
-      await this.invoke(commands.refreshSkillCatalog, {}),
     );
   }
   async refreshTaskSkillCatalog(taskId: string, expectedBindingEpoch: string) {
