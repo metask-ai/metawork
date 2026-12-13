@@ -6,7 +6,12 @@ import type {
   McpStdioConnectionInput,
 } from "../../contracts/contracts.ts";
 import type { BridgeClient } from "../../services/client.ts";
-import { useHostClient, useHostSession } from "../../services/react/host.tsx";
+import {
+  useHostCommand,
+  type HostCommandOptions,
+  type HostCommandOutcome,
+} from "../../services/react/host-command.ts";
+import { useHostClient } from "../../services/react/host.tsx";
 
 /** The Host requests of MCP: the narrow port this feature uses. */
 type McpHost = Pick<
@@ -30,58 +35,70 @@ type McpHost = Pick<
   | "refreshMcpCatalog"
 >;
 
+/** What a command that may change the desired configuration returns. */
+type McpChange =
+  McpMutationResult | { outcome: "failed" | "busy" | "unavailable" };
+
 /**
- * How each MCP command reads the committed view after it, as App did:
- * `change` after a change the Host saved to the desired configuration,
- * `publish` after any result, both after a failure too.
+ * A change reads the committed view again when the Host saved one to the
+ * desired configuration, and after a failure.
  */
-function useMcpRefresh() {
-  const { refresh } = useHostSession();
-  // The Host result is already committed. A failed follow-up refresh is
-  // published by the connection owner, never reported as a failed operation.
-  const committedView = () => refresh().catch(() => undefined);
-  return {
-    async change<
-      T extends
-        McpMutationResult | { outcome: "failed" | "busy" | "unavailable" },
-    >(mutation: () => Promise<T>): Promise<T> {
-      try {
-        const result = await mutation();
-        if ("desiredGeneration" in result && result.outcome !== "unchanged")
-          await committedView();
-        return result;
-      } catch (error) {
-        await committedView();
-        throw error;
-      }
-    },
-    async publish<T>(call: () => Promise<T>): Promise<T> {
-      try {
-        const result = await call();
-        await committedView();
-        return result;
-      } catch (error) {
-        await committedView();
-        throw error;
-      }
-    },
-  };
+const change: HostCommandOptions<McpChange> = {
+  refresh: (result) =>
+    "desiredGeneration" in result && result.outcome !== "unchanged",
+  refreshOnError: true,
+};
+/** Test, apply and the catalog refresh read it after any result. */
+const publish: HostCommandOptions<unknown> = {
+  refresh: true,
+  refreshOnError: true,
+};
+/** Probe, authorize and cancelling an authorization read nothing. */
+const request: HostCommandOptions<unknown> = {};
+
+/**
+ * What a view awaits: the command's value, or its error thrown; a command
+ * the session could not take was not sent, and fails. A result of an older
+ * generation never arrives: the view that awaits it belongs to that
+ * generation (the feature keys it by generation), so nothing after its
+ * await may run.
+ */
+async function settledValue<T>(
+  outcome: Promise<HostCommandOutcome<T>>,
+): Promise<T> {
+  const result = await outcome;
+  switch (result.kind) {
+    case "settled":
+      return result.value;
+    case "failed":
+      throw result.error;
+    case "stale":
+      return new Promise<T>(() => undefined);
+    case "busy":
+    case "unavailable":
+      throw new Error("The Host session cannot take the command now");
+  }
 }
 
-/** The commands of an MCP installation card. */
-export function useMcpInstallationCommands() {
-  const client: McpHost = useHostClient();
-  const refresh = useMcpRefresh();
+type Send<T> = <R extends T>(call: () => Promise<R>) => Promise<R>;
+
+/** Sends commands through one useHostCommand, as a view awaits them. */
+function useSend<T>(options: HostCommandOptions<T>): Send<T> {
+  const command = useHostCommand(options);
+  return (call) => settledValue(command.run(call));
+}
+
+function installationCommands(client: McpHost, send: Send<McpChange>) {
   return {
     cancelInstallation: (id: string, revision: string) =>
-      refresh.change(() => client.cancelMcpInstallation(id, revision)),
+      send(() => client.cancelMcpInstallation(id, revision)),
     captureInstallation: (
       generation: string,
       id: string,
       slot: string,
       secret: string,
     ) =>
-      refresh.change(() =>
+      send(() =>
         client.captureMcpSecret(
           generation,
           id,
@@ -92,6 +109,12 @@ export function useMcpInstallationCommands() {
   };
 }
 
+/** The commands of an MCP installation card. */
+export function useMcpInstallationCommands() {
+  const client: McpHost = useHostClient();
+  return installationCommands(client, useSend(change));
+}
+
 /**
  * The commands of the MCP page. Each one that may change the desired
  * configuration names the generation of it the page read, which the Host
@@ -99,22 +122,26 @@ export function useMcpInstallationCommands() {
  */
 export function useMcpCommands() {
   const client: McpHost = useHostClient();
-  const refresh = useMcpRefresh();
-  const installation = useMcpInstallationCommands();
+  const changed = useSend(change);
+  const published = useSend(publish);
+  const requested = useSend(request);
   return {
-    ...installation,
+    ...installationCommands(client, changed),
     probeHttpDraft: (
       generation: string,
       displayName: string,
       endpoint: string,
-    ) => client.probeMcpHttpDraft(generation, displayName, endpoint),
+    ) =>
+      requested(() =>
+        client.probeMcpHttpDraft(generation, displayName, endpoint),
+      ),
     verifyAndAddHttpDraft: (
       generation: string,
       displayName: string,
       endpoint: string,
       headers: McpHttpDraftHeader[],
     ) =>
-      refresh.change(() =>
+      changed(() =>
         client.verifyAndAddMcpHttpDraft(
           generation,
           displayName,
@@ -123,13 +150,13 @@ export function useMcpCommands() {
         ),
       ),
     createOAuthHttp: (generation: string, input: McpHttpConnectionInput) =>
-      refresh.change(() => client.createMcpHttpServer(generation, input)),
+      changed(() => client.createMcpHttpServer(generation, input)),
     updateStdio: (
       generation: string,
       serverId: string,
       input: McpStdioConnectionInput,
     ) =>
-      refresh.change(() =>
+      changed(() =>
         client.updateMcpStdioConnection(generation, serverId, input),
       ),
     updateHttp: (
@@ -137,46 +164,40 @@ export function useMcpCommands() {
       serverId: string,
       input: McpHttpConnectionInput,
     ) =>
-      refresh.change(() =>
+      changed(() =>
         client.updateMcpHttpConnection(generation, serverId, input),
       ),
     rename: (generation: string, serverId: string, displayName: string) =>
-      refresh.change(() =>
-        client.renameMcpServer(generation, serverId, displayName),
-      ),
+      changed(() => client.renameMcpServer(generation, serverId, displayName)),
     approve: (generation: string, serverId: string) =>
-      refresh.change(() => client.approveMcpConnection(generation, serverId)),
+      changed(() => client.approveMcpConnection(generation, serverId)),
     captureSecret: (
       generation: string,
       serverId: string,
       slot: McpSecretSlot,
       secret: string,
     ) =>
-      refresh.change(() =>
+      changed(() =>
         client.captureMcpSecret(generation, serverId, slot, secret),
       ),
     authorize: (generation: string, serverId: string) =>
-      client.authorizeMcpOAuth(generation, serverId),
+      requested(() => client.authorizeMcpOAuth(generation, serverId)),
     cancelAuthorization: (operationId: string) =>
-      client.cancelMcpAuthorization(operationId),
+      requested(() => client.cancelMcpAuthorization(operationId)),
     setEnabled: (generation: string, serverId: string, enabled: boolean) =>
-      refresh.change(() =>
-        client.setMcpServerEnabled(generation, serverId, enabled),
-      ),
+      changed(() => client.setMcpServerEnabled(generation, serverId, enabled)),
     setAllowedTools: (
       generation: string,
       serverId: string,
       toolNames: string[],
     ) =>
-      refresh.change(() =>
-        client.setMcpAllowedTools(generation, serverId, toolNames),
-      ),
+      changed(() => client.setMcpAllowedTools(generation, serverId, toolNames)),
     remove: (generation: string, serverId: string) =>
-      refresh.change(() => client.removeMcpServer(generation, serverId)),
+      changed(() => client.removeMcpServer(generation, serverId)),
     test: (generation: string, serverId: string) =>
-      refresh.publish(() => client.testMcpConnection(generation, serverId)),
+      published(() => client.testMcpConnection(generation, serverId)),
     apply: (serverId?: string) =>
-      refresh.publish(() => client.applyMcpConfiguration(serverId)),
-    refresh: () => refresh.publish(() => client.refreshMcpCatalog()),
+      published(() => client.applyMcpConfiguration(serverId)),
+    refresh: () => published(() => client.refreshMcpCatalog()),
   };
 }

@@ -9,6 +9,12 @@ import { useMcpCommands } from "./hooks.ts";
  * The MCP page as the app mounts it: the committed snapshot, the session
  * and the Host commands. The app hands in what the plugin pages share: their
  * navigation, their loading page and their search.
+ *
+ * The page belongs to one connection generation. A new one shows a page of
+ * its own, keyed by it, which is what clearing the snapshot at a generation
+ * change already did whenever it rendered between the two generations: what
+ * the old page had in flight, open or typed goes with it. The result of a
+ * command the old page sent never reaches it (hooks.ts).
  */
 export function McpManagement({
   pluginNavigation,
@@ -23,11 +29,12 @@ export function McpManagement({
   onQuery: (query: string) => void;
 }) {
   const snapshot = useStore(snapshotStore);
-  const { unavailable } = useHostSession();
+  const { generation, unavailable } = useHostSession();
   const commands = useMcpCommands();
   if (!snapshot?.mcp) return loading;
   return (
     <McpPage
+      key={generation}
       pluginNavigation={pluginNavigation}
       management={snapshot.mcp}
       installationOperations={snapshot.mcpInstallation.operations}
