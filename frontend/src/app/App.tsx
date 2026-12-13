@@ -11,7 +11,6 @@ import {
   conversationFileReferable,
   conversationFiles,
 } from "./conversation-files.ts";
-import { editCustomModel } from "./edit-custom-model.ts";
 import { notificationTextRegistration } from "../features/tasks/notification-text.ts";
 import {
   SkillMessageBody,
@@ -241,10 +240,7 @@ import {
   useHostConnection,
   useHostSession,
 } from "../services/react/host.tsx";
-import {
-  useHostCommand,
-  useHostCommandPending,
-} from "../services/react/host-command.ts";
+import { useHostCommandPending } from "../services/react/host-command.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -274,7 +270,6 @@ import type {
   ApprovalMode,
   AppSnapshot,
   UiResponsePayload,
-  ReasoningEffort,
 } from "../contracts/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
@@ -298,27 +293,26 @@ import type {
   ShellRoute,
 } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
-import {
-  readyModelOptions,
-  modelOptionId,
-} from "../stores/new-task-model-selection.ts";
+import { modelOptionId } from "../stores/new-task-model-selection.ts";
 import {
   taskModelCandidates,
   taskModelSelectionPolicy,
 } from "./task-model-selection.ts";
 import { AttachmentRemovalCoordinator } from "./attachment-removal.ts";
 import {
-  customModelsUnavailableNotice,
   metaskAdmission,
-  modelSetupNotice,
-  supportsCustomProviders,
   type ModelSetupAction,
 } from "../stores/model-setup.ts";
 import {
   ModelSetupDialog,
-  ModelSetupNotice,
+  ModelSetupNotices,
   modelSetupMessage,
 } from "../features/models/ModelSetup.tsx";
+import {
+  useModelConfiguration,
+  useModelSetup,
+  useReasoningEffort,
+} from "../features/models/hooks.ts";
 import { useHostSettings } from "./host-settings.ts";
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -454,11 +448,6 @@ function AppContent() {
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [modelSetupOpen, setModelSetupOpen] = useState(false);
-  // Handled in this window before the Host has recorded it.
-  const [modelSetupDismissed, setModelSetupDismissed] = useState(false);
-  const modelSetupReturnFocus = useRef<HTMLElement | null>(null);
-  const [modelSetupComposing, setModelSetupComposing] = useState(false);
   const settingsRestoreFocus = useRef<HTMLElement | null>(null);
   const [settingsFocus, setSettingsFocus] =
     useState<SettingsFocusTarget>("title");
@@ -550,13 +539,10 @@ function AppContent() {
   const accountBusy = useHostCommandPending("account");
   const accountCancelBusy = useHostCommandPending("account.cancel");
   const updateControls = useUpdateControls();
-  // The model configuration commands: custom providers, the catalog
-  // refresh, the defaults. One at a time, under the shared key other
-  // features watch; useHostCommand owns their generation checks.
-  const executionCommand = useHostCommand<{
-    accepted: boolean;
-    errorCode: string;
-  }>({ exclusive: true, refresh: true, refreshOnError: true });
+  // The model configuration commands: user-added models, the catalog
+  // refresh, the reset. The models feature runs them under the shared key
+  // `models.configuration`, which the Settings page observes.
+  const modelConfiguration = useModelConfiguration(feedbackWriter);
   const executionBusy = useHostCommandPending("models.configuration");
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
@@ -609,7 +595,7 @@ function AppContent() {
     approvalRequestsRef.current.view(),
   );
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
-  const [reasoningEffortPending, setReasoningEffortPending] = useState(false);
+  const reasoningEffort = useReasoningEffort();
   const {
     generation: bridgeGeneration,
     ready: bridgeReady,
@@ -639,11 +625,6 @@ function AppContent() {
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // Transition T4: old credentials the identity migration left for the user.
   const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
-  // The Host keeps whether the introduction was handled. Until it answers,
-  // the introduction does not open on its own.
-  const modelSetupHandled =
-    modelSetupDismissed ||
-    (hostSettings.settings?.modelSetupIntroduced ?? true);
   // Stable for the life of the client, so the editor loads once per visit.
   const globalInstructions = useMemo(
     () => ({
@@ -2034,133 +2015,29 @@ function AppContent() {
     : null;
   const selectedModelLabel =
     newTaskModelState.selectedModelLabel || t("account.choose_model");
-  const hasReadyModels = useMemo(
-    () =>
-      [...snapshot.models.providers, ...snapshot.models.customProviders].some(
-        (provider) =>
-          readyModelOptions(snapshot.models, provider.id).length > 0,
-      ),
-    [snapshot.models],
-  );
-  const customProvidersAvailable = supportsCustomProviders({
-    management: snapshot.capabilities.customProviderManagement,
-    secretCapture: snapshot.capabilities.customProviderSecretCapture,
-    modelTest: snapshot.capabilities.customModelTest,
-  });
-  const setupNotice =
-    bridgeUnavailable || !newTaskDraftActive
-      ? null
-      : modelSetupNotice({
-          account: snapshot.account,
-          models: snapshot.models,
-          admission: snapshot.newTaskAdmission,
-          selected:
-            newTaskModelState.intent?.targetModelRef ??
-            newTaskRequestedModel ??
-            snapshot.models.defaultSelection,
-          valid: newTaskModelState.valid,
-          hasReadyModels,
-          customProvidersAvailable,
-          schedulesAvailable:
-            snapshot.capabilities.scheduledTasks ||
-            snapshot.capabilities.scheduledTaskRecoveryAvailable,
-        });
-  const customModelsNotice =
-    bridgeUnavailable ||
-    !newTaskDraftActive ||
-    setupNotice?.reason === "persistence"
-      ? null
-      : customModelsUnavailableNotice(snapshot.models);
-  function rememberModelSetupIntroduction() {
-    if (modelSetupHandled) return;
-    setModelSetupDismissed(true);
-    void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {});
-  }
-  function finishModelSetupIntroduction() {
-    rememberModelSetupIntroduction();
-    setModelSetupOpen(false);
-  }
-  function openModelSetup() {
-    modelSetupReturnFocus.current =
-      document.activeElement instanceof HTMLElement &&
-      document.activeElement !== document.body
-        ? document.activeElement
-        : composer.current;
-    setModelSetupOpen(true);
-  }
-  useEffect(() => {
-    const start = () => setModelSetupComposing(true);
-    const end = () => setModelSetupComposing(false);
-    document.addEventListener("compositionstart", start);
-    document.addEventListener("compositionend", end);
-    return () => {
-      document.removeEventListener("compositionstart", start);
-      document.removeEventListener("compositionend", end);
-    };
-  }, []);
-  useEffect(() => {
-    if (bridgeUnavailable) return;
-    if (hasReadyModels || newTaskModelState.valid) {
-      rememberModelSetupIntroduction();
-      // Available alternatives suppress automatic onboarding; they do not
-      // dismiss a dialog the user opened to resolve an unusable selection.
-      if (newTaskModelState.valid && modelSetupOpen) setModelSetupOpen(false);
-      return;
-    }
-    if (
-      modelSetupHandled ||
-      modelSetupOpen ||
-      route !== "workbench" ||
-      !newTaskDraftActive ||
-      settingsOpen ||
-      searchOpen ||
-      confirmDelete ||
-      accountBusy ||
-      executionBusy ||
-      modelSetupComposing ||
-      composerDraftHasContent(composerDraft) ||
-      document.querySelector(
-        '[role="dialog"], [role="alertdialog"], [role="menu"]',
-      ) ||
-      snapshot.account.state !== "signed_out" ||
-      (snapshot.account.errorCode !== "none" &&
-        snapshot.account.errorCode !== "user_cancelled") ||
-      snapshot.models.customProviders.length > 0 ||
-      snapshot.capabilities.scheduledTaskRecoveryAvailable ||
-      newTaskRequestedModel !== null ||
-      (setupNotice?.action !== "start" && setupNotice?.action !== "login")
-    )
-      return;
-    openModelSetup();
-  }, [
-    bridgeUnavailable,
-    hasReadyModels,
-    newTaskModelState.valid,
-    modelSetupHandled,
-    modelSetupOpen,
-    route,
+  const modelSetup = useModelSetup({
+    snapshot,
+    newTaskModel: newTaskModelState,
+    requestedModel: newTaskRequestedModel,
     newTaskDraftActive,
+    route,
     settingsOpen,
     searchOpen,
     confirmDelete,
-    accountBusy,
-    executionBusy,
-    modelSetupComposing,
-    composerDraft,
-    snapshot.account.state,
-    snapshot.account.errorCode,
-    snapshot.models.customProviders.length,
-    snapshot.capabilities.scheduledTaskRecoveryAvailable,
-    newTaskRequestedModel,
-    setupNotice?.action,
-  ]);
+    draft: composerDraft,
+    draftHasContent: composerDraftHasContent,
+    introduced: hostSettings.settings?.modelSetupIntroduced ?? true,
+    recordIntroduction: () =>
+      void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {}),
+    composer,
+  });
   function runModelSetupAction(action: ModelSetupAction) {
     switch (action) {
       case "start":
-        openModelSetup();
+        modelSetup.openSetup();
         break;
       case "login":
-        finishModelSetupIntroduction();
+        modelSetup.finish();
         account.beginLogin();
         break;
       case "cancel":
@@ -2170,22 +2047,7 @@ function AppContent() {
         account.retryRefresh();
         break;
       case "refresh":
-        {
-          const token = beginOperationFeedback("models:catalog", {
-            scope: "execution",
-          });
-          void runExecutionCommand(() => client.refreshModelsCatalog()).then(
-            (accepted) =>
-              settleOperationFeedback(
-                token,
-                accepted
-                  ? null
-                  : attentionStatus("model_setup.catalog_failed", {
-                      scope: "execution",
-                    }),
-              ),
-          );
-        }
+        modelConfiguration.refreshCatalog();
         break;
       case "choose_model":
         composerModelTrigger.current?.focus();
@@ -2254,7 +2116,7 @@ function AppContent() {
     const request = notificationRequest.current;
     setNotificationTarget(null);
     setSettingsOpen(false);
-    setModelSetupOpen(false);
+    modelSetup.hide();
     closeGlobalSearch("external");
     setRoute("workbench");
     pendingTaskSelection.current = target.taskId;
@@ -2567,7 +2429,7 @@ function AppContent() {
       const key = event.key.toLowerCase();
       if (key !== "k" && key !== "n") return;
       event.preventDefault();
-      if (bridgeUnavailable || modelSetupOpen || renameEditor) return;
+      if (bridgeUnavailable || modelSetup.open || renameEditor) return;
       if (key === "k") {
         openGlobalSearch();
       } else {
@@ -2579,7 +2441,7 @@ function AppContent() {
   }, [
     beginNewTask,
     bridgeUnavailable,
-    modelSetupOpen,
+    modelSetup.open,
     openGlobalSearch,
     renameEditor,
   ]);
@@ -2747,17 +2609,6 @@ function AppContent() {
       return next;
     });
   }
-  async function runExecutionCommand(
-    invoke: () => Promise<{
-      accepted: boolean;
-      errorCode: string;
-    }>,
-  ) {
-    const outcome = await executionCommand.run(invoke, {
-      key: "models.configuration",
-    });
-    return outcome.kind === "settled" && outcome.value.accepted;
-  }
   async function mutateAutomaticWorkspaceRoot(
     invoke: () => Promise<{
       outcome: "applied" | "cancelled";
@@ -2854,46 +2705,6 @@ function AppContent() {
       }
     } catch {
       /* The connection owns failed observation. */
-    }
-  }
-  async function setModelReasoningEffort(effort: ReasoningEffort) {
-    const option = composerModelOption;
-    if (!option?.reasoningEffort || bridgeUnavailable || reasoningEffortPending)
-      return;
-    const audience = { scope: "execution" } as const;
-    const feedbackToken = beginOperationFeedback(
-      `model-effort:${option.selectionId}`,
-      audience,
-    );
-    setReasoningEffortPending(true);
-    try {
-      const result = await client.setModelReasoningEffort(
-        option.modelRef,
-        effort,
-      );
-      await refreshCommittedView();
-      settleOperationFeedback(
-        feedbackToken,
-        result.accepted
-          ? null
-          : attentionStatus(
-              result.errorCode === "unavailable"
-                ? "model_picker.effort_unavailable"
-                : "model_picker.effort_not_saved",
-              audience,
-            ),
-      );
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      settleOperationFeedback(
-        feedbackToken,
-        attentionStatus("model_picker.effort_not_saved", audience, {
-          diagnostic: errorText(error),
-        }),
-        snapshot.securityEpoch,
-      );
-    } finally {
-      setReasoningEffortPending(false);
     }
   }
   async function selectModelForTask(selectionId: string) {
@@ -3226,12 +3037,12 @@ function AppContent() {
     setRoute(destination);
   }
   function openSettings(target: SettingsFocusTarget = "title") {
-    if (modelSetupOpen) {
-      modelSetupReturnFocus.current = null;
-      finishModelSetupIntroduction();
+    if (modelSetup.open) {
+      modelSetup.returnFocus.current = null;
+      modelSetup.finish();
     }
     if (!settingsOpen) {
-      settingsRestoreFocus.current = modelSetupOpen
+      settingsRestoreFocus.current = modelSetup.open
         ? composer.current
         : document.activeElement instanceof HTMLElement
           ? document.activeElement
@@ -5463,7 +5274,7 @@ function AppContent() {
         workspaceSelectionPending={taskIdentityPending || handoffLocked}
         modelLabel={
           newTaskDraftActive
-            ? setupNotice?.action === "start" &&
+            ? modelSetup.notice?.action === "start" &&
               !newTaskModelState.selectedModelLabel
               ? t("model_setup.unconfigured")
               : selectedModelLabel
@@ -5502,8 +5313,8 @@ function AppContent() {
             : taskModelPolicy.pending
         }
         modelContextTitle={
-          setupNotice
-            ? t(modelSetupMessage(setupNotice))
+          modelSetup.notice
+            ? t(modelSetupMessage(modelSetup.notice))
             : newTaskDraftActive &&
                 newTaskRequestedModel !== null &&
                 !newTaskModelState.valid
@@ -5522,34 +5333,10 @@ function AppContent() {
                     )
         }
         modelNotice={
-          <>
-            {setupNotice && (
-              <ModelSetupNotice
-                notice={setupNotice}
-                disabled={
-                  bridgeUnavailable ||
-                  accountBusy ||
-                  executionBusy ||
-                  accountCancelBusy ||
-                  (setupNotice.action === "confirm" &&
-                    !snapshot.account.actions.retry)
-                }
-                onAction={runModelSetupAction}
-                onChooseSetup={
-                  setupNotice.action === "login" && customProvidersAvailable
-                    ? openModelSetup
-                    : undefined
-                }
-              />
-            )}
-            {customModelsNotice && (
-              <ModelSetupNotice
-                notice={customModelsNotice}
-                disabled={bridgeUnavailable || executionBusy}
-                onAction={runModelSetupAction}
-              />
-            )}
-          </>
+          <ModelSetupNotices
+            setup={modelSetup}
+            onAction={runModelSetupAction}
+          />
         }
         actionDisabled={appMutationDisabled || workspaceBusy}
         stopAction={
@@ -5630,9 +5417,9 @@ function AppContent() {
           void selectModelForTask(id);
         }}
         reasoningEffort={composerModelOption?.reasoningEffort ?? null}
-        reasoningEffortPending={reasoningEffortPending}
+        reasoningEffortPending={reasoningEffort.pending}
         onSelectReasoningEffort={(effort) =>
-          void setModelReasoningEffort(effort)
+          void reasoningEffort.select(composerModelOption, effort)
         }
       />
     </>
@@ -6406,9 +6193,7 @@ function AppContent() {
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
             onBack={closeSettings}
             onResetModels={() =>
-              runExecutionCommand(() =>
-                client.resetModelsStore(snapshot.revision),
-              )
+              modelConfiguration.resetStore(snapshot.revision)
             }
             onChooseAutomaticWorkspaceRoot={(expectedGeneration) =>
               mutateAutomaticWorkspaceRoot(() =>
@@ -6426,68 +6211,13 @@ function AppContent() {
               )
             }
             onCancel={account.cancel}
-            onCreateCustomProvider={(input) =>
-              runExecutionCommand(() => client.createCustomProvider(input))
+            onCreateCustomProvider={modelConfiguration.createCustomProvider}
+            onCreateBuiltinProvider={modelConfiguration.createBuiltinProvider}
+            onSaveCustomModel={(input) =>
+              modelConfiguration.saveCustomModel(snapshot.models, input)
             }
-            onCreateBuiltinProvider={(input) =>
-              runExecutionCommand(() => client.createBuiltinProvider(input))
-            }
-            onSaveCustomModel={async (input) => {
-              let outcome: Awaited<ReturnType<typeof editCustomModel>> = {
-                accepted: false,
-                applied: [],
-                source: null,
-                modelId: input.modelId,
-                reviewRequired: true,
-              };
-              await runExecutionCommand(async () => {
-                outcome = await editCustomModel(
-                  client,
-                  snapshot.models,
-                  async () => {
-                    await refreshSnapshot();
-                    return snapshotStore.get()?.models ?? null;
-                  },
-                  input,
-                );
-                return {
-                  accepted: outcome.accepted,
-                  errorCode: outcome.accepted ? "none" : "invalid_provider",
-                };
-              });
-              return outcome;
-            }}
-            onRemoveCustomModel={(
-              providerId,
-              providerRevision,
-              catalogGeneration,
-              modelId,
-            ) =>
-              runExecutionCommand(() =>
-                client.removeCustomModel({
-                  selection: { sourceId: providerId, modelId },
-                  expectedProviderRevision: providerRevision,
-                  expectedCatalogGeneration: catalogGeneration,
-                }),
-              )
-            }
-            onTestCustomModel={(
-              providerId,
-              revision,
-              modelId,
-              sourceGeneration,
-              catalogGeneration,
-            ) =>
-              runExecutionCommand(() =>
-                client.testCustomModel(
-                  providerId,
-                  revision,
-                  modelId,
-                  sourceGeneration,
-                  catalogGeneration,
-                ),
-              )
-            }
+            onRemoveCustomModel={modelConfiguration.removeCustomModel}
+            onTestCustomModel={modelConfiguration.testCustomModel}
             onBeginLogin={account.beginLogin}
             onRetryRefresh={account.retryRefresh}
             onRefreshAccountSummary={account.refreshSummary}
@@ -6770,18 +6500,11 @@ function AppContent() {
         onSelect={selectSearchResult}
       />
       <ModelSetupDialog
-        open={
-          modelSetupOpen &&
-          route === "workbench" &&
-          newTaskDraftActive &&
-          !settingsOpen &&
-          !searchOpen &&
-          !bridgeUnavailable
-        }
-        customProvidersAvailable={customProvidersAvailable}
-        returnFocus={modelSetupReturnFocus}
-        disabled={accountBusy || executionBusy}
-        onClose={finishModelSetupIntroduction}
+        open={modelSetup.dialogOpen}
+        customProvidersAvailable={modelSetup.customProvidersAvailable}
+        returnFocus={modelSetup.returnFocus}
+        disabled={modelSetup.disabled}
+        onClose={modelSetup.finish}
         onLogin={() => runModelSetupAction("login")}
         onConfigure={() => openSettings("models")}
       />
@@ -6789,7 +6512,7 @@ function AppContent() {
         control={legacyImport}
         open={
           route === "workbench" &&
-          !modelSetupOpen &&
+          !modelSetup.open &&
           !settingsOpen &&
           !searchOpen &&
           !bridgeUnavailable

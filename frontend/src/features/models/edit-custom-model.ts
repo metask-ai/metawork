@@ -1,14 +1,17 @@
-import type { BridgeClient } from "../services/client.ts";
-import type { CustomProviderView, ModelsView } from "../contracts/contracts.ts";
+import type { ModelRequests } from "../../services/requests/models.ts";
+import type {
+  CustomProviderView,
+  ModelsView,
+} from "../../contracts/contracts.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,
   ModelEditPart,
-} from "../features/settings/CustomModelsSettings.tsx";
-import { declareImageInput } from "../features/settings/model-declaration.ts";
+} from "../../stores/custom-model-edit.ts";
+import { declareImageInput } from "../../stores/model-declaration.ts";
 
 type Client = Pick<
-  BridgeClient,
+  ModelRequests,
   | "updateCustomProvider"
   | "replaceCustomProviderCredential"
   | "replaceCustomModel"

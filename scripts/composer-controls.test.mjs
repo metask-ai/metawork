@@ -6,7 +6,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, createRef, useLayoutEffect, useState } from "react";
 import { createServer } from "vite";
-import { emptyModelMetadata } from "../frontend/src/features/settings/model-declaration.ts";
+import { emptyModelMetadata } from "../frontend/src/stores/model-declaration.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,

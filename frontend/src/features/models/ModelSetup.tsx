@@ -8,6 +8,7 @@ import type {
   ModelSetupAction,
   ModelSetupNotice as Notice,
 } from "../../stores/model-setup.ts";
+import type { ModelSetup } from "./hooks.ts";
 
 const actionLabels: Record<ModelSetupAction, MessageId> = {
   start: "model_setup.start",
@@ -87,6 +88,39 @@ export function ModelSetupNotice({
         </Button>
       )}
     </div>
+  );
+}
+
+/** The model setup's notices under the New task draft's input. */
+export function ModelSetupNotices({
+  setup,
+  onAction,
+}: {
+  setup: ModelSetup;
+  onAction: (action: ModelSetupAction) => void;
+}) {
+  return (
+    <>
+      {setup.notice && (
+        <ModelSetupNotice
+          notice={setup.notice}
+          disabled={setup.noticeDisabled}
+          onAction={onAction}
+          onChooseSetup={
+            setup.notice.action === "login" && setup.customProvidersAvailable
+              ? setup.openSetup
+              : undefined
+          }
+        />
+      )}
+      {setup.customModelsNotice && (
+        <ModelSetupNotice
+          notice={setup.customModelsNotice}
+          disabled={setup.customModelsNoticeDisabled}
+          onAction={onAction}
+        />
+      )}
+    </>
   );
 }
 

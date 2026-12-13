@@ -51,10 +51,6 @@ const readyAutomaticWorkspaceRoot = {
   canRetry: false,
 };
 
-const appSource = readFileSync(
-  new URL("../frontend/src/app/App.tsx", import.meta.url),
-  "utf8",
-);
 const accountCommandsSource = readFileSync(
   new URL("../frontend/src/features/account/hooks.ts", import.meta.url),
   "utf8",
@@ -611,12 +607,11 @@ test("Models without a persistence capability do not offer destructive reset", (
 test("Execution commands never enter the Account busy or error scope", () => {
   assert.doesNotMatch(
     accountCommandsSource,
-    /runAccountCommand\(\(\) =>\s*client\.(?:refreshModelsCatalog|configureMetaskSelection|selectModelsDefault|createCustomProvider|updateCustomProvider|replaceCustomProviderCredential|removeCustomProvider|testCustomModel)/,
+    /runAccountCommand\(\(\) =>\s*client\.models\./,
   );
-  assert.match(
-    appSource,
-    /runExecutionCommand\(\(\) =>\s*client\.createCustomProvider/,
-  );
+  // That the model configuration runs under its own key, and not under
+  // `account`, is models-host's "a configuration command holds
+  // models.configuration, not account, and one runs at a time".
 });
 
 test("authorization has one cancel path and no reopen or reauthenticate branch", () => {

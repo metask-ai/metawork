@@ -754,7 +754,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 2 | **12-13 已做，实施记录见 §10.9。** MCP | 17 个命令，内部耦合低（实际是 18 个调用点、三种刷新规则，见 §10.9）。从别处进来的只有任务视图里的安装卡片（slot 留在 app）和插件页共用的搜索词 | −200（实际 −184） |
 | 3 | **12-13 已做，实施记录见 §10.10。** Skill（管理页） | 管理页约 165 行。输入框里的 Skill 目录由 app 调 skills 的公开 hook 再传给输入框，等输入框那个 PR 再动 | −170 ~ −200（实际 −125：「使用 Skill」的跨功能回调和目录刷新的状态仍由 app 持有，见 §10.10） |
 | 4 | **12-13 已做，实施记录见 §10.11。** 账号加更新 | 账号操作的进行中状态改成登记 key `account` 和 `account.cancel`，模型和设置页改为观察这两个 key | −340 ~ −370（实际 −284：账号反馈的显示和设置页的接线仍在 App，见 §10.11） |
-| 5 | 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580 |
+| 5 | **12-13 已做，实施记录见 §10.12。** 模型 | 依赖 PR 4 的 key。包括模型设置对话框和自动打开、自定义 Provider、推理强度。输入框里的模型 props 先留着 | −450 ~ −580（实际 −277：设置页里模型那一节的接线、输入框的模型 props、Task 的模型选择和 `runModelSetupAction` 的跨功能分派仍在 App，见 §10.12） |
 | 6 | 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层） |
 | 7 | 审批 | 必须在审批第 2 步之后。约 115 行 | −115 |
 | 8 | 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250 |
@@ -794,8 +794,9 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `frontend-boundaries:267` | `composerWorkspaceId`、`selectedTaskSummary` | 15 |
 | `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6 |
 | `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4（已做：取消的两条改成 `account-host` 的行为测试「an operation holds `account` and a cancellation `account.cancel`, one of each at a time」；超时那条守的是 App 里的 `reconcileCommandTimeout`，不是账号，留在 App，见 §10.11） |
-| `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4（`:619` 已做：改成 `feedback-interaction` 的行为测试「opening Account settings sends no account command」；`:607` 的第一条随 `runAccountCommand` 改读 `features/account/hooks.ts`，第二条仍归 PR 5，见 §10.11） |
-| `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 5 或 15 |
+| `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4（`:619` 已做：改成 `feedback-interaction` 的行为测试「opening Account settings sends no account command」；`:607` 的第一条随 `runAccountCommand` 改读 `features/account/hooks.ts`，见 §10.11。第二条 PR 5 已做：改成 `models-host` 的行为测试「a configuration command holds models.configuration, not account, and one runs at a time」；第一条的正则随 D13 改为 `client\.models\.`，见 §10.12） |
+| `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 15（PR 5 没动输入框的模型 props，断言照样成立，见 §10.12） |
+| `architecture-boundaries`「Product Models owns custom providers independently of Account」 | `client.ts` 里有 `apiKey: string`（12-13 PR 5 时发现，原表漏了） | 5（已做：自定义 Provider 的请求搬进 `services/requests/models.ts`，改读那个文件，见 §10.12） |
 | `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management；已做，改读 `McpManagement.tsx`，见 §10.9）、9 |
 | `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3（已做：改读 `features/skills/SkillsManagement.tsx`，另断言 App 的 Skill 路由挂的是 `<SkillsManagement`；`commitSkillMutation` 的刷新规则改成 `skills-host` 的行为测试，见 §10.10） |
 | `task-completion-receipt:71` | `setCompletionAcknowledgementFailure(key)`、`task: newTaskDraftActive ? null : activeTask` | 9 |
@@ -1523,6 +1524,118 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 完整运行在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删。
 - `git diff --stat 868fc3ba..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：视图和它们的 props 没改，App 渲染的 JSX 只是回调换成了功能 hook 的函数。
 
+### 10.12 功能迁移 5 实施记录：模型（12-13，基于 main `b24125ea`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `refactor(renderer): share the custom model declaration through stores/`：`features/settings/model-declaration.ts` 原样移到 `stores/`；编辑自定义模型的输入输出类型（`ModelEditPart`、`CustomModelEditInput`、`CustomModelEditResult`）从 `CustomModelsSettings.tsx` 原样移到新的 `stores/custom-model-edit.ts`。理由见「共享层」。
+2. `refactor(renderer): move the model commands out of App`：纯搬动。模型的命令、进行中、反馈和模型设置对话框进 `features/models/hooks.ts`；`app/edit-custom-model.ts` 移到 `features/models/`。新测试文件 `models-host` 钉住 main 的规则。R10：58 → 51，`app/edit-custom-model.ts` 出表。
+3. `refactor(renderer): run the model commands through useHostCommand`：配置命令经 `settledValue` 交给视图，推理强度改用 `useHostCommand`；三条代次语义差异的测试。
+4. `refactor(renderer): move the model requests into services/requests`：D13 的第六个命名空间 `services/requests/models.ts`。
+5. 本节、§10.1 第 5 行、§10.3、§13。
+
+**清点**（核对 main `b24125ea` 的 App 代码）：
+- 模型的请求一共 13 个，都在 Host 命名空间 `metawork.models` 下。App 用到 7 个：目录刷新、重置、建自定义 Provider、建内置 Provider、删模型、测模型、推理强度。编辑模型另经 `app/edit-custom-model.ts` 用 3 个（改地址、换 API Key、替换模型）。`updateBuiltinProviderBaseUrl`、`removeCustomProvider`、`addCustomModel` 产品代码没用，只有 `bridge-client` 测试调用，属于同一个命名空间，一起搬了。
+- `runExecutionCommand`（PR D 的试点，§10.7）有 7 个调用点：目录刷新（`runModelSetupAction("refresh")`，模型设置提示和任务里「Retry model refresh」两处入口）、重置、建自定义 Provider、建内置 Provider、改模型、删模型、测模型。
+- 推理强度 `setModelReasoningEffort` 是手写的：自己的 `reasoningEffortPending`，没有代次判断，换代不清进行中。
+- 模型设置：对话框的 4 个状态（打开、本窗口已处理、焦点回退、输入法组合中）、`modelSetupHandled`、4 个派生（`hasReadyModels`、`customProvidersAvailable`、`setupNotice`、`customModelsNotice`）、3 个函数、输入法监听和自动打开的 effect、提示和对话框的渲染。
+- 不在本 PR 的：`selectModelForTask`（Task 的模型选择，登记 key `task:<id>`，归 PR 10）；输入框的模型 props（`modelLabel`、`modelOptions`、`modelEditable`、`onSelectModel` 等，归 PR 15）；`new-task-model-selection.ts`、`task-model-selection.ts`。
+
+**结构**：
+- `useModelConfiguration(feedback)`：7 个配置命令共用一个 `useHostCommand({ exclusive: true, refresh: true, refreshOnError: true })`，都带 key `models.configuration`，和 `runExecutionCommand` 一样。视图要的回调形状不变（`Promise<boolean>`，改模型返回编辑结果）。重置要的快照修订号、改模型要的模型视图仍由 App 从它渲染的快照传进来（`resetStore(snapshot.revision)`、`saveCustomModel(snapshot.models, input)`）：设置页还是 app 层的组合页（D8），这两个值和原来是同一份。
+- `useReasoningEffort()`：一个 `useHostCommand({ exclusive: true, refresh: true, refreshOnError: true })`，反馈走 HostProvider 的命令栏端口（`feedback` 选项）。不进共享登记（§6：只在功能内部用）。
+- `useModelSetup(input)`：对话框状态、派生、自动打开，以及 3 个 `disabled` 规则（对话框、两种提示），里面用 `useHostCommandPending` 读 `account`、`account.cancel`、`models.configuration`。App 在原来 `hasReadyModels` 的位置调用它，两个 effect 在 App 的 effect 顺序里位置不变。输入（App 的快照、新任务的模型状态、请求的模型、页面、设置和搜索是否打开、删除确认、输入框草稿、Host 设置）都是原来 effect 读的那些值，依赖表逐个相同。草稿以泛型传入（`draft` 和 `draftHasContent`），因为 `composerDraftHasContent` 在 `features/composer`，模型功能不能导入（R3）；effect 照旧以草稿对象本身为依赖，在同一个位置调用判断函数。
+- `ModelSetupNotices`（`features/models/ModelSetup.tsx`）：渲染 App 原来放在输入框 `modelNotice` 里的两种提示，DOM 不变。
+- 留在 App 的：`runModelSetupAction`（提示按钮的分派：登录、取消、重试确认走账号，选模型聚焦输入框，「Models」打开设置，「Schedules」切页面，只有「refresh」是模型命令），属于跨功能协调（§7）；`openSettings` 里「打开设置时结束模型设置」的两行；通知跳转时关掉对话框（`modelSetup.hide()`）；快捷键和旧凭据提示读 `modelSetup.open`；设置页模型那一节的接线和它的 `executionDisabled`（归 PR 6）。
+- 窄端口：`Pick<BridgeClient, "models">`；`editCustomModel` 收 `Pick<ModelRequests, 3 个方法>`，所以 `edit-custom-model` 测试的假 client 不用改。
+- 命令栏反馈：目录刷新的反馈是在命令发出**之前** begin 的（见「刷新规则」），不能用 `useHostCommand` 的 `feedback` 选项（它在 busy、unavailable 时不 begin），所以 App 把反馈 store 的 `begin`/`settle` 作为端口 `ModelFeedback` 传进来，和 PR 4 的 `AccountFeedbackWrite` 同理（R8）。
+
+**共享层**：`declareImageInput`（`model-declaration.ts`）和编辑的输入输出类型，设置页的自定义模型表单（`features/settings`）和模型功能的编辑（`features/models`）两边都要用。R3 连类型导入也拦，两个功能互相导入都不行，所以放进 `stores/`，按 §3.4「2 个以上使用方留在 stores/」，先例是 `stores/model-setup.ts`（app、models、scheduled-tasks、settings 共用）。这是过渡位置：PR 6 让设置页的模型那一节由模型功能导出后，表单、`model-connection.ts`、这两个模块都属于模型功能，可以搬回 `features/models`。考虑过、没采用的：
+- 把表单和 `model-connection.ts` 现在就搬进 `features/models`，设置页改收一个 slot：这是 PR 6 的事，`composer-controls` 经设置页 props 驱动表单的十几个用例都要改接线。
+- 两边各写一份类型（结构相同，tsc 在 App 接线处核对）：同一个形状两份定义；`declareImageInput` 是运行时函数，复制不了。
+
+**共享登记 `models.configuration` 的读方**（逐一核对 main `b24125ea`）：
+
+| 读方 | main 行号 | 现在 | §6 表 |
+|---|---|---|---|
+| 自动打开模型设置的 effect（条件和依赖） | 2119、2147 | `features/models/hooks.ts:428`、`:456` | 2281，有 |
+| 模型设置提示（输入框 `modelNotice`）的 `disabled` | 5532 | `hooks.ts:482`（`noticeDisabled`） | 6032，有 |
+| 自定义模型不可用提示（输入框 `modelNotice`）的 `disabled` | 5548 | `hooks.ts:486`（`customModelsNoticeDisabled`） | 6048「输入框」，有 |
+| 设置页 `executionDisabled` | 6405 | `App.tsx:6192` | 6933，有 |
+| 模型设置对话框的 `disabled` | 6783 | `hooks.ts:476`（`disabled`） | 7510，有 |
+
+5 处都在表里，没有漏的。`account`、`account.cancel` 在模型设置里的读方（自动打开 2118/2146、提示 5531/5533、对话框 6783）随 `useModelSetup` 搬进功能，仍用 PR 4 的 key；App 里其余的读方（账号菜单、设置页、充值提示）不动。发起方只有 `useModelConfiguration`。
+
+**刷新规则**（逐个核对 main `b24125ea`，新实现一致；`models-host` 每条都有测试）：
+
+| 命令 | main 的写法 | 规则 | 新实现 |
+|---|---|---|---|
+| 重置、建自定义 Provider、建内置 Provider、删模型、测模型 | `runExecutionCommand`：`useHostCommand` 的 `refresh`、`refreshOnError`，key `models.configuration`，`exclusive` | 结果后（接受与否）、失败后都等已提交视图，再回答；等待失败归连接报告；同一时刻一个 | 同一个实例，同样的选项和 key |
+| 改模型 | `runExecutionCommand(async () => editCustomModel(…))` | 编辑每一步之后等一次已提交视图（不吞错，读不到就再等一次，仍读不到按「结果未知」结束），最后整体再等一次 | `edit-custom-model.ts` 未改，同一个实例 |
+| 目录刷新 | 先 `beginOperationFeedback("models:catalog")`，再 `runExecutionCommand`，`.then` 里 settle：接受为空，否则「catalog_failed」 | 同上，反馈在命令发出前 begin，所以会话不可用或另一个配置命令在途时也显示失败 | 照原样写在调用里（`useHostCommand` 的 `feedback` 选项做不到这个顺序） |
+| 推理强度 | 在途、不可用或模型没有强度选项就返回；begin；调用；`await refreshSnapshot().catch()`；settle；`finally` 清进行中 | 结果后、失败后都先等已提交视图，再显示；失败带诊断 | `useHostCommand` 的 `refresh`、`refreshOnError`、`exclusive` 和 `feedback`：顺序相同（调用 → 等视图 → settle → 撤进行中） |
+
+推理强度失败时的诊断：main 用渲染快照的安全代次，`feedback` 端口用命令开始时会话的安全代次。命令只在会话可用时发出，那时两者相同（§10.7「会话的新字段」：只在第一份快照之前不同，那时会话不可用）。
+
+**视图形态**：§10.8 第 3 条的 a。
+- 设置页（重置的确认框）和自定义模型表单（建、改、删、测）都是「回调返回 Promise、视图自己管忙闲」：表单有 `pending`、`dialogVersion`（关掉对话框就作废在途结果）、改模型的部分成功（`savedParts`）和「需要复核」，确认框由共享组件 `ConfirmationNotice` 管忙闲。这些是视图自己的规则，`command.pending` 替代不了。
+- 表单原来就按代次 key 挂载（设置页 `modelContext={bridgeGeneration}`），换代整个表单换新，正好是 D9 的「新代次里没有旧草稿、旧忙闲」。
+- `composer-controls` 经设置页 props 驱动表单的用例都不用改夹具。
+- 过期结果统一用 `settledValue`：视图的 `catch` 用 `isStaleHostCommand` 认出它，直接返回、不显示错误，`finally` 照常结束忙闲。表单的 4 处（建、改、删、测）和设置页重置的 `onConfirm`（返回 `undefined`，§10.10 给 `ConfirmationNotice` 加的约定）。
+- 模型设置的提示和对话框不 await 结果，只收 `disabled` 和回调，忙闲来自共享登记，和 PR 4 的账号视图一样，不用按代次 key。
+
+**代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/models-host.test.mjs`）：
+1. 换代后才回来的配置命令结果（建、改、删、测、重置）不再交给视图：用 `StaleHostCommandError` 拒绝，视图不显示，忙闲结束；新代次那一帧 `models.configuration` 已经不在途。原来回答 `false`（改模型回答旧编辑的结果）：不按代次 key 的重置确认框会显示「重置失败」；表单原来就按代次 key 重挂，真实应用里看不到差异。测试：「a configuration answer that arrives in a newer generation is not the view's」「an edit of a user-added model that ends in a newer generation is rejected as stale」，以及 5 个 `without the generation key` 用例（重置、删除、测试、添加、改模型）。
+2. 换代后才回来的推理强度结果不再在新代次里等已提交视图，也不 settle 反馈；新代次一开始就没有在途，可以马上再选。原来 `reasoningEffortPending` 一直卡到旧结果回来，然后在新代次里读一次视图。测试：「a reasoning effort that ends in a newer generation is dropped, and a choice can be made at once in the new one」。
+3. 换代后才结束的目录刷新不 settle 反馈。原来用旧 token settle「失败」，而换代时 App 已经重置了反馈（epoch 加一），写不进去，所以用户看到的一样。测试：「a catalog refresh that ends in a newer generation reads no committed view and settles nothing」。
+- 会话不可用时：配置命令原来回答 `false`，现在 `settledValue` 抛错，视图都按失败显示，文字相同（`ConfirmationNotice` 抛错时显示同一个 `failureMessage`）；推理强度原来和现在都不发出、不显示。不算差异。
+
+**变异核对**，17 处，都在 `models-host` 上跑（M09 另加 `model-setup`），每个测试限时 30 秒，看门狗峰值都不到 0.9 GB，全部被拦住：
+- 配置命令：过期仍回答 `false`、改模型过期不拒绝、目录刷新过期也 settle、去掉 `exclusive`、去掉 `refresh`、去掉 `refreshOnError`、不带 key、目录刷新在 busy 时不显示失败；
+- 推理强度：去掉 `exclusive`、去掉 `refreshOnError`、换回自己的进行中状态（换代不清）、过期后仍等视图；
+- 视图：表单的建、改、删、测四处和设置页重置，各自把过期当失败显示。
+- 第一次跑「改模型过期不拒绝」时变异本身有语法错误（整个文件没跑起来），改成有效的写法重跑，被拦住。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
+- 源码断言：
+  - `account-panel`「Execution commands never enter the Account busy or error scope」：读 App 的第二条（§10.3 标给 PR 5）删掉，改成 `models-host` 的行为测试（见 §10.3）；第一条的正则从 `client\.(?:refreshModelsCatalog|…)` 改为 `client\.models\.`（请求随 D13 搬进 `client.models`，原正则列的方法名在 client 上已经不存在，留着就成了空断言）；不再读 App，删掉 `appSource`。
+  - `architecture-boundaries`「Product Models owns custom providers independently of Account」：`apiKey: string` 改读 `services/requests/models.ts`（§10.3 原表漏了这条）。
+- 接线（只改路径）：`edit-custom-model` 改从 `features/models/` 加载；`bridge-client`、`composer-controls`、`edit-custom-model` 改从 `stores/` 加载 `model-declaration.ts`。
+- 调用名（D13）：`bridge-client` 15 处，13 个方法（`resetModelsStore`、`setModelReasoningEffort` 改名为 `resetStore`、`setReasoningEffort`，其余加上 `models.`）；`composer-submission` 打桩 2 处（`refreshModelsCatalog`、`setModelReasoningEffort` → `ModelRequests.prototype` 上的 `refreshCatalog`、`setReasoningEffort`，各多一行加载模块）；`model-setup` 夹具键 1 处（`models.refreshCatalog`，循环把 `models.` 打到 `ModelRequests.prototype`）、打桩 1 处（`resetModelsStore` → `resetStore`），多一行加载模块。
+- 边界测试：R10 的 `App.tsx` 上限 58 → 51，`app/edit-custom-model.ts` 那一项删掉。
+- 新测试：`models-host` 15 个（main 规则 6 个，D9 9 个）。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −450 ~ −580 | −277（7,004 → 6,727） | 提交 2 −273，提交 3 −4。设置页模型那一节的接线（约 20 行，PR 6）、输入框的模型 props（PR 15）、`selectModelForTask`（PR 10）、`runModelSetupAction` 的跨功能分派（约 35 行，§7）仍在 App；新增 hook 调用约 20 行 |
+| R10 | 按实际调低 | `App.tsx` 58 → 51；`app/edit-custom-model.ts` 3 → 出表 | App 的 7 个模型方法；编辑的 3 个随文件搬走 |
+| `edit-custom-model.ts` | §3.3：进 `features/models/hooks.ts` | `features/models/edit-custom-model.ts` | 独立的纯函数，测试按路径加载它，只改路径 |
+| 共享模块 | 没写 | `stores/model-declaration.ts`、`stores/custom-model-edit.ts` | 见「共享层」，PR 6 后可搬回 |
+| 目录刷新的反馈 | §5.3：经命令栏端口 | 经 App 传入的 `begin`/`settle` 端口 | 要在命令发出前 begin，见「结构」 |
+| 结构 | §4.3：视图自己调 hook | 设置页仍由 App 组合，传 hook 的结果 | 设置页是 app 层组合页，PR 6 再改 |
+| §10.3 `new-task-model-selection:270` | 5 或 15 | 15 | 输入框的模型 props 本 PR 不动 |
+
+**看到但没改的**（已记入 §13）：
+- 任务里的「Retry model refresh」按钮只在会话不可用时禁用，不看 `models.configuration`。另一个配置命令在途时（比如设置页里正在建 Provider，关掉设置后点它），刷新不会发出，命令栏却显示「模型目录刷新失败」。输入框里同样的「重试」按钮在途时是禁用的。main 上就是这样，本 PR 照原样保留。
+- 改模型是多个 Host 命令（改地址、换 Key、替换模型）组成的一次编辑，每步之间等已提交视图。编辑中途换代时，后面的步骤仍会在新连接上读视图，读得到就继续发下一步（靠 Host 的修订号 CAS 保证不会改错）；`useHostCommand` 只能丢掉最终结果，管不到中间步骤。main 上就是这样。
+- `metaskProvider`（§13 第一条）在 App 里输入框的模型 props 那一段，本 PR 没搬到，仍未使用。
+
+**留给后面 PR 的**：
+- PR 6：设置页模型那一节（重置确认框、`credentials_retained` 提示、`CustomModelsSettings`、`model-connection.ts`）由模型功能导出，`executionDisabled` 和这几个回调的接线离开 App；`stores/model-declaration.ts`、`stores/custom-model-edit.ts` 随之搬回 `features/models`。
+- PR 15：输入框的模型 props 和 `new-task-model-selection:270` 的源码断言；`metaskProvider`。
+
+**检查**（HEAD 为本节所在提交）：
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。`tsc` 和边界测试每个提交都单独过。
+- 每个代码提交上跑的定向批次，都在看门狗下（每个进程堆上限 2 GB，整个进程树的工作集超过 12 GB 就杀），每个测试限时 180 秒：
+  - 提交 1：边界两个套件、`edit-custom-model`、`bridge-client`、`composer-controls`：288/288，峰值 0.87 GB；
+  - 提交 2：8 个整页套件，加 `models-host`、`edit-custom-model`、`account-panel`、`account-host`、`account-menu`、`new-task-model-selection`、`task-model-selection`、`composer-controls`、`bridge-client`、两个边界套件、`host-command`：893/893，峰值 4.7 GB；
+  - 提交 3：再加 `scheduled-tasks-host`、`mcp-host`、`skills-host`：946/946，峰值 5.66 GB；
+  - 提交 4：提交 2 的批次，加 `attachment-receive`、`updates-contract`：932/932，峰值 5.03 GB（第一次跑出 `architecture-boundaries` 读 `client.ts` 的那条源码断言失败，改读新文件后重跑）。
+- 完整 `npm run test:node`（提交 4）：2,012 个用例，2,002 通过、10 跳过、0 失败。比 #547 合入后的 1,997 多 15 个，就是 `models-host`。在看门狗下跑（上限 14 GB），峰值 7.82 GB，用时 93 秒；跑之前确认过没有别的 `zig`、`node --test` 在跑。
+- `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
+- `git diff --stat b24125ea..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：`ModelSetupNotices` 渲染原来那段 JSX，视图的 props 没改。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -1550,12 +1663,14 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 
 ## 13. 看到但不在本方案范围的问题（实施时别顺手改）
 
-- `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。
+- `App.tsx` 里有三个算出来却没用到的值：`metaskProvider`（2167）、`currentTaskStatus`（5422）；`taskInformationTrigger`（676）只传给了 `triggerRef`，没有在别处读。搬到对应功能时，由那个 PR 判断是删掉还是接上。PR 5 核对过：`metaskProvider` 在输入框的模型 props 那一段（main `b24125ea` 的 2005），PR 5 没搬到，留给 PR 15。
 - MCP、定时任务、Skill 的命令结果没有按代次过滤（§5.2）。见待决 D9。定时任务已在 PR 1 改为丢弃（§10.8），MCP 已在 PR 2 改为丢弃（§10.9），Skill 已在 PR 3 改为丢弃（§10.10）。
 - `settledValue` 遇到过期结果时返回一个永不结束的 Promise（PR 1、PR 2 的约定）。两个页面都把忙闲清理放在 `finally` 里（定时任务页的 `setBusy(false)`，MCP 页 8 处，安装卡片也有），过期时这些 `finally` 都不执行，不出错全靠「按代次 key 整页重挂」把旧组件卸掉（12-13 评审方提醒，核实属实）。12-13 用户定改为用具名错误拒绝，放在 PR 3 的第一个提交。**已处理**，见 §10.10。
 - MCP 页面在会话不可用时禁用它的操作，但配置没有生效的横幅里的「Retry connection」和等待授权时的「Cancel」不看 `disabled`（PR 2 时发现）。PR 2 之后这两处在不可用时不再发出命令，点了显示失败（§10.9 差异 3）；按钮要不要在不可用时禁用，是页面的规则，PR 2 没改。
 - `ScheduledTasksPage` 用 `instanceof BridgeCommandTimeoutError` 判断超时，所以要从 `bridge/client.ts` 值导入这个类。PR 1 里把错误类型移到单独的模块，让功能里 `hooks` 以外的文件不再值导入 `client.ts`。PR 1 已做：`services/command-timeout.ts`（§10.8）。
 - 定时任务的「立即运行」不会打开它刚建的 Task（PR 1 时发现，main 上就是这样，PR 1 没改）。页面在 await 之后调用的 `onOpenTask` 是点击那次渲染的闭包，「快照里有没有这个 Task」用的是点击前的快照，刚建的 Task 不在里面，直接返回。证据见 §10.8「看到但没改的」。12-12 用户定：改为自动打开，PR 1 合并后单独做，要求见 §10.8「迁移之后要做的」。12-13 已做，见同一处。
+- 任务里的「Retry model refresh」按钮（`modelInputBlocker === "models_catalog_failed"`）只看会话是否可用，不看 `models.configuration`：另一个配置命令在途时点它，刷新不会发出，命令栏却显示目录刷新失败；输入框里同样的「重试」在途时是禁用的（PR 5 时发现，main 上就是这样，PR 5 照原样保留，见 §10.12）。按钮要不要在途时禁用，是这个页面的规则。
+- 改模型的多步编辑（改地址、换 API Key、替换模型）中途换代时，后面的步骤仍在新连接上读视图、发命令，靠 Host 的修订号 CAS 保证不改错；`useHostCommand` 只丢最终结果（PR 5 时发现，main 上就是这样，见 §10.12）。要不要在换代时停下后面的步骤，是编辑的业务规则。
 - `frontend-boundaries`「timed-out mutations resync from Host state without automatic replay」里读 App 的那条正则 `/instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/` 跨整个文件匹配：文件里只要有一处超时判断，后面随便哪里有一处刷新就通过，`reconcileCommandTimeout` 不再刷新也拦不住（PR 4 时发现，main 上就是这样）。它守的是任务命令的超时处理，建议在搬任务命令的 PR（10）里改成行为测试。PR 4 没改。
 
 ## 14. 决定（12-12 用户已批准）

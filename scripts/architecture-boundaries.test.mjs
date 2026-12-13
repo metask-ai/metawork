@@ -1175,7 +1175,8 @@ test("Product Models owns custom providers independently of Account", () => {
   const control = read("src/product/control/runtime.zig");
   const app = read("src/app.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  const bridgeClient = read("frontend/src/services/client.ts");
+  // The Renderer's custom provider requests (D13: out of client.ts).
+  const modelRequests = read("frontend/src/services/requests/models.ts");
   const modelSettings = read(
     "frontend/src/features/settings/CustomModelsSettings.tsx",
   );
@@ -1316,7 +1317,7 @@ test("Product Models owns custom providers independently of Account", () => {
     bridgeDispatcher,
     /control\.replaceCustomProviderCredential\(parsed\.value\.apiKey/,
   );
-  assert.match(bridgeClient, /apiKey: string/);
+  assert.match(modelRequests, /apiKey: string/);
   assert.match(modelSettings, /type="password"/);
   assert.doesNotMatch(settings, /settings-secure-credential-handoff/);
   assert.match(
