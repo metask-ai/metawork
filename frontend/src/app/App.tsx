@@ -135,7 +135,7 @@ import {
 } from "../features/approvals/response-state.ts";
 import { useUiResponseStates } from "../features/approvals/useUiResponseStates.ts";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
-import { useSkillScope } from "../features/skills/useSkillScope.ts";
+import { useSkillScope } from "../features/skills/hooks.ts";
 import { SkillsPage } from "../features/skills/SkillsPage.tsx";
 import { McpManagement } from "../features/mcp/McpManagement.tsx";
 import {
@@ -1969,10 +1969,7 @@ function AppContent() {
     newTaskDraftActive && draftDirectoryId === null;
   const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
   const composerSkills = useSkillScope(
-    client,
     "composer",
-    bridgeGeneration,
-    snapshot.securityEpoch,
     snapshot.capabilities.composerSkillVersion,
     canReadSkills &&
       route === "workbench" &&
@@ -1981,10 +1978,7 @@ function AppContent() {
     composerWorkspace,
   );
   const managementSkills = useSkillScope(
-    client,
     "management",
-    bridgeGeneration,
-    snapshot.securityEpoch,
     snapshot.capabilities.managementSkillVersion,
     canReadSkills && route === "skills",
   );
