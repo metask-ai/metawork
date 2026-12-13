@@ -25,6 +25,8 @@ const productControlConfiguration = fixture.productControlConfiguration;
 const productControlTaskInput = fixture.productControlTaskInput;
 const waitControlSnapshot = fixture.waitProductControlSnapshot;
 const ControlWakes = fixture.ControlWakes;
+const beginControlWait = fixture.beginControlWait;
+const default_change_notifier = fixture.default_change_notifier;
 const installControlExecution = fixture.installProductControlExecution;
 const installControlExecutionGeneration = fixture.installProductControlExecutionGeneration;
 const task_state = product_task.testing.state_module;
@@ -649,7 +651,7 @@ const ReviewCommit = struct {
 
 const ReviewerTransport = struct {
     released: std.atomic.Value(bool) = .init(false),
-    entered: std.atomic.Value(bool) = .init(false),
+    entered: fixture.Reached = .{},
     exited: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(usize) = .init(0),
     invalid: std.atomic.Value(bool) = .init(false),
@@ -670,7 +672,7 @@ const ReviewerTransport = struct {
                 std.mem.indexOf(u8, request.body, "unrelated-secret") != null or
                 std.mem.indexOf(u8, request.body, "\\\"tools\\\"") != null)
                 self.invalid.store(true, .release);
-            self.entered.store(true, .release);
+            self.entered.mark();
             defer self.exited.store(true, .release);
             while (!self.released.load(.acquire)) {
                 if (cancellation.isRequested() and !self.hold_cancel_cleanup) return error.Cancelled;
@@ -700,26 +702,28 @@ const ReviewerTransport = struct {
         return .{ .status = 200, .body = writer.buffered() };
     }
 
+    /// Control's passes start the review; the reviewer's call entering wakes
+    /// nobody, so it ends the wait itself.
     fn awaitEntered(self: *@This(), control: *product_control.Runtime) !void {
-        for (0..1000) |_| {
+        var wait = beginControlWait(control);
+        self.entered.alsoEnds(&wait);
+        while (true) : (try wait.next()) {
             try control.drainAgentEvents();
-            if (self.entered.load(.acquire)) return;
-            std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
+            if (self.entered.isMarked()) return;
         }
-        return error.TestUnexpectedResult;
     }
 };
 
 fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     // Deliberately do not synchronize Control: the finished result is still
-    // queued when the manual command enters the Host.
-    for (0..1000) |_| {
+    // queued when the manual command enters the Host. The job publishes it
+    // before it wakes Control.
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         for (control.permission_jobs) |entry| if (entry) |job| {
             if (job.done.load(.acquire)) return;
         };
-        std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
     }
-    return error.TestUnexpectedResult;
 }
 
 test "Task recent order stays fixed from Stop through terminal publication" {
@@ -1604,15 +1608,14 @@ test "Task permission review preserves the first Host-accepted decision" {
 /// Drains Agent events until the fixture Core has decoded `count` permission
 /// answers, then settles Product once more.
 fn waitPermissionAnswers(control: *product_control.Runtime, count: usize) !void {
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         fake_core.lock();
         const answered = fake_core.decoded_permission_answers;
         fake_core.unlock();
         if (answered >= count) return control.drainAgentEvents();
-        std.Thread.yield() catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 test "a remembered answer stays with the Task: Core answers once and the next identical request needs no card" {
@@ -2299,23 +2302,21 @@ fn chooseWorkspaceSkills(control: *product_control.Runtime, id: u64) !void {
 }
 
 fn settleWorkspaceSkillQueries(control: *product_control.Runtime, id: u64) !void {
-    for (0..5_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         control.syncLifecycle();
         const discovery = control.skill.workspaceSourceDiscovery(id, try control.workspaceEpoch(id));
         if (!control.skill.hasWorkspaceJob(id) and control.skill.personal_job == null and
             (discovery == null or !discovery.?.checking)) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitInitialTaskCatalog(control: *product_control.Runtime, task_id: u64) !void {
-    for (0..5000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         if ((try control.taskCatalog(task_id)).availability != .loading) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 fn expectWorkspaceSkillProjection(control: *product_control.Runtime, id: u64, present: bool) !void {
@@ -2369,6 +2370,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     var workspace_id: u64 = undefined;
     {
         var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
         });
@@ -2381,6 +2383,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
 
     var probe: WorkspaceSkillQueryProbe = .{};
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home },
         .task_persistence = persistence.capabilityRestored(restored_bytes),
     });
@@ -2419,7 +2422,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 };
     var workspace_id: u64 = undefined;
     {
-        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .task_persistence = persistence.capability() });
+        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capability() });
         defer original.deinit();
         workspace_id = try original.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
     }
@@ -2431,7 +2434,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
             var file = try tmp.dir.createFile(std.testing.io, "saved", .{});
             file.close(std.testing.io);
         }
-        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .task_persistence = persistence.capabilityRestored(saved) });
+        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capabilityRestored(saved) });
         defer restored.deinit();
         try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskCreateAuthority(workspace_id, try restored.workspaceEpoch(workspace_id), false));
         try expectWorkspaceSkillProjection(&restored, workspace_id, false);
@@ -2469,6 +2472,7 @@ test "Automatic catalog refresh uses personal discovery before and after restart
             .max_tasks = 1,
             .max_runs_per_task = 1,
         }, .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = if (restore_workspace) null else &automatic_root },
             .task_persistence = if (restore_workspace) persistence.capabilityRestored(restored_bytes.?) else persistence.capability(),
             .skill_enablement = .{ .file_store = &enablement_store },
@@ -2553,6 +2557,7 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
@@ -2613,6 +2618,7 @@ test "Skill source authorization returns after close failures and checkpoint int
             .max_tasks = 1,
             .max_runs_per_task = 1,
         }, .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
             .checkpoint_store = .{ .file_store = &checkpoint_store },
@@ -4480,19 +4486,16 @@ fn waitCatalogReady(
     workspace_id: u64,
 ) !product_control.CatalogProjection {
     try chooseWorkspaceSkills(control, workspace_id);
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         const projection = try control.workspaceCatalog(workspace_id);
         switch (projection.availability) {
             .ready, .degraded => return projection,
             .unavailable => return error.TestUnexpectedResult,
-            .uninitialized, .loading => std.testing.io.sleep(
-                .fromMilliseconds(1),
-                .awake,
-            ) catch {},
+            .uninitialized, .loading => {},
         }
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitTaskSnapshot(
@@ -4501,42 +4504,42 @@ fn waitTaskSnapshot(
     needle: []const u8,
 ) !void {
     var output: [128 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         const snapshot = try control.writeAggregateFixture(&output);
         if (std.mem.indexOf(u8, snapshot, task_marker)) |start| {
             if (std.mem.indexOf(u8, snapshot[start..], needle) != null) return;
         }
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitSetTaskArchived(control: *product_control.Runtime, task_id: u64) !void {
-    for (0..10_000) |_| {
-        control.setTaskArchived(task_id, true) catch |err| switch (err) {
-            error.TaskBusy => {
+    control.setTaskArchived(task_id, true) catch |err| switch (err) {
+        error.TaskBusy => {
+            var wait = beginControlWait(control);
+            while (true) : (try wait.next()) {
                 try control.drainAgentEvents();
-                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-                continue;
-            },
-            else => return err,
-        };
-        return;
-    }
-    return error.TestUnexpectedResult;
+                control.setTaskArchived(task_id, true) catch |retry| switch (retry) {
+                    error.TaskBusy => continue,
+                    else => return retry,
+                };
+                return;
+            }
+        },
+        else => return err,
+    };
 }
 
 fn waitTaskDeleted(control: *product_control.Runtime, task_id: u64) !void {
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         _ = control.taskBindingEpoch(task_id) catch |err| switch (err) {
             error.UnknownTask => return,
             else => return err,
         };
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitCheckpointRecord(
@@ -4544,15 +4547,14 @@ fn waitCheckpointRecord(
     persistence: *TaskPersistenceProbe,
 ) !void {
     var output: [128 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         _ = try control.writeAggregateFixture(&output);
         if (persistence.len != 0 and
             std.mem.indexOf(u8, persistence.storage.?[0..persistence.len], "\"checkpoint_anchor\":\"available\"") != null)
             return;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitHistoryNeedle(
@@ -4561,15 +4563,14 @@ fn waitHistoryNeedle(
     needle: []const u8,
 ) !void {
     var output: [128 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         _ = try control.writeAggregateFixture(&output);
         if (persistence.len != 0 and
             std.mem.indexOf(u8, persistence.storage.?[0..persistence.len], needle) != null)
             return;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 test "Product Control Task admission consumes the fixed MetaWork Agent tool surface" {
@@ -5698,6 +5699,7 @@ test "personal Skill installation and removal refresh the subscribed Composer ca
     var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
     var enablement: product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement },
         .skill_management = .{ .file_store = &management, .staging_root = home },
@@ -6566,16 +6568,16 @@ fn waitCatalogUnavailable(
     workspace_id: u64,
 ) !void {
     try chooseWorkspaceSkills(control, workspace_id);
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         const projection = try control.workspaceCatalog(workspace_id);
         switch (projection.availability) {
             .unavailable => return,
-            .uninitialized, .loading => std.Thread.yield() catch {},
+            .uninitialized, .loading => {},
             .ready, .degraded => return error.TestUnexpectedResult,
         }
     }
-    return error.TestUnexpectedResult;
 }
 
 fn directoryEntryCount(dir: std.Io.Dir) !usize {
@@ -7291,6 +7293,7 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -7361,6 +7364,7 @@ test "scheduled durable admission failure does not block an interactive Product 
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -7447,6 +7451,7 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -7593,6 +7598,7 @@ test "interactive Product Task remains accepted when history commit outcome is u
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
         },
@@ -7663,6 +7669,7 @@ test "a message queued behind an unknown history write starts once the writer re
             .max_runs_per_task = 2,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
             .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel },
@@ -7742,7 +7749,7 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
-        .{ .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -8055,6 +8062,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
             .max_runs_per_task = 3,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
             .attachment_store = &attachment_store,
@@ -8147,6 +8155,7 @@ test "an explicit Run behind a waiting message reports what its own admission me
         .max_tasks = 1,
         .max_runs_per_task = 3,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
     });
@@ -8206,6 +8215,7 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
             .max_runs_per_task = 3,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -8341,6 +8351,7 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -8679,14 +8690,13 @@ fn installReasoningCatalog(control: *product_control.Runtime) !void {
 
 fn waitTaskRunSettled(control: *product_control.Runtime, task_id: u64, index: usize) !void {
     const task = control.testTask(task_id).?;
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         control.syncLifecycle();
         if (task.durable.runs[index]) |*run| if (task_state.terminalPayload(run) != null and
             task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) return;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 fn fakeSessionEffort(index: usize) ?[]const u8 {
@@ -8789,6 +8799,7 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
@@ -8953,6 +8964,7 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
             .max_runs_per_task = 2,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .completion_factory = .{ .create_fn = fixture.createCompletion },
             .task_persistence = persistence.capability(),
@@ -9119,7 +9131,7 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
             .max_tasks = 2,
             .max_runs_per_task = 1,
         },
-        .{ .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -9303,6 +9315,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{
                 .automatic_workspace_system_root = root_a_storage[0..root_a_len],
                 .automatic_workspace_configuration_store = &automatic_configuration,
@@ -9491,6 +9504,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .log_sink = records.sink(),
             .schedule_timer = schedule_support.timer(),
@@ -9575,6 +9589,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -9649,6 +9664,7 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -9738,6 +9754,7 @@ test "Product Control refreshes an idle Task from committed policy after an enab
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -10327,18 +10344,20 @@ const LeaseQuiescenceWakeProbe = struct {
 
 test "Product Control manual compact wakes Control after releasing its last worker lease" {
     fake_core.reset();
+    var probe: LeaseQuiescenceWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = LeaseQuiescenceWakeProbe.wake } };
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var probe: LeaseQuiescenceWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
     var configuration = productControlConfiguration();
-    configuration.change_notifier = .{ .context = &probe, .wake = LeaseQuiescenceWakeProbe.wake };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -10358,11 +10377,11 @@ test "Product Control manual compact wakes Control after releasing its last work
     _ = try runPreparedTask(&control, task_id, .{ .text = "establish conversation" });
     try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     const task = control.testTask(task_id).?;
-    for (0..5000) |_| {
+    var settled = wakes.begin();
+    while (true) : (try settled.next()) {
         try control.drainAgentEvents();
         if (!task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunDidNotSettle;
+    }
 
     probe.leases.store(&task.runtime.worker_leases, .release);
     _ = try control.compactTaskAtBinding(task_id, 1);
@@ -10371,11 +10390,11 @@ test "Product Control manual compact wakes Control after releasing its last work
     // What waits for them to go -- compacting into a full history, a queued
     // message, a poisoned close -- is decided on a lifecycle pass, and only
     // the worker knows when the last one goes.
-    for (0..5000) |_| {
+    var quiescent = wakes.begin();
+    while (true) : (try quiescent.next()) {
         try control.drainAgentEvents();
         if (probe.woke_quiescent.load(.acquire)) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.NoWakeAfterCompactReleasedLeases;
+    }
     try std.testing.expect(!task.runtime.worker_leases.hasLive());
 }
 
@@ -10742,16 +10761,17 @@ test "Product Control coverage saves queued compact cancellation without enterin
 
 fn expectWorkerFailureCoverage(compact_operation: bool) !void {
     fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    var gate: TerminalPublicationGate = .{};
+    var wakes: ControlWakes = .{ .also = .{ .context = &gate, .wake = TerminalPublicationGate.wake } };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2, .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady } });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
     var persistence: CoverageCommitProbe = .{};
-    var gate: TerminalPublicationGate = .{};
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    configuration.change_notifier = .{ .context = &gate, .wake = TerminalPublicationGate.wake };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -11802,7 +11822,7 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
-        .{ .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -13523,7 +13543,8 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
 }
 
 fn settleInputScenario(scenario: *ReviewScenario) !void {
-    for (0..5000) |_| {
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         const task = scenario.control.testTask(scenario.task_id).?;
         // Retiring the source worker can precede event/checkpoint finalization.
@@ -13531,9 +13552,7 @@ fn settleInputScenario(scenario: *ReviewScenario) !void {
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none and
             !scenario.control.task_runtime.hasInputContinuation(scenario.task_id) and
             scenario.control.task_runtime.inputAction(scenario.task_id) == .none) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 fn findSubmission(task: *task_state.Task, operation_id: []const u8) ?*task_state.InputSubmission {
@@ -14129,28 +14148,26 @@ fn approvalStateApplies(state: ApprovalRunState, from: product_control.ApprovalM
 
 fn settleApprovalChange(scenario: *ReviewScenario) !void {
     const task = scenario.control.testTask(scenario.task_id).?;
-    for (0..5000) |_| {
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         scenario.control.syncLifecycle();
         if (task.approval_change == null) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 /// Drains Agent events and Control lifecycle until the Task has no work left.
 fn settleApprovalScenario(scenario: *ReviewScenario) !void {
     const task = scenario.control.testTask(scenario.task_id).?;
-    for (0..5000) |_| {
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         scenario.control.syncLifecycle();
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none and
             task.approval_change == null and
             !scenario.control.task_runtime.hasInputContinuation(scenario.task_id) and
             scenario.control.task_runtime.inputAction(scenario.task_id) == .none) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 test "an approval mode change acts on its declared impact in every Run state" {
@@ -14219,7 +14236,7 @@ test "an approval mode change acts on its declared impact in every Run state" {
             if (state == .waiting_ui and transition.from == .full_access and transition.to == .auto_review) {
                 try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
                 try std.testing.expect(source.prior_policy_request_id == task.runtime.pending_ui_request_id);
-                try std.testing.expect(!transport.entered.load(.acquire));
+                try std.testing.expect(!transport.entered.isMarked());
             }
             transport.released.store(true, .release);
             // A request the change handed back to the user keeps the untouched
@@ -15627,6 +15644,7 @@ test "a follow-up's Skill step and the Run admission after it each give back the
         .max_tasks = 1,
         .max_runs_per_task = 3,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
     });
@@ -15765,6 +15783,7 @@ test "built-in source replacement keeps canonical Task catalog pinned until expl
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
@@ -16619,6 +16638,7 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = files.home, .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
