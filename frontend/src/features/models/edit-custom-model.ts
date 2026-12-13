@@ -7,8 +7,8 @@ import type {
   CustomModelEditInput,
   CustomModelEditResult,
   ModelEditPart,
-} from "../../stores/custom-model-edit.ts";
-import { declareImageInput } from "../../stores/model-declaration.ts";
+} from "./custom-model-edit.ts";
+import { declareImageInput } from "./model-declaration.ts";
 
 type Client = Pick<
   ModelRequests,

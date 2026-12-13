@@ -1178,7 +1178,7 @@ test("Product Models owns custom providers independently of Account", () => {
   // The Renderer's custom provider requests (D13: out of client.ts).
   const modelRequests = read("frontend/src/services/requests/models.ts");
   const modelSettings = read(
-    "frontend/src/features/settings/CustomModelsSettings.tsx",
+    "frontend/src/features/models/CustomModelsSettings.tsx",
   );
   const settings =
     read("frontend/src/app/settings/SettingsPage.tsx") + "\n" + modelSettings;

@@ -38,7 +38,7 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 const { GlobalInstructionsSettings } = await vite.ssrLoadModule(
-  "/src/features/settings/GlobalInstructionsSettings.tsx",
+  "/src/features/instructions/GlobalInstructionsSettings.tsx",
 );
 const { decodeGlobalInstructions, decodeGlobalInstructionsSaveResult } =
   await vite.ssrLoadModule("/src/contracts/decode-contracts.ts");

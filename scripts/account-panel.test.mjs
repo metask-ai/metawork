@@ -21,9 +21,9 @@ const { ConnectionFailureScreen } = await vite.ssrLoadModule(
   "/src/features/connection/ConnectionFailureScreen.tsx",
 );
 const { formatAccountDecimal, formatAccountSyncedAt } =
-  await vite.ssrLoadModule("/src/features/settings/account-summary-format.ts");
+  await vite.ssrLoadModule("/src/features/account/account-summary-format.ts");
 const { buildUsageCalendar } = await vite.ssrLoadModule(
-  "/src/features/settings/AccountUsageHeatmap.tsx",
+  "/src/features/account/AccountUsageHeatmap.tsx",
 );
 const { accountErrorMessageId } = await vite.ssrLoadModule(
   "/src/i18n/account-error.ts",
