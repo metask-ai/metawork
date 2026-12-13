@@ -41,7 +41,66 @@ const RATCHET = {
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication).
   controlFields: 78,
+  // G1: the Task Port by category: every Task method Control calls is
+  // registered in `task_port` (src/product/control/ownership.zig) as a
+  // command, a query, a protocol entry or the migration remainder `other`.
+  // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
+  // allowlist.
+  portCommands: 26,
+  portQueries: 91,
+  portProtocol: 10,
+  portOther: 72,
+  // G4: paths from the execution table or an owner callback that change
+  // Task's state, each through a G4_EXCEPTIONS entry.
+  g4ExceptionPaths: 39,
 };
+
+// G4: functions through which the execution table or an owner callback may
+// still change Task's state, and the change that removes each. They never
+// excuse a path to a reentry root (the driver, lifecycle sync, a command).
+const G4_EXCEPTIONS = {
+  // Today's restore entries, for a queued message's restore or rebind
+  // (`restore_legacy`). PR 2b moves restore into the protocol.
+  restoreLegacy: "restore_legacy",
+  restoreForQueuedInput: "restore_legacy",
+  rebindForInput: "restore_legacy",
+  // Schedule's launch callback opens a Task and starts its occurrence. S7
+  // moves occurrence creation into the protocol.
+  scheduleTaskLaunch: "schedule_launch",
+  // The history store's credential sync scrubs Task's preserved history
+  // through Control's callback. Task already scrubs it in `settle` for what
+  // the execution table learned; the store repeats it, idempotently. Moving
+  // that maintenance behind Task is open (reported with PR 2a).
+  scrubPreservedHistory: "history_scrub",
+};
+
+// G8: the command entries that are thin today, each marked
+// `guard: command`. A command made thin in a later PR joins the list.
+const THIN_COMMANDS = ["runTask", "runTaskAtBinding"];
+
+// G1: Task's modules Control may not import. Control's module is given only
+// the Task facade (build.zig, product_control_runtime), and Zig refuses a
+// file import outside a module's directory, so neither compiles; this guard
+// keeps build.zig from handing one in. The history store port, the file
+// change store and the view contract are ports and wire contracts.
+const TASK_INTERNAL_MODULES = [
+  "product_task_runtime",
+  "product_task_state",
+  "product_task_policy",
+  "product_task_execution",
+  "product_task_execution_binding",
+  "product_task_agent_session",
+  "product_task_attachment",
+  "product_task_deletion",
+  "product_task_recovery",
+  "product_task_recovery_job",
+  "product_task_approval_job",
+  "product_task_worker_lease",
+  "product_task_view",
+  "product_task_terminal",
+  "product_task_checkpoint_record",
+  "product_task_checkpoint_store",
+];
 
 // G3: the only containers a Task file may declare a function type in. Each is
 // a leaf capability that never enters a Control transaction and never comes
@@ -304,6 +363,45 @@ function reportedLines(violations, file) {
   ].sort((a, b) => a - b);
 }
 
+// G1: the Task Port registry, method name -> category.
+function taskPort() {
+  const source = readFileSync(
+    join(root, "src/product/control/ownership.zig"),
+    "utf8",
+  );
+  const start = source.indexOf("pub const task_port = [_]PortMethod{");
+  assert.ok(start >= 0, "task_port registry not found");
+  const block = source.slice(start, source.indexOf("};", start));
+  return new Map(
+    [...block.matchAll(/\.name = "(\w+)", \.category = \.(\w+)/g)].map((m) => [
+      m[1],
+      m[2],
+    ]),
+  );
+}
+
+let controlReport;
+function controlGuard() {
+  controlReport ??= guard(
+    "control",
+    controlScope(
+      "src/product/control/runtime.zig",
+      "task_runtime",
+      CONTROL_AGGREGATES,
+    ),
+    zigTree("src/product/control"),
+  );
+  return controlReport;
+}
+
+function markedLines(file, kind) {
+  return readFileSync(join(root, file), "utf8")
+    .split("\n")
+    .flatMap((line, index) =>
+      line.trim() === `// guard: ${kind}` ? [index + 1] : [],
+    );
+}
+
 function describe(violations) {
   return violations.map((v) => `${v.file}:${v.line} ${v.detail}`).join("\n");
 }
@@ -396,11 +494,7 @@ test("G5 rejects internal reads through aliases, captures and helpers", () => {
 
 test("Control keeps to its counted Task methods, fields and reads (G1, G5, G8)", () => {
   const runtime = "src/product/control/runtime.zig";
-  const { reads, taskCalls, fields } = guard(
-    "control",
-    controlScope(runtime, "task_runtime", CONTROL_AGGREGATES),
-    zigTree("src/product/control"),
-  );
+  const { reads, taskCalls, fields } = controlGuard();
   assertRatchet(
     "taskMethodsCalledByControl",
     Object.keys(taskCalls).length,
@@ -424,6 +518,65 @@ test("Control keeps to its counted Task methods, fields and reads (G1, G5, G8)",
   );
 });
 
+test("every Task method Control calls is registered in the Task Port by category (G1)", () => {
+  const { taskCalls } = controlGuard();
+  const port = taskPort();
+  const called = Object.keys(taskCalls);
+  assert.deepEqual(
+    called.filter((name) => !port.has(name)).sort(),
+    [],
+    "register each new Task method Control calls in task_port, with its category",
+  );
+  assert.deepEqual(
+    [...port.keys()].filter((name) => !called.includes(name)).sort(),
+    [],
+    "remove the methods Control no longer calls from task_port",
+  );
+  const counts = { command: 0, query: 0, protocol: 0, other: 0 };
+  for (const category of port.values()) {
+    assert.ok(category in counts, `unknown Port category ${category}`);
+    counts[category] += 1;
+  }
+  const list = (category) =>
+    [...port]
+      .filter(([, c]) => c === category)
+      .map(([name]) => name)
+      .join("\n");
+  assertRatchet("portCommands", counts.command, list("command"));
+  assertRatchet("portQueries", counts.query, list("query"));
+  assertRatchet("portProtocol", counts.protocol, list("protocol"));
+  assertRatchet("portOther", counts.other, list("other"));
+});
+
+test("G1 rejects a Task-internal import however it is named", () => {
+  const file = `${fixtures}/boundary/imports.zig`;
+  const { violations } = guard(
+    "imports",
+    {
+      modules: TASK_INTERNAL_MODULES.join(","),
+      directories: "src/product/task",
+    },
+    [file],
+  );
+  assert.deepEqual(
+    reportedLines(violations, file),
+    expectedLines(file, "G1"),
+    describe(violations),
+  );
+});
+
+test("Control imports Task only through its facade (G1)", () => {
+  const { violations } = guard(
+    "imports",
+    {
+      modules: TASK_INTERNAL_MODULES.join(","),
+      directories: "src/product/task",
+    },
+    zigTree("src/product/control"),
+  );
+  assert.deepEqual(violations, [], describe(violations));
+});
+
 test("G4 reports every path from the execution table or an owner callback to a reentry root", () => {
   const files = zigFiles(`${fixtures}/package`);
   const { violations } = guard("reach", {}, files);
@@ -435,8 +588,97 @@ test("G4 reports every path from the execution table or an owner callback to a r
   );
   assert.deepEqual(violations.map((v) => v.detail).sort(), [
     "executeRestore -> refreshAfterRestore -> settle -> syncLifecycle",
+    "executeThroughAlias -> syncLifecycle",
+    "executeThroughAnytype -> relay -> stop",
+    "executeThroughField -> drive",
+    "executeThroughLocalType -> run -> sendInput",
+    "executeThroughValue -> syncLifecycle",
     "scheduleLaunch -> sendInput",
   ]);
+});
+
+test("G4 reports every path from the execution table to a Task method that changes Task", () => {
+  const directory = `${fixtures}/reach`;
+  const file = `${directory}/runtime.zig`;
+  const { violations } = guard(
+    "reach",
+    {
+      ...controlScope(file, "task_runtime", {
+        task_runtime: `${directory}/task.zig`,
+      }),
+      "task-runtime": `${directory}/task.zig`,
+    },
+    [file],
+  );
+  assert.deepEqual(
+    reportedLines(violations, file),
+    expectedLines(file, "G4"),
+    describe(violations),
+  );
+  assert.deepEqual(violations.map((v) => v.detail).sort(), [
+    "executeMutation -> task.scrub",
+    "executeThroughAlias -> task.scrub",
+    "executeThroughHelper -> prepare -> registerCredential -> task.scrub",
+    "scheduleObservation -> task.renew",
+  ]);
+});
+
+test("the execution table and owner callbacks reach no reentry root and change Task only through registered exceptions (G4)", () => {
+  const { violations } = guard(
+    "reach",
+    {
+      ...controlScope(
+        "src/product/control/runtime.zig",
+        "task_runtime",
+        CONTROL_AGGREGATES,
+      ),
+      "task-runtime": "src/product/task/runtime.zig",
+    },
+    zigTree("src/product/control"),
+  );
+  const hops = (v) => v.detail.split(" -> ");
+  const reentry = violations.filter((v) => !hops(v).at(-1).startsWith("task."));
+  assert.deepEqual(reentry, [], describe(reentry));
+  const unregistered = violations.filter(
+    (v) => !hops(v).some((hop) => Object.hasOwn(G4_EXCEPTIONS, hop)),
+  );
+  assert.deepEqual(unregistered, [], describe(unregistered));
+  // Every exception is still used, or it is removed from the list.
+  for (const name of Object.keys(G4_EXCEPTIONS)) {
+    assert.ok(
+      violations.some((v) => hops(v).includes(name)),
+      `G4_EXCEPTIONS.${name} no longer excuses a path; remove it`,
+    );
+  }
+  assertRatchet("g4ExceptionPaths", violations.length, describe(violations));
+});
+
+test("G4 rejects a read of the execution table's handle outside its forwarders", () => {
+  const directory = `${fixtures}/boundary`;
+  const file = `${directory}/driver.zig`;
+  const { violations } = guard(
+    "handle",
+    { field: "opaque_control", allowed: `${directory}/handle.zig` },
+    [`${directory}/handle.zig`, file],
+  );
+  assert.deepEqual(
+    reportedLines(violations, file),
+    expectedLines(file, "G4"),
+    describe(violations),
+  );
+  assert.deepEqual(reportedLines(violations, `${directory}/handle.zig`), []);
+});
+
+test("only the forwarders turn the execution table's handle into Control (G4)", () => {
+  const { violations } = guard(
+    "handle",
+    {
+      field: "opaque_control",
+      allowed: "src/product/control/exec_resources.zig",
+    },
+    zigTree("src/product/control"),
+  );
+  assert.deepEqual(violations, [], describe(violations));
 });
 
 test("G7 rejects an else prong in a disposition", () => {
@@ -447,6 +689,15 @@ test("G7 rejects an else prong in a disposition", () => {
     expectedLines(file, "G7"),
     describe(violations),
   );
+});
+
+test("Task's dispositions decide every case explicitly (G7)", () => {
+  const policy = "src/product/task/policy.zig";
+  const { violations } = guard("dispositions", {}, zigTree("src/product/task"));
+  assert.deepEqual(violations, [], describe(violations));
+  // The guard reads what is marked: the refusal reason, the disposition
+  // table and the wake table must stay marked.
+  assert.equal(markedLines(policy, "disposition").length, 3);
 });
 
 test("only the history writer writes history, however the port is held", () => {
@@ -491,6 +742,24 @@ test("Control and Task write history only through the writer and its lane", () =
       "src/product/task/approval_job.zig:resolveCommit",
     ],
   );
+});
+
+test("Control's thin command entries stay thin (G8)", () => {
+  const runtime = "src/product/control/runtime.zig";
+  const { violations } = guard(
+    "commands",
+    controlScope(runtime, "task_runtime", CONTROL_AGGREGATES),
+    zigTree("src/product/control"),
+  );
+  assert.deepEqual(violations, [], describe(violations));
+  const source = readFileSync(join(root, runtime), "utf8").split("\n");
+  const marked = markedLines(runtime, "command").map((line) => {
+    const declaration = source
+      .slice(line)
+      .find((text) => /\bfn \w+\(/.test(text));
+    return /\bfn (\w+)\(/.exec(declaration)[1];
+  });
+  assert.deepEqual(marked.sort(), [...THIN_COMMANDS].sort());
 });
 
 test("G8 keeps a command entry thin", () => {

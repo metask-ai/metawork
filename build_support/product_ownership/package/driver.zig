@@ -18,6 +18,11 @@ pub const Runtime = struct {
         self.drive();
     }
 
+    // guard: reentry-root
+    pub fn stop(self: *Runtime) void {
+        _ = self;
+    }
+
     /// A doc comment above the marker hides nothing.
     // guard: exec-table
     fn executeRestore(self: *Runtime) void { // G4 violation: three calls away from syncLifecycle
@@ -45,5 +50,45 @@ pub const Runtime = struct {
     // guard: reentry-root
     pub fn sendInput(self: *Runtime) void {
         _ = self;
+    }
+
+    // guard: exec-table
+    fn executeThroughAlias(self: *Runtime) void { // G4 violation: an alias of the receiver
+        const c = self;
+        c.syncLifecycle();
+    }
+
+    // guard: exec-table
+    fn executeThroughAnytype(self: *Runtime) void { // G4 violation: a helper that takes anytype
+        helpers.relay(self);
+    }
+
+    // guard: exec-table
+    fn executeThroughField(self: *Runtime) void { // G4 violation: @field of a name
+        @field(Runtime, "drive")(self);
+    }
+
+    // guard: exec-table
+    fn executeThroughValue(self: *Runtime) void { // G4 violation: the function taken as a value
+        const run = Runtime.syncLifecycle;
+        run(self);
+    }
+
+    // guard: exec-table
+    fn executeThroughLocalType(self: *Runtime) void { // G4 violation: a function of a local container
+        const Local = struct {
+            fn run(r: *Runtime) void {
+                r.sendInput();
+            }
+        };
+        Local.run(self);
+    }
+
+    // guard: exec-table
+    fn executeCandidate(self: *Runtime) void {
+        // allowed: a local value's own method is not the Runtime's of that name
+        _ = self;
+        var candidate: helpers.Candidate = .{};
+        candidate.stop();
     }
 };

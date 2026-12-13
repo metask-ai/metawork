@@ -9,6 +9,9 @@
 
 const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;
+const task_driver = @import("task_driver.zig");
+const product_task = @import("metawork_product_task");
+const task_records_module = product_task.testing.state_module;
 
 /// What a Control field is (G6, G8).
 pub const Category = enum {
@@ -133,6 +136,318 @@ const control_fields = [_]Field{
 /// Control fields in the categories that must reach 0. Ratchet: it only
 /// falls, and each PR lowers it by what it moves out.
 const misplaced_control_fields = 4;
+
+/// What a Task method Control calls is (G1, G8). Control holds Task's
+/// `Runtime`; its public methods are the Port. Execution-time mutations of
+/// the input units (a Run's start, the queue's advance) are not on it: they
+/// are functions of task/run_admission.zig and task/input_queue.zig, which
+/// the Task facade does not export and Control's module cannot import.
+pub const PortCategory = enum {
+    /// A Bridge command Control hands to Task.
+    command,
+    /// A `*const` question Task answers.
+    query,
+    /// The protocol: Task's step and settle, and the driver's questions.
+    protocol,
+    /// Migration (§4.3 stage table): a mutation Control still makes for
+    /// a unit no PR has moved to the protocol yet. Goes to 0.
+    other,
+};
+
+pub const PortMethod = struct { name: []const u8, category: PortCategory };
+
+/// Every Task method Control production code calls, as the syntax-tree
+/// guard resolves the receiver (scripts/product-ownership.test.mjs reads
+/// this list and fails on a call it does not name). A new call is added
+/// here, with its category, only after review.
+pub const task_port = [_]PortMethod{
+    .{ .name = "admissionInFlight", .category = .protocol },
+    .{ .name = "authorityQuery", .category = .protocol },
+    .{ .name = "hasInputWork", .category = .protocol },
+    .{ .name = "noteCredentialsLearned", .category = .protocol },
+    .{ .name = "requestMcpStep", .category = .protocol },
+    .{ .name = "requestRun", .category = .protocol },
+    .{ .name = "settle", .category = .protocol },
+    .{ .name = "step", .category = .protocol },
+    .{ .name = "takeCommandResult", .category = .protocol },
+    .{ .name = "unitsWithWork", .category = .protocol },
+    .{ .name = "addUserOutput", .category = .command },
+    .{ .name = "beginApprovalChange", .category = .command },
+    .{ .name = "beginDeletion", .category = .command },
+    .{ .name = "cancelCompact", .category = .command },
+    .{ .name = "cancelRun", .category = .command },
+    .{ .name = "discardRetrySubmission", .category = .command },
+    .{ .name = "discardUserOutput", .category = .command },
+    .{ .name = "finishRetrySubmission", .category = .command },
+    .{ .name = "installCatalog", .category = .command },
+    .{ .name = "markCompletionSeen", .category = .command },
+    .{ .name = "noteInputRejected", .category = .command },
+    .{ .name = "openTask", .category = .command },
+    .{ .name = "planRetry", .category = .command },
+    .{ .name = "prepareModelIntent", .category = .command },
+    .{ .name = "receiveEditedInput", .category = .command },
+    .{ .name = "receiveInputReplacingRetry", .category = .command },
+    .{ .name = "rejectInput", .category = .command },
+    .{ .name = "renameTask", .category = .command },
+    .{ .name = "retryFailedSessionClose", .category = .command },
+    .{ .name = "setArchived", .category = .command },
+    .{ .name = "setCreationReceipt", .category = .command },
+    .{ .name = "setPinned", .category = .command },
+    .{ .name = "setProject", .category = .command },
+    .{ .name = "settleModelIntent", .category = .command },
+    .{ .name = "stopInputs", .category = .command },
+    .{ .name = "stopOperation", .category = .command },
+    .{ .name = "installedInstructions", .category = .query },
+    .{ .name = "projectHistory", .category = .query },
+    .{ .name = "acceptedAttachment", .category = .query },
+    .{ .name = "appendTaskIds", .category = .query },
+    .{ .name = "approvalChangePending", .category = .query },
+    .{ .name = "approvalHistoryBlocked", .category = .query },
+    .{ .name = "approvalHistoryWorkerActive", .category = .query },
+    .{ .name = "approvalJobCapacityAvailable", .category = .query },
+    .{ .name = "awaitingUnattendedApproval", .category = .query },
+    .{ .name = "bindingPlan", .category = .query },
+    .{ .name = "catalogProjection", .category = .query },
+    .{ .name = "catalogRefreshFacts", .category = .query },
+    .{ .name = "checkIdleRunTarget", .category = .query },
+    .{ .name = "checkInputTarget", .category = .query },
+    .{ .name = "checkStopInputs", .category = .query },
+    .{ .name = "committedModelRef", .category = .query },
+    .{ .name = "containsExecutionCredential", .category = .query },
+    .{ .name = "continuationAvailable", .category = .query },
+    .{ .name = "earliestUnattendedExpiry", .category = .query },
+    .{ .name = "editablePosition", .category = .query },
+    .{ .name = "executionCredentialMayContinue", .category = .query },
+    .{ .name = "fileChangeArtifact", .category = .query },
+    .{ .name = "fileReference", .category = .query },
+    .{ .name = "hasActiveOperation", .category = .query },
+    .{ .name = "hasCapacity", .category = .query },
+    .{ .name = "hasInputReceipt", .category = .query },
+    .{ .name = "historyTaskIds", .category = .query },
+    .{ .name = "holdsMetaskCredential", .category = .query },
+    .{ .name = "idleReleaseRouteId", .category = .query },
+    .{ .name = "initialCatalogNeeded", .category = .query },
+    .{ .name = "initialRunTerminalSummary", .category = .query },
+    .{ .name = "installedImageInput", .category = .query },
+    .{ .name = "linkedTasks", .category = .query },
+    .{ .name = "matchedExecutionCredentialPrefix", .category = .query },
+    .{ .name = "matchesInitialPersonalCatalog", .category = .query },
+    .{ .name = "mcpInstallationSourceAvailable", .category = .query },
+    .{ .name = "mediaReadable", .category = .query },
+    .{ .name = "messageFile", .category = .query },
+    .{ .name = "modelFacts", .category = .query },
+    .{ .name = "modelRebindFacts", .category = .query },
+    .{ .name = "modelSelectionScope", .category = .query },
+    .{ .name = "needsCurrentSkillCatalog", .category = .query },
+    .{ .name = "needsDeferredMetaskCredential", .category = .query },
+    .{ .name = "nextActiveOperation", .category = .query },
+    .{ .name = "nextRetryAttachment", .category = .query },
+    .{ .name = "outputFileReference", .category = .query },
+    .{ .name = "outputRegistrationReference", .category = .query },
+    .{ .name = "ownsFileChangeArtifact", .category = .query },
+    .{ .name = "pendingSessionCloseTask", .category = .query },
+    .{ .name = "permissionReviewCurrent", .category = .query },
+    .{ .name = "projectHasTasks", .category = .query },
+    .{ .name = "recoveryReleaseRoute", .category = .query },
+    .{ .name = "recoveryStartFacts", .category = .query },
+    .{ .name = "redactWithExecutionCredentialsNoFail", .category = .query },
+    .{ .name = "restoreAdmissionDetached", .category = .query },
+    .{ .name = "restoreSkillFacts", .category = .query },
+    .{ .name = "retainedTaskCount", .category = .query },
+    .{ .name = "retainsCredential", .category = .query },
+    .{ .name = "runExecutionIdentity", .category = .query },
+    .{ .name = "searchRevision", .category = .query },
+    .{ .name = "sessionReleaseFailureTaskId", .category = .query },
+    .{ .name = "taskApprovalMode", .category = .query },
+    .{ .name = "taskBindingEpoch", .category = .query },
+    .{ .name = "taskCount", .category = .query },
+    .{ .name = "taskCountInWorkspace", .category = .query },
+    .{ .name = "taskDeletionState", .category = .query },
+    .{ .name = "taskExecutionIdentity", .category = .query },
+    .{ .name = "taskExists", .category = .query },
+    .{ .name = "taskForReceipt", .category = .query },
+    .{ .name = "taskHasActiveOperation", .category = .query },
+    .{ .name = "taskMcpAuthority", .category = .query },
+    .{ .name = "taskPermissionInteraction", .category = .query },
+    .{ .name = "taskPermissionProfile", .category = .query },
+    .{ .name = "taskPinned", .category = .query },
+    .{ .name = "taskProjectId", .category = .query },
+    .{ .name = "taskRunInProgress", .category = .query },
+    .{ .name = "taskWorkspaceEpoch", .category = .query },
+    .{ .name = "taskWorkspaceId", .category = .query },
+    .{ .name = "testLateTerminalEventCount", .category = .query },
+    .{ .name = "testRestoreCancellationRequested", .category = .query },
+    .{ .name = "unattendedRunActive", .category = .query },
+    .{ .name = "unattendedWaitingOnUser", .category = .query },
+    .{ .name = "visitExecutionCredentials", .category = .query },
+    .{ .name = "waitsForMetask", .category = .query },
+    .{ .name = "workspaceFileTaskMatches", .category = .query },
+    .{ .name = "workspaceHasTasks", .category = .query },
+    .{ .name = "workspaceRemovalState", .category = .query },
+    .{ .name = "writeHistoryPage", .category = .query },
+    .{ .name = "writeProcessPage", .category = .query },
+    .{ .name = "writeSearchProjection", .category = .query },
+    .{ .name = "writeSummaryList", .category = .query },
+    // Commands that hand out a prepared transaction holding Task's record
+    // (PreparedUiResponse, PreparedCompact): G1 does not admit them as
+    // commands until their units move to the protocol.
+    .{ .name = "respondUi", .category = .other },
+    .{ .name = "startCompact", .category = .other },
+    .{ .name = "abandonSessionsInRouteRange", .category = .other },
+    .{ .name = "acceptPermissionReview", .category = .other },
+    .{ .name = "advanceApprovalChanges", .category = .other },
+    .{ .name = "applyEvent", .category = .other },
+    .{ .name = "beginDetach", .category = .other },
+    .{ .name = "beginSendInputOperation", .category = .other },
+    .{ .name = "cancelPreparedPermissionReview", .category = .other },
+    .{ .name = "cancelWaitingInputsForShutdown", .category = .other },
+    .{ .name = "captureModelRebindInputs", .category = .other },
+    .{ .name = "cleanupFileChangeStoreNoFail", .category = .other },
+    .{ .name = "clearRetained", .category = .other },
+    .{ .name = "completeFileChangeArtifact", .category = .other },
+    .{ .name = "continuations", .category = .other },
+    .{ .name = "deinitStorage", .category = .other },
+    .{ .name = "deinitTasks", .category = .other },
+    .{ .name = "dropRetryInput", .category = .other },
+    .{ .name = "excludePendingConversationTailAfterShutdown", .category = .other },
+    .{ .name = "failMetaskCredentialUpdate", .category = .other },
+    .{ .name = "finalizeMarkedTerminalRunsAfterEventDrain", .category = .other },
+    .{ .name = "finishPermissionReview", .category = .other },
+    .{ .name = "finishSendInputOperation", .category = .other },
+    .{ .name = "flushCheckpointRetirements", .category = .other },
+    .{ .name = "gateScheduledContinuation", .category = .other },
+    .{ .name = "installInitialPersonalCatalog", .category = .other },
+    .{ .name = "markInitialCatalog", .category = .other },
+    .{ .name = "markTerminalRunsBeforeEventDrain", .category = .other },
+    .{ .name = "modelRestoreAuthority", .category = .other },
+    .{ .name = "notePlanDues", .category = .other },
+    .{ .name = "noteReviewedUserWaits", .category = .other },
+    .{ .name = "notifyRunAttention", .category = .other },
+    .{ .name = "prepareNextPermissionReview", .category = .other },
+    .{ .name = "prepareShutdown", .category = .other },
+    .{ .name = "queueApprovalProjection", .category = .other },
+    .{ .name = "queueRecoveryHistory", .category = .other },
+    .{ .name = "queueTaskHistoryReadback", .category = .other },
+    .{ .name = "reapApprovalJobs", .category = .other },
+    .{ .name = "reconcileCheckpointStoreNoFail", .category = .other },
+    .{ .name = "reconcileLifecycle", .category = .other },
+    .{ .name = "recordEventPipelineFailure", .category = .other },
+    .{ .name = "recordEventProjectionFailure", .category = .other },
+    .{ .name = "recordFailure", .category = .other },
+    .{ .name = "recordLoadInterruptions", .category = .other },
+    .{ .name = "redactPreservedHistory", .category = .other },
+    .{ .name = "refreshModelRestoreCapabilities", .category = .other },
+    .{ .name = "releaseIdleSession", .category = .other },
+    .{ .name = "releaseWorkspaceSessions", .category = .other },
+    .{ .name = "relinquishSessionsAfterRuntimeShutdown", .category = .other },
+    .{ .name = "renewMetaskCredential", .category = .other },
+    .{ .name = "renewMetaskExecutions", .category = .other },
+    .{ .name = "reserveTaskNumbers", .category = .other },
+    .{ .name = "resetIdentity", .category = .other },
+    .{ .name = "restoreIdentityState", .category = .other },
+    .{ .name = "restoreTasks", .category = .other },
+    .{ .name = "retainRecord", .category = .other },
+    .{ .name = "retireCheckpoint", .category = .other },
+    .{ .name = "retireQuiescentCredentials", .category = .other },
+    .{ .name = "scrubPublishedTerminalData", .category = .other },
+    .{ .name = "settleCheckpointTransactionsForShutdown", .category = .other },
+    .{ .name = "settleScheduledContinuation", .category = .other },
+    .{ .name = "settleTerminalOutputAfterEventDrain", .category = .other },
+    .{ .name = "startOccurrence", .category = .other },
+    .{ .name = "startRecovery", .category = .other },
+    .{ .name = "startUnattendedWaits", .category = .other },
+    .{ .name = "stopEventDelivery", .category = .other },
+    .{ .name = "submitInput", .category = .other },
+    .{ .name = "syncDeletions", .category = .other },
+    .{ .name = "takeEventRejectionDiagnostic", .category = .other },
+    .{ .name = "takeInputResourceSettlement", .category = .other },
+    .{ .name = "takeShutdownRestoreWitness", .category = .other },
+    .{ .name = "writeProjectionPage", .category = .other },
+};
+
+/// Task's records: what no command, query or protocol entry may hand out.
+const task_records = [_]type{
+    task_records_module.Task,
+    task_records_module.RunRecord,
+    task_records_module.CompactRecord,
+    task_records_module.InputSubmission,
+    task_records_module.AdditionalInput,
+    task_records_module.UiRecord,
+};
+
+/// Task's leaf capabilities (G3 checks what they hold). A Port method may
+/// take one; G1 does not look inside.
+const task_capabilities = [_]type{
+    product_task.Leaves,
+    product_task.OperationEffects,
+    product_task.ReleaseEffects,
+    product_task.TextProjection,
+    product_task.ProjectionEffects,
+    product_task.RedactionEffects,
+    product_task.WorkspaceOrderEffect,
+    product_task.RunAcceptanceEffect,
+    product_task.FileReaderPreparation,
+    product_task.RunClock,
+    product_task.RunNotifier,
+    product_task.EventEffects,
+    product_task.CheckpointEffects,
+    product_task.DeletionEffects,
+    product_task.LifecycleEffects,
+    product_task.RecoveryEffects,
+    product_task.RecoveryAdmissionEffects,
+    product_task.PermissionReviewEffects,
+    product_task.ApprovalExecutor,
+    product_task.ApprovalNotifier,
+};
+
+/// G1: registered methods of `Port` that do not exist on it, and those of
+/// `categories` whose signature reaches one of `records`.
+pub fn portRegistryLeaks(comptime Port: type, comptime registry: []const PortMethod, comptime categories: []const PortCategory, comptime records: []const type, comptime capabilities: []const type) []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+        var found: []const []const u8 = &.{};
+        for (registry) |entry| {
+            if (!@hasDecl(Port, entry.name)) {
+                found = found ++ &[_][]const u8{"missing " ++ entry.name};
+                continue;
+            }
+            const checked = for (categories) |category| {
+                if (category == entry.category) break true;
+            } else false;
+            if (!checked) continue;
+            const leaks = for (reachableTypes(&.{@TypeOf(@field(Port, entry.name))}, &[_]type{ Port, *Port, *const Port } ++ capabilities)) |T| {
+                if (containsType(records, T)) break true;
+            } else false;
+            if (leaks) found = found ++ &[_][]const u8{entry.name};
+        }
+        const final = found[0..found.len].*;
+        return &final;
+    }
+}
+
+/// G1: registered methods whose receiver contradicts their category. A
+/// query answers through `*const Port`; a command or a migration mutation
+/// changes Task through `*Port`. A protocol entry may be either.
+pub fn portReceiverMismatches(comptime Port: type, comptime registry: []const PortMethod) []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        var found: []const []const u8 = &.{};
+        for (registry) |entry| {
+            if (!@hasDecl(Port, entry.name)) continue;
+            const info = @typeInfo(@TypeOf(@field(Port, entry.name)));
+            const receiver = if (info == .@"fn" and info.@"fn".params.len != 0) info.@"fn".params[0].type else null;
+            const mutable = receiver == *Port;
+            const fits = receiver != null and switch (entry.category) {
+                .query => !mutable,
+                .command, .other => mutable,
+                .protocol => true,
+            };
+            if (!fits) found = found ++ &[_][]const u8{entry.name};
+        }
+        const final = found[0..found.len].*;
+        return &final;
+    }
+}
 
 fn typeNameMatches(comptime pattern: []const u8, comptime actual: []const u8) bool {
     if (pattern.len > 0 and pattern[pattern.len - 1] == '#') {
@@ -350,6 +665,32 @@ const synthetic = struct {
     const Reason = task_state.InputWaitReason;
     const AliasedOutcome = union(enum) { restore: struct { wait: ?Reason } };
 
+    /// The G4 example: a context that holds Control only as a handle, and
+    /// one that reaches it through a slot's back pointer.
+    const Control = struct { revision: u64 = 0 };
+    const Handle = struct { opaque_control: *anyopaque };
+    const Slot = struct { lent: bool = false };
+    const ExecContext = struct { control: Handle, slot: *Slot };
+    const LeakySlot = struct { lent: bool = false, owner: ?*const Control = null };
+    const LeakyExecContext = struct { control: Handle, slot: *LeakySlot };
+
+    /// The G1 receiver example: two answers and two changes.
+    const ReceiverPort = struct {
+        count: u64 = 0,
+        pub fn answer(self: *const ReceiverPort) u64 {
+            return self.count;
+        }
+        pub fn answerAsCommand(self: *const ReceiverPort) u64 {
+            return self.count;
+        }
+        pub fn change(self: *ReceiverPort) void {
+            self.count += 1;
+        }
+        pub fn changeAsQuery(self: *ReceiverPort) void {
+            self.count += 1;
+        }
+    };
+
     /// Task's internal record and the fact a port is meant to answer with.
     const task_internal = struct {
         pub const InstalledBinding = struct { protocol: u8 };
@@ -379,6 +720,77 @@ const synthetic = struct {
         }
     };
 };
+
+test "Product ownership: Control's Task Port hands out no Task record (G1)" {
+    const leaks = comptime portRegistryLeaks(product_task.Runtime, &task_port, &.{ .command, .query, .protocol }, &task_records, &task_capabilities);
+    for (leaks) |name| std.debug.print("Task Port method {s} reaches a Task record\n", .{name});
+    try std.testing.expectEqual(@as(usize, 0), leaks.len);
+    const mismatched = comptime portReceiverMismatches(product_task.Runtime, &task_port);
+    for (mismatched) |name| std.debug.print("Task Port method {s} is registered against its receiver\n", .{name});
+    try std.testing.expectEqual(@as(usize, 0), mismatched.len);
+}
+
+test "Product ownership: G1 rejects a Port category its receiver contradicts" {
+    const registry = [_]PortMethod{
+        .{ .name = "answer", .category = .query },
+        .{ .name = "change", .category = .other },
+        .{ .name = "changeAsQuery", .category = .query },
+        .{ .name = "answerAsCommand", .category = .command },
+    };
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "changeAsQuery", "answerAsCommand" }),
+        comptime portReceiverMismatches(synthetic.ReceiverPort, &registry),
+    );
+}
+
+/// G4: the types of `forbidden` that `Root` reaches through fields,
+/// pointers and signatures. An opaque handle reaches nothing.
+pub fn reachedTypes(comptime Root: type, comptime forbidden: []const type) []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+        var found: []const []const u8 = &.{};
+        for (reachableTypes(&.{Root}, &.{})) |T| {
+            if (containsType(forbidden, T)) found = found ++ &[_][]const u8{@typeName(T)};
+        }
+        const final = found[0..found.len].*;
+        return &final;
+    }
+}
+
+test "Product ownership: the execution table holds neither Control nor Task (G4)" {
+    // What the table is given is all it can call: Control and Task's Runtime
+    // reachable from it would let it run the driver, lifecycle sync, a
+    // command or a Task mutation behind `settle`.
+    const reached = comptime reachedTypes(task_driver.ExecContext, &.{ Runtime, product_task.Runtime });
+    for (reached) |name| std.debug.print("the execution table reaches {s}\n", .{name});
+    try std.testing.expectEqual(@as(usize, 0), reached.len);
+}
+
+test "Product ownership: G4 rejects an execution context that reaches Control" {
+    const forbidden = &[_]type{synthetic.Control};
+    try std.testing.expectEqual(@as(usize, 0), (comptime reachedTypes(synthetic.ExecContext, forbidden)).len);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{@typeName(synthetic.Control)}),
+        comptime reachedTypes(synthetic.LeakyExecContext, forbidden),
+    );
+}
+
+/// Task's decision vocabulary: its policy, and the waits, refusals and
+/// dispositions its records declare. Not its records' data, which a
+/// resource outcome carries to Task (a Run's input, its media leases).
+const task_decisions = struct {
+    pub const InputWaitReason = task_records_module.InputWaitReason;
+    pub const SendInputReason = task_records_module.SendInputReason;
+    pub const ApprovalRecoveryWait = task_records_module.ApprovalRecoveryWait;
+    pub const TerminalDiagnosticDisposition = task_records_module.TerminalDiagnosticDisposition;
+};
+
+test "Product ownership: an execution outcome carries none of Task's decisions (G7)" {
+    const forbidden = &[_]type{ product_task.testing.policy_module, task_decisions };
+    const found = comptime foreignTypes(product_task.protocol.Outcome, forbidden);
+    for (found) |name| std.debug.print("an execution outcome carries Task's {s}\n", .{name});
+    try std.testing.expectEqual(@as(usize, 0), found.len);
+}
 
 test "Product ownership: G6 rejects a new or renamed unregistered field" {
     try std.testing.expectEqualDeep(

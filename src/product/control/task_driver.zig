@@ -108,6 +108,7 @@ pub fn driveCommand(self: *Runtime, task_id: u64, expected_binding_epoch: u64, i
 }
 
 /// Test seam: the MCP step of a Run's admission, without the Run.
+// guard: reentry-root
 pub fn testMcpStep(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
     if (self.task_driver.driving) @panic("Task driver reentered");
     self.task_driver.driving = true;

@@ -5400,6 +5400,7 @@ pub const Runtime = struct {
     /// Admits an explicit attachment reconstruction. Success means only that
     /// the bounded recovery attempt was enqueued; the canonical Snapshot owns
     /// publication of the eventual result.
+    // guard: reentry-root
     pub fn restoreTaskConversation(
         self: *Runtime,
         task_id: u64,
@@ -5442,6 +5443,7 @@ pub const Runtime = struct {
         };
     }
 
+    // guard: reentry-root
     pub fn setApprovalMode(self: *Runtime, task_id: u64, target: product_task.ApprovalMode, expected_binding_epoch: u64, expected_revision: u64) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const mcp_refresh_needed = self.syncLifecycleFacts();
@@ -5517,6 +5519,7 @@ pub const Runtime = struct {
     }
 
     // guard: command
+    // guard: reentry-root
     pub fn runTask(
         self: *Runtime,
         task_id: u64,
@@ -5540,6 +5543,7 @@ pub const Runtime = struct {
         };
     }
 
+    // guard: reentry-root
     pub fn sendInput(self: *Runtime, operation_id: []const u8, task_id: u64, input: TaskRunInput) Error!SendInputResult {
         errdefer |err| self.task_runtime.noteInputRejected(task_id, .send, err);
         if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
@@ -5561,6 +5565,7 @@ pub const Runtime = struct {
 
     /// Accepts an edited earlier message when the Task is idle and reruns
     /// the conversation from it.
+    // guard: reentry-root
     pub fn editTaskInput(
         self: *Runtime,
         operation_id: []const u8,
@@ -5616,6 +5621,7 @@ pub const Runtime = struct {
         }
     }
 
+    // guard: reentry-root
     pub fn retryTaskInput(self: *Runtime, task_id: u64, original: []const u8, operation_id: []const u8) Error!SendInputResult {
         errdefer |err| self.task_runtime.noteInputRejected(task_id, .retry, err);
         if (self.containsKnownCredential(operation_id) or self.containsKnownCredential(original) or
@@ -5726,6 +5732,7 @@ pub const Runtime = struct {
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
     }
 
+    // guard: reentry-root
     pub fn stopTask(self: *Runtime, task_id: u64) Error!void {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);
@@ -5824,6 +5831,7 @@ pub const Runtime = struct {
 
     /// Commits only the next-Run intent. Installed execution and the active
     /// Run retain their own authority until a later execution admission.
+    // guard: reentry-root
     pub fn selectTaskModel(
         self: *Runtime,
         task_id: u64,
@@ -5912,6 +5920,7 @@ pub const Runtime = struct {
     }
 
     // guard: command
+    // guard: reentry-root
     pub fn runTaskAtBinding(
         self: *Runtime,
         task_id: u64,
@@ -6668,10 +6677,12 @@ pub const Runtime = struct {
 
     /// Reconciles worker-owned lifecycle state into the main-thread product
     /// projection, then schedules/reaps independently owned permission reviews.
+    // guard: reentry-root
     pub fn syncLifecycle(self: *Runtime) void {
         self.syncLifecycleWithScheduleTimer(false);
     }
 
+    // guard: reentry-root
     fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
         const mcp_refresh_needed = self.syncLifecycleFactsWithScheduleTimer(timer_elapsed);
         self.advanceTaskInputs();
@@ -6687,10 +6698,12 @@ pub const Runtime = struct {
 
     /// Lifecycle facts alone never accept or start a reviewer decision. The
     /// manual-response entry point uses this before Task's acceptance boundary.
+    // guard: reentry-root
     fn syncLifecycleFacts(self: *Runtime) bool {
         return self.syncLifecycleFactsWithScheduleTimer(false);
     }
 
+    // guard: reentry-root
     fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) bool {
         self.scrubPublishedTerminalData();
         var changed = self.syncSkillCatalogsNoFail();
@@ -6793,6 +6806,7 @@ pub const Runtime = struct {
         };
     }
 
+    // guard: reentry-root
     fn advanceTaskInputs(self: *Runtime) void {
         defer self.reapTaskInputResources();
         task_driver.drive(self);
@@ -6834,6 +6848,7 @@ pub const Runtime = struct {
     /// terminal-publication barrier. This operation is main-loop-thread only.
     /// It remains valid after Executor and Agent Runtime shutdown, does not
     /// depend on Executor liveness, and must run before Agent Runtime deinit.
+    // guard: reentry-root
     pub fn drainAgentEvents(self: *Runtime) Error!void {
         var first_projection_error: ?Error = null;
         var remaining = self.limits.max_events_per_drain;
@@ -8805,16 +8820,19 @@ pub const Runtime = struct {
         };
     }
 
+    // guard: owner-callback
     fn scheduleTaskUnattendedRun(context: *anyopaque, task_id: u64) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
         return self.task_runtime.unattendedRunActive(task_id);
     }
 
+    // guard: owner-callback
     fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
         return self.task_runtime.awaitingUnattendedApproval(task_id);
     }
 
+    // guard: owner-callback
     fn scheduleTaskWaitingOnUser(context: *anyopaque, task_id: u64) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
         return self.task_runtime.unattendedWaitingOnUser(task_id);
@@ -8824,6 +8842,7 @@ pub const Runtime = struct {
     /// and wakes the composition, and never changes the Task here. Task
     /// takes it in the next lifecycle pass. A registration lost to memory
     /// pressure comes again with Schedule's next retry.
+    // guard: owner-callback
     fn scheduleTaskSuccessorDue(context: *anyopaque, task_id: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (std.mem.indexOfScalar(u64, self.successor_due_tasks.items, task_id) == null)
@@ -8831,11 +8850,13 @@ pub const Runtime = struct {
         _ = self.change_notifier.notify();
     }
 
+    // guard: owner-callback
     fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
         return self.task_runtime.taskHasActiveOperation(task_id);
     }
 
+    // guard: owner-callback
     fn scheduleTaskPreflight(context: *anyopaque, input: product_schedule.TaskLaunch) product_schedule.TaskPreflight {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.history_writer.requiredBlocked()) return .wait;
@@ -8847,6 +8868,7 @@ pub const Runtime = struct {
         return .ready;
     }
 
+    // guard: owner-callback
     fn scheduleTaskLaunch(
         context: *anyopaque,
         input: product_schedule.TaskLaunch,
@@ -8895,6 +8917,7 @@ pub const Runtime = struct {
         return .{ .submitted = task_id };
     }
 
+    // guard: owner-callback
     fn scheduleTaskObservation(
         context: *anyopaque,
         task_id: u64,
@@ -9511,18 +9534,21 @@ pub const Runtime = struct {
         });
     }
 
+    // guard: owner-callback
     fn applyTaskWorkspaceOrder(context: *anyopaque, recent_order: u64) void {
         const value: *TaskWorkspaceOrderContext = @ptrCast(@alignCast(context));
         std.debug.assert(value.preparation.recentOrder() == recent_order);
         value.workspace.applyOrder(value.preparation);
     }
 
+    // guard: owner-callback
     fn rollbackTaskWorkspaceOrder(context: *anyopaque, recent_order: u64) void {
         const value: *TaskWorkspaceOrderContext = @ptrCast(@alignCast(context));
         std.debug.assert(value.preparation.recentOrder() == recent_order);
         value.workspace.rollbackOrder(value.preparation);
     }
 
+    // guard: owner-callback
     fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
 
     pub fn ignoredWorkspaceOrder(self: *Runtime) task_runtime.WorkspaceOrderEffect {
@@ -9630,6 +9656,7 @@ pub const Runtime = struct {
         slot.lent = false;
     }
 
+    // guard: owner-callback
     fn consumeAttachmentBorrow(context: ?*anyopaque) void {
         const acceptance: *AttachmentRunAcceptanceContext = @ptrCast(@alignCast(context.?));
         acceptance.borrow.consume();
@@ -9686,6 +9713,7 @@ pub const Runtime = struct {
         self.retireProjectionCredential(credential);
     }
 
+    // guard: owner-callback
     fn releaseTaskRuntimeProjectionBytes(context: *anyopaque, bytes: usize) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         std.debug.assert(bytes <= self.projection_bytes);
@@ -12286,6 +12314,7 @@ fn redactWorkspaceBytesNoFail(
     return redacted;
 }
 
+// guard: owner-callback
 fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
     if (credential.len == 0 or storage.len < credential.len) return false;
     var cursor: usize = 0;
