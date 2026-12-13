@@ -37,7 +37,7 @@ pub fn bindSkillWorkspace(h: Handle, workspace_id: u64) Error!void {
 }
 
 // guard: exec-table
-pub fn prepareCatalogInstall(h: Handle, task_id: u64, binding_epoch: u64) Error!Runtime.CatalogInstallPlan {
+pub fn prepareCatalogInstall(h: Handle, task_id: u64, binding_epoch: u64) Error!Runtime.TaskCatalogOffer {
     const self = controlOf(h);
     return self.prepareTaskCatalogInstall(task_id, binding_epoch);
 }

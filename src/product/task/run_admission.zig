@@ -1617,16 +1617,12 @@ fn settleSkills(self: *Runtime, admission: *Admission, result: protocol.SkillSte
         .stale => .stale,
         .ready => .ready,
         .unavailable => .unavailable,
-        .install => |install| {
-            switch (install) {
-                .current => {},
-                .replacement => |replacement| {
-                    const released = self.installCatalogRefresh(task_id, epoch, replacement.lease, replacement.granted_skill_ids, &replacement.snapshot.*.?) catch |err|
-                        return refuse(self, admission, err, out);
-                    replacement.snapshot.* = null;
-                    out.effect(.{ .catalog_installed = .{ .released_bytes = released } });
-                    out.published = true;
-                },
+        .install => |offer| {
+            const installed = self.installCatalog(task_id, epoch, offer) catch |err|
+                return refuse(self, admission, err, out);
+            if (installed) |bytes| {
+                out.effect(.{ .catalog_installed = bytes });
+                out.published = true;
             }
             finishSkills(admission);
             return;

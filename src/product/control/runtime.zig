@@ -4386,30 +4386,32 @@ pub const Runtime = struct {
         try self.installTaskCatalog(task_id, expected_binding_epoch);
     }
 
-    /// What installing the Workspace's current catalog would put in place
-    /// of a Task's pinned one: Control's half. The Task installs it.
-    pub const CatalogInstallPlan = union(enum) {
-        /// The Task already holds this catalog with these grants.
-        current,
-        replacement: struct {
-            lease: *lifecycle.CatalogLease,
-            granted_skill_ids: std.ArrayList([]const u8),
-            snapshot: ?catalog_snapshot.Snapshot,
-        },
+    /// The Workspace's current Skill catalog as Control offers it to a
+    /// Task: Control's half of installing it. Owns the grants; the snapshot
+    /// and lease stay Skill's.
+    pub const TaskCatalogOffer = struct {
+        snapshot: *const catalog_snapshot.Snapshot,
+        lease: *lifecycle.CatalogLease,
+        granted_skill_ids: std.ArrayList([]const u8),
+        limits: catalog_snapshot.Limits,
+        available_projection_bytes: usize,
 
-        pub fn deinit(self: *CatalogInstallPlan, allocator: std.mem.Allocator) void {
-            switch (self.*) {
-                .current => {},
-                .replacement => |*value| {
-                    value.granted_skill_ids.deinit(allocator);
-                    if (value.snapshot) |*snapshot| snapshot.deinit();
-                },
-            }
-            self.* = .current;
+        pub fn offer(self: *const TaskCatalogOffer) product_task.protocol.CatalogOffer {
+            return .{
+                .snapshot = self.snapshot,
+                .lease = self.lease,
+                .granted_skill_ids = self.granted_skill_ids.items,
+                .limits = self.limits,
+                .available_projection_bytes = self.available_projection_bytes,
+            };
+        }
+
+        pub fn deinit(self: *TaskCatalogOffer, allocator: std.mem.Allocator) void {
+            self.granted_skill_ids.deinit(allocator);
         }
     };
 
-    pub fn prepareTaskCatalogInstall(self: *Runtime, task_id: u64, expected_binding_epoch: u64) Error!CatalogInstallPlan {
+    pub fn prepareTaskCatalogInstall(self: *Runtime, task_id: u64, expected_binding_epoch: u64) Error!TaskCatalogOffer {
         const facts = try self.task_runtime.catalogRefreshFacts(
             task_id,
             expected_binding_epoch,
@@ -4429,45 +4431,32 @@ pub const Runtime = struct {
             .loading => return error.CatalogLoading,
             .uninitialized, .unavailable => return error.CatalogUnavailable,
         };
-        const current = authority.snapshot;
-        const lease = authority.lease;
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         errdefer granted_skill_ids.deinit(self.allocator);
-        for (current.skills) |skill|
+        for (authority.snapshot.skills) |skill|
             if (skill.enabled) try granted_skill_ids.append(
                 self.allocator,
                 skill.skill_id,
             );
-        if (self.task_runtime.catalogBindingMatches(task_id, current.view(), lease, granted_skill_ids.items)) {
-            granted_skill_ids.deinit(self.allocator);
-            return .current;
-        }
-        const replacement = try current.clone(
-            self.allocator,
-            catalogSnapshotLimits(self.limits),
-            self.historyByteLimit() - self.projection_bytes,
-        );
-        return .{ .replacement = .{ .lease = lease, .granted_skill_ids = granted_skill_ids, .snapshot = replacement } };
+        return .{
+            .snapshot = authority.snapshot,
+            .lease = authority.lease,
+            .granted_skill_ids = granted_skill_ids,
+            .limits = catalogSnapshotLimits(self.limits),
+            .available_projection_bytes = self.historyByteLimit() - self.projection_bytes,
+        };
     }
 
     fn installTaskCatalog(self: *Runtime, task_id: u64, expected_binding_epoch: u64) Error!void {
-        var plan = try self.prepareTaskCatalogInstall(task_id, expected_binding_epoch);
-        defer plan.deinit(self.allocator);
-        const replacement = switch (plan) {
-            .current => return,
-            .replacement => |*value| value,
-        };
-        const replacement_bytes = replacement.snapshot.?.projected_bytes;
-        const old_bytes = try self.task_runtime.installCatalogRefresh(
+        var offer = try self.prepareTaskCatalogInstall(task_id, expected_binding_epoch);
+        defer offer.deinit(self.allocator);
+        const installed = (try self.task_runtime.installCatalog(
             task_id,
             expected_binding_epoch,
-            replacement.lease,
-            replacement.granted_skill_ids.items,
-            &replacement.snapshot.?,
-        );
-        replacement.snapshot = null;
-        self.projection_bytes -= old_bytes;
-        self.projection_bytes += replacement_bytes;
+            offer.offer(),
+        )) orelse return;
+        self.projection_bytes -= installed.released_bytes;
+        self.projection_bytes += installed.charged_bytes;
         self.bumpRevision();
     }
 

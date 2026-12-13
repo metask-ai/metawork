@@ -93,8 +93,8 @@ pub const LeafEffect = union(enum) {
     /// Core refused the selection as stale: MCP refreshes its catalog.
     recover_expired_mcp_catalog,
     /// A Skill catalog replaced the Task's pinned one: the replaced one's
-    /// projection bytes are released, the replacement keeps its charge.
-    catalog_installed: struct { released_bytes: usize },
+    /// projection bytes are released and the replacement's are charged.
+    catalog_installed: CatalogInstalled,
     /// The Run started: the Workspace order Control prepared for it is
     /// committed and what it lent the Run is released.
     commit_run_resources,
@@ -243,22 +243,24 @@ pub const SkillStepResult = union(enum) {
     stale,
     ready,
     unavailable,
-    install: CatalogInstall,
+    install: CatalogOffer,
     /// Skill's or Workspace's own refusal.
     refused: anyerror,
 };
 
-pub const CatalogInstall = union(enum) {
-    /// The Task already holds this catalog with these grants.
-    current,
-    replacement: struct {
-        lease: *agent.CatalogLease,
-        /// Borrowed for `settle`.
-        granted_skill_ids: []const []const u8,
-        /// Task takes it; left as it is when Task does not.
-        snapshot: *?product_skill.catalog.Snapshot,
-    },
+/// The Workspace's current Skill catalog, offered to a Task: Skill's
+/// snapshot and lease, with the grants and projection budget Control gives
+/// it. Lent for `settle`. Whether the Task already holds it, and the copy it
+/// keeps when it does not, are the Task's.
+pub const CatalogOffer = struct {
+    snapshot: *const product_skill.catalog.Snapshot,
+    lease: *agent.CatalogLease,
+    granted_skill_ids: []const []const u8,
+    limits: product_skill.catalog.Limits,
+    available_projection_bytes: usize,
 };
+
+pub const CatalogInstalled = struct { released_bytes: usize, charged_bytes: usize };
 
 pub const McpReferenceResult = union(enum) {
     /// The Session already holds what a Run would take now.

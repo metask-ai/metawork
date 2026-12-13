@@ -33,7 +33,7 @@ const RATCHET = {
   // callbacks (57 -> 46).
   taskCallbacks: 46,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 200,
+  taskMethodsCalledByControl: 199,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned.
   controlInternalReads: 63,

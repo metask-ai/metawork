@@ -55,8 +55,7 @@ pub const RunSlot = struct {
     learned: [3][]const u8 = undefined,
     learned_count: usize = 0,
     mcp_prepared: ?Runtime.McpTaskReference = null,
-    catalog: ?Runtime.CatalogInstallPlan = null,
-    catalog_bytes: usize = 0,
+    catalog: ?Runtime.TaskCatalogOffer = null,
 
     pub fn learn(self: *RunSlot, credential: []const u8) void {
         self.learned[self.learned_count] = credential;
@@ -276,18 +275,7 @@ fn prepareSkills(context: *ExecContext, task_id: u64, binding_epoch: u64, skill_
         },
         .install => {
             context.slot.catalog = exec_resources.prepareCatalogInstall(context.control, task_id, binding_epoch) catch |err| return .{ .refused = err };
-            const plan = &context.slot.catalog.?;
-            return switch (plan.*) {
-                .current => .{ .install = .current },
-                .replacement => |*replacement| blk: {
-                    context.slot.catalog_bytes = replacement.snapshot.?.projected_bytes;
-                    break :blk .{ .install = .{ .replacement = .{
-                        .lease = replacement.lease,
-                        .granted_skill_ids = replacement.granted_skill_ids.items,
-                        .snapshot = &replacement.snapshot,
-                    } } };
-                },
-            };
+            return .{ .install = context.slot.catalog.?.offer() };
         },
     }
 }
@@ -350,7 +338,7 @@ fn applySettled(self: *Runtime, task_id: u64, settled: protocol.Settled, slot: *
         .recover_expired_mcp_catalog => self.recoverExpiredMcpCatalogNoFail(),
         .catalog_installed => |installed| {
             self.projection_bytes -= installed.released_bytes;
-            self.projection_bytes += slot.catalog_bytes;
+            self.projection_bytes += installed.charged_bytes;
         },
         .commit_run_resources => self.releaseRunSlot(slot, .commit),
         .release_run_resources => self.releaseRunSlot(slot, .rollback),

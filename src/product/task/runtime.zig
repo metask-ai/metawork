@@ -4400,9 +4400,9 @@ pub const Runtime = struct {
     /// What the Task's live Session carries of the user's instructions, and
     /// the observation it was installed from. Null without a live Session or
     /// before its first Run.
-    pub fn installedInstructions(self: *Runtime, task_id: u64) ?product_instructions.Installed {
-        const task = self.find(task_id) orelse return null;
-        const attached = task.runtime.attached() orelse return null;
+    pub fn installedInstructions(self: *const Runtime, task_id: u64) ?product_instructions.Installed {
+        const task = self.findConst(task_id) orelse return null;
+        const attached = task.runtime.attachedConst() orelse return null;
         return attached.instructions;
     }
 
@@ -4877,7 +4877,30 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn catalogBindingMatches(self: *Runtime, task_id: u64, current: product_skill.catalog.CatalogProjection, lease: *agent.CatalogLease, grants: []const []const u8) bool {
+    /// Put the offered catalog in place of the Task's pinned one, unless
+    /// the Task already holds it with these grants: then null. The Task
+    /// keeps its own copy of the offered snapshot.
+    pub fn installCatalog(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        offer: protocol.CatalogOffer,
+    ) (CatalogRefreshError || agent.Error || product_skill.catalog.Error)!?protocol.CatalogInstalled {
+        if (self.catalogBindingMatches(task_id, offer.snapshot.view(), offer.lease, offer.granted_skill_ids)) return null;
+        var replacement = try offer.snapshot.clone(self.allocator, offer.limits, offer.available_projection_bytes);
+        errdefer replacement.deinit();
+        const charged_bytes = replacement.projected_bytes;
+        const released_bytes = try self.installCatalogRefresh(
+            task_id,
+            expected_binding_epoch,
+            offer.lease,
+            offer.granted_skill_ids,
+            &replacement,
+        );
+        return .{ .released_bytes = released_bytes, .charged_bytes = charged_bytes };
+    }
+
+    fn catalogBindingMatches(self: *Runtime, task_id: u64, current: product_skill.catalog.CatalogProjection, lease: *agent.CatalogLease, grants: []const []const u8) bool {
         const task = self.find(task_id) orelse return false;
         if (task.skills_unavailable) return false;
         const pinned = task.runtime.pinnedCatalogConst() orelse return false;
@@ -4888,7 +4911,7 @@ pub const Runtime = struct {
     }
 
     /// On success takes `replacement`; on failure the caller retains it.
-    pub fn installCatalogRefresh(
+    fn installCatalogRefresh(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
@@ -5619,7 +5642,7 @@ pub const Runtime = struct {
     }
 
     pub fn projectHistory(
-        self: *Runtime,
+        self: *const Runtime,
         checkpoint_override: ?task_persistence.CheckpointPersistenceOverride,
     ) (std.mem.Allocator.Error || error{ProjectionCapacity})!HistoryFrames {
         var task_count: usize = 0;
