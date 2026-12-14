@@ -10197,7 +10197,8 @@ test "an approval change whose history capture keeps failing ends or asks for it
     // Control's approval pass, with the writer's capture of the change's
     // confirmed write failing every time. Without a live Run the change
     // fails; with one it must restore the committed mode, so it goes on to
-    // its restore in the same pass, which this Task's missing intent refuses.
+    // its restore in the same pass, through the restore's one admission:
+    // refused, the change fails; held back by MCP's apply, it waits on it.
     const Leaf = struct {
         fn ignoreOrder(_: *anyopaque, _: u64) void {}
         fn ignoreRedaction(_: []u8, _: []const u8) bool {
@@ -10205,16 +10206,34 @@ test "an approval change whose history capture keeps failing ends or asks for it
         }
         fn ignoreBytes(_: *anyopaque, _: usize) void {}
     };
-    for ([_]?u64{ null, 7 }) |live_run_id| {
+    const Row = struct {
+        /// The Run that was live when the mode changed.
+        live_run_id: ?u64,
+        /// The Task has a model intent Models resolves, and MCP is applying
+        /// its configuration while the restore is admitted.
+        mcp_applying: bool = false,
+        /// How the change ended; null while it waits on MCP's apply.
+        reason: ?task_state.ApprovalFailureReason,
+    };
+    const rows = [_]Row{
+        .{ .live_run_id = null, .reason = .persistence_failed },
+        // This Task's model is not authorized: the admission refuses it.
+        .{ .live_run_id = 7, .reason = .recovery_failed },
+        .{ .live_run_id = 7, .mcp_applying = true, .reason = null },
+    };
+    for (rows) |row| {
         var runtime = try Runtime.init(std.testing.allocator, 1);
         defer runtime.deinitStorage();
         var task_fixture = testModelIntentTask();
+        var source_id = "metask".*;
+        var model_id = "target-model".*;
+        if (row.mcp_applying) task_fixture.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
         runtime.tasks[0] = &task_fixture;
         defer runtime.tasks[0] = null;
         var records: log.testing.Records = .{ .only = .@"task.approval_steps_exhausted" };
         runtime.log_sink = records.sink();
         const task = runtime.find(1).?;
-        task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit, .live_run_id = live_run_id };
+        task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit, .live_run_id = row.live_run_id };
         var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
         var unused: u8 = 0;
         // No step queues a job: a capture that fails comes first.
@@ -10228,12 +10247,21 @@ test "an approval change whose history capture keeps failing ends or asks for it
         };
         const facts: protocol.TaskFacts = .{
             .shutting_down = false,
-            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
-            .binding = null,
+            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = if (row.mcp_applying) .mcp_busy else .available }, .authority_stable = true, .model_selection_availability = .available },
+            // The intent's target, on no installed binding: a restore.
+            .binding = if (row.mcp_applying) .{ .target = .{
+                .source_id = models_contract.metask_source_id,
+                .model_id = "target-model",
+                .protocol = .anthropic_messages,
+                .base_url = "https://synthetic.invalid/v1",
+                .declared = .{},
+                .source_generation = 1,
+            } } else null,
             .workspace = .available,
             .history_blocked = false,
             .checkpoint_detach_open = true,
             .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+            .mcp_applying = row.mcp_applying,
         };
         _ = runtime.reapApprovalJobs(.{ .lane = lane, .store = null, .shutting_down = false });
         var captures: usize = 0;
@@ -10248,9 +10276,26 @@ test "an approval change whose history capture keeps failing ends or asks for it
                     if (progress.pass_done) break;
                 },
                 .need => |need| {
-                    try std.testing.expectEqual(protocol.Work{ .persist = .approval_confirmation }, need.work);
-                    captures += 1;
-                    const settled = runtime.settle(need.ticket, .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } }, leaves);
+                    const outcome: protocol.Outcome = switch (need.work) {
+                        .persist => |persist| persisted: {
+                            try std.testing.expectEqual(protocol.Persist.approval_confirmation, persist);
+                            captures += 1;
+                            break :persisted .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } };
+                        },
+                        // Models resolves the intent's target.
+                        .resolve_binding => .{ .binding = .{ .candidate = .{ .value = try models_contract.OwnedSourceCandidate.initOwned(
+                            std.testing.allocator,
+                            .metask,
+                            .anthropic_messages,
+                            try std.testing.allocator.dupe(u8, "target-model"),
+                            try std.testing.allocator.dupe(u8, "https://synthetic.invalid/v1"),
+                            1,
+                            try std.testing.allocator.dupe(u8, "target-secret"),
+                            "",
+                        ) } } },
+                        else => return error.TestUnexpectedResult,
+                    };
+                    const settled = runtime.settle(need.ticket, outcome, leaves);
                     changed = changed or settled.published;
                     if (settled.pass_done) break;
                 },
@@ -10259,12 +10304,22 @@ test "an approval change whose history capture keeps failing ends or asks for it
         try std.testing.expect(changed);
         try std.testing.expectEqual(@as(usize, 1), captures);
         try std.testing.expectEqual(@as(usize, 0), records.count);
-        try std.testing.expect(task.approval_change == null);
         try std.testing.expect(runtime.restore_command == null);
         try std.testing.expect(runtime.approval_write == null);
-        try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
-        // A failed restore is the only way the change ends recovery_failed.
-        try std.testing.expectEqual(@as(task_state.ApprovalFailureReason, if (live_run_id == null) .persistence_failed else .recovery_failed), task.approval_result.?.reason.?);
+        if (row.reason) |reason| {
+            try std.testing.expect(task.approval_change == null);
+            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+            // A failed restore is the only way the change ends recovery_failed.
+            try std.testing.expectEqual(reason, task.approval_result.?.reason.?);
+        } else {
+            // The change waits on MCP's apply with its restore still to come,
+            // and asks for it again once the apply ends.
+            try std.testing.expect(task.approval_result == null);
+            try std.testing.expectEqual(.recovering, task.approval_change.?.phase);
+            try std.testing.expectEqual(.mcp_apply, std.meta.activeTag(task.approval_change.?.recovery_wait.?.reason));
+            try std.testing.expect(task.approval_change.?.recovery_attempt_id == null);
+            try std.testing.expectEqual(.idle, std.meta.activeTag(runtime.step(1, &facts, leaves)));
+        }
     }
 }
 
