@@ -11,6 +11,8 @@ const task_permission = @import("permission.zig");
 const model_binding = @import("model_binding.zig");
 const run_admission = @import("run_admission.zig");
 const task_create = @import("create.zig");
+const deletion_runtime = @import("deletion_runtime.zig");
+const task_session = @import("session.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
 const std = @import("std");
@@ -669,19 +671,9 @@ pub const MutationError = std.mem.Allocator.Error || error{
     TaskPersistenceOutcomeUnknown,
 };
 
-pub const DeletionError = error{
-    TaskBusy,
-    UnknownTask,
-    TaskReadOnly,
-    TaskPersistenceFailed,
-    TaskPersistenceOutcomeUnknown,
-};
+pub const DeletionError = deletion_runtime.DeletionError;
 
-pub const DeletionSync = struct {
-    changed: bool = false,
-    failed_task_id: ?u64 = null,
-    failed_commit: ?DurableCommit = null,
-};
+pub const DeletionSync = deletion_runtime.DeletionSync;
 
 pub const CreateCandidate = task_create.CreateCandidate;
 
@@ -1019,7 +1011,7 @@ pub const SessionReleaseEffect = struct {
     context: *anyopaque,
     release_fn: *const fn (*anyopaque, u64) SessionReleaseOutcome,
 
-    fn release(self: SessionReleaseEffect, task_id: u64) SessionReleaseOutcome {
+    pub fn release(self: SessionReleaseEffect, task_id: u64) SessionReleaseOutcome {
         return self.release_fn(self.context, task_id);
     }
 };
@@ -1044,23 +1036,23 @@ pub const DeletionEffects = struct {
     delete_attachment_task_fn: *const fn (*anyopaque, u64) void,
     release: ReleaseEffects,
 
-    fn releaseSession(self: DeletionEffects, task_id: u64) SessionReleaseOutcome {
+    pub fn releaseSession(self: DeletionEffects, task_id: u64) SessionReleaseOutcome {
         return self.release_session_fn(self.context, task_id);
     }
 
-    fn commitWithoutTask(self: DeletionEffects, workspace_id: u64) error{TaskBusy}!DurableCommit {
+    pub fn commitWithoutTask(self: DeletionEffects, workspace_id: u64) error{TaskBusy}!DurableCommit {
         return self.commit_without_task_fn(self.context, workspace_id);
     }
 
-    fn deleteCheckpointTask(self: DeletionEffects, task_id: u64) void {
+    pub fn deleteCheckpointTask(self: DeletionEffects, task_id: u64) void {
         self.delete_checkpoint_task_fn(self.context, task_id);
     }
 
-    fn deleteFileChangeTask(self: DeletionEffects, task_id: u64) void {
+    pub fn deleteFileChangeTask(self: DeletionEffects, task_id: u64) void {
         self.delete_file_change_task_fn(self.context, task_id);
     }
 
-    fn deleteAttachmentTask(self: DeletionEffects, task_id: u64) void {
+    pub fn deleteAttachmentTask(self: DeletionEffects, task_id: u64) void {
         self.delete_attachment_task_fn(self.context, task_id);
     }
 };
@@ -2166,7 +2158,7 @@ pub const Runtime = struct {
         return cancelCompactRecord(task, compact, origin, effects);
     }
 
-    fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) @typeInfo(@TypeOf(task_permission.recordPermissionAnswer)).@"fn".return_type.? {
+    pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) @typeInfo(@TypeOf(task_permission.recordPermissionAnswer)).@"fn".return_type.? {
         return task_permission.recordPermissionAnswer(self, task_id, record);
     }
 
@@ -2329,127 +2321,16 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Pressure release uses the ordinary close owner, but never cancels work.
-    /// The caller retries admission after completion; no operation is replayed.
     pub fn releaseIdleSession(self: *Runtime, except_task_id: ?u64, notifier: task_execution.Notifier) (agent.Error || std.mem.Allocator.Error || std.Thread.SpawnError)!bool {
-        if (self.sessionCloseBlockers().closing != null) return false;
-        var candidate: ?*task_state.Task = null;
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (except_task_id == task.durable.id or !idleSessionReleasable(task)) continue;
-            if (candidate == null or task.durable.recent_order < candidate.?.durable.recent_order)
-                candidate = task;
-        }
-        const task = candidate orelse return false;
-        var access = try task.runtime.acquireAccess();
-        const capabilities = access.captureRestoreInputs() catch |err| {
-            access.deinit();
-            return err;
-        };
-        access.deinit();
-        task.runtime.parked_capabilities = capabilities;
-        const attached = task.runtime.attached().?;
-        task.runtime.restore_catalog = attached.pinned_catalog;
-        attached.pinned_catalog = null;
-        startCloseWorker(task, notifier, false) catch |err| {
-            task.runtime.attached().?.pinned_catalog = task.runtime.restore_catalog;
-            task.runtime.restore_catalog = null;
-            task.runtime.parked_capabilities.?.release() catch {};
-            task.runtime.parked_capabilities = null;
-            return err;
-        };
-        return true;
+        return task_session.releaseIdleSession(self, except_task_id, notifier);
     }
 
     pub fn retryFailedSessionClose(self: *Runtime, task_id: u64, expected_binding_epoch: u64, effects: OperationEffects) CloseError!bool {
-        const task = self.find(task_id) orelse return false;
-        if (task.durable.binding_epoch != expected_binding_epoch or !canRetryFailedSessionClose(task)) return false;
-        return self.beginDetach(task_id, effects);
+        return task_session.retryFailedSessionClose(self, task_id, expected_binding_epoch, effects);
     }
 
-    pub fn beginDetach(
-        self: *Runtime,
-        task_id: u64,
-        effects: OperationEffects,
-    ) CloseError!bool {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (task.runtime.close_requested or task.runtime.close_thread != null)
-            return error.CloseInProgress;
-        const retrying = task.runtime.close_failed and
-            task.runtime.hasClosingSession();
-        if (task.runtime.live() == null) return false;
-        _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
-        if (task.runtime.active_operation == .compact) {
-            const compact_id = switch (task.runtime.active_operation) {
-                .compact => |id| id,
-                else => unreachable,
-            };
-            const compact = task_state.findCompact(
-                task.durable.compacts,
-                compact_id,
-            ) orelse return error.NoSuchCompact;
-            _ = try cancelCompactRecord(
-                task,
-                compact,
-                .session_close,
-                effects,
-            );
-        }
-        var observation_access = task.runtime.acquireAccess() catch null;
-        defer if (observation_access) |*access| access.deinit();
-        const cancelled_ui = if (task.runtime.pending_ui_request_id != 0 and
-            observation_access != null)
-            prepareCancelledUiRecord(
-                self,
-                task,
-                &observation_access.?,
-                task.runtime.active_run_id,
-                if (task_state.findRun(
-                    task.durable.runs,
-                    task.runtime.active_run_id,
-                )) |run_record|
-                    run_record.redactionSecrets()
-                else if (task.runtime.execution()) |execution|
-                    &.{execution.projectedSecret()}
-                else
-                    &.{},
-            )
-        else
-            null;
-        try ensureCancellationHistory(self.allocator, task, cancelled_ui);
-        if (task_state.findRun(
-            task.durable.runs,
-            task.runtime.active_run_id,
-        )) |run_record| {
-            const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, .session_close);
-            if (effects.executor.cancel(run_record)) {
-                run_record.terminal_observed = true;
-            } else if (task_policy.dispatchedControlStale(dispatch)) {
-                std.debug.panic(
-                    "active Task Run {d} published a stale RunControl",
-                    .{run_record.id},
-                );
-            }
-        }
-        task.runtime.cancel_requested = task.runtime.active_operation == .run;
-        if (task_state.findRun(
-            task.durable.runs,
-            task.runtime.active_run_id,
-        )) |run_record| {
-            if (!task_state.isTerminalPhase(task_state.runPhase(run_record)))
-                _ = task_state.setActivePhase(run_record, .stopping);
-        }
-        task.runtime.close_requested = true;
-        task.runtime.permission_review.invalidate();
-        if (closeReady(task))
-            try startCloseWorker(task, effects.worker.notifier, retrying);
-        if (cancelled_ui) |record| switch (pushUiRecord(task, record)) {
-            .inserted => self.recordPermissionAnswer(task.durable.id, &record),
-            .already_resolved => {},
-            .identity_collision => if (observation_access) |*access|
-                failUiRequestIdentityCollision(task, access, record.run_id),
-        };
-        return true;
+    pub fn beginDetach(self: *Runtime, task_id: u64, effects: OperationEffects) CloseError!bool {
+        return task_session.beginDetach(self, task_id, effects);
     }
 
     pub fn taskExists(self: *const Runtime, task_id: u64) bool {
@@ -3340,113 +3221,18 @@ pub const Runtime = struct {
             task.read_only_history == null;
     }
 
-    pub const DeletionStart = union(enum) { unchanged, requested, stop_failed: ControlError };
-
-    pub fn beginDeletion(self: *Runtime, task_id: u64, effects: OperationEffects) DeletionError!DeletionStart {
-        if (!try self.requestDeletion(task_id)) return .unchanged;
-        self.stopOperation(task_id, effects) catch |err| {
-            self.find(task_id).?.deletion = .failed;
-            return .{ .stop_failed = err };
-        };
-        return .requested;
-    }
+    pub const DeletionStart = deletion_runtime.DeletionStart;
 
     fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (deleteBlocker(task)) |blocker| switch (blocker) {
-            .history_read_only => return error.TaskReadOnly,
-            .deleting => return false,
-            else => return error.TaskBusy,
-        };
-        task.runtime.permission_review.invalidate();
-        task.deletion = .deleting;
-        _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
-        _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
-        return true;
+        return deletion_runtime.requestDeletion(self, task_id);
     }
 
-    /// Advances accepted Task deletion intents. The Runtime owns the state
-    /// machine and removes the Task candidate before the shared history commit;
-    /// composition may remove an automatic Workspace in that same callback.
-    pub fn syncDeletions(
-        self: *Runtime,
-        checkpoint_store_available: bool,
-        effects: DeletionEffects,
-    ) DeletionSync {
-        var result: DeletionSync = .{};
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (task.deletion != .deleting) continue;
-            const session: task_deletion.Session = if (task.runtime.hasAttachedSession())
-                .attached
-            else if (task.runtime.hasClosingSession())
-                if (task.runtime.close_failed) .retryable_close_failure else .closing
-            else
-                .detached;
-            const decision = task_deletion.decide(task.deletion, .{
-                .checkpoint_pending = checkpoint_store_available and
-                    task.runtime.worker_leases.hasLive(),
-                // A requested close may still be waiting for worker leases;
-                // deletion must not issue a second detach in that interval.
-                .close_operation_running = sessionState(task) == .closing,
-                .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
-                .session = session,
-                .has_live_workers = task.runtime.worker_leases.hasLive(),
-            });
-            switch (decision) {
-                .wait => {},
-                .cancel_checkpoint => cancelTaskCheckpoints(task),
-                .release_session => switch (effects.releaseSession(task.durable.id)) {
-                    .unchanged, .started => result.changed = true,
-                    .failed => {
-                        task.deletion = .failed;
-                        result.changed = true;
-                        result.failed_task_id = task.durable.id;
-                    },
-                },
-                .commit_record_deletion => {
-                    if (effects.resources_quiescent_fn) |quiescent|
-                        if (!quiescent(effects.context, task.durable.id, task.durable.workspace_id)) continue;
-                    const task_id = task.durable.id;
-                    const workspace_id = task.durable.workspace_id;
-                    const removed = task;
-                    entry.* = null;
-                    const commit = effects.commitWithoutTask(workspace_id) catch {
-                        entry.* = removed;
-                        continue;
-                    };
-                    switch (commit) {
-                        .committed => {
-                            if (effects.task_deleted_fn) |deleted| deleted(effects.context, task_id);
-                            if (self.ownsTaskStorage(task_id)) {
-                                effects.deleteCheckpointTask(task_id);
-                                effects.deleteFileChangeTask(task_id);
-                                effects.deleteAttachmentTask(task_id);
-                            }
-                            deinitTask(self, removed, effects.release);
-                            self.allocator.destroy(removed);
-                            self.noteSearchChange();
-                            result.changed = true;
-                        },
-                        .failed => {
-                            entry.* = removed;
-                            entry.*.?.deletion = .failed;
-                            result.changed = true;
-                            result.failed_task_id = task_id;
-                            result.failed_commit = .failed;
-                        },
-                        .outcome_unknown => {
-                            entry.* = removed;
-                            entry.*.?.deletion = .failed;
-                            result.changed = true;
-                            result.failed_task_id = task_id;
-                            result.failed_commit = .outcome_unknown;
-                        },
-                    }
-                },
-            }
-        }
-        return result;
+    pub fn beginDeletion(self: *Runtime, task_id: u64, effects: OperationEffects) DeletionError!DeletionStart {
+        return deletion_runtime.beginDeletion(self, task_id, effects);
+    }
+
+    pub fn syncDeletions(self: *Runtime, checkpoint_store_available: bool, effects: DeletionEffects) DeletionSync {
+        return deletion_runtime.syncDeletions(self, checkpoint_store_available, effects);
     }
 
     pub fn projectHasTasks(self: *const Runtime, project_id: u64) bool {
@@ -3462,20 +3248,8 @@ pub const Runtime = struct {
         return false;
     }
 
-    pub fn releaseWorkspaceSessions(
-        self: *Runtime,
-        workspace_id: u64,
-        effect: SessionReleaseEffect,
-    ) bool {
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (task.durable.workspace_id != workspace_id) continue;
-            _ = self.cancelWaitingInputs(task.durable.id, .workspace_removing, .all);
-            _ = self.cancelInputContinuation(task.durable.id, null, .workspace_removing);
-            if (!task.runtime.hasAttachedSession()) continue;
-            if (effect.release(task.durable.id) == .failed) return false;
-        }
-        return true;
+    pub fn releaseWorkspaceSessions(self: *Runtime, workspace_id: u64, effect: SessionReleaseEffect) bool {
+        return task_session.releaseWorkspaceSessions(self, workspace_id, effect);
     }
 
     pub fn hasActiveOperation(self: *const Runtime, workspace_id: ?u64) bool {
@@ -6909,7 +6683,7 @@ fn releaseAutomaticTitle(title: *task_state.AutomaticTitle) void {
     title.state.store(.settled, .release);
 }
 
-fn cancelTaskCheckpoints(task: *task_state.Task) void {
+pub fn cancelTaskCheckpoints(task: *task_state.Task) void {
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         switch (run.checkpoint.state.load(.acquire)) {
@@ -7075,7 +6849,7 @@ fn dispatchStops(dispatch: task_state.RunTerminationDispatch) bool {
     };
 }
 
-fn requestRunTermination(
+pub fn requestRunTermination(
     log_sink: ?log.Sink,
     task_id: u64,
     run: *task_state.RunRecord,
@@ -7190,7 +6964,7 @@ fn archiveBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
     return null;
 }
 
-fn deleteBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
+pub fn deleteBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
     if (task.read_only_history != null) return .history_read_only;
     if (task.model_intent_prepared or task.approval_change != null) return .busy;
     if (task.runtime.restore_job) |job| {
@@ -7273,7 +7047,7 @@ fn searchSource(task: *const task_state.Task, run_slot: usize, part: usize) ?Sea
     return null;
 }
 
-fn idleSessionReleasable(task: *const task_state.Task) bool {
+pub fn idleSessionReleasable(task: *const task_state.Task) bool {
     const attached = task.runtime.attachedConst() orelse return false;
     if (attached.health != .available or !closeReady(task) or
         task.runtime.close_failed or task.runtime.close_requested or task.runtime.close_thread != null or
@@ -7292,14 +7066,14 @@ fn idleSessionReleasable(task: *const task_state.Task) bool {
     return true;
 }
 
-fn canRetryFailedSessionClose(task: *const task_state.Task) bool {
+pub fn canRetryFailedSessionClose(task: *const task_state.Task) bool {
     return task.runtime.close_failed and task.runtime.liveConst() != null and
         task.runtime.close_thread == null and !task.runtime.close_requested and
         task.deletion == .idle and task.read_only_history == null and !task.durable.archived and
         !task.model_intent_prepared and task.approval_change == null and closeReady(task);
 }
 
-fn closeReady(task: *const task_state.Task) bool {
+pub fn closeReady(task: *const task_state.Task) bool {
     if (task.runtime.active_operation != .none or
         task_state.hasUnfinalizedTerminalEvents(task) or
         task.runtime.worker_leases.hasLive())
@@ -7373,7 +7147,7 @@ fn closeWorker(
     notifier.notify();
 }
 
-fn cancelCompactRecord(
+pub fn cancelCompactRecord(
     task: *task_state.Task,
     compact: *task_state.CompactRecord,
     pending: task_state.PendingInterruption,
@@ -7569,7 +7343,7 @@ const sourceGrant = task_permission.sourceGrant;
 
 const policyBasis = task_permission.policyBasis;
 
-const prepareCancelledUiRecord = task_permission.prepareCancelledUiRecord;
+pub const prepareCancelledUiRecord = task_permission.prepareCancelledUiRecord;
 
 const fillUiRecord = task_permission.fillUiRecord;
 
@@ -7579,11 +7353,11 @@ const classifyUiRecordIdentity = task_permission.classifyUiRecordIdentity;
 
 pub const ensureUiHistory = task_permission.ensureUiHistory;
 
-const ensureCancellationHistory = task_permission.ensureCancellationHistory;
+pub const ensureCancellationHistory = task_permission.ensureCancellationHistory;
 
 pub const notePendingApprovalGroupChange = task_permission.notePendingApprovalGroupChange;
 
-const pushUiRecord = task_permission.pushUiRecord;
+pub const pushUiRecord = task_permission.pushUiRecord;
 
 const rollbackUiRecord = task_permission.rollbackUiRecord;
 
