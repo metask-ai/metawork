@@ -6,9 +6,14 @@ import type {
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
 import {
+  assertTaskArchived,
+  assertTaskFlag,
   assertUiResponseAccepted,
+  decodePersistenceRecoveryResult,
   decodeTaskApprovalModeResult,
   decodeTaskCompletionSeenResult,
+  decodeTaskPinnedResult,
+  decodeTaskProjectResult,
 } from "../../contracts/decode-contracts.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
@@ -21,9 +26,9 @@ type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
  * `{ tasks: Pick<TaskRequests, …> }`.
  *
  * The namespace moves here in parts, with the features that send its
- * commands: the approvals' two first, then the completion receipt's. The
- * Task list, the Run and the Composer bring theirs from client.ts as they
- * move (plan §10.1).
+ * commands: the approvals' two first, then the completion receipt's, then
+ * the Task list's six. The Task panel, the Run and the Composer bring
+ * theirs from client.ts as they move (plan §10.1).
  */
 export class TaskRequests {
   readonly #invoke: HostInvoke;
@@ -69,6 +74,44 @@ export class TaskRequests {
       taskId,
       runId,
       requestId,
+    );
+  }
+  async rename(taskId: string, title: string) {
+    assertTaskFlag(
+      await this.#invoke(commands.renameTask, { taskId, title }),
+      taskId,
+      "renamed",
+    );
+  }
+  async archive(taskId: string, archived: boolean) {
+    assertTaskArchived(
+      await this.#invoke(commands.archiveTask, { taskId, archived }),
+      taskId,
+      archived,
+    );
+  }
+  async delete(taskId: string) {
+    assertTaskFlag(
+      await this.#invoke(commands.deleteTask, { taskId }),
+      taskId,
+      "deleting",
+    );
+  }
+  async setPinned(taskId: string, pinned: boolean) {
+    return decodeTaskPinnedResult(
+      await this.#invoke(commands.setTaskPinned, { taskId, pinned }),
+      taskId,
+    );
+  }
+  async setProject(taskId: string, projectId: string | null) {
+    return decodeTaskProjectResult(
+      await this.#invoke(commands.setTaskProject, { taskId, projectId }),
+      taskId,
+    );
+  }
+  async recoverHistory(expectedRevision: string) {
+    return decodePersistenceRecoveryResult(
+      await this.#invoke(commands.recoverTaskHistory, { expectedRevision }),
     );
   }
 }
