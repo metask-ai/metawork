@@ -2038,46 +2038,44 @@ const RunExchange = memo(function RunExchange({
       // Once it ends they keep their summaries, failure reasons and review
       // links only.
       const live = presentation.active;
-      const process = (
-        <RunProcess
-          key={entry.identity}
-          segment={segment}
-          terminal={!live}
-          expanded={
-            live &&
-            (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
-              false)
-          }
-          onExpandedChange={
-            live ? (open) => toggle(entry.identity, open) : undefined
-          }
-          toolSource={{
-            loader: loadRunTools,
-            cache: toolsCache,
-            taskId,
-            runId: run.id,
-            securityEpoch,
-            revision: run.process.revision,
-          }}
-          fileChanges={fileChangesEnabled ? run.fileChanges : null}
-          expandedToolIds={expandedToolIds}
-          onToolExpandedChange={setToolExpanded}
-          onReviewFileChanges={(path, opener) =>
-            onReviewFileChanges(taskId, run.id, opener, path)
-          }
-        />
-      );
-      // The steps the reviewer or MetaWork's rules let through read under
-      // the group that ran them.
-      return entry.handled.length === 0 ? (
-        process
-      ) : (
+      // One root whatever the group holds: a handled step arriving or
+      // leaving must not remount the group (its focus, its loaded tools).
+      return (
         <Fragment key={entry.identity}>
-          {process}
-          <HandledSteps
-            identity={`${entry.identity}:handled`}
-            handled={entry.handled}
+          <RunProcess
+            segment={segment}
+            terminal={!live}
+            expanded={
+              live &&
+              (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
+                false)
+            }
+            onExpandedChange={
+              live ? (open) => toggle(entry.identity, open) : undefined
+            }
+            toolSource={{
+              loader: loadRunTools,
+              cache: toolsCache,
+              taskId,
+              runId: run.id,
+              securityEpoch,
+              revision: run.process.revision,
+            }}
+            fileChanges={fileChangesEnabled ? run.fileChanges : null}
+            expandedToolIds={expandedToolIds}
+            onToolExpandedChange={setToolExpanded}
+            onReviewFileChanges={(path, opener) =>
+              onReviewFileChanges(taskId, run.id, opener, path)
+            }
           />
+          {/* The steps the reviewer or MetaWork's rules let through read
+            under the group that ran them. */}
+          {entry.handled.length > 0 && (
+            <HandledSteps
+              identity={`${entry.identity}:handled`}
+              handled={entry.handled}
+            />
+          )}
         </Fragment>
       );
     }

@@ -1266,6 +1266,53 @@ test("a step's review reads as its record keeps it: reason, time, tokens, and a 
   }
 });
 
+test("a handled step arriving under a live group keeps the group mounted and its header focused", () => {
+  const live = run({
+    phase: "running",
+    activity: { kind: "executing_tools", inFlight: "0" },
+    terminal: null,
+    tools: [technicalTool({ id: "bash-1", name: "Bash", state: "completed" })],
+  });
+  const handled = {
+    requestId: "request-handled",
+    runId: live.id,
+    order: "0",
+    kind: "permission",
+    state: "allowed_once",
+    answeredBy: "reviewer",
+    policyBasis: null,
+    reviewReason: "Within the task.",
+    review: null,
+    agentRequestId: "agent-handled",
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+  };
+  const value = (uiHistory) =>
+    task({
+      runs: [live],
+      currentRunId: live.id,
+      currentRunPhase: "running",
+      uiHistory,
+    });
+  const view = render(taskContentElement(value([]), "1"));
+  const header = document.querySelector(".run-process-header");
+  assert.ok(header, "the live group has a header");
+  header.focus();
+  view.rerender(taskContentElement(value([handled]), "2"));
+  assert.ok(
+    screen.getByRole("button", { name: "1 handled automatically" }),
+    "the handled step reads under the group",
+  );
+  assert.equal(document.querySelector(".run-process-header"), header);
+  assert.ok(document.activeElement === header, "the header keeps focus");
+  view.rerender(taskContentElement(value([]), "3"));
+  assert.equal(document.querySelector(".run-process-header"), header);
+  assert.ok(document.activeElement === header, "the header keeps focus");
+});
+
 test("a run terminated for missing permission explains that it cannot continue", () => {
   const value = task({
     runs: [
