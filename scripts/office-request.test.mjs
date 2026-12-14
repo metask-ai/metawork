@@ -3,8 +3,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { createServer } from "vite";
+
+import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 
 // A Task's Office card as the app composes it under a Run
 // (OfficeRunRequest): it renders the Host's snapshot facts only, and its
@@ -52,6 +55,9 @@ const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { decodeAppSnapshot, decodeOfficeComponent } = await vite.ssrLoadModule(
+  "/src/contracts/decode-contracts.ts",
+);
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 test.afterEach(() => cleanup());
@@ -278,4 +284,51 @@ test("a card in a newer generation has nothing in flight, and the old result sho
   await act(async () => reply.reject(new Error("rejected late")));
   assert.equal(refreshes.length, 0);
   assert.equal(screen.queryByRole("alert"), null);
+});
+
+test("the snapshot decoder holds the component's facts and the card to the Task's latest Run", () => {
+  assert.deepEqual(decodeOfficeComponent(notInstalled), notInstalled);
+  for (const broken of [
+    { ...notInstalled, reason: "network" },
+    { ...notInstalled, actions: ["install", "install"] },
+    { ...notInstalled, actions: ["reinstall"] },
+    { ...notInstalled, revision: -1 },
+    { ...notInstalled, bytes: 41943040 },
+  ])
+    assert.throws(() => decodeOfficeComponent(broken));
+  const state = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const latest = state.tasks[0].runs.at(-1).id;
+  const wire = (officeRequest) =>
+    productViewFixture({
+      ...state,
+      officeRequest,
+      officeComponent: notInstalled,
+    });
+  const decoded = decodeAppSnapshot(
+    wire({ runId: latest, canDecline: true, canContinue: false }),
+  );
+  assert.deepEqual(decoded.taskPage.officeRequest, {
+    runId: latest,
+    canDecline: true,
+    canContinue: false,
+  });
+  assert.equal(decoded.officeComponent.phase, "not_installed");
+  assert.equal(decodeAppSnapshot(wire(null)).taskPage.officeRequest, null);
+  assert.throws(() =>
+    decodeAppSnapshot(
+      wire({
+        runId: String(BigInt(latest) + 1n),
+        canDecline: true,
+        canContinue: false,
+      }),
+    ),
+  );
 });

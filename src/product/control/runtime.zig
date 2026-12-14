@@ -11111,7 +11111,14 @@ test "an Office request reaches its Task through the handoff, and its card's com
     try std.testing.expect(try control.answerOfficeRequest(3, 7, revision, .install, null));
     try std.testing.expectEqual(@as(usize, 1), jobs.count);
     try std.testing.expect(jobs.commands[0] == .install);
+    // A second download while it runs is not offered, and starts nothing.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .install, null));
+    try std.testing.expectEqual(@as(usize, 1), jobs.count);
+    // Progress reaches the context block the snapshot already encoded.
+    _ = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .progress = 50 });
     json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"received\":\"50\"") != null);
     // Declining waits while it runs; continuing waits for ready.
     try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false,\"canContinue\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"actions\":[\"cancel\"]") != null);
