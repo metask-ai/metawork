@@ -1499,6 +1499,7 @@ export function TaskContent({
               latestInput={run.id === latestInputId}
               pendingUi={
                 isCurrent &&
+                runPlan.pendingOrder !== null &&
                 task.pendingUi &&
                 renderPendingUi({
                   taskId: task.id,

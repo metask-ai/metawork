@@ -162,7 +162,7 @@ function Test-RunningUnder($Root) {
     $prefix = $Root + '\'
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
     foreach ($process in Get-ProcessList) {
-        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, 'OrdinalIgnoreCase')) { return $true }
+        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
         # Another user's processes are not readable, and cannot run from this user's folder.
         if ($process.Name -eq 'metawork.exe' -and -not $process.ExecutablePath -and $process.SessionId -eq $session) {
             throw 'Cannot inspect a running MetaWork process'
@@ -188,7 +188,7 @@ function Test-ProfileInUse($Profile) {
 # Whether a registered open command still starts something in <Root>; the
 # Native SDK writes it as "<launcher>" "%1".
 function Test-CommandUnderRoot($Command, $Root) {
-    return $Command -is [string] -and $Command.StartsWith('"' + $Root + '\', 'OrdinalIgnoreCase')
+    return $Command -is [string] -and $Command.StartsWith('"' + $Root + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
 # Whether the shortcut at $Link starts something in <Root>: $true, $false, or
@@ -196,7 +196,7 @@ function Test-CommandUnderRoot($Command, $Root) {
 # removed, never followed, and a desktop that OneDrive keeps marks its files
 # as reparse points.
 function Test-OwnedShortcut($Link, $Root) {
-    if ($Link -isnot [string] -or $Link -notmatch '^[A-Za-z]:\\' -or -not $Link.EndsWith('.lnk', 'OrdinalIgnoreCase') -or
+    if ($Link -isnot [string] -or $Link -notmatch '^[A-Za-z]:\\' -or -not $Link.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -or
         -not (Test-Path -LiteralPath $Link -PathType Leaf)) {
         return $false
     }
@@ -205,7 +205,7 @@ function Test-OwnedShortcut($Link, $Root) {
     } catch {
         return $null
     }
-    return [bool]($target -and $target.StartsWith($Root + '\', 'OrdinalIgnoreCase'))
+    return [bool]($target -and $target.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase))
 }
 
 function Remove-OwnedShortcut($Link, $Root) {
@@ -343,7 +343,7 @@ function Get-ShortcutSnapshot($Root, $Entry, [switch]$WithPins) {
             $prefix = $Root + '\'
             $pins = @(Get-ChildItem -LiteralPath $taskbar -Filter '*.lnk' -File | Where-Object {
                 $target = $shell.CreateShortcut($_.FullName).TargetPath
-                $target -and $target.StartsWith($prefix, 'OrdinalIgnoreCase')
+                $target -and $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
             } | Select-Object -ExpandProperty Name)
         } catch {
             Write-RetireLog "Shell COM unavailable; taskbar pins are not carried over: $($_.Exception.Message)"

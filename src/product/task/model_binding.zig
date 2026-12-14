@@ -69,13 +69,9 @@ pub fn modelIntentEditable(task: *const task_state.Task) bool {
         task.deletion == .idle and !task.runtime.close_requested;
 }
 
-pub fn modelSelectionScope(self: *const Runtime, task_id: u64) union(enum) {
-    unavailable,
-    editable: ?[]const u8,
-} {
+pub fn modelSelectionScope(self: *const Runtime, task_id: u64) enum { unavailable, all_sources } {
     const task = findConst(self, task_id) orelse return .unavailable;
-    if (!modelIntentEditable(task)) return .unavailable;
-    return .{ .editable = if (task.durable.model_intent) |intent| intent.source_id else null };
+    return if (modelIntentEditable(task)) .all_sources else .unavailable;
 }
 
 pub fn committedModelRef(self: *const Runtime, task_id: u64) ?models_contract.ModelRef {

@@ -76,6 +76,7 @@ export type ModelSelectorOption = {
   group?: "custom";
   vendor?: Brand;
   metadata?: ModelMetadata | null;
+  reasoningEffort?: ReasoningEffortChoice | null;
   /** Optional facts scoped to this source and model. Never inferred from names. */
   presentation?: ModelPresentation;
 };
@@ -96,7 +97,6 @@ export function ModelSelector({
   contextTitle,
   onSelect,
   modelMenuActions,
-  reasoningEffort = null,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
 }: {
@@ -110,8 +110,6 @@ export function ModelSelector({
   contextTitle?: string;
   onSelect: (id: string) => void;
   modelMenuActions?: ModelMenuActions;
-  /** The selected model's efforts as Host offers them; null offers none. */
-  reasoningEffort?: ReasoningEffortChoice | null;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
@@ -135,6 +133,9 @@ export function ModelSelector({
     options.find((model) => model.selectionId === previewId) ??
     selected ??
     options[0];
+  const reasoningEffort = preview?.reasoningEffort;
+  const selectPreviewEffort =
+    preview?.selectionId === selectedId ? onSelectReasoningEffort : undefined;
   const showDetails = detailsActive || (sideDetails && selected !== undefined);
   const inputCapabilities = (model: ModelSelectorOption) => {
     const caps = model.metadata?.capabilities;
@@ -400,35 +401,38 @@ export function ModelSelector({
                       )}
                     </div>
                   </section>
-                  {preview.selectionId === selectedId &&
-                    reasoningEffort &&
-                    onSelectReasoningEffort && (
-                      <section className="model-picker-detail-section">
-                        <h4>{t("model_picker.reasoning_effort")}</h4>
-                        <div
-                          className="model-picker-effort"
-                          role="radiogroup"
-                          aria-label={t("model_picker.reasoning_effort")}
-                        >
-                          {reasoningEffort.efforts.map((effort) => (
-                            <button
-                              key={effort}
-                              type="button"
-                              role="radio"
-                              className="model-picker-effort-option"
-                              aria-checked={effort === reasoningEffort.selected}
-                              data-selected={
-                                effort === reasoningEffort.selected || undefined
-                              }
-                              disabled={disabled || reasoningEffortPending}
-                              onClick={() => onSelectReasoningEffort(effort)}
-                            >
-                              {t(`model_picker.effort.${effort}`)}
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
+                  {reasoningEffort && (
+                    <section className="model-picker-detail-section">
+                      <h4>{t("model_picker.reasoning_effort")}</h4>
+                      <div
+                        className="model-picker-effort"
+                        role="radiogroup"
+                        aria-label={t("model_picker.reasoning_effort")}
+                        aria-readonly={!selectPreviewEffort || undefined}
+                      >
+                        {reasoningEffort.efforts.map((effort) => (
+                          <button
+                            key={effort}
+                            type="button"
+                            role="radio"
+                            className="model-picker-effort-option"
+                            aria-checked={effort === reasoningEffort.selected}
+                            data-selected={
+                              effort === reasoningEffort.selected || undefined
+                            }
+                            disabled={
+                              !selectPreviewEffort ||
+                              disabled ||
+                              reasoningEffortPending
+                            }
+                            onClick={() => selectPreviewEffort?.(effort)}
+                          >
+                            {t(`model_picker.effort.${effort}`)}
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  )}
                   {preview.presentation && (
                     <ModelMetrics presentation={preview.presentation} />
                   )}

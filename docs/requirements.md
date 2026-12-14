@@ -49,7 +49,7 @@ MetaWork 当前不定义为：
 
 ### Task 与内部 Agent Session
 
-Task 是用户可持续补充的产品工作上下文，绑定实际 Workspace 并独立保存可空的项目归属，拥有消息、运行状态、Run 历史、Session maintenance 历史和不含 secret 的 execution binding 历史。Task 的下一轮模型意图独立于全局默认、实际 Session 配置和已接纳 Run，持久保存完整来源与模型及单调 revision。已有 modelIntent 且原来源仍存在的 Task Composer 只列出其已选 Provider 的 ready 模型；modelIntent 为空或原来源已不存在时，例外列出全部 ready 来源，由用户明确重选，不从历史模型名或偏好推测 Provider。无 intent 以 revision 0 提交并建立 revision 1；原来源已不存在时仍以当前 intent revision 提交，不能重置并发保护；全局默认 Provider 变化不改写已有 Task 的来源，默认 credential、protocol、source 或 generation 变化不单独锁死仍可用的模型选择。运行中选择只影响未来 Run，保存失败保持原意图，结果不确定须经历史恢复确认后才能发送；执行切换失败保留选择及草稿，不得静默换回原模型或默认模型。attached Task 在当前进程中持有一个内部 Agent Session 与 Conversation；Session 是执行生命周期术语，不是第二个产品对象或 Renderer 身份。Run、会改变 Conversation 的 maintenance operation 与 Conversation restore 共用一个 Product Task-owned active operation 槽，不能并发进入同一 Session。历史 Task 可以跨重启恢复为 detached 记录：已有 Conversation 历史时，Host 必须证明最新 checkpoint 精确覆盖所有 included operation，并证明 Task/binding、Workspace 与 ExecutionConfig authority；若从未形成 checkpoint 且全部历史都被明确排除在 Conversation 外，则可以在原 Task 上建立空 Conversation，并从 Product 历史高水位继续分配 operation id。两种路径都不得重放历史输入。Skill、MCP 与 Permission authority 是否完整恢复只决定恢复后的能力状态；它们失效时接受 AgentCore 的 degraded Session并安全收缩能力，不能否定 Conversation恢复成功。
+Task 是用户可持续补充的产品工作上下文，绑定实际 Workspace 并独立保存可空的项目归属，拥有消息、运行状态、Run 历史、Session maintenance 历史和不含 secret 的 execution binding 历史。Task 的下一轮模型意图独立于全局默认、实际 Session 配置和已接纳 Run，持久保存完整来源与模型及单调 revision。用户可以在已有 Task 中主动跨 Provider 选择下一轮模型。目录变化不改写已选模型，modelIntent 为空或目标失效时要求用户明确选择，不从历史模型名或偏好推测 Provider。无 intent 以 revision 0 提交并建立 revision 1；原来源已不存在时仍以当前 intent revision 提交，不能重置并发保护；全局默认 Provider 变化不改写已有 Task 的来源，默认 credential、protocol、source 或 generation 变化不单独锁死仍可用的模型选择。运行中选择只影响未来 Run，保存失败保持原意图，结果不确定须经历史恢复确认后才能发送；执行切换失败保留选择及草稿，不得静默换回原模型或默认模型。attached Task 在当前进程中持有一个内部 Agent Session 与 Conversation；Session 是执行生命周期术语，不是第二个产品对象或 Renderer 身份。Run、会改变 Conversation 的 maintenance operation 与 Conversation restore 共用一个 Product Task-owned active operation 槽，不能并发进入同一 Session。历史 Task 可以跨重启恢复为 detached 记录：已有 Conversation 历史时，Host 必须证明最新 checkpoint 精确覆盖所有 included operation，并证明 Task/binding、Workspace 与 ExecutionConfig authority；若从未形成 checkpoint 且全部历史都被明确排除在 Conversation 外，则可以在原 Task 上建立空 Conversation，并从 Product 历史高水位继续分配 operation id。两种路径都不得重放历史输入。Skill、MCP 与 Permission authority 是否完整恢复只决定恢复后的能力状态；它们失效时接受 AgentCore 的 degraded Session并安全收缩能力，不能否定 Conversation恢复成功。
 
 记录和展示容量不足不得终止 Run 或改写真实执行结果；已知记录缺口必须在所属 Run 明确呈现，完成仍可被用户查看、归档并持久保存为已读。真实依赖违约和非容量 Host 失败仍须失败收口；具体消费边界见 [AgentCore 集成契约](agentcore-integration.md#8-event-pump)。
 
@@ -149,7 +149,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 用户管理 Provider 的 API credential 由用户在本地桌面模型添加或编辑表单中直接填写（模型设置或任务输入区的快捷添加）；Renderer 只能在 create/replace 操作的临时 password state 中持有完整值，并通过专用 typed Bridge command 一次性提交。Bridge 严格校验后立即转交 Models，Models 写入系统安全存储；metadata 以独立、无 secret 的 registry 原子持久化。提交成功、取消、离页或 revision 变化后不得把秘密保留为可恢复 UI 状态；失败后清除临时 API Key，非 secret 字段可留在当前表单供用户修正重试。任何路径都不能提交 Authorization header 或把 arbitrary URL/credential 直接注入 Run。已保存的 Key 从保存起就按秘密遮挡，不等任务第一次使用；短于 16 个字符的 Key（如 `ollama`、`EMPTY`）视为占位值，不遮挡、也不据此拒绝打开文件或保存设置，请求照常发送；
 - 模型测试通过 Agent-owned Completion 发起一次有界的非流式请求，复用当前设置选择冻结的 ExecutionConfig，并由 MetaWork 的 Anthropic/OpenAI/Gemini 无 Tool codec 解析最终 JSON 响应；它不调用 AgentCore Completion，也不创建产品 Task、Run history 或持久 Conversation。第一版由用户明确提交 bounded model id，Host 保存其模型 metadata；自动模型发现不在当前范围；
 - 当前模型必须显示在 New task Composer 附近；Composer 模型选择器和菜单项显示模型图标与名称；设置页管理自定义模型，任务信息中的来源与实际执行事实按 Task 合同呈现。任务信息显示任务已选 Provider，并按本轮或最近一轮 Run 记录展示实际模型与协议，不能将当前选择推断为历史执行来源。起始偏好只影响后续新 Task；已有 Task 显示当前 binding epoch 的 protocol、opaque execution generation 和模型，历史按 epoch 保留原事实。下一轮的目标解析、执行绑定与恢复遵守 [Product 合同](product-architecture.md#22-workspace-与-task-admission)，不能将意图保存显示为当前 Run 已切换；
-- New task Composer 列出所有可执行来源的 ready 模型，Metask 在上，自定义模型在独立分组。模型菜单可操作性取决于合法候选及选模事务状态，不取决于当前选择是否有效；发送资格由 Host 对明确目标及其余执行条件独立校验。没有候选时提供对应授权、目录重试或配置恢复入口。
+- 新建及已有 Task 的 Composer 均列出所有可执行来源的 ready 模型，Metask 在上，自定义模型在独立分组。模型菜单可操作性取决于合法候选及选模事务状态，不取决于当前选择是否有效；发送资格由 Host 对明确目标及其余执行条件独立校验。没有候选时提供对应授权、目录重试或配置恢复入口。
 - 进入设置只读取 Host 已提交的 `account` 与 `models` projection，不触发隐藏 mutation；账户用量刷新和 Metask 官方目录的恢复分别归各自 owner，官方目录及重试不进入模型设置页。Models 页以自定义模型列表和“添加模型”为入口，不展示未配置厂商目录。添加弹窗的厂商选择器只列内置厂商预设与自定义服务：预设提供 Base URL、固定 protocol 与官方模型列表，用户填写 API Key 并选择模型；自定义服务填写完整请求 endpoint、API Key 与 bounded model ID，按标准 endpoint 路径自动识别 protocol；无效地址给出字段错误并阻止提交；有效服务根地址须明确确认为 Gemini Native，由应用生成模型路径；添加表单始终填写当前模型的 API Key，不列出或复用已有 Provider、地址或凭据。新来源与首个模型通过同一 create command 在同一最终 metadata candidate 中保存，全部输入在 credential effect 前校验；设置页保存后保持未测试，不自动设为默认。任务输入区的“测试并保存”由用户一次明确发起创建及随后测试，沿用相同能力门控、凭据和测试规则。仅在已提交的模型视图可唯一确认新增来源时发起测试，测试失败保留已保存模型供复测和管理，未确认结果时不自动重放。列表提供逐模型测试、编辑和带确认的删除。内置厂商编辑只提供模型与 API Key，新添加模型的 API Key 独立保存；既有多模型配置编辑仍明确其共同影响；自定义服务允许编辑完整地址并按相同规则识别接口。编辑使用一个保存入口，依次提交有变化的地址、非空 API Key 与模型 ID，每步读取最新 canonical 状态后继续；明确失败披露已保存字段，结果未知停止并要求用户重新核对，不自动重放；地址、protocol 或 credential authority 变化沿用 Models generation/readiness 失效语义。列表只显示模型名称与测试状态，不显示 Provider 名称；删除最后一个模型时同时移除其连接配置，并通过持久凭据清理队列删除 API Key，不留下可供复用的空 Provider；
 - Metask 来源 authority 只表达 principal、当前授权、source generation 与目录，不承担 Provider-local 模型选择。目录同步不创建或改写起始偏好，不选目录第一项；合法空目录保持登录并仅关闭该来源的模型执行资格。Models 按 [Product 持久化合同](product-architecture.md#21-models-aggregate-与-account-handoff)保存唯一 nullable `defaultSelection` 与 `selectionRevision`，语义为新任务起始偏好，没有执行消费者。Host 仅在交互 Task 创建成功或用户主动选模 confirmed commit 后独立 best-effort 记忆，偏好保存失败不反转 Task 成功；自动 occurrence、浏览历史与目录刷新不更新偏好。应用在前台时，目录在上次更新结束约 5 分钟后再更新一次，下架和新增的模型一般在前台约 5 分钟内反映出来，更新失败则顺延到下一次，后台不更新；更新进行中或失败时继续用已有目录，界面不变；续期不重新加载目录。
 - OAuth access token 同时授权 Metask 账号 API、模型目录与模型调用；Models 不持有 token：目录请求与执行解析各自在那一刻取当次凭据，用完清零；
@@ -237,16 +237,11 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 同一 Run 连续第三次有效自动拒绝判定只把当前请求转人工，前两次须已确认提交并交付；第三次不自动回答、不预建历史。用户成功允许或拒绝后清零，下一请求恢复自动，不停止 Run、不改变 Task 模式或全局默认值。自动允许、人工等待、新 Run 和明确模式切换结束原连续序列，无效 / 迟到结果不计数；
 - 审批卡的显示时机和拒绝授权后的效果说明由 [UI 设计规范](ui-design.md#101-permission-request) 定义。有效人工决定与自动结果仍由谁先被 Host 接纳谁生效，后来的结果按过期处理；Host 审计区分用户与审核器，并保存有界脱敏理由。取消、删除、关闭和 shutdown 后的迟到结果不得生效；
 - 用户可以响应当前 typed permission；结构化 Agent 问答、计划批准或拒绝只有在对应 built-in/control capability 进入 MetaWork 产品集合并通过验收后才显示；
-- 当前 permission 卡只能提交 Host 发布的 choice。「记住」的选项与本次的选项一起直接作为按钮平铺（布局见 [UI 设计规范](ui-design.md#101-permission-request)），有四种：
-  - 「后续相同操作，直接允许 / 直接拒绝」；
-  - 「后续修改此文件，直接允许 / 直接拒绝」；
-  - 「后续读取此位置，直接允许 / 直接拒绝」；
-  - 「后续访问 {主机}，直接允许 / 直接拒绝」。
-  出现条件：
+- 当前 permission 卡只能提交 Host 发布的 choice。本次决定和可用的「记住」选项直接显示为按钮。选择前必须说明记住的范围仅限当前 Task。文案与布局见 [UI 设计规范](ui-design.md#101-permission-request)。提供「记住」的条件如下。
   - 读取和 WebFetch 的「记住」由 MetaWork 提供：读取只在目标位于敏感位置时提供，WebFetch 只在主机能解析时提供；目标或主机无法核对的，不提供；
-  - 其他工具的「记住」要求 request 提供了 Session choice 和 candidate，并且不是 hard-to-undo；
+  - 其他工具的「记住」要求 request 提供了 Session choice 和 candidate，并且不是 hard-to-undo，也不是服务器显式声明了 `destructiveHint: true` 的 MCP 工具；
   - 都要求不是上一个审批策略下发出的请求，并且 Task 的授权数没有满（每个 Task 最多 64 条）；
-  - 「直接允许」还要求卡片能说清它会放行什么，否则只提供「直接拒绝」：卡片要遮住请求里任何部分（带着 MetaWork 已知的凭据）的不提供，参数读不懂的也不提供；会执行文件或命令自身文字里代码的命令也不提供，例如用解释器或 shell 运行脚本、运行项目脚本的包管理、构建和测试工具、容器、按路径运行脚本、`find -exec` 和 `awk -f` 这类参数、程序位置是变量、带命令替换的命令。同一条命令以后执行的是文件那时的内容，记住它等于以后放进去的代码都能跑。这只决定卡片提供什么，按命令的字面词识别，不是保护边界。
+  - 只有能准确说明放行范围时，才提供 `allow_session`。如果请求含有 MetaWork 已知的凭据而需要遮蔽部分内容、参数无法解析，或命令会执行文件或命令文本中的代码，记住的选项仅限 `deny_session`。这类命令包括用解释器或 shell 运行脚本、运行项目脚本的包管理、构建和测试工具、容器、按路径运行脚本、`find -exec` 和 `awk -f` 这类参数、程序位置是变量、带命令替换的命令。同一条命令以后执行的是文件那时的内容，记住它等于以后放进去的代码都能跑。这只决定卡片提供什么，按命令的字面词识别，不是保护边界。
   各选项覆盖的范围：
   - 「相同操作」要求工具相同、AgentCore 的 canonical arguments digest 相同；
   - 「此文件」只覆盖当前工具对同一文件的后续修改，内容可以不同，不跨 Write/Edit 工具，也不跨文件；文件目标必须来自 Host typed projection；
@@ -259,8 +254,9 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
   - built-in Write/Edit 写进 MetaWork 数据目录时一律拒绝，自动 Workspace 根目录除外。这一条在所有模式下都由 Agent 的固定规则拦截；在会回调的模式下，Product 还会按字面路径和 OS 解析出的最终路径各查一次。完全访问模式下这类写入不会回调，Windows 的 8.3 短名、junction 等写法能绕过 Agent 规则，这是已知缺口；
   - 读取（Read、Grep、Glob、ViewImage、ReadOffice）在所有模式下都要过判断：目标不在敏感位置的直接放行，不写记录；目标在敏感位置里、或 Grep 和 Glob 的搜索范围包含敏感位置的，交给人；路径写法无法核对的（网络路径、设备前缀、数据流等，包括经链接指向网络共享的本地路径），也交给人，且不提供「记住」；
   - WebFetch：完全访问模式下直接放行；否则，用户在本 Task 消息里写过的主机、本 Task 记住的主机直接放行，其余交给审核或卡片；网址的主机无法核对的，交给人，不提供「记住」；
+  - MCP 工具：按服务器最近一份 tools/list 对这个工具的声明判断。声明了 `readOnlyHint: true`、`destructiveHint` 没写或写了 `false` 的直接放行，不写记录，但要同时满足：这次询问是 AgentCore 按审批模式发起的（AgentCore 安全上限或显式规则发起的不算），参数里的字符串没有写到敏感位置（按命令行那套字面词识别，或是落在敏感位置里、或在它之上的绝对路径）；参数写到敏感位置的（参数解码不了的也算）交给人决定：任何模式都出卡片，卡片写明敏感位置，自动审核模式下不送审核器，和命令行写到敏感位置一样。显式声明了 `destructiveHint: true` 的当作不可逆，每次都问，不提供「记住」，也不被记住的允许放行；没写注解、注解写错、没收到能留下的列表的，照旧交给审核或卡片。注解是服务器自己的声明，MetaWork 不核实；用户不能单独关掉「只读不问」；
   - 完全访问模式下，还会询问的只有 AgentCore 自身的安全上限（命令提到凭据库），以及命令里写到敏感位置的 Bash，两者都交给人决定；
-  - 敏感位置、无法核对的目标、写到敏感位置的命令，在自动审批模式下也不送审核，直接显示卡片，并说明转交原因；请求出现后才切到自动审批的，送审核前会重新判断，同样不送审核；
+  - 敏感位置、无法核对的目标、写到敏感位置的命令和只读 MCP 工具参数，在自动审批模式下也不送审核，直接显示卡片，并说明转交原因；请求出现后才切到自动审批的，送审核前会重新判断，同样不送审核；
   - 自动回答不显示卡片，也不发通知；
 - 敏感位置是 MetaWork 维护的一张表，读取它们要由人决定。初版包括：
   - SSH、GPG 密钥（`~/.ssh`、`~/.gnupg`）；

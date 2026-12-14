@@ -18,10 +18,8 @@ import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
-import {
-  sidePanelFocusReturnTarget,
-  shouldDismissSidePanelForEscape,
-} from "../frontend/src/app/side-panel-interaction.ts";
+import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-interaction.ts";
+import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
 import {
   closeTaskPanelTab,
   createTaskPanelPreviewTab,
@@ -79,6 +77,9 @@ const { SkillRequests } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -126,7 +127,7 @@ const { TaskPanel, taskPanelTabLabels } = await vite.ssrLoadModule(
   "/src/features/task-panel/TaskPanel.tsx",
 );
 const { WorkspaceFileTree, useWorkspaceFileTree } = await vite.ssrLoadModule(
-  "/src/features/workspaces/WorkspaceFileTree.tsx",
+  "/src/features/task-panel/WorkspaceFileTree.tsx",
 );
 const {
   RunProcess: ProcessGroup,
@@ -825,7 +826,7 @@ function renderTaskContent(value, locale = "en-US", props = {}) {
   );
 }
 
-test("Run process distinguishes automatic review from manual attention in both locales", () => {
+test("Run process stays silent until a person is needed in both locales", () => {
   const waiting = run({
     phase: "waiting_ui",
     activity: { kind: "waiting_user" },
@@ -843,8 +844,9 @@ test("Run process distinguishes automatic review from manual attention in both l
     ["zh-CN", "自动审核中", "需要处理"],
   ]) {
     const reviewing = renderTaskContent(value, locale);
-    assert.ok(reviewing.includes(automatic));
+    assert.ok(!reviewing.includes(automatic));
     assert.ok(!reviewing.includes(manual));
+    assert.ok(!reviewing.includes('class="run-process run-stage"'));
     const fallback = renderTaskContent(
       { ...value, permissionReviewState: "needs_user" },
       locale,
@@ -859,7 +861,7 @@ test("Run process distinguishes automatic review from manual attention in both l
   }
 });
 
-test("Task renders the permission card whenever a request waits, automatic review included", () => {
+test("Task only mounts the permission card for a human decision", () => {
   const waiting = run({
     phase: "waiting_ui",
     activity: { kind: "waiting_user" },
@@ -883,7 +885,7 @@ test("Task renders the permission card whenever a request waits, automatic revie
     unattendedDeadlineUnixMs: null,
   };
   for (const [approvalMode, permissionReviewState, visible] of [
-    ["auto_review", "reviewing", true],
+    ["auto_review", "reviewing", false],
     ["auto_review", "needs_user", true],
     ["manual", "idle", true],
     ["full_access", "idle", true],
@@ -931,16 +933,7 @@ test("Task renders the permission card whenever a request waits, automatic revie
       );
       assert.ok(document.body.textContent.includes(pendingUi.args));
     }
-    if (permissionReviewState === "reviewing") {
-      assert.ok(screen.getByText("Automatic review"));
-      assert.equal(
-        document
-          .querySelector(".run-process-heading")
-          .getAttribute("aria-live"),
-        "polite",
-      );
-      assert.ok(document.querySelector(".approval-reviewing"));
-    } else assert.equal(document.querySelector(".approval-reviewing"), null);
+    assert.equal(screen.queryByText(/Automatic review in progress/), null);
     cleanup();
   }
 });
@@ -6937,8 +6930,8 @@ test("permission actions expose all and only Host choices without granting on re
   const labels = {
     deny_once: "Deny",
     allow_once: "Allow once",
-    allow_session: "Allow future identical operations",
-    deny_session: "Deny future identical operations",
+    allow_session: "Always allow",
+    deny_session: "Always deny",
   };
   for (const sessionChoices of [
     [],
@@ -7010,8 +7003,9 @@ test("permission actions expose all and only Host choices without granting on re
           translate("en-US", "approval.scope_session_available"),
         ),
       );
-      assert.ok(
-        screen.getByText(translate("en-US", "approval.session_expiry")),
+      assert.equal(
+        view.container.querySelectorAll(".approval-session-scope p").length,
+        1,
       );
     }
     assert.equal(
@@ -7104,10 +7098,7 @@ test("the card offers exactly the choices the Host publishes, and judges none it
       view.container.querySelectorAll("button.approval-choice").length,
       2,
     );
-    assert.equal(
-      screen.queryByRole("button", { name: /future identical operations/ }),
-      null,
-    );
+    assert.equal(screen.queryByRole("button", { name: /^Always / }), null);
     assert.equal(view.container.querySelector(".approval-session-scope"), null);
     assert.equal(
       screen
@@ -7154,8 +7145,8 @@ test("permission actions remeasure card width and option text without changing t
     tool: "GenerateImage",
     presentation: null,
     args: "",
-    candidate: null,
-    availableChoices: ["deny_once", "allow_once"],
+    candidate: { ruleId: "image-rule", scope: "exact_arguments" },
+    availableChoices: ["deny_once", "allow_once", "allow_session"],
   };
   const element = (args = "") =>
     localizedView(
@@ -7175,6 +7166,13 @@ test("permission actions remeasure card width and option text without changing t
     const view = render(element());
     const frame = view.container.querySelector(".approval-frame");
     assert.equal(frame.dataset.layout, "compact");
+    assert.equal(frame.querySelector("pre"), null);
+    const choices = () =>
+      Array.from(
+        frame.querySelectorAll("button.approval-choice"),
+        (button) => button.dataset.choice,
+      );
+    assert.deepEqual(choices(), ["allow_once", "deny_once", "allow_session"]);
     assert.notEqual(
       document.activeElement,
       view.container.querySelector(".approval-primary"),
@@ -7182,11 +7180,15 @@ test("permission actions remeasure card width and option text without changing t
     availableWidth = 360;
     await act(async () => resize());
     assert.equal(frame.dataset.layout, "vertical");
+    assert.deepEqual(choices(), ["allow_session", "allow_once", "deny_once"]);
     availableWidth = 650;
     await act(async () => resize());
     assert.equal(frame.dataset.layout, "compact");
     view.rerender(element('{"prompt":"Starry sky"}'));
-    assert.equal(frame.dataset.layout, "horizontal");
+    assert.equal(frame.dataset.layout, "compact");
+    assert.deepEqual(choices(), ["allow_once", "deny_once", "allow_session"]);
+    assert.doesNotMatch(frame.textContent, /Starry sky/);
+    assert.ok(frame.querySelector(".approval-session-scope"));
     optionWidth = 360;
     await act(async () => resize());
     assert.equal(
@@ -7196,7 +7198,7 @@ test("permission actions remeasure card width and option text without changing t
     );
     optionWidth = 90;
     await act(async () => resize());
-    assert.equal(frame.dataset.layout, "horizontal");
+    assert.equal(frame.dataset.layout, "compact");
     assert.deepEqual(
       decisions,
       [],
@@ -7220,11 +7222,12 @@ test("permission actions remeasure card width and option text without changing t
   }
 });
 
-test("ApprovalPanel shows the review under way and its seconds, and takes an answer during it", (ctx) => {
-  const started = Date.UTC(2026, 11, 14, 9, 0, 0);
-  ctx.mock.timers.enable({
-    apis: ["setInterval", "Date"],
-    now: started + 2400,
+test("the same request can pass silently to a person and return to background review", () => {
+  const waiting = run({
+    id: "7",
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+    terminal: null,
   });
   const pending = {
     requestId: "request-review",
@@ -7243,59 +7246,52 @@ test("ApprovalPanel shows the review under way and its seconds, and takes an ans
     availableChoices: ["deny_once", "allow_once"],
     unattendedDeadlineUnixMs: null,
   };
-  for (const [locale, at, later, spoken, allow] of [
-    [
-      "en-US",
-      "Automatic review in progress · 2s. You can also decide now.",
-      "Automatic review in progress · 3s. You can also decide now.",
-      "Automatic review in progress. You can also decide now.",
-      "Allow once",
-    ],
-    [
-      "zh-CN",
-      "自动审核中 · 已用 2 秒。你也可以直接决定。",
-      "自动审核中 · 已用 3 秒。你也可以直接决定。",
-      "自动审核中。你也可以直接决定。",
-      "允许一次",
-    ],
+  for (const [locale, allow, review] of [
+    ["en-US", "Allow once", /Automatic review/i],
+    ["zh-CN", "允许一次", /自动审核中/],
   ]) {
     const responses = [];
-    render(
-      localizedView(
-        createElement(ApprovalPanel, {
-          pending,
-          task: {
-            uiHistory: [],
-            restorePermission: null,
-            approvalMode: "auto_review",
-            permissionReviewState: "reviewing",
-            permissionReviewExplanation: null,
-            permissionReviewStartedAtUnixMs: String(started),
-          },
-          busy: false,
-          responsePhase: "idle",
-          respond: (payload) => responses.push(payload),
+    const content = (state, revision) =>
+      taskContentElement(
+        task({
+          currentRunId: waiting.id,
+          currentRunPhase: "waiting_ui",
+          runs: [waiting],
+          pendingUi: pending,
+          approvalMode: "auto_review",
+          permissionReviewState: state,
+          permissionReviewStartedAtUnixMs:
+            state === "reviewing" ? "1765000000000" : null,
         }),
+        revision,
+        {
+          renderPendingUi: (props) =>
+            createElement(ApprovalPanel, { ...props, responsePhase: "idle" }),
+          onRespond: (payload) => responses.push(payload),
+        },
         locale,
-      ),
-    );
-    const status = document.querySelector(".approval-reviewing");
-    assert.equal(status.getAttribute("role"), "status");
-    // The seconds are for the eye: what a screen reader hears stays put.
-    assert.equal(status.querySelector(".sr-only").textContent, spoken);
-    const shown = status.querySelector('[aria-hidden="true"]');
-    assert.equal(shown.textContent, at);
-    act(() => ctx.mock.timers.tick(1000));
-    assert.equal(shown.textContent, later);
-    assert.equal(status.querySelector(".sr-only").textContent, spoken);
-    const button = screen.getByRole("button", { name: allow });
-    assert.equal(button.disabled, false);
-    fireEvent.click(button);
+      );
+    const view = render(content("reviewing", "1"));
+    const assertSilent = () => {
+      assert.doesNotMatch(view.container.textContent, review);
+      assert.equal(
+        view.container.querySelector(".ai-exchange-intervention, .run-stage"),
+        null,
+      );
+      assert.equal(screen.queryByRole("button", { name: allow }), null);
+    };
+    assertSilent();
+    view.rerender(content("needs_user", "2"));
+    assert.ok(screen.getByRole("button", { name: allow }));
+    view.rerender(content("reviewing", "3"));
+    assertSilent();
+    assert.deepEqual(responses, []);
+    view.rerender(content("needs_user", "4"));
+    fireEvent.click(screen.getByRole("button", { name: allow }));
     assert.deepEqual(responses, [
       { kind: "permission", permission: "allow_once" },
     ]);
     cleanup();
-    ctx.mock.timers.setTime(started + 2400);
   }
 });
 
@@ -7342,10 +7338,7 @@ test("permission intervention never exposes internal Run identity", () => {
   assert.match(markup, /class="ai-intervention approval-panel"/);
   assert.match(markup, /data-kind="permission"/);
   assert.match(markup, /Allow this command to run/);
-  assert.doesNotMatch(
-    markup,
-    /Your confirmation|detail-field-label|Only this operation|npm test/,
-  );
+  assert.doesNotMatch(markup, /Your confirmation|detail-field-label|npm test/);
   assert.equal((markup.match(/approval-primary/g) ?? []).length, 1);
   assert.doesNotMatch(markup, /8472|work item/i);
 });
@@ -7427,30 +7420,20 @@ test("permission intervention exposes Session scope before deciding and explains
 
   assert.ok(screen.getByRole("button", { name: "Deny" }));
   assert.ok(screen.getByRole("button", { name: "Allow once" }));
-  assert.ok(
-    screen.getByRole("button", { name: "Allow future identical operations" }),
-  );
-  assert.ok(
-    screen.getByRole("button", { name: "Deny future identical operations" }),
-  );
+  assert.ok(screen.getByRole("button", { name: "Always allow" }));
+  assert.ok(screen.getByRole("button", { name: "Always deny" }));
   assert.ok(
     screen.getByText(translate("en-US", "approval.scope_command_session")),
   );
-  assert.ok(screen.getByText(translate("en-US", "approval.session_expiry")));
   assert.equal(screen.queryByRole("note"), null);
   await user.click(screen.getByRole("button", { name: "Request information" }));
   assert.match(
     screen.getByRole("note").textContent,
     /previous approval applied only to that request/,
   );
-  assert.match(
-    screen.getByText(/The command and the Agent's description must/)
-      .textContent,
-    /both match this request exactly/,
-  );
-
   const sessionAllow = screen.getByRole("button", {
-    name: "Allow future identical operations",
+    name: "Always allow",
+    description: translate("en-US", "approval.scope_command_session"),
   });
   await user.click(sessionAllow);
   assert.deepEqual(responses, [
@@ -8810,11 +8793,11 @@ async function renderAppFixture(
       if (snapshotFailure) throw new Error("fixture synchronization failure");
       return productStateFixture(snapshot, scope);
     },
-    previewFile: (target, options) =>
+    "files.preview": (target, options) =>
       new Promise((resolve, reject) =>
         previews.push({ target, options, resolve, reject }),
       ),
-    fileChangeDiff: (...ids) =>
+    "files.diff": (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
     readRunProcess: (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
@@ -8835,6 +8818,8 @@ async function renderAppFixture(
         name.slice("workspaces.".length),
         fn,
       );
+    else if (name.startsWith("files."))
+      ctx.mock.method(FileRequests.prototype, name.slice("files.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -9042,7 +9027,7 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
     1440,
     {},
     {
-      listWorkspaceDirectory: async (...args) => {
+      "files.listDirectory": async (...args) => {
         listings.push(args);
         return {
           state: "ready",
@@ -9104,11 +9089,11 @@ test("the conversation outputs link opens a persistent output tab beside file pr
     1440,
     {},
     {
-      describeFile: async () => ({
+      "files.describe": async () => ({
         state: "ready",
         file: { kind: "file", sizeBytes: "12", previewable: true },
       }),
-      listWorkspaceDirectory: async () => {
+      "files.listDirectory": async () => {
         listings++;
         return {
           state: "ready",
@@ -10060,7 +10045,7 @@ for (const width of [1000, 1440]) {
       width,
       {},
       {
-        describeFile: async (target) => ({
+        "files.describe": async (target) => ({
           state: "ready",
           file:
             target.outputId === "01".repeat(16)
@@ -10762,21 +10747,15 @@ test("App attention only locates the original approval in docked and overlay lay
     snapshot.tasks[0].permissionReviewState = "reviewing";
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     await act(async () => publish());
-    await screen.findAllByText("Automatic review");
+    assert.equal(screen.queryByText(/Automatic review/i), null);
     assert.equal(screen.queryByText("Your confirmation"), null);
-    // Under review the card shows and takes an answer, but nothing calls
-    // for attention: the Host signals it only once a person is needed.
     assert.equal(
       screen.queryByRole("button", { name: "Needs your attention" }),
       null,
     );
-    assert.ok(document.querySelector("#ui-request-request-1"));
-    assert.ok(document.querySelector(".approval-reviewing"));
-    assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
-    assert.equal(
-      screen.getByRole("button", { name: "Allow once" }).disabled,
-      false,
-    );
+    assert.equal(document.querySelector("#ui-request-request-1"), null);
+    assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
+    assert.equal(screen.queryByRole("button", { name: "Allow once" }), null);
     assertTaskPanelShellHidden();
     assert.ok(document.activeElement === info);
     snapshot.tasks[0].permissionReviewState = "needs_user";
@@ -10899,7 +10878,7 @@ test("App Escape returns to the opener, or the permanent toggle when that opener
   cleanup();
 });
 
-test("permission cards distinguish Agent purpose from the visible command and actual review cause", () => {
+test("permission cards show Agent purpose and review concerns while keeping the command in details", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     const source = task({
       approvalMode: "auto_review",
@@ -10960,10 +10939,7 @@ test("permission cards distinguish Agent purpose from the visible command and ac
         .getByRole("status")
         .textContent.includes(translate(locale, "approval.reviewer_note")),
     );
-    assert.equal(
-      screen.getByText(command).closest(".approval-request-details"),
-      null,
-    );
+    assert.equal(screen.queryByText(command), null);
     assert.equal(
       screen.queryByRole("region", {
         name: translate(locale, "approval.full_request"),
@@ -10977,6 +10953,7 @@ test("permission cards distinguish Agent purpose from the visible command and ac
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
     fireEvent.click(toggle);
     assert.ok(screen.getByText(source.pendingUi.args));
+    assert.ok(screen.getByText(command).closest(".approval-request-details"));
     assert.ok(screen.getByText(translate(locale, "approval.command_effects")));
     // A new request cannot inherit the previous request's opened disclosure.
     source.pendingUi = { ...source.pendingUi, requestId: "next-request" };
@@ -11031,7 +11008,7 @@ test("permission cards distinguish Agent purpose from the visible command and ac
   }
 });
 
-test("long manual approval requests keep literal previews and disclose the complete operation", () => {
+test("long commands and tool arguments appear in full only after expanding request information", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     for (const tool of ["Bash", "send_message"]) {
       const source = task({
@@ -11065,21 +11042,11 @@ test("long manual approval requests keep literal previews and disclose the compl
         ),
       );
       assert.equal(view.container.querySelector(".approval-purpose"), null);
-      const preview = view.container.querySelector(
-        ".approval-operation-preview",
+      assert.equal(view.container.querySelector("pre"), null);
+      assert.doesNotMatch(
+        view.container.textContent,
+        /python|send_report|external/,
       );
-      assert.ok(
-        preview.textContent.startsWith(
-          tool === "Bash" ? 'python "' : '{"command":',
-        ),
-      );
-      assert.ok(preview.textContent.includes("external"));
-      assert.ok(preview.textContent.includes("\n…\n"));
-      assert.ok(Array.from(preview.textContent).length <= 243);
-      assert.ok(
-        screen.getByText(translate(locale, "approval.partial_preview")),
-      );
-      assert.equal(screen.queryByText(content), null);
       fireEvent.click(
         screen.getByRole("button", {
           name: translate(locale, "approval.full_request"),
@@ -11106,7 +11073,7 @@ test("long manual approval requests keep literal previews and disclose the compl
   }
 });
 
-test("multiline approval previews keep literal request content despite blank boundary lines", () => {
+test("request information preserves blank lines in a multiline command", () => {
   const source = task({
     approvalMode: "manual",
     permissionReviewState: "idle",
@@ -11131,10 +11098,7 @@ test("multiline approval previews keep literal request content despite blank bou
       }),
     ),
   );
-  const preview = view.container.querySelector(".approval-operation-preview");
-  assert.ok(preview.textContent.startsWith("python verify.py"));
-  assert.ok(preview.textContent.endsWith("rm report.tmp"));
-  assert.ok(screen.getByText(translate("en-US", "approval.partial_preview")));
+  assert.equal(view.container.querySelector("pre"), null);
   fireEvent.click(
     screen.getByRole("button", {
       name: translate("en-US", "approval.full_request"),
@@ -11242,17 +11206,19 @@ test("automatic handoffs explain the actual cause before the user decides", () =
       screen.getByText(reason).closest(".approval-request-details"),
       null,
     );
-    assert.ok(screen.getByText("npm test"));
+    assert.equal(screen.queryByText("npm test"), null);
+    assert.ok(screen.getByText(/Run the project tests/));
     fireEvent.click(
       screen.getByRole("button", { name: "Request information" }),
     );
+    assert.ok(screen.getByText("npm test"));
     assert.ok(screen.getByText(reason));
     assert.equal(screen.getAllByText(reason).length, 1);
     cleanup();
   }
 });
 
-test("unprojected tools expose only supplied redacted arguments before approval", () => {
+test("unprojected tools keep redacted arguments in request information", () => {
   for (const [toolNamespace, tool] of [
     ["mcp", "send_message"],
     ["host", "send_message"],
@@ -11296,13 +11262,7 @@ test("unprojected tools expose only supplied redacted arguments before approval"
           }),
         ),
       );
-      const args = screen.getByText(source.pendingUi.args);
-      assert.equal(args.closest(".approval-request-details"), null);
-      assert.equal(
-        args.getAttribute("aria-label"),
-        translate(locale, "approval.arguments"),
-      );
-      assert.equal(args.tabIndex, 0);
+      assert.equal(screen.queryByText(source.pendingUi.args), null);
       assert.equal(view.container.querySelector(".approval-purpose"), null);
       assert.equal(view.container.querySelector(".approval-unavailable"), null);
       assert.equal(screen.queryByRole("status"), null);
@@ -11311,6 +11271,13 @@ test("unprojected tools expose only supplied redacted arguments before approval"
           name: translate(locale, "approval.full_request"),
         }),
       );
+      const args = screen.getByText(source.pendingUi.args);
+      assert.ok(args.closest(".approval-request-details"));
+      assert.equal(
+        args.getAttribute("aria-label"),
+        translate(locale, "approval.arguments"),
+      );
+      assert.equal(args.tabIndex, 0);
       assert.equal(screen.getAllByText(source.pendingUi.args).length, 1);
       assert.ok(
         screen.getByText(translate(locale, "privacy.sensitive_hidden")),
@@ -11328,7 +11295,7 @@ test("unprojected tools expose only supplied redacted arguments before approval"
   }
 });
 
-test("Bash omits absent or blank purpose without hiding the command", () => {
+test("Bash omits a blank purpose and keeps the command available in details", () => {
   for (const description of [null, "", "   "]) {
     const source = task({
       approvalMode: "manual",
@@ -11354,6 +11321,10 @@ test("Bash omits absent or blank purpose without hiding the command", () => {
       ),
     );
     assert.equal(view.container.querySelector(".approval-purpose"), null);
+    assert.equal(screen.queryByText("npm test"), null);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Request information" }),
+    );
     assert.ok(screen.getByText("npm test"));
     assert.equal(screen.queryByRole("status"), null);
     cleanup();
@@ -11413,10 +11384,9 @@ test("file Session approval names the tool and target in both locales and submit
         translate(locale, "approval.scope_file_session", { tool: "Write" }),
       ),
     );
-    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.allow_session_file"),
+        name: translate(locale, "approval.allow_session"),
       }),
     );
     assert.deepEqual(decisions, [
@@ -11424,7 +11394,7 @@ test("file Session approval names the tool and target in both locales and submit
     ]);
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session_file"),
+        name: translate(locale, "approval.deny_session"),
       }),
     );
     assert.deepEqual(decisions[1], {
@@ -11472,7 +11442,6 @@ test("same-operation Session approval says on the card that it stays with this t
     assert.ok(
       screen.getByText(translate(locale, "approval.scope_command_session")),
     );
-    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.ok(
       screen.getByRole("button", {
         name: translate(locale, "approval.allow_session"),
@@ -11482,40 +11451,31 @@ test("same-operation Session approval says on the card that it stays with this t
   }
 });
 
-test("a remembered operation's scope says what must match, and where to read a cut preview in full", () => {
+test("short and long requests use one scope sentence for the same operation", () => {
   const long = Array.from({ length: 6 }, (_, line) => `line ${line}`).join(
     "\n",
   );
   for (const locale of ["en-US", "zh-CN"]) {
-    for (const [tool, presentation, args, sentence, full] of [
+    for (const [tool, presentation, args, sentence] of [
       [
         "Bash",
         { kind: "command", command: "git status", description: "" },
         '{"command":"git status"}',
         "approval.scope_command_session",
-        false,
       ],
       [
         "Bash",
         { kind: "command", command: long, description: "" },
         JSON.stringify({ command: long }),
         "approval.scope_command_session",
-        true,
       ],
       [
         "mcp__notes__save",
         null,
         '{"title":"a"}',
         "approval.scope_session_available",
-        false,
       ],
-      [
-        "mcp__notes__save",
-        null,
-        long,
-        "approval.scope_session_available",
-        true,
-      ],
+      ["mcp__notes__save", null, long, "approval.scope_session_available"],
     ]) {
       const view = render(
         localizedView(
@@ -11546,14 +11506,20 @@ test("a remembered operation's scope says what must match, and where to read a c
           locale,
         ),
       );
-      const scope = view.container.querySelector(
-        ".approval-session-scope p",
-      ).textContent;
-      assert.equal(
-        scope,
-        translate(locale, sentence) +
-          (full ? " " + translate(locale, "approval.scope_full_request") : ""),
+      const scope = view.container.querySelector(".approval-session-scope");
+      assert.equal(scope.textContent, translate(locale, sentence));
+      assert.match(
+        scope.textContent,
+        locale === "zh-CN" ? /当前任务/ : /this task/,
       );
+      assert.equal(view.container.querySelector("pre"), null);
+      for (const name of locale === "zh-CN"
+        ? ["始终允许", "始终拒绝"]
+        : ["Always allow", "Always deny"]) {
+        assert.ok(
+          screen.getByRole("button", { name, description: scope.textContent }),
+        );
+      }
       cleanup();
     }
   }
@@ -11622,19 +11588,18 @@ test("a sensitive read names the place and remembers only that location for the 
     );
     assert.ok(screen.getByText(translate(locale, "approval.scope_place_read")));
     assert.ok(screen.getByText("C:/Users/me/.ssh/config"));
-    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.equal(
       screen.queryByText(translate(locale, "approval.scope_session_available")),
       null,
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.allow_session_place"),
+        name: translate(locale, "approval.allow_session"),
       }),
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session_place"),
+        name: translate(locale, "approval.deny_session"),
       }),
     );
     assert.deepEqual(decisions, [
@@ -11734,10 +11699,7 @@ test("a search reaching a sensitive place and a command naming one say so, in bo
         }),
       );
       assert.ok(screen.getByText(translate(locale, `approval.note.${kind}`)));
-      assert.equal(
-        screen.queryByText(translate(locale, "approval.session_expiry")),
-        null,
-      );
+      assert.equal(document.querySelector(".approval-session-scope"), null);
       cleanup();
     }
   }
@@ -11768,9 +11730,7 @@ test("a fetch remembers its host for the task and says the host's redirects come
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.allow_session_host", {
-          host: "docs.example.com",
-        }),
+        name: translate(locale, "approval.allow_session"),
       }),
     );
     assert.deepEqual(decisions, [
@@ -13722,4 +13682,245 @@ test("an empty, completely observed change set leaves the reply footer with the 
   assert.ok(
     view.container.querySelector('[data-role="assistant"].message-info-bar'),
   );
+});
+
+// Task panel rules the whole App keeps that no test above reached (feature
+// migration 11's mutation check). Each passes on main's App as well.
+
+function panelTabs() {
+  return document.querySelectorAll('#task-panel [role="tab"]');
+}
+
+test("with nothing open, the side panel toggle shows the Task's outputs, and says when there are none", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  const panel = within(document.querySelector("#task-panel"));
+  await waitFor(() =>
+    assert.equal(
+      panel
+        .getByRole("tab", { name: "Delivered files" })
+        .getAttribute("aria-selected"),
+      "true",
+    ),
+  );
+  assert.ok(
+    panel.getByText("No outputs yet. Generated files will appear here."),
+  );
+  assert.ok(
+    panel.queryByText(
+      "Open a file or review changes from the conversation.",
+    ) === null,
+  );
+});
+
+test("while the workspace's files cannot be read, a delivered file offers no preview from it", async (ctx) => {
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "12", previewable: true },
+      }),
+    },
+  );
+  const output = {
+    id: "0a".repeat(16),
+    displayPath: "report.txt",
+    sizeBytes: "12",
+    redacted: false,
+  };
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [
+    { ...output, runId: fixture.snapshot.tasks[0].runs[0].id },
+  ];
+  fixture.snapshot.tasks[0].runs[0].outputs = [output];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
+  const panel = within(document.querySelector("#task-panel"));
+  await panel.findByRole("button", { name: "report.txt" });
+  fixture.snapshot.workspaces[0].authorization = "reauthorization_required";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(
+      panel.queryByRole("button", { name: "report.txt" }) === null,
+      "the delivered file is still a preview button",
+    ),
+  );
+  assert.ok(panel.getByRole("group", { name: "report.txt" }));
+});
+
+test("while the view cannot be synchronized, the workspace file tree is unavailable", async (ctx) => {
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      "files.listDirectory": async () => ({
+        state: "ready",
+        entries: [{ name: "notes.md", kind: "file" }],
+        truncated: false,
+        redacted: false,
+      }),
+    },
+  );
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  fixture.setSnapshotFailure(true);
+  await publishAppFixture(fixture);
+  await waitFor(() => assert.ok(screen.queryByRole("treeitem") === null));
+  assert.ok(
+    within(document.querySelector("#task-panel")).getByText(
+      translate("en-US", "task_panel.directory_unavailable"),
+    ),
+  );
+});
+
+test("leaving the Task page closes the panel's tabs; coming back opens none", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(filePreviewOpener("a.txt"));
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "a body",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  await screen.findByText("a body");
+  assert.equal(panelTabs().length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
+  // In the very render that leaves the Task page, before the Host answers
+  // the new view's scope.
+  assert.equal(panelTabs().length, 0);
+  await waitFor(() =>
+    assert.ok(
+      screen.getByText("Open a file or review changes from the conversation."),
+    ),
+  );
+  assert.equal(panelTabs().length, 0);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
+  fireEvent.click(recentTaskButton(/First task/));
+  // The Task shows again, from its own snapshot: its Run offers the file the
+  // closed tab showed. Only then can a tab kept from before come back.
+  await waitFor(() => assert.ok(filePreviewOpener("a.txt")));
+  assert.equal(panelTabs().length, 0);
+  assert.ok(
+    screen.getByText("Open a file or review changes from the conversation."),
+  );
+  assert.ok(screen.queryByText("a body") === null);
+});
+
+test("App keeps a review through a missing history page and closes it only after its Run is removed", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(fileChangesOpener());
+  await act(async () =>
+    fixture.diffs[0].resolve({
+      status: "ready",
+      complete: true,
+      redacted: false,
+      content: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n",
+    }),
+  );
+  const change = () =>
+    document.querySelector('#task-panel [data-change-id="change-a"]');
+  await waitFor(() => assert.ok(change() !== null));
+  const source = fixture.snapshot.tasks[0];
+  const older = source.runs[0];
+  older.phase = "completed";
+  older.activity = null;
+  older.terminal = terminal();
+  older.contentVersion = "2";
+  source.runs = [
+    older,
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...structuredClone(older),
+      id: String(Number(older.id) + index + 1),
+      tools: [],
+      fileChanges: { observation: "complete", changes: [] },
+    })),
+  ];
+  source.currentRunId = source.runs.at(-1).id;
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  source.pendingUi = null;
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.equal(
+      Boolean(
+        document.querySelector('[data-run-id="11"]') &&
+        document.querySelector('[data-run-id="7"]'),
+      ),
+      true,
+    ),
+  );
+  assert.ok(change() !== null);
+  assert.ok(
+    within(document.querySelector("#task-panel")).queryByRole("status", {
+      busy: true,
+    }) === null,
+  );
+  source.runs = source.runs.filter((entry) => entry !== older);
+  await publishAppFixture(fixture);
+  await waitFor(() => assert.equal(change() === null, true));
+  await waitFor(() => assert.equal(panelTabs().length, 0));
+});
+
+test("while Settings covers the panel, its file tree reads no directory; it reads again once Settings closes", async (ctx) => {
+  let shortcut = () => {};
+  const listings = [];
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      onShortcut: (callback) => {
+        shortcut = callback;
+        return () => {};
+      },
+      "files.listDirectory": async (...args) => {
+        listings.push(args);
+        return {
+          state: "ready",
+          entries: [{ name: "notes.md", kind: "file" }],
+          truncated: false,
+          redacted: false,
+        };
+      },
+    },
+  );
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  assert.equal(listings.length, 1);
+  await act(async () => shortcut({ id: "settings.open" }));
+  await screen.findByRole("button", { name: "Back to main view" });
+  // A new workspace epoch starts the tree over while Settings covers it. The
+  // Task's new title, in the page kept mounted under Settings, shows the
+  // App took that snapshot.
+  fixture.snapshot.workspaces[0].epoch = "2";
+  fixture.snapshot.tasks[0].title = "First task, moved";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(screen.queryAllByText("First task, moved").length > 0),
+  );
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(listings.length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Back to main view" }));
+  await waitFor(() => assert.equal(listings.length, 2));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  assert.deepEqual(listings[1].slice(0, 4), ["3", "1", "2", ""]);
 });

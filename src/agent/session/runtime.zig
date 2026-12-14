@@ -9,7 +9,7 @@ const wire = sdk.types;
 
 // Accepting a new Core ABI revision requires explicit product approval.
 comptime {
-    if (sdk.types.ABI_REVISION != 34) @compileError("MetaWork expects AgentCore ABI revision 34");
+    if (sdk.types.ABI_REVISION != 35) @compileError("MetaWork expects AgentCore ABI revision 35");
 }
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -956,6 +956,9 @@ pub const Runtime = struct {
         std.debug.assert(!session.core_call_in_progress);
         std.debug.assert(session.abort_calls_in_progress == 0);
 
+        var mcp_tools = try self.mcpSessionToolsLocked(selection);
+        var mcp_tools_adopted = false;
+        defer if (!mcp_tools_adopted) mcp_tools.deinit();
         const raw_selection = mcp_catalog.rawSelectionReplacement(selection);
         var diagnostic = emptyOwnedBytes();
         const status_code = self.api.mcp().updateSelection()(
@@ -973,6 +976,10 @@ pub const Runtime = struct {
             session.broadcast();
             return error.SessionPoisoned;
         }
+        if (status == .ok) {
+            session.adoptMcpToolsLocked(mcp_tools);
+            mcp_tools_adopted = true;
+        }
         return switch (status) {
             .ok => {},
             .busy => error.SessionNotIdle,
@@ -982,6 +989,28 @@ pub const Runtime = struct {
             .out_of_memory, .core_error, .resource_limit => error.McpSelectionUpdateFailed,
             else => unreachable,
         };
+    }
+
+    /// The MCP tools `selection` names, each with its server's observations,
+    /// as a Session's permission callback looks them up. Requires
+    /// `sessions_mutex`: the server lists it searches change under it.
+    fn mcpSessionToolsLocked(self: *Runtime, selection: ?*const McpSelection) std.mem.Allocator.Error!mcp_runtime.tool_observation.SessionTools {
+        const value = selection orelse return .{};
+        const selected = mcp_catalog.selectionPermissionTools(value);
+        var tools = try mcp_runtime.tool_observation.SessionTools.init(self.allocator, selected.len);
+        errdefer tools.deinit();
+        for (selected) |tool| {
+            const member = self.mcp_servers.memberFor(tool.binding_identity) orelse for (self.retired_mcp_servers.items) |*retired| {
+                if (retired.memberFor(tool.binding_identity)) |found| break found;
+            } else null;
+            try tools.add(
+                tool.permission_binding,
+                tool.name,
+                if (member) |found| found.expected.id else "",
+                if (member) |found| found.observations else null,
+            );
+        }
+        return tools;
     }
 
     fn finishMcpCall(self: *Runtime, keep_catalog: bool) void {
@@ -1090,6 +1119,8 @@ pub const Runtime = struct {
             if (!self.acceptsMcpGeneration(mcp_catalog.selectionGeneration(selection)))
                 return error.StaleMcpSelection;
         }
+        var mcp_tools = try self.mcpSessionToolsLocked(options.mcp_selection);
+        errdefer mcp_tools.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1131,6 +1162,7 @@ pub const Runtime = struct {
             .workspace_epoch = workspace_epoch,
             .shell_policy = options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
+            .mcp_tools = mcp_tools,
             .control_block = control_block,
             .next_run_id = options.operation_id_floor.last_run_id,
             .next_compact_id = options.operation_id_floor.last_compact_id,
@@ -1343,6 +1375,11 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
             }
         }
+        var mcp_tools = self.mcpSessionToolsLocked(session_options.mcp_selection) catch |err| {
+            self.sessions_mutex.unlock(self.io);
+            return err;
+        };
+        defer if (!session_installed) mcp_tools.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1383,6 +1420,7 @@ pub const Runtime = struct {
             .workspace_epoch = workspace_epoch,
             .shell_policy = session_options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
+            .mcp_tools = mcp_tools,
             .control_block = control_block,
             .next_run_id = session_options.operation_id_floor.last_run_id,
             .next_compact_id = session_options.operation_id_floor.last_compact_id,

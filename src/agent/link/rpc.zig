@@ -916,7 +916,8 @@ test "an MCP selection replacement crosses with its owner, generation and select
         .{ .server_id = "fixture", .name = "echo" },
         .{ .server_id = "second", .name = "search" },
     };
-    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published };
+    const bound = [_]mcp_catalog.PermissionTool{.{ .binding_identity = @splat(9), .name = "search", .permission_binding = "ab" ** 32 }};
+    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published, .permission_tools = &bound };
     for ([_]?mcp_catalog.SelectionWire{ sent, null }) |selection| {
         const bytes = try encodeRequest(.update_mcp_selection, testing.allocator, 4, .{ .selection = selection });
         defer testing.allocator.free(bytes);
@@ -932,6 +933,11 @@ test "an MCP selection replacement crosses with its owner, generation and select
             try testing.expectEqualSlices(u8, &expected.selectors[1].binding_identity, &actual.selectors[1].binding_identity);
             try testing.expectEqualStrings("search", actual.selectors[1].tool_name);
             try testing.expectEqualStrings("second", actual.published_tools[1].server_id);
+            // AgentCore's permission binding of the selected tool crosses too.
+            try testing.expectEqual(@as(usize, 1), actual.permission_tools.len);
+            try testing.expectEqualSlices(u8, &expected.permission_tools[0].binding_identity, &actual.permission_tools[0].binding_identity);
+            try testing.expectEqualStrings("search", actual.permission_tools[0].name);
+            try testing.expectEqualStrings("ab" ** 32, actual.permission_tools[0].permission_binding);
         } else try testing.expect(value.selection == null);
     }
     // A refusal keeps its own cause, so Product can tell a refresh window

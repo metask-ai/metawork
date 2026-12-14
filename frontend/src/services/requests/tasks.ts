@@ -27,8 +27,10 @@ type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
  *
  * The namespace moves here in parts, with the features that send its
  * commands: the approvals' two first, then the completion receipt's, then
- * the Task list's six. The Task panel, the Run and the Composer bring
- * theirs from client.ts as they move (plan §10.1).
+ * the Task list's six. The Run and the Composer bring theirs from
+ * client.ts as they move (plan §10.1). The Task panel sends none of them:
+ * its requests are `metawork.files` and `metawork.outputs` (files.ts,
+ * outputs.ts).
  */
 export class TaskRequests {
   readonly #invoke: HostInvoke;

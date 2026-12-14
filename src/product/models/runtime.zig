@@ -719,17 +719,8 @@ pub const Runtime = struct {
 
     /// Metask answers by its own catalog alone; only a Custom Provider needs
     /// models.json to be trusted.
-    pub fn selectionCatalogAvailability(models: contract.ModelsView, intent_source: ?[]const u8) enum { available, catalog_loading, catalog_unavailable } {
-        const source_scope = scope: {
-            const source_id = intent_source orelse break :scope null;
-            for (models.providers) |provider|
-                if (std.mem.eql(u8, provider.id, source_id)) break :scope source_id;
-            for (models.custom_providers) |provider|
-                if (std.mem.eql(u8, provider.id, source_id)) break :scope source_id;
-            break :scope null;
-        };
+    pub fn selectionCatalogAvailability(models: contract.ModelsView) enum { available, catalog_loading, catalog_unavailable } {
         if (models.persistence_health == .ready) for (models.custom_providers) |provider| {
-            if (source_scope) |source_id| if (!std.mem.eql(u8, provider.id, source_id)) continue;
             if (provider.state != .ready or !provider.enabled or provider.credential_status != .ready or
                 provider.source_generation == 0 or provider.catalog_generation == 0) continue;
             for (provider.models) |model| {
@@ -738,7 +729,6 @@ pub const Runtime = struct {
         };
         var loading = false;
         for (models.providers) |provider| {
-            if (source_scope) |source_id| if (!std.mem.eql(u8, provider.id, source_id)) continue;
             switch (provider.catalog_state) {
                 .ready => {
                     if (provider.source_generation != 0 and provider.catalog_generation != 0 and provider.models.len != 0) return .available;
@@ -2071,7 +2061,6 @@ pub const Runtime = struct {
 
 test "Task model menu availability agrees with the Renderer fixture" {
     const Case = struct {
-        intentSource: ?[]const u8,
         persistenceHealth: contract.PersistenceHealth,
         customState: contract.CustomProviderState,
         customEnabled: bool,
@@ -2115,7 +2104,7 @@ test "Task model menu availability agrees with the Renderer fixture" {
             .providers = &providers,
             .custom_providers = &custom,
         };
-        try std.testing.expectEqualStrings(entry.availability, @tagName(Runtime.selectionCatalogAvailability(models, entry.intentSource)));
+        try std.testing.expectEqualStrings(entry.availability, @tagName(Runtime.selectionCatalogAvailability(models)));
     }
 }
 

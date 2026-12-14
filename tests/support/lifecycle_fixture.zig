@@ -3579,6 +3579,7 @@ const fake_teamwork_api = wire.TeamworkApiV1{
     .prepare = unopenedSessionJsonRequest,
     .interview = unopenedSessionJsonRequest,
     .start = unopenedSessionJsonRequest,
+    .abort_interview = unopenedSessionJsonRequest,
 };
 
 pub const fake_api = wire.ApiV1{

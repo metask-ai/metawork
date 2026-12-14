@@ -64,7 +64,13 @@ pub const definitions = [_]Definition{
         .default_base_url = "https://api.minimax.cn/anthropic",
         .api_key_url = "https://platform.minimax.cn/console/keys",
         .documentation_url = "https://platform.minimax.cn/docs/api-reference/api-overview",
-        .model_ids = &.{ "MiniMax-M3.1-Flash", "MiniMax-M3" },
+        .model_ids = &.{
+            "MiniMax-M4",
+            "MiniMax-M4-Highspeed",
+            "MiniMax-Internal-Model",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M3",
+        },
     },
     .{
         .id = .hunyuan,
@@ -73,7 +79,7 @@ pub const definitions = [_]Definition{
         .default_base_url = "https://tokenhub.tencentmaas.com/v1",
         .api_key_url = "https://console.cloud.tencent.com/tokenhub/apikey",
         .documentation_url = "https://cloud.tencent.com/document/product/1823/132252",
-        .model_ids = &.{ "hy4", "hy4-preview", "hy3" },
+        .model_ids = &.{ "hy4", "hy4-flash", "hy3" },
     },
     .{
         .id = .glm,
@@ -82,7 +88,15 @@ pub const definitions = [_]Definition{
         .default_base_url = "https://open.bigmodel.cn/api/paas/v4",
         .api_key_url = "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
         .documentation_url = "https://docs.bigmodel.cn/cn/api/introduction",
-        .model_ids = &.{ "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2", "glm-5.1" },
+        .model_ids = &.{
+            "glm-5.4",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "glm-5.3-flashx-legal",
+            "glm-5.2",
+            "glm-5.1",
+        },
     },
 };
 

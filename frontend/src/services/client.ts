@@ -60,12 +60,9 @@ import type {
   TaskRunInput,
   TaskWorkspaceIntent,
   AttachmentThumbnailResult,
-  FileDescriptionResult,
   FilePreview,
-  FileTarget,
   FilePreviewLoadOptions,
   MediaTarget,
-  FileChangeDiffResult,
   NotificationTextRegistration,
   InboxConversationPage,
   InboxTaskDetail,
@@ -100,7 +97,6 @@ import {
   decodeTaskRestoreResult,
   decodeTaskRunResult,
   decodeTaskModelSelectionResult,
-  decodeFileChangeDiff,
   decodeAttachmentReleaseResult,
   decodeAttachmentAddBegin,
   decodeAttachmentAddAcceptance,
@@ -114,6 +110,8 @@ import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
 import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
 import { AccountRequests } from "./requests/account.ts";
+import { FileRequests } from "./requests/files.ts";
+import { OutputRequests } from "./requests/outputs.ts";
 import { InstructionRequests } from "./requests/instructions.ts";
 import { McpRequests } from "./requests/mcp.ts";
 import { ModelRequests } from "./requests/models.ts";
@@ -190,6 +188,21 @@ export class BridgeClient {
     (command, payload) => this.invoke(command, payload),
     () => this.attachmentConnection?.generation,
     this.previewImages,
+  );
+  /**
+   * The `metawork.files` requests: previews, descriptions and directory
+   * listings through the preview resources above, actions through the file
+   * operation runner, which `outputs` shares.
+   */
+  readonly files = new FileRequests(
+    (command, payload) => this.invoke(command, payload),
+    this.previews,
+    (command, request, operation, signal) =>
+      this.fileOperation(command, request, operation, signal),
+  );
+  /** The `metawork.outputs` requests, on the same file operation runner. */
+  readonly outputs = new OutputRequests((command, request, operation, signal) =>
+    this.fileOperation(command, request, operation, signal),
   );
   /** The `metawork.account` requests. */
   readonly account = new AccountRequests((command, payload) =>
@@ -716,32 +729,6 @@ export class BridgeClient {
   ): Promise<void> {
     await this.invoke(commands.registerNotificationText, { ...registration });
   }
-  fileAction(
-    target: FileTarget,
-    action: FileAction,
-    signal: AbortSignal,
-  ): Promise<FileActionState> {
-    return this.fileOperation(
-      commands.fileAction,
-      { target, action },
-      action,
-      signal,
-    );
-  }
-  /** Records one applied change of a finished Run as an output. */
-  registerOutput(
-    taskId: string,
-    runId: string,
-    changeId: string,
-    signal: AbortSignal,
-  ): Promise<FileActionState> {
-    return this.fileOperation(
-      commands.registerOutput,
-      { taskId, runId, changeId },
-      "register",
-      signal,
-    );
-  }
   private async fileOperation(
     command: string,
     request: Record<string, NativeSdkJson>,
@@ -848,18 +835,6 @@ export class BridgeClient {
       );
     return page;
   }
-  previewFile(
-    target: FileTarget,
-    options?: FilePreviewLoadOptions,
-  ): Promise<FilePreview> {
-    return this.previews.load(target, options);
-  }
-  describeFile(
-    target: FileTarget,
-    options?: FilePreviewLoadOptions,
-  ): Promise<FileDescriptionResult> {
-    return this.previews.describe(target, options);
-  }
   /// The viewer tier for a registered image, draft or sent.
   previewAttachment(
     target: MediaTarget,
@@ -873,34 +848,6 @@ export class BridgeClient {
     options?: FilePreviewLoadOptions,
   ): Promise<AttachmentThumbnailResult> {
     return this.previews.loadThumbnail(target, options);
-  }
-  async fileChangeDiff(
-    taskId: string,
-    runId: string,
-    fileChangeId: string,
-  ): Promise<FileChangeDiffResult> {
-    return decodeFileChangeDiff(
-      await this.invoke(commands.fileChangeDiff, {
-        taskId,
-        runId,
-        fileChangeId,
-      }),
-    );
-  }
-  listWorkspaceDirectory(
-    taskId: string,
-    workspaceId: string,
-    workspaceEpoch: string,
-    path: string,
-    options?: FilePreviewLoadOptions,
-  ) {
-    return this.previews.listDirectory(
-      taskId,
-      workspaceId,
-      workspaceEpoch,
-      path,
-      options,
-    );
   }
   async ping() {
     return decodePingResponse(
