@@ -11058,3 +11058,83 @@ test "a retired credential is scrubbed from every Task while still known, releas
     try std.testing.expect(retired.effects[0].credential_retired.rewrote);
     try std.testing.expect(runtime.step(1, &facts, leaves) == .idle);
 }
+
+test "a person's create remembers its mode only once it is open, and its rollback puts the default back (S7)" {
+    const Port = struct {
+        const Create = @typeInfo(@typeInfo(@TypeOf(agent.RuntimePort.quiet.vtable.create_session_route)).pointer.child).@"fn";
+        const Release = @typeInfo(@typeInfo(@TypeOf(agent.RuntimePort.quiet.vtable.release_closed_session)).pointer.child).@"fn";
+        const Close = @typeInfo(@typeInfo(@FieldType(agent.SessionPort.VTable, "close_outcome")).pointer.child).@"fn";
+        var session_vtable: agent.SessionPort.VTable = undefined;
+        var next_route: u64 = 1;
+        fn create(_: ?*anyopaque, _: Create.params[1].type.?) Create.return_type.? {
+            next_route += 1;
+            return .{ .id = next_route, .session = .{ .context = null, .vtable = &session_vtable } };
+        }
+        fn release(_: ?*anyopaque, _: Release.params[1].type.?) Release.return_type.? {}
+        fn close(_: ?*anyopaque, _: Close.params[1].type.?) Close.return_type.? {
+            return .closed;
+        }
+        const vtable = blk: {
+            var copy = agent.RuntimePort.quiet.vtable.*;
+            copy.create_session_route = create;
+            copy.release_closed_session = release;
+            break :blk copy;
+        };
+        fn order(_: *anyopaque, _: u64) void {}
+    };
+    Port.session_vtable.close_outcome = Port.close;
+    var runtime = try Runtime.init(std.testing.allocator, 2);
+    defer runtime.deinitStorage();
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    const effects = projection.effects();
+    var provider_id = "custom_provider:service-a".*;
+    for ([_]struct { approval: ApprovalRequest, entry: CreateEntry, opened: task_state.ApprovalMode, rolled_back: task_state.ApprovalMode }{
+        // A person's new Task: its mode is the default while it is open,
+        // and the old one again once it is rolled back.
+        .{ .approval = .{ .interactive = .full_access }, .entry = .new_task, .opened = .full_access, .rolled_back = .auto_review },
+        // A handed-over task and a schedule's never touch it.
+        .{ .approval = .{ .interactive = .full_access }, .entry = .handoff, .opened = .auto_review, .rolled_back = .auto_review },
+        .{ .approval = .{ .noninteractive = .manual }, .entry = .schedule, .opened = .auto_review, .rolled_back = .auto_review },
+    }) |case| {
+        var pinned: ?product_skill.catalog.Snapshot = null;
+        var report: CreateReport = .{};
+        var prepared = try runtime.openTask(.{
+            .agent_runtime = .{ .context = null, .vtable = &Port.vtable },
+            .execution = .{
+                .target = .{ .provider_id = &provider_id, .protocol = .anthropic_messages, .model = "model", .base_url = "https://example.test/v1/messages" },
+                .api_key = "fixture-secret",
+                .execution_generation = 7,
+            },
+            .protocol = .anthropic_messages,
+            .model = "model",
+            .approval = case.approval,
+            .entry = case.entry,
+            .workspace_id = 1,
+            .workspace_epoch = 1,
+            .workspace_root = "/tmp/metawork-test",
+            .workspace_trust = .explicitly_trusted,
+            .canonical_user_home = "",
+            .skill_catalog = null,
+            .granted_skill_ids = &.{},
+            .mcp_selection = null,
+            .mcp_authority = .unavailable,
+            .mcp_digest = @splat(0),
+            .empty_mcp_digest = @splat(0),
+            .pinned_catalog = &pinned,
+            .max_workspace_bytes = 1024,
+            .max_title_bytes = 128,
+            .max_model_id_bytes = 128,
+            .max_runs = 1,
+            .max_compacts = 1,
+            .max_ui_history = 1,
+            .workspace_order = .{ .context = &runtime, .manual = false, .recent_order = 0, .apply_fn = Port.order, .rollback_fn = Port.order },
+            .text = effects.text,
+            .release = effects.release,
+        }, &report);
+        try std.testing.expectEqual(case.opened, runtime.defaultApprovalMode());
+        prepared.rollback();
+        try std.testing.expectEqual(case.rolled_back, runtime.defaultApprovalMode());
+        try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
+        try std.testing.expectEqual(@as(usize, 0), projection.charged);
+    }
+}

@@ -18579,3 +18579,53 @@ test "Product ownership: what a Task's deletion leaves by its history write is p
         try std.testing.expectEqual(task_id, drafts.removed[0]);
     }
 }
+
+test "Product ownership: a handoff's create keeps its own mode and never the default, created or rolled back (S7 table)" {
+    const a = std.testing.allocator;
+    const bytes = try a.alloc(u8, 1024 * 1024);
+    defer a.free(bytes);
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 3 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var persistence: TaskPersistenceProbe = .{ .storage = bytes };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const wid = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(wid);
+    const model = try product_control.TestSupport.fixtureModelSelection(&control);
+    // A person's new Task leaves manual as the default.
+    _ = try control.createTaskInWorkspace(wid, epoch, model, null, null, .{ .interactive = .manual });
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+    const Identity = struct {
+        fn get(_: ?*anyopaque) ?[32]u8 {
+            return @splat('c');
+        }
+    };
+    control.task_persistence.instance_fn = Identity.get;
+    control.history_writer.health = .ready;
+    control.inbox.start(true);
+    _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
+    const binding = control.inbox.binding;
+    _ = try control.inbox.confirmMember(binding, try .init("member"));
+    const source: product_control.HandoffSource = .{ .binding = binding, .account = &control.inbox.account_scope.?, .referenced = "101", .canonical = "104" };
+    try std.testing.expect(control.inbox.recordDetail(binding, try .init(source.referenced), try .init(source.canonical)));
+    const workspace: product_control.TaskWorkspaceRequest = .{ .manual = .{ .workspace_id = wid, .expected_epoch = epoch } };
+    const instance = try control.handoffInstance();
+    // Its confirmed write fails: the prepared Task is rolled back.
+    persistence.result = .failed;
+    try std.testing.expectError(error.TaskPersistenceFailed, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .full_access));
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+    // Created: the Task takes the handed-over mode, the default stays.
+    persistence.result = .committed;
+    const created = try control.createHandoffTask(source, &instance, "create-2", workspace, null, model, null, null, .full_access);
+    try std.testing.expect(!created.existing);
+    try std.testing.expectEqual(.full_access, try control.taskApprovalMode(created.id));
+    try std.testing.expectEqual(.interactive, try control.taskPermissionInteraction(created.id));
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+}

@@ -17889,6 +17889,47 @@ test "a configured Custom Provider key is known from the moment it is stored" {
     try std.testing.expect(control.containsKnownCredential("second-configured-key-02"));
 }
 
+test "Product ownership: a quiescent Task's retired credential leaves the Workspace and Schedule projections before its release (S8)" {
+    // Schedule's refusal to let it go is pinned in Task's own test: here the
+    // credential is known, so Schedule's reconcile has already masked its
+    // in-memory store and its release preparation has nothing to refuse.
+    var fixture: MetaskScheduleFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.loadCatalog("token-a");
+    const control = &fixture.control;
+    const retiring = "rotated-key-01";
+    // Shown in a Schedule definition before anyone knew it.
+    const id = try control.createScheduledTask(.{
+        .title = "Review current work",
+        .model_selection = try TestSupport.fixtureModelSelection(control),
+        .approval_mode = .manual,
+        .input = "Use rotated-key-01 here",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    // The Task takes it, then retires it for the next one.
+    try TestSupport.installFixtureCredential(control, retiring);
+    try TestSupport.installFixtureCredential(control, "rotated-key-02");
+    // Shown in the Workspace projection too.
+    product_workspace.testing.overwriteProjectedRoot(&control.workspace, 1, retiring);
+    try std.testing.expect(control.containsKnownCredential(retiring));
+    // The Task's Run ends and its events drain: nothing borrows the retired
+    // credentials, and the lifecycle pass retires them.
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    task.runtime.active_operation = .none;
+    task.runtime.active_run_id = 0;
+    finalizeTestTerminalEvents(control);
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.retired_credentials.items.len);
+    try std.testing.expect(!control.containsKnownCredential(retiring));
+    try std.testing.expect(control.containsKnownCredential("rotated-key-02"));
+    const workspace_projection = product_workspace.testing.projectedRoot(&control.workspace, 1);
+    try std.testing.expect(workspace_projection.redacted);
+    try std.testing.expect(std.mem.indexOf(u8, workspace_projection.value, retiring) == null);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.stored(id).input, retiring) == null);
+}
+
 test "a configured key joining scrubs the durable Schedule store" {
     var fixture: MetaskScheduleFixture = undefined;
     try fixture.init();
