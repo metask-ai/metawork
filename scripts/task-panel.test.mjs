@@ -3217,6 +3217,43 @@ test("terminal transition preserves an explicitly expanded failure detail", asyn
   assert.ok(screen.getByRole("region", { name: "Details for Read" }));
 });
 
+test("reply typography targets only final and partial Markdown and preserves its structure", () => {
+  const response = [
+    "已完成 **Report**。",
+    "## 结果",
+    "**说明**",
+    "| 名称 | 描述 |\n| --- | --- |\n| A | B |",
+    "1. Parent\n   - Child with `code`",
+  ].join("\n\n");
+  for (const responseKind of ["final", "partial"]) {
+    const output = {
+      ...run().output,
+      commentary: ["## Progress"],
+      response,
+      responseKind,
+    };
+    const view = render(taskContentElement(task({ runs: [run({ output })] })));
+    const replies = view.container.querySelectorAll(
+      ".run-assistant-output .ai-markdown.agent-response",
+    );
+    assert.equal(replies.length, 1);
+    const reply = replies[0];
+    assert.equal(reply.dataset.outputDisposition, responseKind);
+    assert.equal(
+      reply.querySelector(":scope > p:first-child").textContent,
+      "已完成 Report。",
+    );
+    assert.equal(reply.querySelector(":scope > h2").textContent, "结果");
+    assert.ok(reply.querySelector(":scope > p + table th"));
+    assert.equal(
+      reply.querySelector(":scope > ol > li > ul > li code").textContent,
+      "code",
+    );
+    assert.equal(reply.querySelector(".message-info-bar"), null);
+    cleanup();
+  }
+});
+
 test("reply metadata stays with its response before a later user interjection", () => {
   for (const responseKind of ["final", "partial"]) {
     const value = task({

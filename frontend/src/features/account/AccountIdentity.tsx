@@ -94,6 +94,11 @@ export function AccountIdentity({
                 {(authenticated || pending) && (
                   <>
                     <div className="account-menu-heading">
+                      {authenticated && (
+                        <span className="account-avatar" aria-hidden="true">
+                          <AccountAvatarIcon />
+                        </span>
+                      )}
                       <strong title={identityName}>
                         {identityStatus ?? identityName}
                       </strong>

@@ -362,7 +362,7 @@ function FeedbackDialog({
                 )}
               </Dialog.Description>
               {detailLogs && (
-                <p className="text-sm text-(--ui-content-muted)">
+                <p className="text-[length:var(--text-label)] text-(--ui-content-muted)">
                   {t("report.detail_logs_note")}
                 </p>
               )}
@@ -384,7 +384,7 @@ function FeedbackDialog({
                 onChange={(event) => setDescription(event.target.value)}
               />
               {sessions.length === 1 && (
-                <label className="flex items-center gap-2 text-sm">
+                <label className="flex items-center gap-2 text-[length:var(--text-control)]">
                   <Checkbox.Root
                     checked={session !== null}
                     disabled={busy}
@@ -400,7 +400,7 @@ function FeedbackDialog({
                 </label>
               )}
               {sessions.length > 1 && (
-                <label className="flex flex-col gap-1 text-sm">
+                <label className="flex flex-col gap-1 text-[length:var(--text-control)]">
                   {t("report.attach_recent_session")}
                   <SelectField
                     aria-label={t("report.attach_recent_session")}
@@ -618,7 +618,11 @@ export function TranscriptPreview({ excerpt }: { excerpt: TranscriptExcerpt }) {
   }
   return (
     <>
-      {note && <p className="text-sm text-(--ui-content-muted)">{note}</p>}
+      {note && (
+        <p className="text-[length:var(--text-label)] text-(--ui-content-muted)">
+          {note}
+        </p>
+      )}
       <details
         onToggle={(event) => {
           if (!event.currentTarget.open) setFull(null);
