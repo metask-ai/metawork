@@ -840,7 +840,7 @@ test("Run process distinguishes automatic review from manual attention in both l
   });
   for (const [locale, automatic, manual] of [
     ["en-US", "Automatic review", "Needs attention"],
-    ["zh-CN", "自动评审中", "需要处理"],
+    ["zh-CN", "自动审核中", "需要处理"],
   ]) {
     const reviewing = renderTaskContent(value, locale);
     assert.ok(reviewing.includes(automatic));
@@ -6821,11 +6821,19 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
     } else {
       assert.equal(screen.queryByRole("status"), null);
     }
-    assert.equal(screen.queryByText(/could not finish/), null);
+    assert.equal(
+      screen.queryByText(/couldn't finish and made no judgment/),
+      null,
+    );
     const user = userEvent.setup({ document: dom.window.document });
     screen.getByRole("button", { name: "Request information" }).focus();
     await user.keyboard("{Enter}");
-    if (state === "needs_user") assert.ok(screen.getByText(/could not finish/));
+    if (state === "needs_user")
+      assert.ok(
+        screen.getByText(
+          /couldn't finish and made no judgment. That doesn't mean the operation is unsafe/,
+        ),
+      );
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
     assert.equal(
       screen.getByRole("button", { name: "Allow once" }).disabled,
@@ -7282,7 +7290,7 @@ test("permission intervention exposes Session scope before deciding and explains
     runId: "8472",
     order: "1",
     kind: "permission",
-    state: "allowed_always",
+    state: "allowed_once",
     agentRequestId: "agent-request-1",
     permission: {
       requestId: "request-1",
@@ -7343,7 +7351,7 @@ test("permission intervention exposes Session scope before deciding and explains
   await user.click(screen.getByRole("button", { name: "Request information" }));
   assert.match(
     screen.getByRole("note").textContent,
-    /matches the previous session rule/,
+    /previous approval applied only to that request/,
   );
   assert.match(
     screen.getByText(/The command and the Agent's description must/)
@@ -7997,7 +8005,7 @@ test("task information uses a keyboard-accessible icon and retains creation MCP 
     assert.equal(screen.queryByRole("combobox"), null);
     assert.match(
       document.body.textContent,
-      /current mode of this conversation.*Change it in the composer/,
+      /this task's current mode.*Change it in the composer/,
     );
     assert.match(document.body.textContent, /not current connection status/);
     await user.keyboard("{Escape}");
@@ -9355,7 +9363,7 @@ function setRepeatedPermissionSource(source) {
   ];
 }
 
-test("permission restore counts remain a qualified supplement in both locales", () => {
+test("a repeat after a remembered allow is not explained by AgentCore's Session rules, nor by restore counts", () => {
   const source = { runs: [run()], currentRunId: "7" };
   setRepeatedPermissionSource(source);
   source.uiHistory[0].state = "allowed_always";
@@ -9386,17 +9394,10 @@ test("permission restore counts remain a qualified supplement in both locales", 
         name: translate(locale, "approval.full_request"),
       }),
     );
-    const note = screen.getByRole("note").textContent;
-    assert.ok(
-      note.includes(translate(locale, "approval.reason_session_grant_missed")),
-    );
-    assert.ok(
-      note.includes(translate(locale, "approval.restore_rules_invalidated")),
-    );
-    assert.doesNotMatch(
-      note,
-      /The previous session rule could not be restored|上次会话规则未能恢复/,
-    );
+    // MetaWork remembers choices itself, as Task grants the Host applies
+    // before asking: the old Session-rule notes would be wrong.
+    assert.equal(screen.queryByRole("note"), null);
+    assert.doesNotMatch(document.body.textContent, /session rule|会话规则/i);
     cleanup();
   }
 });

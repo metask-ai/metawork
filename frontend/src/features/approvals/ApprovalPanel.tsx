@@ -42,7 +42,6 @@ type ApprovalPanelProps = {
   task: Pick<
     TaskView,
     | "uiHistory"
-    | "restorePermission"
     | "permissionReviewState"
     | "permissionReviewExplanation"
     | "permissionReviewStartedAtUnixMs"
@@ -473,9 +472,6 @@ export function ApprovalPanel({
               <aside className="approval-diagnostic" role="note">
                 <strong>{t("approval.why_again")}</strong>
                 <span>{t(`approval.reason_${diagnostic.reason}`)}</span>
-                {diagnostic.restoreRulesInvalidated && (
-                  <span>{t("approval.restore_rules_invalidated")}</span>
-                )}
               </aside>
             )}
           </div>

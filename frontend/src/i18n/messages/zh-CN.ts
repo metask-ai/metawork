@@ -1088,7 +1088,7 @@ export const zhCN: Record<MessageId, string> = {
   "task.phase.queued": "排队中",
   "task.phase.running": "正在工作",
   "task.phase.waiting_ui": "需要处理",
-  "task.phase.reviewing": "自动评审中",
+  "task.phase.reviewing": "自动审核中",
   "task.phase.stopping": "正在停止",
   "task.phase.completed": "已完成",
   "task.phase.stopped": "已停止",
@@ -1113,7 +1113,7 @@ export const zhCN: Record<MessageId, string> = {
   "run.activity.retry_detail": "第 {attempt}/{max} 次尝试 · {delay} 毫秒后重试",
   "run.activity.retry_detail_now": "第 {attempt}/{max} 次尝试 · 立即重试",
   "task.signal.running": "工作中",
-  "task.signal.attention": "待处理",
+  "task.signal.attention": "等你确认",
   "task.signal.failed": "失败",
   "task.signal.interrupted": "已中断",
   "task.signal.completed": "有新的完成结果",
@@ -1727,14 +1727,20 @@ export const zhCN: Record<MessageId, string> = {
   "approval.full_request": "请求信息",
   "approval.hide_request": "收起请求信息",
   "approval.handoff.rejection_limit":
-    "连续审核未通过，请确认本次操作。处理后将恢复自动审批。",
-  "approval.handoff.unavailable": "自动审核未能完成，需要你确认。",
+    "自动审核已连续三次不同意，这一次请你决定。之后恢复自动审核。",
+  "approval.handoff.unavailable":
+    "自动审核没能完成，未作判断，这不代表操作不安全。请你确认。",
   "approval.handoff.reviewer_concern": "自动审核提出了需要你确认的事项。",
-  "approval.handoff.context_incomplete": "自动审核缺少必要信息，需要你确认。",
-  "approval.handoff.timeout": "自动审核超时，需要你确认。",
-  "approval.handoff.call_failed": "自动审核暂时不可用，需要你确认。",
-  "approval.handoff.invalid_response": "自动审核未能给出有效结果，需要你确认。",
-  "approval.handoff.capacity": "自动审核繁忙，需要你确认。",
+  "approval.handoff.context_incomplete":
+    "自动审核缺少必要信息，未作判断，这不代表操作不安全。请你确认。",
+  "approval.handoff.timeout":
+    "自动审核超时，未作判断，这不代表操作不安全。请你确认。",
+  "approval.handoff.call_failed":
+    "自动审核暂时不可用，未作判断，这不代表操作不安全。请你确认。",
+  "approval.handoff.invalid_response":
+    "自动审核没有给出有效结论，这不代表操作不安全。请你确认。",
+  "approval.handoff.capacity":
+    "自动审核繁忙，未作判断，这不代表操作不安全。请你确认。",
   "approval.handoff.input_changed": "自动审核尚未考虑你的新指令，需要你确认。",
   "approval.handoff.state_changed": "授权设置已变化，需要你重新确认。",
   "approval.allow_tool": "是否授权使用 {tool} 工具？",
@@ -1792,14 +1798,6 @@ export const zhCN: Record<MessageId, string> = {
   "approval.reason_allowed_once": "上次批准仅对当次请求有效。",
   "approval.reason_denied_once": "上次拒绝仅对当次请求有效。",
   "approval.reason_policy_changed": "上次决定后，权限策略发生了变化。",
-  "approval.reason_candidate_changed":
-    "AgentCore 为本次请求给出了不同的会话规则标识。",
-  "approval.reason_session_choice_unavailable":
-    "AgentCore 没有为本次请求提供会话范围选项。",
-  "approval.restore_rules_invalidated":
-    "恢复时有部分会话规则失效，MetaWork 无法确认它们是否与本次请求有关。",
-  "approval.reason_session_grant_missed":
-    "本次请求与上次会话规则相符，但 AgentCore 仍再次询问；先前授权可能未被应用。",
   "approval.response_failed": "未能发送回复，请重试。",
   "approval.response_sent": "回复已发送。",
   "approval.sending": "正在发送回复…",
@@ -1957,18 +1955,18 @@ export const zhCN: Record<MessageId, string> = {
   "permission.mode.manual": "人工审批",
   "permission.mode.manual.help": "常规编辑自动执行，其他操作按需确认",
   "permission.mode.auto_review": "自动审批",
-  "permission.mode.auto_review.help": "模型自动评审，存疑时请你确认",
+  "permission.mode.auto_review.help": "模型自动审核，拿不准时请你确认",
   "permission.mode.full_access": "完全访问",
   "permission.mode.full_access.help": "常规操作无需审批，系统保护仍生效",
   "permission.auto_review.boundary":
-    "自动评审使用任务模型，产生额外调用费用；不是安全保证，仅决定本次操作。按任务自动审核内置、Host 和连接器工具；需要你决定或评审失败时转人工。",
+    "自动审核使用任务模型，产生额外调用费用；不是安全保证，仅决定本次操作。按任务自动审核内置、Host 和连接器工具；需要你决定或审核失败时转人工。",
   "permission.new_task.label": "审批模式",
   "permission.new_task.help":
-    "记住本次选择，重启后用于新任务。已有会话可单独切换。",
+    "记住本次选择，重启后用于新任务。已有任务可以单独切换。",
   "permission.task.label": "审批模式",
-  "permission.task.help": "显示此会话当前采用的审批模式；可在输入区切换。",
+  "permission.task.help": "显示此任务当前的审批模式；可在输入区切换。",
   "permission.task.full_access.help":
-    "此会话采用完全访问；跳过常规批准，但 AgentCore 与系统保护仍然有效。",
+    "此任务采用完全访问；跳过常规批准，但 AgentCore 与系统保护仍然有效。",
   "approval.previous_policy": "这项请求按切换前的规则处理。",
   "permission.change.live_help": "立即生效，正在进行的操作会继续完成。",
   "permission.change.pending": "正在切换审批模式…",
@@ -2006,8 +2004,8 @@ export const zhCN: Record<MessageId, string> = {
   "permission.change.rejection.unavailable":
     "当前会话无法切换审批模式，请查看恢复提示。",
   "permission.change.rejection.revision_exhausted":
-    "该会话无法继续切换审批模式。",
-  "permission.change.rejection.review_exhausted": "该会话无法启用自动审批。",
+    "这个任务不能再切换审批模式。",
+  "permission.change.rejection.review_exhausted": "这个任务不能启用自动审批。",
   "permission.change.rejection.shutting_down":
     "MetaWork 正在关闭，请重启后选择。",
   "permission.menu_help": "选择此 Task 如何处理当前权限之外的操作。",
@@ -2216,7 +2214,7 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.permission.manual.help":
     "需要审批时通知你并等待，最长 2 小时或到下一次运行；没人确认就跳过这一步，任务继续。",
   "scheduled.permission.auto_review.help":
-    "先由模型自动评审；评审拒绝或拿不准时通知你并等待，最长 2 小时或到下一次运行，没人确认就跳过这一步。",
+    "先由模型自动审核；审核拒绝或拿不准时通知你并等待，最长 2 小时或到下一次运行，没人确认就跳过这一步。",
   "scheduled.permission.full_access.help":
     "无需常规审批，系统保护仍生效。读取敏感位置（如 SSH 密钥）或命令写到敏感位置时仍会通知你，最长等 2 小时或到下一次运行，没人确认就跳过这一步。",
   "scheduled.when": "运行时间",
