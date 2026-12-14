@@ -1351,9 +1351,9 @@ MetaWork 采用“明亮界面 + 紫色任务流”的桌面工具方向。视�
 ### 16.2 品牌资产
 
 - 命令栏使用用户提供的横版 `assets/brand/logo-ui-horizontal.svg`，保留品牌紫色环形与黑色字标；首页互动 Logo 使用对应的纯图形 `assets/brand/logo-ui-symbol.svg`。均紧裁画板留白并保持原始比例。`assets/brand/logo-ui-glass.png` 仅供尚未切换的旧呈现使用。应用名称保持 MetaWork，品牌图形不改变 UI 交互 token。
-- `assets/brand/logo-mark.svg` 保留为托盘用途的几何母版，沿用紫色双环和原稿色 `#684096`。以下平台资产按各自用途画布处理安全区、背景、视觉居中和小尺寸适配；
-- 应用图标使用品牌紫色 `#684096` 实色底和白色环形 Logo，图形居中并保留安全区，不附加渐变、玻璃、高光或阴影。`assets/icons/app-icon.svg` 为矢量来源，`assets/icons/app-icon.png` 为 1024 px 栅格资源，macOS Icon Composer 图层与 PNG 保持字节一致；平台负责标准图标外形裁切，材质效果保持关闭。
-- Windows 的 `assets/icons/app-icon.ico` 从同款紫底白标 PNG 派生，包含 16、24、32、48、64、128、256 px 尺寸；开发窗口、任务栏及安装快捷方式使用同一 ICO，不叠加白色底板；
+- Windows 应用图标和托盘图标共用 `assets/brand/logo-mark.svg` 的双环轮廓，沿用原稿色 `#684096`；
+- macOS 应用图标使用品牌紫色 `#684096` 实色底和白色环形 Logo，图形居中并保留安全区，不附加渐变、玻璃、高光或阴影。`assets/icons/app-icon.svg` 为矢量来源，`assets/icons/app-icon.png` 为 1024 px 栅格资源，macOS Icon Composer 图层与 PNG 保持字节一致；平台负责标准图标外形裁切，材质效果保持关闭。
+- Windows 的 `assets/icons/app-icon.ico` 使用透明背景，紫色双环居中，约占画布宽度的 88%。各尺寸均保留透明通道与平滑边缘，开发窗口、任务栏及安装快捷方式使用同一 ICO；
 - `assets/icons/tray-icon.svg` 使用透明背景，主体约占画布宽度 88%；macOS 作为 template image 使用，Windows 保留品牌色；
 - favicon 或其他用途资产只有出现真实 consumer 时才新增。用途资产可以调整内容占比、视觉居中、背景和小尺寸细节，但不得重新设计基础几何；
 - 图标编译、平台资源 staging、PE/ICNS/Assets.car、签名与打包验证属于工程和分发合同，分别由工程结构、平台文档与验证规范定义，不在本文复制实现步骤。
