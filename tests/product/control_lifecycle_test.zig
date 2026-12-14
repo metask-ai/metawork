@@ -16744,6 +16744,103 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
     try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(closing_id));
 }
 
+// What an approval mode change comes to for each outcome of its confirmed
+// write, and of the readback an unknown one waits for, pinned before PR 3
+// (S5, docs/plans/product-owner-architecture.md §4.2) moves the approval
+// switch onto Task's protocol. A row that changes is an intended behavior
+// change and is listed in that PR.
+const approval_write_dispositions = struct {
+    const Commit = product_task.history.Commit;
+    const Row = struct {
+        /// What the approval lane's confirmed write of the new mode returns.
+        write: Commit,
+        /// For an unknown write: what the user's "recover history" reads back
+        /// once the writer's own readback stayed unknown.
+        readback: ?Commit = null,
+        outcome: @FieldType(task_state.ApprovalResult, "outcome"),
+        reason: ?task_state.ApprovalFailureReason = null,
+        /// The Task's committed approval revision and review delegation after.
+        revision: u64,
+        delegated: bool,
+        /// The history writer's health after.
+        health: product_task.history.Health,
+    };
+    const rows = [_]Row{
+        .{ .write = .committed, .outcome = .completed, .revision = 2, .delegated = true, .health = .ready },
+        .{ .write = .failed, .outcome = .failed, .reason = .persistence_failed, .revision = 1, .delegated = false, .health = .ready },
+        .{ .write = .outcome_unknown, .readback = .committed, .outcome = .completed, .revision = 2, .delegated = true, .health = .ready },
+        .{ .write = .outcome_unknown, .readback = .failed, .outcome = .failed, .reason = .persistence_failed, .revision = 1, .delegated = false, .health = .ready },
+    };
+};
+
+test "Product ownership: approval mode outcomes by confirmed write are pinned (S5 table)" {
+    for (approval_write_dispositions.rows) |row| {
+        errdefer std.debug.print("approval write row {s} readback {?}\n", .{ @tagName(row.write), row.readback });
+        fake_core.reset();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var history: TaskPersistenceProbe = .{ .main_thread = std.Thread.getCurrentId() };
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.task_persistence = history.capability();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var input = productControlTaskInput();
+        input.workspace_root = home;
+        input.trust = .explicitly_trusted;
+        input.approval_mode = .manual;
+        const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        try waitInitialTaskCatalog(&control, task_id);
+        const task = control.testTask(task_id).?;
+        // Review delegation keeps the Session's profile: the change's only
+        // job is the confirmed write of the new mode.
+        history.result = row.write;
+        const main_commits = history.main_commits;
+        try std.testing.expectEqual(@as(u64, 2), try control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, 1));
+        var written = beginControlWait(&control);
+        while (true) : (try written.next()) {
+            control.syncLifecycle();
+            const change = task.approval_change orelse break;
+            if (change.phase == .outcome_unknown and history.readbacks.load(.acquire) == 1 and
+                !control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        if (row.readback) |readback| {
+            // The writer read the write back once by itself and it stayed
+            // unknown; the user's "recover history" reads it back again.
+            try std.testing.expect(task.approval_change.?.unknown_history != null);
+            history.result = readback;
+            history.store_on_outcome_unknown = readback == .committed;
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+            var decided = beginControlWait(&control);
+            while (true) : (try decided.next()) {
+                control.syncLifecycle();
+                if (task.approval_change == null and !control.task_runtime.approvalHistoryWorkerActive()) break;
+            }
+            try std.testing.expectEqual(@as(usize, 2), history.readbacks.load(.acquire));
+        } else try std.testing.expectEqual(@as(usize, 0), history.readbacks.load(.acquire));
+        try std.testing.expectEqual(row.outcome, task.approval_result.?.outcome);
+        try std.testing.expectEqual(row.reason, task.approval_result.?.reason);
+        try std.testing.expectEqual(row.revision, task.durable.approval_revision);
+        try std.testing.expectEqual(row.delegated, task.durable.permission_review_delegated);
+        try std.testing.expectEqual(row.health, control.history_writer.health);
+        // Only the approval lane wrote the change's confirmed record.
+        try std.testing.expectEqual(main_commits, history.main_commits);
+        try std.testing.expect(!task.runtime.worker_leases.hasLive());
+    }
+}
+
 test "Session pressure never cancels busy work or automatically retries a failed close" {
     fake_core.reset();
     fake_core.setCheckpointGeneration(1);
