@@ -2437,6 +2437,13 @@ App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0�
 8. `docs(renderer): say where the Task panel's requests went`：`TaskRequests` 的注释原来把任务面板列在「会把 `metawork.tasks` 请求带过来的功能」里，改成实际去向。
 9. `docs(plans): record feature migration 11, the Task panel`：本节、§3.3、§10.1 第 11 行、§10.14 的一处更正、§10.15 的「留给后面 PR 的」、§13、§14 的 D13。
 
+用户定了「会话不可用时『Add to outputs』显示为不可用」之后补的（12-14，见「有意改变的行为」）：
+10. `feat(renderer): make Add to outputs unavailable while the session is`
+
+独立审查后补的（12-14，主会话转来的审查：没有 P1/P2，3 条 P3，见「审查后的修改」）：
+11. `test(renderer): hold the Task panel's new tests to what they can show`
+12. `docs(plans): record the decided output control and the review's changes`：本节和 §13 的更新。
+
 App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0（一行 import 路径），提交 2 −759，提交 6 ±0（调用名）。合入 main `e4fc0d34` 后是 4,604 行，同一时刻 main 上是 5,363 行，差也是 759。比估计多的主要是渲染时的派生和 `<TaskPanel>` 的 JSX（约 200 行），随组装组件一起搬了；留在 App 的见「和方案的差异」第一行。
 
 **清点**（核对 main `689c21ff`，行号是那时 App.tsx 的）：
@@ -2473,9 +2480,19 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
 - 换代：原来是 App 一个 effect（`previousBridgeGeneration`）的前一半，清面板目标、预览、review 和打开者；后一半是输入框的草稿附件。现在前一半是 `useTaskPanel` 自己的 effect（自己记上一个代次，首次连接同样跳过），App 那个 effect 只剩后一半。两个 effect 在同一次提交里执行，互不读写。
 
 **代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/task-panel-host.test.mjs`）：
-1. 会话不可用时点「Add to outputs」，不再发出，按钮下显示失败。原来只要 client 还有连接就照样发出（`viewSyncFailed` 时就是这样）。测试：「a registration asked for while the session is unavailable is not sent and says it failed」。
-2. 换代后才回来的登记答复不显示「失败」，按钮恢复可用：视图认出 `StaleHostCommandError` 直接返回。原来 client 对旧连接的答复抛 `AbortError`，按钮显示失败。整页里看不出来：换代时 review 随当前 Task 关掉，按钮卸载时自己的清理丢掉答复。测试直接渲染 review 和 `useTaskPanel`：「without a remount, a registration answered in a newer generation shows nothing and frees its button」。
+1. 换代后才回来的登记答复不显示「失败」，按钮恢复可用：视图认出 `StaleHostCommandError` 直接返回。原来 client 对旧连接的答复抛 `AbortError`，按钮显示失败。整页里看不出来：换代时 review 随当前 Task 关掉，按钮卸载时自己的清理丢掉答复。测试直接渲染 review 和 `useTaskPanel`：「without a remount, a registration answered in a newer generation shows nothing and frees its button」。
+- 会话不可用时：登记改走 `useHostCommand` 后不再发出（`run` 答 `unavailable`）。提交 4 时按钮仍可点、点了显示失败，当时列为 D9 的第 1 条；提交 10 起按钮在会话不可用时禁用，这一支从界面上到不了，改列为「有意改变的行为」（见下），原来的用例换掉了。
 - 读取（预览、diff、目录）没有改走 `useHostRead`，没有差异，理由见「判断」第 1 条。
+
+**有意改变的行为**（12-14 用户定：点了不会有任何效果的控件要显示为不可用，和 PR 10 的「添加项目」、任务菜单同一条规则。不算 D9，单独一个提交，配整页用例）：
+
+| 控件 | 改前（main `689c21ff`、`e4fc0d34`） | 改后 | 提交、用例 |
+|---|---|---|---|
+| review 里每个改动下的「Add to outputs」 | 只在登记在途时禁用。会话不可用（读不到已提交视图，或还没就绪）时照样可点：连接还在就发出 `metawork.outputs.register`，Host 照样登记；连接不在时显示失败。提交 4–9 之间：点了不发出、显示失败 | 会话不可用时禁用（原生 `disabled`，读屏读作不可用），会话恢复的那次渲染就恢复可用；在途时照旧禁用。`useTaskPanel` 给出 `outputRegistrationAvailable`（会话 `unavailable` 的反面），`TaskSidePanel` 传给 `FileChangesView` 的 `registerDisabled`，按钮是 `working \|\| disabled`。没有新的本地状态 | 提交 10。`task-panel-host`「Add to outputs is unavailable while the session is, and available again as soon as it recovers」 |
+
+- 改到的现有用例：提交 4 的「a registration asked for while the session is unavailable is not sent and says it failed」换成上面那条：「点了显示失败」那一支去掉（按钮不可点，点了不发出、也不显示失败），加上「会话恢复后立即可点、点了照常发出」。
+- 新用例在 main 的 App 上失败，是有意改变的行为。变异 4 处全部拦住：按钮不看 `disabled`、`TaskSidePanel` 不传、hook 恒为可用、恢复后仍不可用。
+- 「View all outputs」和成果列表在会话不可用时本来就禁用，这次没动。
 
 核对过的结构变化，都不改用户看到的行为：
 1. 面板的 effect 挪到 App 里调 `useTaskPanel` 的位置（原 `useTaskPanelTarget` 处），换代清空拆成面板自己的 effect；它们只写面板自己的状态和 ref，App 别的 effect 不读这些。
@@ -2487,7 +2504,7 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
 1. **面板的读取没有改走 `useHostRead`**。§4.1 把 `useWorkspaceFileTree`、`useFilePreviewTabs` 列为由 `useHostRead` 接管共用部分的读取；但 `useHostRead` 一个实例一个 key，面板的读取是多资源的：每个标签一份预览、每个改动一份 diff、每个目录一份列表，资源个数在渲染时才知道，套不进去。要么在共享层加一个按资源记受众的多 key 读取原语（PR 10 为列表加 `useHostCommandsPending()` 是同一类补充），要么把读取拆成每个资源一个子组件（改组件结构）。都不是搬家 PR 该做的。§10.1 第 11 行写的是「第 4 类局部序号随之迁走」，本 PR 照此原样搬。换代和安全代次失效时这些读取没有看得见的旧结果：reducer 在 `generation.started` 清掉快照和当前 Task、在 `security.invalidated` 清掉快照，面板的 Task 当帧就是 null，`reconcileTaskPanelSession` 在渲染时就返回空的标签，预览随标签关掉，review 随 review 标签的 effect 清掉，文件树的范围里本来就有代次和安全代次。记入「留给后面 PR 的」。
 2. **成果列表 `RunOutputs` 留在 tasks**，App 把它作为 slot 交给面板。它用 tasks 的 `FileCard`、`reply-files`、`ReplyImage`、`ReplyVideo`，这几个 `TaskContent` 也用，搬不进 task-panel；面板只负责成果标签的外框和空提示。
 3. **关面板后焦点回哪**：§3.3 说 `side-panel-interaction.ts` 留在 app（窗口级协调）。核对代码，里面两个函数各有一个使用方：`shouldDismissSidePanelForEscape` 是外壳的，留下；`sidePanelFocusReturnTarget` 只有面板的关面板、关标签用，随面板搬到 `features/task-panel/focus-return.ts`，不然 task-panel 要导入 app（R2）。
-4. **「点了没效果」的控件**：逐个核对了面板里的控件（标签的选择和关闭、文件树的开关、展开、刷新、重试、打开文件，预览的刷新、重试和模式，review 的分节开关、加载 diff、重试、「Add to outputs」，成果行，面板开关，「需要你处理」的定位按钮）和 `TaskContent` 里通向面板的入口（文件引用、「Review changes」、过程页里某个文件的改动、「View all outputs」、对话里的工作区文件链接）。main 上没有点了什么也不做的：不能用的都已经禁用、不渲染成按钮，或者点了会显示结果或失败。只有一处要定，没改，报给了主会话：D9 第 1 条之后，会话不可用时「Add to outputs」仍可点，点了显示失败而不发出（见「看到但没改的」）。
+4. **「点了没效果」的控件**：逐个核对了面板里的控件（标签的选择和关闭、文件树的开关、展开、刷新、重试、打开文件，预览的刷新、重试和模式，review 的分节开关、加载 diff、重试、「Add to outputs」，成果行，面板开关，「需要你处理」的定位按钮）和 `TaskContent` 里通向面板的入口（文件引用、「Review changes」、过程页里某个文件的改动、「View all outputs」、对话里的工作区文件链接）。main 上没有点了什么也不做的：不能用的都已经禁用、不渲染成按钮，或者点了会显示结果或失败。只有一处要定：登记改走 `useHostCommand` 之后，会话不可用时「Add to outputs」仍可点，点了显示失败而不发出。报给主会话后用户定为显示成不可用（提交 10，见「有意改变的行为」）。
 
 **测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
 - 接线：`task-panel` 从 `features/task-panel/WorkspaceFileTree.tsx` 加载文件树（原 `features/workspaces/`），从 `features/task-panel/focus-return.ts` 加载 `sidePanelFocusReturnTarget`（原 `app/side-panel-interaction.ts`，`shouldDismissSidePanelForEscape` 照旧从那里加载）；`reply-files` 从新路径加载文件树。
@@ -2497,13 +2514,14 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
   - `task-archive-visibility`：多加载 `FileRequests`；`BridgeClient.prototype` 上的 `listWorkspaceDirectory`、`previewFile` → `FileRequests.prototype` 的 `listDirectory`、`preview`。
   - `composer-submission`：多加载 `FileRequests`；`BridgeClient.prototype` 上的 `fileAction` → `FileRequests.prototype` 的 `action`。
 - 边界测试：R10 的 `App.tsx` 上限 32 → 29（提交 2）→ 27（提交 6）。
-- 新测试 10 个：`task-panel-host` 4 个（提交 3 钉住 main 的 2 个，提交 4 的 D9 2 个），`task-panel` 5 个（提交 5），`output-action` 1 个（提交 6，主会话要求的「登记和动作共用一份序号和取消」）。没有删测试。
-- 钉住 main 的 7 个（`task-panel-host` 2 个、`task-panel` 5 个）都在 main 的前端上跑过（`git checkout 689c21ff -- frontend/src`，跑完还原），全部通过。
+- 新测试 11 个：`task-panel-host` 4 个（提交 3 钉住 main 的 2 个，提交 4 的 D9 2 个，其中「会话不可用」那个在提交 10 换成「不可用、恢复后可用」），`task-panel` 6 个（提交 5 的 5 个，提交 11 的 1 个），`output-action` 1 个（提交 6，主会话要求的「登记和动作共用一份序号和取消」）。没有删测试。
+- 钉住 main 的 8 个（`task-panel-host` 2 个、`task-panel` 6 个）都在 main 的前端上跑过（`git checkout 689c21ff -- frontend/src` 或 `e4fc0d34 -- frontend/src`，跑完还原），全部通过。提交 11 改过的两个和新加的一个在 `e4fc0d34` 的前端上重跑过：D13 之后打桩名换成了 `files.*`，main 的 client 还是旧方法名，跑的是一份临时副本，把 `files.*` 的桩同时打到旧方法名上，跑完删掉。
 
 **变异核对**：每次只跑一个测试进程，每个测试限时 30 秒，每个进程堆上限 2 GB；跑之前确认过机器空闲。
 - 搬走的代码，36 处（`useTaskPanel` 27、`TaskSidePanel` 5、App 4），跑 `task-panel` 和 `task-panel-host`：第一轮拦住 8 处：预览不保留 Run 的历史、关面板不还焦点、关最后一个标签不收面板、对话里的工作区文件不打开面板、聚焦标签什么也不做、登记成果传错 Run、不显示预览的刷新按钮、定位按钮不收起浮层面板。
 - 没拦住的 28 处，补了用例的 5 处（提交 5）：面板空着时开关不打开成果、成果为空时不提示、工作区文件读不到时成果行照样提供预览、面板的 Task 不看页面、review 不保留 Run 的历史。补完重跑，各自只拦住对应的用例。其中「面板的 Task 不看页面」第一版用例拦不住：离开任务页后视图范围不再带这个 Task，新快照一到 Task 就没了；差别只在点击后、新快照到之前的那次渲染，用例改成点击后立即断言没有标签（main 上也通过）。
-- 拦不住、整页里看不出差别的 23 处：
+- 审查后又补了 1 处（提交 11）：文件树在设置页盖住时照样读目录。原来算作看不出差别，审查指出整页能数到这次读取，补了用例「while Settings covers the panel, its file tree reads no directory; it reads again once Settings closes」，拦住。第一版这个用例是空测：设置页开着时新快照还没被接纳，「没有读取」的断言就跑了；改成同时改 Task 标题，先等新标题出现在设置页下面仍挂着的页面里，再断言。
+- 拦不住、整页里看不出差别的 22 处：
   - 换代清空（5 处：不清目标、不清预览、不清 review、不清打开者、整个 effect 不跑）：reducer 在 `generation.started` 清掉快照和当前 Task，面板的标签当帧就空了，预览随标签关掉，review 和打开者随当前 Task 变化的 effect 清掉，文件树的范围变成 null。面板自己的清空是双保险，main 上也是这样。
   - 安全代次失效（3 处：hook 里不清预览、不清 review，App 的中枢不调这一步）：reducer 在 `security.invalidated` 清掉快照，面板的 Task 当帧就是 null，同上。
   - 切换 Task（2 处：不清 review、不清打开者）：标签随 Task 清空后，review 标签的 effect 和标签 id 的 effect 做同样的事。
@@ -2511,10 +2529,17 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
   - 到不了的守卫（5 处）：预览、review 入口的「是不是当前 Task」（`TaskContent` 只为当前 Task 提供入口）、`showOutputs` 的 Task 核对（同理）、diff 答复的会话序号和当前 Task 核对（setState 的更新函数里还会再核对会话；切 Task 时 review 先关了）。
   - `workspaceFilesAvailable` 不看 `viewSyncFailed`（1 处）：`AppConnection` 读快照失败时先报 `onReady(false)`，恢复时先清 `viewSyncFailed` 再报 `onReady(true)`，所以 `ready` 已经挡住了。补的用例「while the view cannot be synchronized, the workspace file tree is unavailable」拦住的是两个都不看。
   - 文件树的范围不带连接代次（1 处）：换代时面板的 Task 是 null，范围本来就是 null。
-  - 文件树在设置页盖住时照样读目录（1 处）：设置页开着时面板不渲染，只是根目录早一点在后台读，看不到。
   - `TaskSidePanel` 的两处匹配判断（2 处：预览总当作匹配、review 不比 Run）：资源按标签 id 存，标签 id 里就有它的目标；review 的状态和标签在同一个处理函数里设，提交出来的渲染里不会对不上。
   - App 给 `TaskContent` 的工作区文件预览不看是否可读（1 处）：`TaskContent` 还看 `workspaceIdentity`，读不到时它是 null。
-- D9（提交 4）2 处：登记直接调 client（main 的写法），两条 D9 用例都失败；按钮不认过期结果，「不重挂」那条失败。
+- D9（提交 4）2 处：登记直接调 client（main 的写法），当时的两条 D9 用例都失败；按钮不认过期结果，「不重挂」那条失败。
+- 有意改变的行为（提交 10）4 处：按钮不看 `disabled`、`TaskSidePanel` 不传 `registerDisabled`、hook 恒为可用、恢复后仍不可用，都拦住。
+- 审查后（提交 11）：「离开任务页」用例的后半段加上「旧标签页在 Task 的快照到达后回来」这处变异（`useTaskPanelTarget` 的 effect 在没有 Task 时不清存下的标签），拦住。改之前的写法其实也拦得住：点击外面包着 `act(async)`，桩里的快照请求在 act 返回前就渲染了；改后不再依赖这个时机。
+
+**审查后的修改**（12-14，主会话转来的独立审查：没有 P1/P2；搬动逐段核对是忠实的，用户看得到的变化只有列出的 D9；局部序号和代次、`files` 和 `outputs` 共用的序号和取消、请求模块、#567 合并后完整保留、其余「整页看不出」的理由都核对过。3 条 P3 补成提交 11，没改写历史）：
+1. 「离开任务页」用例的后半段可能什么都没测到：回到任务页后等的空面板文字从插件页带过来时就在屏幕上，等待立即返回。改成先等 Task 重新显示（它的 Run 又提供 `a.txt` 的预览入口），再断言标签页没有回来；变异见上。
+2. 「工作区文件读不到时，成果行不提供预览」那条里 `fixture.previews.length === 0` 怎么都成立（根本没点过），删掉。
+3. 「文件树在设置页盖住时照样读目录」可以测：补了整页用例，从「看不出」里移出（见上）。
+- 另记一条，不改：`useTaskPanel` 里登记成果的 `useHostCommand` 实例，每次点「Add to outputs」，它的 `pending` 变化都让 `AppContent` 多渲染一次，而 `pending` 没有读者。看不出后果；以后 App 不再持有面板实例时，渲染只落在面板上。
 - D13（提交 6）2 处：登记用自己的一份序号、登记不经取消，`output-action` 的新用例都失败。
 
 **和方案的差异**：
@@ -2530,7 +2555,7 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
 | §6 表的读方 | — | 面板不读也不发起任何 key | 见「清点」 |
 
 **看到但没改的**（已记入 §13）：
-- D9 第 1 条之后，会话不可用时 review 里的「Add to outputs」仍可点，点了显示失败、不发出；main 上会发出（`viewSyncFailed` 而连接还在时 Host 照样登记）。按用户 12-14 的规则（点了不会有任何效果的控件要显示为不可用），它点了会显示失败，算不算「没效果」不确定，报给主会话定，没改。成果列表、「View all outputs」在会话不可用时本来就禁用。
+- ~~登记改走 `useHostCommand` 之后，会话不可用时 review 里的「Add to outputs」仍可点，点了显示失败、不发出~~：**已解决**（12-14 用户定：显示成不可用，提交 10，见「有意改变的行为」）。
 
 **留给后面 PR 的**：
 - 面板的按需读取（预览、diff、目录）走共享的读取原语：先要有按资源记受众的多 key 读取原语，或者把读取拆成每个资源一个组件（见「判断」第 1 条）。
@@ -2545,7 +2570,9 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
 - 提交 3、4：`task-panel-host` 2/2、4/4；提交 3 的 2 个在 main 的前端上 2/2。
 - 提交 5：新用例 5/5，在 main 的前端上 5/5。
 - 提交 6：8 个整页套件加 `task-panel-host`、`reply-files`、`output-action-ui`、`composer-render`、`composer-controls`、`navigation-host`、`task-list-host`、`workspaces-host`、`output-action`、`file-preview-transfer`、`bridge-client`、`host-command` 948/948，用时 93 秒。
-- 合入 main 后完整 `npm run test:node`：2,215 个，2,202 通过、10 跳过、3 失败，用时 142 秒。本 PR 新增 10 个测试、没有删；main 的总数没有单独再跑。3 个失败都不是本 PR 的：`dev.test.mjs` 的 2 个是起 Vite 开发服务器时「Port 5173 is already in use」，这台机器上另有一个不是本会话起的 `scripts/dev.mjs` 占着 5173（本分支没有改 `scripts/dev.mjs` 和 Vite 配置）；`generated-wire`「committed Renderer wire is generated from current Host types」是 `zig build generate-renderer-wire` 在 worktree 的空全局缓存里下载 sqlite 包时「unable to connect to server」，单独重跑一次 2/2 通过（本分支没有改 Zig 和合同）。跑完删了 worktree 下生成的 `.zig-cache`、`zig-pkg/`（删前确认里面没有 junction）。
+- 合入 main 后完整 `npm run test:node`（提交 9 时）：2,215 个，2,202 通过、10 跳过、3 失败，用时 142 秒。那时本 PR 新增 10 个测试、没有删；main 的总数没有单独再跑。3 个失败都不是本 PR 的：`dev.test.mjs` 的 2 个是起 Vite 开发服务器时「Port 5173 is already in use」，这台机器上另有一个不是本会话起的 `scripts/dev.mjs` 占着 5173（本分支没有改 `scripts/dev.mjs` 和 Vite 配置）；`generated-wire`「committed Renderer wire is generated from current Host types」是 `zig build generate-renderer-wire` 在 worktree 的空全局缓存里下载 sqlite 包时「unable to connect to server」，单独重跑一次 2/2 通过（本分支没有改 Zig 和合同）。跑完删了 worktree 下生成的 `.zig-cache`、`zig-pkg/`（删前确认里面没有 junction）。
+- 提交 10：8 个整页套件加 `task-panel-host`、`reply-files`、`output-action-ui`、`output-action` 和两个边界套件 679/679，用时 78 秒；`task-panel-host` 的新用例在 `e4fc0d34` 的前端上失败（有意改变的行为）。
+- 提交 11：`task-panel`、`task-panel-host` 234/234；`npm run format:check` 通过。main 在这之后没有前进（`e4fc0d34`）。最终完整 `npm run test:node`（提交 11 的代码）：2,216 个，2,204 通过、10 跳过、2 失败，用时 107 秒；2 个失败都是 `dev.test.mjs` 起 Vite 开发服务器时「Port 5173 is already in use」（同上，不是本会话起的 `scripts/dev.mjs`），`generated-wire` 这次通过。跑完删了生成的 `.zig-cache`、`zig-pkg/`（删前确认里面没有 junction）。
 - `npm run format:check`：通过。
 - `git diff e4fc0d34..HEAD --stat`（本分支自己的改动）：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：`TaskSidePanel` 渲染的是原来 App 里的派生和 JSX，`RunOutputs` 由 App 建好、放在原来的位置。
 
@@ -2595,7 +2622,7 @@ App.tsx 5,338 → 4,579（−759，方案估 −650 ~ −700）：提交 1 ±0�
 - 设置页开着时再按一次原生「打开设置」快捷键，之后关掉设置页，焦点丢到 body，回不到打开设置页之前的地方（PR 9 时发现，main 上就是这样，用不提交的探针复现过）。原因：App 订阅原生快捷键的 effect 只在会话可用和改名状态变化时重订，回调里的 `openSettings` 是那时渲染的闭包，读到的 `settingsOpen` 还是 false，于是把焦点恢复的目标换成了设置页里正聚焦的元素。PR 9 照原样保留（`settingsShortcut` 的依赖和原来一样），见 §10.16。要不要改，是设置页快捷键的规则。
 - App 里还有渲染期间写的东西，和 #543 是同一类：`feedbackWriter.setContext`（反馈 store 记「人在看哪里」，每次渲染写）、`attachmentAudience`、`composerDraftRef`、`composerDraftScopeRef`、`localSubmissionsRef`、`taskDraftActionContext` 等（PR 9 时清点，main 上就是这样）。PR 9 只改了导航的两处（`navigationPlace` 和提供给功能的实现）。其余归反馈 store 和输入框（PR 12–15）；反馈的「在看哪里」里页面和设置两项现在可以直接读导航 store。
 - ~~任务菜单的改名、归档、删除在这个 Task 占着 `task:<id>` 时不禁用（PR 10 时发现，main 上就是这样）。~~ **已解决**：同一条用户决定，PR 10 的提交 13 让它们（连同快速归档）在这个 Task 占着 `task:<id>` 时禁用，见 §10.17「有意改变的行为」。
-- 会话不可用时，review 里的「Add to outputs」仍可点：PR 11 把登记成果改走 `useHostCommand`（D9 第 1 条）以后，点了显示失败、不发出；main 上会发出（`viewSyncFailed` 而连接还在时 Host 照样登记）。按用户 12-14 的规则（点了不会有任何效果的控件要显示为不可用），它点了会显示失败，算不算「没效果」不确定，报给主会话定，PR 11 没改，见 §10.18。成果列表、「View all outputs」在会话不可用时本来就禁用。
+- ~~会话不可用时，review 里的「Add to outputs」仍可点：PR 11 把登记成果改走 `useHostCommand` 以后，点了显示失败、不发出；main 上会发出。~~ **已定、已解决**：12-14 用户定「点了不会有任何效果的控件要显示为不可用」也适用于它，PR 11 的提交 10 让它在会话不可用时禁用、恢复后立即可用，见 §10.18「有意改变的行为」。
 - `tsc --noUnusedLocals` 查到的没用的 import：App 的 `Message`、`ShellStatus`、`RendererBridgeContractError`、`WorkspaceView`，`TaskContent.tsx` 的 `formatInteger`（PR 10 时查，main 上就是这样，都不属于任务列表，PR 10 没动）。
 
 ## 14. 决定（12-12 用户已批准）
