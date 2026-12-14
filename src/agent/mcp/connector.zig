@@ -8,7 +8,7 @@
 const std = @import("std");
 const sdk = @import("metask_agentcore");
 const wire = sdk.types;
-pub const tool_observation = @import("tool_observation.zig");
+pub const tool_observation = @import("agent_mcp_tool_observation");
 
 pub const Purpose = enum {
     disposable_probe,
@@ -804,10 +804,6 @@ test "a tools/list response reaches AgentCore unchanged and is observed alongsid
     fake.request_failure = .timeout;
     _ = descriptor.request.?(descriptor.ctx, connection, sdk.bytesView(request_json), 1000, null, &response);
     try std.testing.expectEqual(tool_observation.Hint.yes, observations.lookup("echo").?.read_only);
-}
-
-test {
-    _ = tool_observation;
 }
 
 test "adapter exports the complete official connector descriptor" {

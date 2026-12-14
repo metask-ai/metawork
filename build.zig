@@ -445,6 +445,8 @@ pub fn build(b: *std.Build) void {
     addMcpHttpTests(b, test_modules, bundle.link_libc);
     const envelope_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-agent-mcp-envelope", .root_module = test_modules.agent_mcp_envelope }));
     b.step("test-mcp-envelope", "Run bounded MCP routing tests").dependOn(&envelope_tests.step);
+    const tool_observation_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-agent-mcp-tool-observation", .root_module = test_modules.agent_mcp_tool_observation }));
+    b.step("test-mcp-tool-observation", "Run the tests of what MCP listings declare of their tools").dependOn(&tool_observation_tests.step);
     addMcpRuntimeTests(b, test_modules, bundle.link_libc);
     addMcpCatalogTests(b, test_modules, bundle.link_libc);
     artifacts.tests.step.dependOn(addMcpConfigurationTests(b, test_modules, bundle.link_libc));
@@ -492,6 +494,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-automation-enabled", .root_module = test_modules.automation_enabled },
         .{ .name = "metawork-bridge", .root_module = test_modules.bridge },
         .{ .name = "metawork-agent-mcp-connector", .root_module = test_modules.agent_mcp_connector },
+        .{ .name = "metawork-agent-mcp-tool-observation", .root_module = test_modules.agent_mcp_tool_observation },
         .{ .name = "metawork-agent-model-binding", .root_module = test_modules.agent_model_binding },
         .{ .name = "metawork-agent-completion", .root_module = test_modules.agent_completion },
         .{ .name = "metawork-product-permission-review", .root_module = test_modules.product_permission_review },
@@ -1366,6 +1369,7 @@ const WiredModules = struct {
     agent_checkpoint: *std.Build.Module,
     agent_provider_probe: *std.Build.Module,
     agent_mcp_connector: *std.Build.Module,
+    agent_mcp_tool_observation: *std.Build.Module,
     agent_mcp_catalog: *std.Build.Module,
     agent_mcp_http_protocol: *std.Build.Module,
     agent_mcp_envelope: *std.Build.Module,
@@ -2057,12 +2061,18 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     agent_catalog.addImport("metask_agentcore", sdk);
+    const agent_mcp_tool_observation = b.createModule(.{
+        .root_source_file = b.path("src/agent/mcp/tool_observation.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const agent_mcp_connector = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp/connector.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     agent_mcp_connector.addImport("metask_agentcore", sdk);
+    agent_mcp_connector.addImport("agent_mcp_tool_observation", agent_mcp_tool_observation);
     const agent_mcp_http_protocol = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp/http_protocol.zig"),
         .target = target,
@@ -3632,6 +3642,7 @@ fn wireAgentCore(
         .agent_checkpoint = agent_checkpoint,
         .agent_provider_probe = agent_provider_probe,
         .agent_mcp_connector = agent_mcp_connector,
+        .agent_mcp_tool_observation = agent_mcp_tool_observation,
         .agent_mcp_catalog = agent_mcp_catalog,
         .agent_mcp_http_protocol = agent_mcp_http_protocol,
         .agent_mcp_envelope = agent_mcp_envelope,
