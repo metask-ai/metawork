@@ -12,10 +12,17 @@
 //! digests differently.
 //!
 //! A listing spans pages on one connection. Its pages are gathered apart and
-//! the server's table is replaced only by a listing received in full: a
-//! lookup sees the previous complete table or the next one, never a listing
-//! half received. A listing that fails, is cut short, or contradicts itself
-//! leaves the previous table in place.
+//! the server's table is replaced only once the listing ends: a lookup sees
+//! the previous table or the next one, never a listing half received.
+//!
+//! Only a failed exchange leaves the previous table in place: no response, an
+//! HTTP error status, or a JSON-RPC error, where AgentCore keeps its catalog
+//! too. A listing that answered but that this module cannot keep (malformed,
+//! an entry without a name, more tools or pages than it follows, a cursor it
+//! cannot read or follow) replaces the table with an empty one: AgentCore may
+//! publish such a listing by skipping or truncating, so the previous table
+//! would describe a catalog that is gone. An empty table only means nothing
+//! is observed, and MetaWork then asks as it would without this module.
 //!
 //! These are the server's own statements: AgentCore trusts none of them
 //! (#473) and neither does this module. It records what was said; Product
@@ -44,13 +51,15 @@ pub const Definition = struct {
     }
 };
 
-/// Most tools one listing may hold before it is not kept. AgentCore admits
-/// at most 1024 per server; a server listing more is not one to judge by.
+/// Most tools one listing may hold and be kept. AgentCore keeps at most 1024
+/// per server and cuts a longer listing short, so this module cannot know
+/// which it kept.
 pub const max_tools: usize = 1024;
 /// Deepest JSON nesting a definition may have and still be digested.
 pub const max_depth: usize = 64;
-/// Most pages one listing may span.
-pub const max_pages: usize = 256;
+/// Most pages one listing may span and be kept: AgentCore's own bound for a
+/// Host connector, one page per tool and one more.
+pub const max_pages: usize = max_tools + 1;
 const max_cursor_bytes: usize = 4096;
 
 /// The tools a server listed last, shared by the connector that writes them
@@ -98,8 +107,9 @@ pub const Observations = struct {
     }
 
     /// Takes `table`; the one it replaces is freed after the swap, outside
-    /// the lock, since a lookup copies what it reads.
-    fn publish(self: *Observations, table: *Table) void {
+    /// the lock, since a lookup copies what it reads. Null leaves nothing
+    /// observed.
+    fn publish(self: *Observations, table: ?*Table) void {
         self.acquire();
         const previous = self.table;
         self.table = table;
@@ -195,9 +205,9 @@ pub const Listing = struct {
         if (self.take()) |pending| pending.destroy();
     }
 
-    /// Reads one `tools/list` response. A listing received in full replaces
-    /// `observations`' table; anything else that is not the next page of the
-    /// listing in progress abandons it.
+    /// Reads one `tools/list` response. A listing that ends replaces
+    /// `observations`' table; a failed exchange abandons the listing and
+    /// keeps the table; anything else empties it.
     pub fn observe(
         self: *Listing,
         allocator: std.mem.Allocator,
@@ -208,30 +218,40 @@ pub const Listing = struct {
     ) std.mem.Allocator.Error!void {
         var current: ?*Pending = self.take();
         defer if (current) |pending| pending.destroy();
-        switch (page) {
-            .first => if (current) |pending| {
-                pending.destroy();
-                current = null;
-            },
-            .next => |cursor| {
-                const pending = current orelse return;
-                if (!std.mem.eql(u8, pending.next_cursor orelse return, cursor)) return;
-            },
-        }
+        // An HTTP error status is a failed exchange.
         if (http_status != 0 and (http_status < 200 or http_status > 299)) return;
+        const follows = switch (page) {
+            .first => first: {
+                if (current) |pending| pending.destroy();
+                current = null;
+                break :first true;
+            },
+            .next => |cursor| if (current) |pending|
+                if (pending.next_cursor) |expected| std.mem.eql(u8, expected, cursor) else false
+            else
+                false,
+        };
         if (current == null) current = try Pending.create(allocator);
         const pending = current.?;
-        const next = (try pending.read(body)) orelse return;
+        const next = try pending.read(body);
+        switch (next) {
+            .failed => {},
+            // A page of a listing this module lost track of describes a
+            // catalog it cannot reconstruct.
+            .more, .complete, .unkeepable => if (!follows) {
+                observations.publish(null);
+                return;
+            },
+        }
         switch (next) {
             .more => {
                 // Kept for the page that follows.
                 self.put(pending);
                 current = null;
             },
-            .complete => {
-                const table = try pending.finish(allocator);
-                observations.publish(table);
-            },
+            .complete => observations.publish(try pending.finish(allocator)),
+            .unkeepable => observations.publish(null),
+            .failed => {},
         }
     }
 
@@ -270,42 +290,52 @@ const Pending = struct {
         allocator.destroy(self);
     }
 
-    const Next = enum { more, complete };
+    const Next = enum {
+        /// Another page follows.
+        more,
+        /// The listing ends here.
+        complete,
+        /// A JSON-RPC error: the exchange failed, and AgentCore keeps its
+        /// catalog as it was.
+        failed,
+        /// A response this module cannot keep, which AgentCore may still
+        /// publish by skipping, truncating or stopping early.
+        unkeepable,
+    };
 
-    /// Adds one page. Null when the page is not a listing this module keeps:
-    /// an error response, a malformed result, too many tools or pages.
-    fn read(self: *Pending, body: []const u8) std.mem.Allocator.Error!?Next {
-        self.pages += 1;
-        if (self.pages > max_pages) return null;
+    /// Adds one page.
+    fn read(self: *Pending, body: []const u8) std.mem.Allocator.Error!Next {
         const arena = self.arena.allocator();
         var scratch = std.heap.ArenaAllocator.init(self.arena.child_allocator);
         defer scratch.deinit();
         const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), body, .{
             .duplicate_field_behavior = .@"error",
             .parse_numbers = false,
-        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unkeepable;
         const message = switch (value) {
             .object => |object| object,
-            else => return null,
+            else => return .unkeepable,
         };
-        if (message.get("error") != null) return null;
-        const result = switch (message.get("result") orelse return null) {
+        if (message.get("error") != null) return .failed;
+        self.pages += 1;
+        if (self.pages > max_pages) return .unkeepable;
+        const result = switch (message.get("result") orelse return .unkeepable) {
             .object => |object| object,
-            else => return null,
+            else => return .unkeepable,
         };
-        const tools = switch (result.get("tools") orelse return null) {
+        const tools = switch (result.get("tools") orelse return .unkeepable) {
             .array => |array| array,
-            else => return null,
+            else => return .unkeepable,
         };
-        if (self.entries.items.len + tools.items.len > max_tools) return null;
+        if (self.entries.items.len + tools.items.len > max_tools) return .unkeepable;
         for (tools.items) |tool| {
             const object = switch (tool) {
                 .object => |object| object,
-                else => return null,
+                else => return .unkeepable,
             };
-            const name = switch (object.get("name") orelse return null) {
+            const name = switch (object.get("name") orelse return .unkeepable) {
                 .string => |text| text,
-                else => return null,
+                else => return .unkeepable,
             };
             const definition = try define(scratch.allocator(), object);
             try self.add(name, definition);
@@ -313,9 +343,9 @@ const Pending = struct {
         const next = switch (result.get("nextCursor") orelse return .complete) {
             .null => return .complete,
             .string => |cursor| cursor,
-            else => return null,
+            else => return .unkeepable,
         };
-        if (next.len > max_cursor_bytes) return null;
+        if (next.len > max_cursor_bytes) return .unkeepable;
         self.next_cursor = try arena.dupe(u8, next);
         return .more;
     }
@@ -689,52 +719,95 @@ test "pages are kept apart until the listing is complete" {
     try testing.expect(observations.lookup("c") != null);
 }
 
-test "a listing that fails, breaks or is cut short leaves the previous table" {
+const kept_listing = listResponse(
+    \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+, null);
+const read_only_listing = listResponse(
+    \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+, null);
+
+test "an exchange that failed leaves the previous table: AgentCore keeps its catalog too" {
     const a = testing.allocator;
     const observations = try Observations.create(a);
     defer observations.release();
     var listing: Listing = .{};
     defer listing.deinit();
-    try observeOnce(observations, &listing, .first, listResponse(
-        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
-    , null));
-    const failing = [_][]const u8{
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"x\"}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":{}}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"inputSchema\":{}}]}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[1]}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":7}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"tools\":[]}}",
-        "not json",
-    };
-    for (failing) |body| {
-        try observeOnce(observations, &listing, .first, body);
-        try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
-    }
-    // An HTTP error status is not a listing.
-    try listing.observe(a, observations, .first, 500, listResponse(
-        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
-    , null));
+    try observeOnce(observations, &listing, .first, kept_listing);
+    // A JSON-RPC error.
+    try observeOnce(observations, &listing, .first, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"x\"}}");
     try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
-    // A first page, then a failed exchange: the listing is abandoned.
+    // An HTTP error status, whatever the body says.
+    try listing.observe(a, observations, .first, 500, read_only_listing);
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    // No response: a first page, then the next exchange fails.
     try observeOnce(observations, &listing, .first, listResponse(
         \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
     , "c-1"));
     listing.abandon();
-    var cursor: Page = .{ .next = try a.dupe(u8, "c-1") };
-    defer cursor.deinit(a);
-    try observeOnce(observations, &listing, cursor, listResponse("", null));
     try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
-    // A page asked for with another cursor than the previous page gave.
+    // A JSON-RPC error on a later page abandons the listing in progress.
     try observeOnce(observations, &listing, .first, listResponse(
         \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
     , "c-1"));
-    var other: Page = .{ .next = try a.dupe(u8, "c-2") };
-    defer other.deinit(a);
-    try observeOnce(observations, &listing, other, listResponse("", null));
+    var cursor: Page = .{ .next = try a.dupe(u8, "c-1") };
+    defer cursor.deinit(a);
+    try observeOnce(observations, &listing, cursor, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"x\"}}");
     try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
-    // A listing longer than AgentCore admits is not kept.
+    try testing.expect(listing.pending == null);
+}
+
+/// After a kept listing, `body` arrives as the page `page`; nothing is then
+/// observed of the server.
+fn expectEmptied(page: []const u8, body: []const u8) !void {
+    const a = testing.allocator;
+    const observations = try Observations.create(a);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, kept_listing);
+    try testing.expect(observations.lookup("a") != null);
+    if (std.mem.eql(u8, page, "first")) {
+        try observeOnce(observations, &listing, .first, body);
+    } else {
+        // A later page: of a listing in progress whose cursor was `c-1`.
+        try observeOnce(observations, &listing, .first, listResponse(
+            \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+        , "c-1"));
+        var cursor: Page = .{ .next = try a.dupe(u8, page) };
+        defer cursor.deinit(a);
+        try observeOnce(observations, &listing, cursor, body);
+    }
+    try testing.expect(observations.lookup("a") == null);
+}
+
+test "a listing that answered but cannot be kept leaves nothing observed: AgentCore may still publish it" {
+    const a = testing.allocator;
+    // Not JSON, or JSON that is not a listing.
+    try expectEmptied("first", "not json");
+    try expectEmptied("first", "[]");
+    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":{}}}");
+    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"tools\":[]}}");
+    // An entry that is not an object, or has no name: AgentCore skips it.
+    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[1,{\"name\":\"a\",\"inputSchema\":{}}]}}");
+    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"inputSchema\":{}},{\"name\":\"a\",\"inputSchema\":{}}]}}");
+    // A cursor that is not a string: AgentCore ends the listing there.
+    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"a\",\"inputSchema\":{}}],\"nextCursor\":7}}");
+    // A later page asked for with another cursor than the previous page gave,
+    // or of a listing this module never saw begin.
+    try expectEmptied("c-2", listResponse("", null));
+    {
+        const observations = try Observations.create(a);
+        defer observations.release();
+        var listing: Listing = .{};
+        defer listing.deinit();
+        try observeOnce(observations, &listing, .first, kept_listing);
+        var cursor: Page = .{ .next = try a.dupe(u8, "c-9") };
+        defer cursor.deinit(a);
+        try observeOnce(observations, &listing, cursor, listResponse("", null));
+        try testing.expect(observations.lookup("a") == null);
+    }
+    // More tools than AgentCore keeps: it cuts the listing short.
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(a);
     try many.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[");
@@ -743,9 +816,28 @@ test "a listing that fails, breaks or is cut short leaves the previous table" {
         try many.print(a, "{{\"name\":\"t{d}\",\"inputSchema\":{{}},\"annotations\":{{\"readOnlyHint\":true}}}}", .{index});
     }
     try many.appendSlice(a, "]}}");
-    try observeOnce(observations, &listing, .first, many.items);
-    try testing.expect(observations.lookup("t0") == null);
-    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    try expectEmptied("first", many.items);
+    // More pages than AgentCore follows.
+    {
+        const observations = try Observations.create(a);
+        defer observations.release();
+        var listing: Listing = .{};
+        defer listing.deinit();
+        try observeOnce(observations, &listing, .first, kept_listing);
+        try observeOnce(observations, &listing, .first, listResponse("", "c"));
+        for (1..max_pages) |_| {
+            var cursor: Page = .{ .next = try a.dupe(u8, "c") };
+            defer cursor.deinit(a);
+            try observeOnce(observations, &listing, cursor, listResponse("", "c"));
+        }
+        // Up to the bound the listing is still in progress and the previous
+        // table stands; one page more and nothing is observed.
+        try testing.expect(observations.lookup("a") != null);
+        var cursor: Page = .{ .next = try a.dupe(u8, "c") };
+        defer cursor.deinit(a);
+        try observeOnce(observations, &listing, cursor, listResponse("", "c"));
+        try testing.expect(observations.lookup("a") == null);
+    }
 }
 
 test "a tool listed twice keeps a definition only when both agree" {
