@@ -32,6 +32,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 pub const sensitive = @import("sensitive.zig");
+/// Commands whose remembered allow the card cannot state in full.
+pub const command_programs = @import("command_programs.zig");
 
 pub const Mode = enum { approval_required, full_access };
 pub const Effect = enum { allow, deny };
@@ -637,4 +639,8 @@ test "a write is held to the hard limit by its final path too" {
     request.write_final_key = "c:/data/workbench/x";
     const roots = [_][]const u8{"c:/data"};
     try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots }));
+}
+
+test {
+    _ = command_programs;
 }

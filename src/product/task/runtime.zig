@@ -356,6 +356,16 @@ pub const PreparedPermissionReview = struct {
     }
 };
 
+/// The reviewer's usage, in the shape a review audit keeps.
+fn reviewUsage(value: @FieldType(permission_review.Suggestion, "usage")) ReviewState.Usage {
+    return .{
+        .input_tokens = value.input_tokens,
+        .output_tokens = value.output_tokens,
+        .cache_read_input_tokens = value.cache_read_input_tokens,
+        .cache_creation_input_tokens = value.cache_creation_input_tokens,
+    };
+}
+
 pub const PermissionReviewEffects = struct {
     context: *anyopaque,
     /// Required durable commit, unlike best-effort human approvals.
@@ -1588,11 +1598,22 @@ pub const Runtime = struct {
         self.applyMutationImpact(task_id, .{ .approval_mode = .{
             .profile_changes = task.durable.permission_profile != target.profile(),
         } });
-        task.runtime.permission_review.consecutive_denials = 0;
-        task.runtime.permission_review.invalidate();
-        if (target != .auto_review and task.runtime.pending_ui_request_id != 0) {
-            task.runtime.permission_review.phase = .needs_user;
-            task.runtime.permission_review.settled_request_id = task.runtime.pending_ui_request_id;
+        const review = &task.runtime.permission_review;
+        review.consecutive_denials = 0;
+        // What the review of the waiting request had come to. One under way
+        // is superseded by the switch, with the time it ran; one already
+        // handed to a person keeps its audit; none stays none.
+        const pending = task.runtime.pending_ui_request_id;
+        const kept: ?ReviewState.Audit = switch (review.phaseForRequest(task.runtime.active_run_id, pending)) {
+            .reviewing => .{ .outcome = .superseded, .duration_ms = self.log_clock.elapsed(review.observation.started_ms) },
+            .needs_user => review.audit,
+            .idle => null,
+        };
+        review.invalidate();
+        if (target != .auto_review and pending != 0) {
+            review.phase = .needs_user;
+            review.settled_request_id = pending;
+            review.audit = kept;
         }
         task.approval_result = null;
         task.approval_change = .{ .revision = revision, .target = target };
@@ -3421,12 +3442,16 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// `remember_text` is the projection a card is drawn with; a remembered
+    /// allow is checked against it. Null for an answer that remembers
+    /// nothing, and then a remembered allow is refused.
     pub fn respondUi(
         self: *Runtime,
         task_id: u64,
         run_id: u64,
         request_id: u64,
         response: UiResponse,
+        remember_text: ?task_view.TextProjection,
     ) ControlError!PreparedUiResponse {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const run_record = task_state.findRun(task.durable.runs, run_id) orelse
@@ -3447,6 +3472,7 @@ pub const Runtime = struct {
             response,
             run_record.redactionSecrets(),
             &grant,
+            remember_text,
         );
         defer if (grant) |value| self.allocator.free(value.key);
         try ensureUiHistory(self.allocator, task);
@@ -3531,7 +3557,9 @@ pub const Runtime = struct {
         }
         task.runtime.permission_review.invalidate();
         const review = &task.runtime.permission_review;
-        review.observation = .{ .started_ms = if (self.log_sink != null) self.log_clock.now() else null };
+        // Timed whether or not anything is logged: the record keeps how long
+        // the review took, and the card shows it while it runs.
+        review.observation = .{ .started_ms = self.log_clock.now(), .started_unix_ms = self.log_clock.nowUnixMs() };
         errdefer |err| {
             const cause: ReviewState.Cause = switch (@as(anyerror, err)) {
                 error.ReviewInputLimit, error.ReviewIntentUnavailable, error.WriteFailed => .context_incomplete,
@@ -3539,7 +3567,7 @@ pub const Runtime = struct {
                 else => .unavailable,
             };
             self.recordReview(task_id, run.id, review.observation, .{ .outcome = if (review.phase == .reviewing) .failed else .not_started, .cause = cause });
-            review.settle(observation.request_id, .{ .cause = cause });
+            review.settle(observation.request_id, .{ .cause = cause, .duration_ms = self.log_clock.elapsed(review.observation.started_ms) });
         }
         var pending = try access.copyPendingUiRequest(self.allocator);
         defer {
@@ -3672,7 +3700,9 @@ pub const Runtime = struct {
         if (!task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
         const previous_approval_order = task.pendingApprovalOrder(identity.run_id);
-        task.runtime.permission_review.settle(identity.request_id, explanation);
+        var measured = explanation;
+        if (measured.duration_ms == null) measured.duration_ms = self.log_clock.elapsed(observation.started_ms);
+        task.runtime.permission_review.settle(identity.request_id, measured);
         notePendingApprovalGroupChange(task, previous_approval_order);
         self.recordReview(identity.task_id, identity.run_id, observation, .{
             .outcome = switch (explanation.cause) {
@@ -3701,7 +3731,9 @@ pub const Runtime = struct {
         if (!reviewTaskEligible(task) or !task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
         var sub_reason: ReviewSubReason = .stale_request;
-        defer _ = self.settleReview(identity, .{}, sub_reason, null);
+        // Once the model replied its usage is known, whatever happens next.
+        var spent: ?ReviewState.Usage = null;
+        defer _ = self.settleReview(identity, .{ .usage = spent }, sub_reason, null);
         if (task.runtime.active_run_id != identity.run_id) return false;
         const run = task_state.findRun(task.durable.runs, identity.run_id) orelse return false;
         if (!std.meta.eql(identity, reviewIdentity(task, run, identity.request_id, identity.policy_generation)) or
@@ -3723,16 +3755,17 @@ pub const Runtime = struct {
                     .invalid_input, .input_limit => .context_incomplete,
                     .out_of_memory => .capacity,
                     else => .unavailable,
-                } }, null, status);
+                }, .usage = if (failure.usage()) |used| reviewUsage(used) else null }, null, status);
                 return false;
             },
             .suggestion => |value| value,
         };
+        spent = reviewUsage(suggestion.usage);
         const choice: ?PermissionChoice = switch (suggestion.decision) {
             .needs_user => null,
             .allow_once => blk: {
                 if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
-                    _ = self.finishPermissionReview(identity, .{ .cause = .input_changed });
+                    _ = self.finishPermissionReview(identity, .{ .cause = .input_changed, .usage = spent });
                     return false;
                 }
                 break :blk .allow_once;
@@ -3796,14 +3829,19 @@ pub const Runtime = struct {
         const rejection_limit = !unattended and suggestion.decision == .deny and
             task.runtime.permission_review.consecutive_denials >= task_attachment.PermissionReviewState.rejection_limit - 1;
         if (choice == null or rejection_limit or (unattended and suggestion.decision == .deny)) {
-            _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value });
+            _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value, .usage = spent });
             return false;
         }
-        var audit = task_attachment.PermissionReviewState.Audit{ .outcome = if (suggestion.decision == .deny) .deny else .allow_once };
+        var audit = task_attachment.PermissionReviewState.Audit{
+            .outcome = if (suggestion.decision == .deny) .deny else .allow_once,
+            .duration_ms = self.log_clock.elapsed(observation.started_ms),
+            .usage = spent,
+        };
         @memcpy(audit.reason[0..projected.value.len], projected.value);
         audit.reason_len = projected.value.len;
         task.runtime.permission_review.audit = audit;
-        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }) catch |err| {
+        // The reviewer answers once only: nothing is remembered.
+        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }, null) catch |err| {
             sub_reason = switch (err) {
                 error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
                 else => .response_failed,
@@ -5490,7 +5528,7 @@ pub const Runtime = struct {
             .run_id = run.id,
             .kind = .permission,
             .state = .unanswered,
-            .review = task.runtime.permission_review.auditFor(run.id, request_id),
+            .review = task.runtime.permission_review.auditFor(run.id, request_id, self.log_clock.now()),
         };
         fillUiRecord(&record, parsed.value(), run.redactionSecrets());
         const history_slot = task.durable.ui_history_next;
@@ -8292,6 +8330,7 @@ fn writePendingUiProjection(
         .{
             .previous_policy = run.prior_policy_request_id == pending.request_id,
             .remember = scope == .core,
+            .remember_allow = rememberAllowAvailable(runtime.allocator, text_projection, parsed.value()) catch return error.OutOfMemory,
             .scope = switch (scope) {
                 .own => |remember| remember,
                 .none, .core => null,
@@ -9575,6 +9614,7 @@ fn prepareUiRecord(
     response: UiResponse,
     secrets: []const []const u8,
     grant: *?task_state.PermissionGrant,
+    remember_text: ?task_view.TextProjection,
 ) ControlError!task_state.UiRecord {
     var record = task_state.UiRecord{
         .request_id = request_id,
@@ -9582,7 +9622,7 @@ fn prepareUiRecord(
         .kind = kindForResponse(response),
         .state = stateForResponse(response),
         .answered_by = .user,
-        .review = task.runtime.permission_review.auditFor(run_id, request_id),
+        .review = task.runtime.permission_review.auditFor(run_id, request_id, self.log_clock.now()),
     };
     var pending = try access.copyPendingUiRequest(self.allocator);
     defer {
@@ -9608,6 +9648,12 @@ fn prepareUiRecord(
     switch (response.permission) {
         .allow_session, .deny_session => {
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
+            // The same judgement the card was drawn with: an allow it did not
+            // offer to remember is refused, however it arrives.
+            if (response.permission == .allow_session) {
+                const text = remember_text orelse return error.InvalidUiResponse;
+                if (!try rememberAllowAvailable(self.allocator, text, request)) return error.InvalidUiResponse;
+            }
             const input = try self.allocator.create(PolicyInput);
             defer self.allocator.destroy(input);
             input.* = .{};
@@ -9643,6 +9689,62 @@ pub fn rememberAvailable(
     return request.candidate != null and !request.hard_to_undo and
         run.prior_policy_request_id != request_id and
         !task.durable.permission_grants.full();
+}
+
+/// Whether a card may offer to remember an allow: only one it can state in
+/// full. The one judgement: the card is drawn with it and an answer is
+/// checked against it, with the projection the card uses (Control's known
+/// credentials). Never for a request any of whose text the card would hide
+/// (its tool name, its arguments as sent or any string they decode to, its
+/// candidate target) or whose arguments do not decode, nor for a command
+/// that runs code from a file or from its own text, whose effect is
+/// whatever that code becomes. A remembered denial only narrows, so this
+/// never withholds one.
+pub fn rememberAllowAvailable(
+    allocator: std.mem.Allocator,
+    text: task_view.TextProjection,
+    request: agent.PermissionRequest,
+) std.mem.Allocator.Error!bool {
+    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return false;
+    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer parsed.deinit();
+    if (decodedTextHidden(text, parsed.value, 0)) return false;
+    if (request.tool.namespace == .builtin and std.mem.eql(u8, request.tool.name, "Bash")) {
+        // Arguments with no command string run nothing: Core refuses them.
+        const command = switch (parsed.value) {
+            .object => |object| switch (object.get("command") orelse return true) {
+                .string => |value| value,
+                else => return true,
+            },
+            else => return true,
+        };
+        if (permission_decision.command_programs.runsCode(command)) return false;
+    }
+    return true;
+}
+
+/// Whether any key or string the arguments decode to, escapes undone, holds
+/// a known credential. Deeper than the reviewer's own bound counts as hidden.
+fn decodedTextHidden(text: task_view.TextProjection, value: std.json.Value, depth: usize) bool {
+    if (depth > permission_review.max_arguments_depth) return true;
+    switch (value) {
+        .string, .number_string => |string| return text.containsSensitive(string),
+        .array => |array| for (array.items) |item| {
+            if (decodedTextHidden(text, item, depth + 1)) return true;
+        },
+        .object => |object| {
+            var entries = object.iterator();
+            while (entries.next()) |entry| {
+                if (text.containsSensitive(entry.key_ptr.*) or decodedTextHidden(text, entry.value_ptr.*, depth + 1)) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
 }
 
 /// The Task grant a remembered answer creates. Null when the request cannot
@@ -10102,7 +10204,7 @@ fn prepareCancelledUiRecord(
         .run_id = run_id,
         .kind = .permission,
         .state = .cancelled,
-        .review = task.runtime.permission_review.auditFor(run_id, pending.request_id),
+        .review = task.runtime.permission_review.auditFor(run_id, pending.request_id, self.log_clock.now()),
     };
     fillUiRecord(&record, parsed.value(), secrets);
     return record;
@@ -13454,4 +13556,62 @@ test "a final name that cannot be keyed leaves a read unverifiable and a write u
     const write = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = long, .state = .missing } } });
     try std.testing.expect(write.write_target_key == null);
     try std.testing.expect(write.write_final_key == null);
+}
+
+test "a remembered allow is offered only for what the card can state, judged with the card's projection" {
+    const Known = struct {
+        fn contains(_: *const anyopaque, value: []const u8) bool {
+            return std.mem.indexOf(u8, value, "known-secret") != null;
+        }
+        fn write(_: *const anyopaque, _: *std.Io.Writer, _: []const u8) task_view.Error!void {
+            unreachable;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) task_view.Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) task_view.Error!bool {
+            unreachable;
+        }
+    };
+    const text: task_view.TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Known.contains,
+        .write_json_fn = Known.write,
+        .write_json_output_fn = Known.output,
+        .write_json_parts_fn = Known.parts,
+    };
+    const Case = struct { tool: []const u8, arguments: []const u8, allow: bool };
+    for ([_]Case{
+        .{ .tool = "Bash", .arguments = "{\"command\":\"git status\"}", .allow = true },
+        // No command string runs nothing: Core refuses it.
+        .{ .tool = "Bash", .arguments = "{}", .allow = true },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"python build.py\"}", .allow = false },
+        // Arguments that do not decode cannot be stated.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\",\"command\":\"ls\"}", .allow = false },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\"", .allow = false },
+        // A credential the projection knows, as sent or once decoded.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known-secret\"}", .allow = false },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known\\u002dsecret\"}", .allow = false },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"k\\u006eown-secret\":1}}", .allow = false },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"name\":\"plain\"}}", .allow = true },
+    }) |case| {
+        const request: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = if (std.mem.eql(u8, case.tool, "Bash")) .builtin else .mcp, .name = case.tool, .binding = "0" ** 64 },
+            .canonical_arguments_digest = "3" ** 64,
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
+            .candidate = .{ .rule_id = "2" ** 64, .scope = .exact_arguments, .target = null },
+        };
+        std.testing.expectEqual(case.allow, try rememberAllowAvailable(std.testing.allocator, text, request)) catch |err| {
+            std.debug.print("remember allow for {s} {s}\n", .{ case.tool, case.arguments });
+            return err;
+        };
+    }
 }
