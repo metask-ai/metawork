@@ -12716,8 +12716,9 @@ button.run-output-file,
   }
 }
 
-/* Only the catalog participates in positioning. The details float beside it. */
+/* Compact model catalog: Host-provided names and declared input capabilities. */
 .composer-model-menu.model-picker-popup {
+  /* Only the catalog participates in positioning. The details float beside it. */
   --model-picker-catalog-width: 320px;
   width: min(
     var(--model-picker-catalog-width),
