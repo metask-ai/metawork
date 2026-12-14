@@ -77,6 +77,9 @@ const { SkillRequests } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -8905,11 +8908,11 @@ async function renderAppFixture(
       if (snapshotFailure) throw new Error("fixture synchronization failure");
       return productStateFixture(snapshot, scope);
     },
-    previewFile: (target, options) =>
+    "files.preview": (target, options) =>
       new Promise((resolve, reject) =>
         previews.push({ target, options, resolve, reject }),
       ),
-    fileChangeDiff: (...ids) =>
+    "files.diff": (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
     readRunProcess: (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
@@ -8930,6 +8933,8 @@ async function renderAppFixture(
         name.slice("workspaces.".length),
         fn,
       );
+    else if (name.startsWith("files."))
+      ctx.mock.method(FileRequests.prototype, name.slice("files.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -9137,7 +9142,7 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
     1440,
     {},
     {
-      listWorkspaceDirectory: async (...args) => {
+      "files.listDirectory": async (...args) => {
         listings.push(args);
         return {
           state: "ready",
@@ -9199,11 +9204,11 @@ test("the conversation outputs link opens a persistent output tab beside file pr
     1440,
     {},
     {
-      describeFile: async () => ({
+      "files.describe": async () => ({
         state: "ready",
         file: { kind: "file", sizeBytes: "12", previewable: true },
       }),
-      listWorkspaceDirectory: async () => {
+      "files.listDirectory": async () => {
         listings++;
         return {
           state: "ready",
@@ -10155,7 +10160,7 @@ for (const width of [1000, 1440]) {
       width,
       {},
       {
-        describeFile: async (target) => ({
+        "files.describe": async (target) => ({
           state: "ready",
           file:
             target.outputId === "01".repeat(16)
@@ -13853,7 +13858,7 @@ test("while the workspace's files cannot be read, a delivered file offers no pre
     1440,
     {},
     {
-      describeFile: async () => ({
+      "files.describe": async () => ({
         state: "ready",
         file: { kind: "file", sizeBytes: "12", previewable: true },
       }),
@@ -13893,7 +13898,7 @@ test("while the view cannot be synchronized, the workspace file tree is unavaila
     1440,
     {},
     {
-      listWorkspaceDirectory: async () => ({
+      "files.listDirectory": async () => ({
         state: "ready",
         entries: [{ name: "notes.md", kind: "file" }],
         truncated: false,

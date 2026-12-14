@@ -889,20 +889,20 @@ function AppContent() {
     (
       target: FileTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.previewFile(target, options),
+    ) => client.files.preview(target, options),
     [client],
   );
   const describeFile = useCallback(
     (
       target: FileTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.describeFile(target, options),
+    ) => client.files.describe(target, options),
     [client],
   );
   const runFileAction = useCallback<
     import("../contracts/contracts.ts").FileActionHandler
   >(
-    (target, action, signal) => client.fileAction(target, action, signal),
+    (target, action, signal) => client.files.action(target, action, signal),
     [client],
   );
   const projects = useMemo(

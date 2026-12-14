@@ -10,10 +10,11 @@ import type {
   FileTarget,
   TaskView,
 } from "../../contracts/contracts.ts";
-import type { BridgeClient } from "../../services/client.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
 import { useHostCommand } from "../../services/react/host-command.ts";
 import { settledValue } from "../../services/react/settled-value.ts";
+import type { FileRequests } from "../../services/requests/files.ts";
+import type { OutputRequests } from "../../services/requests/outputs.ts";
 import { navigationStore } from "../../stores/navigation.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
@@ -32,11 +33,14 @@ import { useTaskPanelTarget } from "./useTaskPanelTarget.ts";
 import { useTaskPanelViewStates } from "./useTaskPanelViewStates.ts";
 import { useWorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 
-/** The Host requests the Task panel sends. */
-type TaskPanelHost = Pick<
-  BridgeClient,
-  "previewFile" | "fileChangeDiff" | "listWorkspaceDirectory" | "registerOutput"
->;
+/**
+ * The Host requests the Task panel sends (D13): `metawork.files` and
+ * `metawork.outputs`; none is in `metawork.tasks`.
+ */
+type TaskPanelHost = {
+  files: Pick<FileRequests, "preview" | "diff" | "listDirectory">;
+  outputs: Pick<OutputRequests, "register">;
+};
 
 type FileChangeDiffUiState =
   | {
@@ -237,8 +241,8 @@ export function useTaskPanel({
     }
     fileChangeRequestsInFlight.current.add(requestKey);
     updateDiff({ phase: "loading", diff: null, requestGeneration });
-    void client
-      .fileChangeDiff(taskId, runId, change.id)
+    void client.files
+      .diff(taskId, runId, change.id)
       .then((diff) => {
         if (
           fileChangesGeneration.current !== sessionGeneration ||
@@ -473,7 +477,7 @@ export function useTaskPanel({
   );
   const loadFilePreview = useCallback(
     (target: FileTarget, options?: FilePreviewLoadOptions) =>
-      client.previewFile(target, options),
+      client.files.preview(target, options),
     [client],
   );
   const previews = useFilePreviewTabs(
@@ -513,7 +517,7 @@ export function useTaskPanel({
         path: string,
         options?: FilePreviewLoadOptions,
       ) =>
-        client.listWorkspaceDirectory(
+        client.files.listDirectory(
           taskId,
           workspaceId,
           workspaceEpoch,
@@ -709,7 +713,7 @@ export function useTaskPanel({
     ) {
       return settledValue(
         registration.run(() =>
-          client.registerOutput(taskId, runId, changeId, signal),
+          client.outputs.register(taskId, runId, changeId, signal),
         ),
       );
     },
