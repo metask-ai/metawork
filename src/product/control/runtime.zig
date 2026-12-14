@@ -12381,12 +12381,16 @@ fn testRuntimeWithLimits(limits: Limits, configuration: Configuration) !Runtime 
 }
 
 fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: Configuration) !void {
+    // Control's wakes are counted for `beginTestControlWait` unless the test
+    // wires its own notifier.
+    var counted = configuration;
+    if (counted.change_notifier.wake == &noChangeNotification) counted.change_notifier = test_control_wakes.notifier();
     control.* = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
         test_agent_port,
         limits,
-        configuration,
+        counted,
     );
     try installTestExecution(control);
     var task_execution = try TestSupport.cloneFixtureExecution(control, control.allocator);
@@ -13754,7 +13758,7 @@ test "Workspace upsert unknown outcome stays usable and heals once the writer re
         std.testing.io,
         test_agent_port,
         testLimits(),
-        .{ .task_persistence = persistence.capability(null) },
+        .{ .task_persistence = persistence.capability(null), .change_notifier = test_control_wakes.notifier() },
     );
     defer control.deinit();
     _ = try control.openWorkspace(.{
@@ -15090,13 +15094,79 @@ const TestUnknownHistory = struct {
 
 /// Lifecycle passes until no history job runs; the job itself runs on the
 /// approval executor.
+/// Runs lifecycle passes until no history job is left on the approval lane,
+/// waiting for Control's next wake between passes: a job publishes its result
+/// before it wakes Control, and a pass that leaves work for the next one
+/// must wake it, so a lost wake fails the wait instead of being polled past.
 fn settleTestHistoryWriter(control: *Runtime) !void {
-    for (0..2000) |_| {
+    var wait = beginTestControlWait(control);
+    while (true) : (try wait.next()) {
         control.syncLifecycle();
         if (!control.task_runtime.approvalHistoryWorkerActive()) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
+}
+
+/// Product Control's wakes from work off its thread (its change notifier),
+/// counted for Control's own tests, which run Control's passes themselves:
+/// what `ControlWakes` in tests/support/lifecycle_fixture.zig is for the
+/// lifecycle tests, which these cannot import. Every test Control wires it
+/// unless the test brings its own notifier. Write a wait as
+/// `var wait = beginTestControlWait(&control); while (true) : (try wait.next()) { pass; if (done) break; }`,
+/// with the wait begun before the first pass.
+const TestControlWakes = struct {
+    count: std.atomic.Value(u32) = .init(0),
+
+    fn changed(context: ?*anyopaque) bool {
+        const self: *TestControlWakes = @ptrCast(@alignCast(context.?));
+        _ = self.count.fetchAdd(1, .release);
+        std.testing.io.futexWake(u32, &self.count.raw, std.math.maxInt(u32));
+        return true;
+    }
+
+    fn notifier(self: *TestControlWakes) ChangeNotifier {
+        return .{ .context = self, .wake = changed };
+    }
+
+    const Wait = struct {
+        count: *std.atomic.Value(u32),
+        /// Wakes counted before the pass that just ran began.
+        seen: u32,
+        deadline: std.Io.Clock.Timestamp,
+
+        /// One deadline bounds a whole wait, for a lost wake only.
+        const limit: std.Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
+        /// The pass that just ran left the condition false. Returns once a
+        /// wake has come since that pass began.
+        fn next(self: *Wait) error{NoWakeBeforeDeadline}!void {
+            while (true) {
+                if (std.Io.Clock.Timestamp.now(std.testing.io, .awake).compare(.gte, self.deadline))
+                    return error.NoWakeBeforeDeadline;
+                const count = self.count.load(.acquire);
+                if (count != self.seen) {
+                    self.seen = count;
+                    return;
+                }
+                std.testing.io.futexWaitTimeout(u32, &self.count.raw, count, .{ .deadline = self.deadline }) catch {};
+            }
+        }
+    };
+};
+
+/// Tests in one process run one at a time; a wake a previous test's worker
+/// sends late only costs a pass.
+var test_control_wakes: TestControlWakes = .{};
+
+fn beginTestControlWait(control: *const Runtime) TestControlWakes.Wait {
+    const notifier = control.change_notifier;
+    if (notifier.wake != &TestControlWakes.changed)
+        @panic("a wait on Product Control needs its wakes counted: keep the test's default change notifier");
+    const wakes: *TestControlWakes = @ptrCast(@alignCast(notifier.context.?));
+    return .{
+        .count = &wakes.count,
+        .seen = wakes.count.load(.acquire),
+        .deadline = .fromNow(std.testing.io, TestControlWakes.Wait.limit),
+    };
 }
 
 // What the history writer does after each kind of write ends with an unknown
@@ -15610,6 +15680,7 @@ test "pending Task deletion waits for the background readback of an earlier ordi
     var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
         .task_persistence = persistence.capability(restored),
         .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now },
+        .change_notifier = test_control_wakes.notifier(),
     });
     defer control.deinit();
 
@@ -15767,7 +15838,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, .{
         .max_tasks = 1,
         .max_runs_per_task = 1,
-    }, .{});
+    }, .{ .change_notifier = test_control_wakes.notifier() });
     defer control.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -18005,17 +18076,12 @@ test "Task model selection unknown commit resolves the original candidate before
         try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         history.result = .committed;
         history.resolution_result = resolution;
+        var wait = beginTestControlWait(&control);
         try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-        var settled = false;
-        for (0..100_000) |_| {
+        while (true) : (try wait.next()) {
             control.syncLifecycle();
-            if (!control.task_runtime.modelIntentPending()) {
-                settled = true;
-                break;
-            }
-            std.Thread.yield() catch {};
+            if (!control.task_runtime.modelIntentPending()) break;
         }
-        try std.testing.expect(settled);
         try std.testing.expect(history.resolutions > 0);
         try std.testing.expect(!task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
@@ -26005,11 +26071,13 @@ test "full approval lane keeps confirmation pending and retires confirmed blob a
     try std.testing.expect(task.approval_result == null);
     try std.testing.expectEqual(@as(usize, 0), history.commits);
 
+    // The held jobs end and wake Control; each approval pass then takes what
+    // the lane finished and goes on with the change.
+    var wait = beginTestControlWait(&control);
     for (&held) |*job| job.finish();
-    for (0..2000) |_| {
+    while (true) : (try wait.next()) {
         _ = task_driver.driveApproval(&control);
         if (task.approval_result != null) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
     try std.testing.expect(task.pending_checkpoint_retirements[0] == null);
