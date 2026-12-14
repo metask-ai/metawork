@@ -1455,10 +1455,10 @@ const App = struct {
             },
             // The inbox asks MetaTeam only while MetaWork is in front.
             .lifecycle => |phase| if (phase == .activate or phase == .deactivate) {
-                // OS URL opens activate the existing process on macOS. Restore
-                // its main window as well, including a tray-hidden window.
                 if (phase == .activate) {
-                    self.platform.activateMainWindow();
+                    // macOS URL handoffs need to restore a hidden window. On
+                    // Windows even opening the tray menu can activate the app.
+                    if (builtin.os.tag == .macos) self.platform.activateMainWindow();
                     self.promptRecovery(native_runtime);
                 }
                 if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
@@ -3205,25 +3205,46 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     try scanBridgeLogs(path, "--bridge");
 }
 
-test "OS activation restores the main window after a browser handoff" {
+test "SDK consumption app activation restores the main window only on macOS" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
-    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
-    try harness.runtime.hideWindow(1);
+    const runtime = &harness.runtime;
+    const id = app_window.main_window_id;
+    _ = try runtime.createWindow(.{ .id = id, .label = "main", .source = .html("") });
     var composition: App = .{
         .env_map = undefined,
         .io = std.testing.io,
         .frontend_asset_root = "",
         .main_thread_id = std.Thread.getCurrentId(),
         .automation = undefined,
-        .platform = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
+        .platform = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = runtime },
         .completion_transport = undefined,
     };
-    try App.event(&composition, &harness.runtime, .{ .lifecycle = .activate });
+    const app = composition.app();
+    try runtime.hideWindow(id);
+    try runtime.dispatchPlatformEvent(app, .app_deactivated);
+    try runtime.dispatchPlatformEvent(app, .app_activated);
     var windows: [1]native_sdk.WindowInfo = undefined;
-    const shown = harness.runtime.listWindows(&windows);
-    try std.testing.expectEqual(@as(usize, 1), shown.len);
-    try std.testing.expect(shown[0].open and !shown[0].hidden);
+    const current = runtime.listWindows(&windows);
+    try std.testing.expectEqual(@as(usize, 1), current.len);
+    try std.testing.expect(current[0].open);
+    if (builtin.os.tag == .macos) {
+        // A browser handoff activates the existing process on macOS.
+        try std.testing.expect(!current[0].hidden);
+        return;
+    }
+
+    // Opening the tray menu can activate the process before any item is chosen.
+    try std.testing.expect(current[0].hidden);
+    try runtime.dispatchCommand(app, .{ .source = .tray, .name = "metawork.tray.open", .tray_item_id = app_window.tray_open_id });
+    const opened = runtime.listWindows(&windows)[0];
+    try std.testing.expect(!opened.hidden and opened.focused);
+
+    // An activation during a taskbar transition must not undo minimize.
+    try runtime.minimizeWindow(id);
+    try runtime.dispatchPlatformEvent(app, .app_deactivated);
+    try runtime.dispatchPlatformEvent(app, .app_activated);
+    try std.testing.expect(harness.null_platform.window_minimized[0]);
 }
 
 test "single-instance switch restores a hidden window and Later allows another prompt" {

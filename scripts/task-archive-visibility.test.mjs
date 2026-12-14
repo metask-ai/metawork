@@ -87,6 +87,9 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
 const { TaskRequests } = await vite.ssrLoadModule(
   "/src/services/requests/tasks.ts",
 );
@@ -2648,15 +2651,11 @@ test("archived records remain listed after the workspace is revoked", async (ctx
   fixture.snapshot.workspaces = [];
   await fixture.publishTask("4", {});
   const requests = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "listWorkspaceDirectory",
-    async (...args) => {
-      requests.push(args);
-      return { state: "error", entries: [], truncated: false, redacted: false };
-    },
-  );
-  ctx.mock.method(BridgeClient.prototype, "previewFile", async (...args) => {
+  ctx.mock.method(FileRequests.prototype, "listDirectory", async (...args) => {
+    requests.push(args);
+    return { state: "error", entries: [], truncated: false, redacted: false };
+  });
+  ctx.mock.method(FileRequests.prototype, "preview", async (...args) => {
     requests.push(args);
     return { state: "missing" };
   });

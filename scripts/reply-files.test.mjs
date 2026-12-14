@@ -76,7 +76,7 @@ const { taskPanelFileTarget } = await vite.ssrLoadModule(
   "/src/features/task-panel/task-panel-state.ts",
 );
 const { WorkspaceFileTree } = await vite.ssrLoadModule(
-  "/src/features/workspaces/WorkspaceFileTree.tsx",
+  "/src/features/task-panel/WorkspaceFileTree.tsx",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
