@@ -232,7 +232,15 @@ import {
   useHostConnection,
   useHostSession,
 } from "../services/react/host.tsx";
-import { useHostCommandPending } from "../services/react/host-command.ts";
+import {
+  useHostCommand,
+  useHostCommandPending,
+  useHostCommandsPending,
+} from "../services/react/host-command.ts";
+import {
+  isStaleHostCommand,
+  settledValue,
+} from "../services/react/settled-value.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -272,7 +280,6 @@ import {
 } from "../stores/selectors.ts";
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
-import { PendingScopes } from "../stores/pendingScopes.ts";
 import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { useNavigation } from "./navigation.ts";
@@ -524,8 +531,16 @@ function AppContent() {
   const droppedAttachmentHandlerRef = useRef<(paths: string[]) => void>(
     () => undefined,
   );
-  const [taskPending, setTaskPending] = useState<Record<string, string>>({});
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
+  // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
+  // whichever feature starts them: the Task list's rename, archive and
+  // delete, the Task's model choice and its compaction. Each holds it
+  // through the committed view it waits for.
+  const taskOperation = useHostCommand({ exclusive: true });
+  const taskOperationPending = useHostCommandsPending();
+  // A Task list command's Host request: an answer of an older generation
+  // ends the command there, before any view is read for it.
+  const taskListRequest = useHostCommand();
   const reasoningEffort = useReasoningEffort();
   const {
     generation: bridgeGeneration,
@@ -559,8 +574,8 @@ function AppContent() {
     generation: string;
   } | null>(null);
   const pendingTaskDraftRetention = useRef(new Set<string>());
-  const taskPendingScopes = useRef(new PendingScopes());
-  const cancelPendingTasks = useRef(new PendingScopes());
+  // The Tasks with a stop in flight, one at a time each (the Run's own).
+  const cancelPendingTasks = useRef(new Set<string>());
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
   const taskInformationTrigger = useRef<HTMLButtonElement>(null);
   const taskPanelOpeners = useRef(new Map<string, HTMLButtonElement>());
@@ -828,8 +843,6 @@ function AppContent() {
   } = feedbackWriter;
   function resetFeedbackContext() {
     stopFeedbackController.current.reset();
-    taskPendingScopes.current.clear();
-    setTaskPending({});
     setTaskArchiveErrors({});
     setArchiveNotice(null);
     setRenameEditor(null);
@@ -1637,16 +1650,15 @@ function AppContent() {
     bridgeAvailable: !bridgeUnavailable,
   });
   const appMutationDisabled = bridgeUnavailable;
-  const currentTaskScope = activeTask ? `task:${activeTask.id}` : "new-task";
   const taskMutationPending =
-    currentTaskScope in taskPending ||
+    (activeTask !== null && taskOperationPending(`task:${activeTask.id}`)) ||
     approvals.taskMutationPending(activeTask);
   const taskMutationDisabled = appMutationDisabled || taskMutationPending;
   const renameTarget = renameEditor
     ? snapshot.taskIndex.find((task) => task.id === renameEditor.taskId)
     : null;
   const renamePending = renameEditor
-    ? `task:${renameEditor.taskId}` in taskPending
+    ? taskOperationPending(`task:${renameEditor.taskId}`)
     : false;
   useEffect(() => {
     if (
@@ -2343,27 +2355,9 @@ function AppContent() {
         : null;
     setDeleteTargetId(task.id);
   }
-  function beginTaskPendingOperation(scope: string, operation: string) {
-    if (taskPendingScopes.current.has(scope)) return false;
-    if (!taskPendingScopes.current.begin(scope)) return false;
-    setTaskPending((current) => {
-      return { ...current, [scope]: operation };
-    });
-    return true;
-  }
-  function endTaskPendingOperation(scope: string, generation: string) {
-    if (generation !== bridgeGenerationRef.current) return;
-    taskPendingScopes.current.end(scope);
-    setTaskPending((current) => {
-      if (!(scope in current)) return current;
-      const next = { ...current };
-      delete next[scope];
-      return next;
-    });
-  }
   function setCancelPendingForTask(taskId: string, pending: boolean) {
-    if (pending) cancelPendingTasks.current.begin(taskId);
-    else cancelPendingTasks.current.end(taskId);
+    if (pending) cancelPendingTasks.current.add(taskId);
+    else cancelPendingTasks.current.delete(taskId);
     setCancelPending((current) => {
       const next = { ...current };
       if (pending) next[taskId] = true;
@@ -2377,9 +2371,16 @@ function AppContent() {
       (option) => option.selectionId === selectionId,
     );
     if (!task || !option || bridgeUnavailable) return;
-    const generation = bridgeGenerationRef.current;
-    const scope = `task:${task.id}`;
-    if (!beginTaskPendingOperation(scope, "model")) return;
+    // Held under the Task's key; what the choice does after its answer is
+    // as it was, until the Composer's model props move (PR 15).
+    await taskOperation.run(() => sendTaskModelChoice(task, option), {
+      key: `task:${task.id}`,
+    });
+  }
+  async function sendTaskModelChoice(
+    task: NonNullable<typeof activeTask>,
+    option: (typeof taskModelOptions)[number],
+  ) {
     const feedbackToken = beginOperationFeedback(`task-model:${task.id}`, {
       scope: "task",
       taskId: task.id,
@@ -2422,8 +2423,6 @@ function AppContent() {
         ),
         snapshot.securityEpoch,
       );
-    } finally {
-      endTaskPendingOperation(scope, generation);
     }
   }
   function beginDraftContextChange() {
@@ -2520,8 +2519,11 @@ function AppContent() {
       return;
     const audience = { scope: "task" as const, taskId: task.id };
     const token = beginOperationFeedback(`task:project:${task.id}`, audience);
-    try {
-      const result = await client.tasks.setProject(task.id, projectId);
+    const outcome = await taskListRequest.run(() =>
+      client.tasks.setProject(task.id, projectId),
+    );
+    if (outcome.kind === "settled") {
+      const result = outcome.value;
       settleOperationFeedback(
         token,
         result.applied
@@ -2530,7 +2532,8 @@ function AppContent() {
               diagnostic: result.reason,
             }),
       );
-    } catch (error) {
+    } else if (outcome.kind === "failed") {
+      const error = outcome.error;
       await refreshSnapshot().catch(() => undefined);
       const confirmed =
         error instanceof BridgeCommandTimeoutError &&
@@ -2549,6 +2552,9 @@ function AppContent() {
             ),
       );
       return;
+    } else {
+      // An answer of an older generation reads no view and shows nothing.
+      return;
     }
     await refreshSnapshot().catch(() => undefined);
   }
@@ -2562,8 +2568,11 @@ function AppContent() {
       return;
     const audience = { scope: "task" as const, taskId: task.id };
     const token = beginOperationFeedback(`task:pin:${task.id}`, audience);
-    try {
-      const result = await client.tasks.setPinned(task.id, pinned);
+    const outcome = await taskListRequest.run(() =>
+      client.tasks.setPinned(task.id, pinned),
+    );
+    if (outcome.kind === "settled") {
+      const result = outcome.value;
       settleOperationFeedback(
         token,
         result.applied
@@ -2572,7 +2581,8 @@ function AppContent() {
               diagnostic: result.reason,
             }),
       );
-    } catch (error) {
+    } else if (outcome.kind === "failed") {
+      const error = outcome.error;
       await refreshSnapshot().catch(() => undefined);
       const confirmed =
         error instanceof BridgeCommandTimeoutError &&
@@ -2590,6 +2600,9 @@ function AppContent() {
               { diagnostic: errorText(error) },
             ),
       );
+      return;
+    } else {
+      // An answer of an older generation reads no view and shows nothing.
       return;
     }
     await refreshSnapshot().catch(() => undefined);
@@ -3566,62 +3579,63 @@ function AppContent() {
       activeTask.compactBlocker !== null
     )
       return;
-    const taskId = activeTask.id;
-    const generation = bridgeGenerationRef.current;
-    const scope = `task:${taskId}`;
-    if (!beginTaskPendingOperation(scope, "compact")) return;
+    const task = activeTask;
+    // Held under the Task's key; what the compaction does after its answer
+    // is as it was, until the Run moves (PR 13–15).
+    await taskOperation.run(() => sendCompaction(task), {
+      key: `task:${task.id}`,
+    });
+  }
+  async function sendCompaction(task: NonNullable<typeof activeTask>) {
+    const taskId = task.id;
     const feedbackToken = beginOperationFeedback(`compact:${taskId}`, {
       scope: "task",
       taskId,
     });
     try {
-      try {
-        const result = await client.compact(taskId, activeTask.binding.epoch);
-        if (!result.accepted) {
-          await refreshSnapshot().catch(() => undefined);
-          settleOperationFeedback(
-            feedbackToken,
-            attentionStatus(mutationReasonMessageId(result.reason), {
-              scope: "task",
-              taskId,
-            }),
-          );
-          return;
-        }
-      } catch (error) {
-        if (error instanceof BridgeCommandTimeoutError) {
-          settleOperationFeedback(
-            feedbackToken,
-            attentionStatus(
-              "feedback.unconfirmed",
-              { scope: "task", taskId },
-              {
-                values: { operation: t("operation.compact") },
-                diagnostic: errorText(error),
-              },
-            ),
-            snapshot.securityEpoch,
-          );
-          await refreshCommittedView();
-          return;
-        }
+      const result = await client.compact(taskId, task.binding.epoch);
+      if (!result.accepted) {
         await refreshSnapshot().catch(() => undefined);
         settleOperationFeedback(
           feedbackToken,
-          attentionStatus(
-            "compact.start_failed",
-            { scope: "task", taskId },
-            { diagnostic: errorText(error) },
-          ),
-          snapshot.securityEpoch,
+          attentionStatus(mutationReasonMessageId(result.reason), {
+            scope: "task",
+            taskId,
+          }),
         );
         return;
       }
-      settleOperationFeedback(feedbackToken, null);
-      await refreshCommittedView();
-    } finally {
-      endTaskPendingOperation(scope, generation);
+    } catch (error) {
+      if (error instanceof BridgeCommandTimeoutError) {
+        settleOperationFeedback(
+          feedbackToken,
+          attentionStatus(
+            "feedback.unconfirmed",
+            { scope: "task", taskId },
+            {
+              values: { operation: t("operation.compact") },
+              diagnostic: errorText(error),
+            },
+          ),
+          snapshot.securityEpoch,
+        );
+        await refreshCommittedView();
+        return;
+      }
+      await refreshSnapshot().catch(() => undefined);
+      settleOperationFeedback(
+        feedbackToken,
+        attentionStatus(
+          "compact.start_failed",
+          { scope: "task", taskId },
+          { diagnostic: errorText(error) },
+        ),
+        snapshot.securityEpoch,
+      );
+      return;
     }
+    settleOperationFeedback(feedbackToken, null);
+    await refreshCommittedView();
   }
   function composerDraftFromRunInput(
     input: RunInputView,
@@ -3725,10 +3739,7 @@ function AppContent() {
     }
   }
   function closeRenameDialog() {
-    if (
-      renameEditor &&
-      !taskPendingScopes.current.has(`task:${renameEditor.taskId}`)
-    ) {
+    if (renameEditor && !taskOperationPending(`task:${renameEditor.taskId}`)) {
       setRenameEditor(null);
     }
   }
@@ -3744,20 +3755,24 @@ function AppContent() {
       task.historyReadOnly ||
       task.deletionStatus === "deleting" ||
       appMutationDisabled ||
-      `task:${task.id}` in taskPending ||
       renameComposing.current ||
       !editor.draft.trim()
     )
       return;
     const taskId = task.id;
-    const scope = `task:${taskId}`;
-    if (!beginTaskPendingOperation(scope, "rename")) return;
-    const generation = bridgeGenerationRef.current;
-    try {
-      try {
-        await client.tasks.rename(taskId, editor.draft.trim());
-      } catch (error) {
-        if (await refreshAfterTimeout(error)) {
+    await taskOperation.run(
+      async () => {
+        const outcome = await taskListRequest.run(() =>
+          client.tasks.rename(taskId, editor.draft.trim()),
+        );
+        if (outcome.kind === "settled") {
+          setRenameEditor((current) => (current === editor ? null : current));
+          await refreshCommittedView();
+          return;
+        }
+        // An answer of an older generation reads no view and shows nothing.
+        if (outcome.kind !== "failed") return;
+        if (await refreshAfterTimeout(outcome.error)) {
           const confirmed =
             snapshotStore.get()?.taskIndex.find((entry) => entry.id === taskId)
               ?.title === editor.draft.trim();
@@ -3776,13 +3791,9 @@ function AppContent() {
             ? { ...editor, message: "task.rename_failed" }
             : current,
         );
-        return;
-      }
-      setRenameEditor((current) => (current === editor ? null : current));
-      await refreshCommittedView();
-    } finally {
-      endTaskPendingOperation(scope, generation);
-    }
+      },
+      { key: `task:${taskId}` },
+    );
   }
   function publishArchiveResult(taskId: string, archived: boolean) {
     const task = snapshotStore
@@ -3801,50 +3812,70 @@ function AppContent() {
       );
   }
   async function setArchived(archived: boolean, task: TaskSummary) {
-    if (
-      appMutationDisabled ||
-      `task:${task.id}` in taskPending ||
-      task.archiveBlocker !== null
-    )
-      return;
+    if (appMutationDisabled || task.archiveBlocker !== null) return;
     const taskId = task.id;
     const generation = bridgeGenerationRef.current;
-    const scope = `task:${taskId}`;
-    if (!beginTaskPendingOperation(scope, "archive")) return;
-    const feedbackToken = beginOperationFeedback(`task-archive:${taskId}`, {
-      scope: "task",
-      taskId,
-    });
     const current = () => generation === bridgeGenerationRef.current;
-    setTaskArchiveErrors((current) => ({ ...current, [taskId]: "" }));
-    try {
-      try {
-        await client.tasks.archive(task.id, archived);
-        if (!current()) return;
-      } catch (error) {
-        if (!current()) return;
-        if (await refreshAfterTimeout(error)) {
-          if (!current()) return;
-          publishArchiveResult(taskId, archived);
-          if (
-            snapshotStore.get()?.taskIndex.find((item) => item.id === taskId)
-              ?.archived !== archived
-          ) {
-            setTaskArchiveErrors((current) => ({
-              ...current,
-              [taskId]: t("task.archive_unconfirmed"),
-            }));
-            if (archived)
-              setArchiveNotice({
-                id: ++archiveNoticeId.current,
-                taskId,
-                kind: "unconfirmed",
-              });
+    await taskOperation.run(
+      async () => {
+        const feedbackToken = beginOperationFeedback(`task-archive:${taskId}`, {
+          scope: "task",
+          taskId,
+        });
+        setTaskArchiveErrors((current) => ({ ...current, [taskId]: "" }));
+        const outcome = await taskListRequest.run(() =>
+          client.tasks.archive(taskId, archived),
+        );
+        // An answer of an older generation shows nothing.
+        if (outcome.kind === "failed") {
+          const error = outcome.error;
+          if (await refreshAfterTimeout(error)) {
+            if (!current()) return;
+            publishArchiveResult(taskId, archived);
+            if (
+              snapshotStore.get()?.taskIndex.find((item) => item.id === taskId)
+                ?.archived !== archived
+            ) {
+              setTaskArchiveErrors((current) => ({
+                ...current,
+                [taskId]: t("task.archive_unconfirmed"),
+              }));
+              if (archived)
+                setArchiveNotice({
+                  id: ++archiveNoticeId.current,
+                  taskId,
+                  kind: "unconfirmed",
+                });
+            }
+            settleOperationFeedback(
+              feedbackToken,
+              quietStatus(
+                "task.archive_unconfirmed",
+                { scope: "task", taskId },
+                { diagnostic: errorText(error) },
+              ),
+              snapshot.securityEpoch,
+            );
+            return;
           }
+          if (archived)
+            setArchiveNotice({
+              id: ++archiveNoticeId.current,
+              taskId,
+              kind: "failed",
+            });
+          await refreshSnapshot().catch(() => undefined);
+          if (!current()) return;
+          setTaskArchiveErrors((current) => ({
+            ...current,
+            [taskId]: t(
+              archived ? "task.archive_failed" : "task.restore_failed",
+            ),
+          }));
           settleOperationFeedback(
             feedbackToken,
             quietStatus(
-              "task.archive_unconfirmed",
+              archived ? "task.archive_failed" : "task.restore_failed",
               { scope: "task", taskId },
               { diagnostic: errorText(error) },
             ),
@@ -3852,62 +3883,42 @@ function AppContent() {
           );
           return;
         }
-        if (archived)
-          setArchiveNotice({
-            id: ++archiveNoticeId.current,
-            taskId,
-            kind: "failed",
-          });
-        await refreshSnapshot().catch(() => undefined);
+        if (outcome.kind !== "settled") return;
+        await refreshCommittedView();
         if (!current()) return;
-        setTaskArchiveErrors((current) => ({
-          ...current,
-          [taskId]: t(archived ? "task.archive_failed" : "task.restore_failed"),
-        }));
-        settleOperationFeedback(
-          feedbackToken,
-          quietStatus(
-            archived ? "task.archive_failed" : "task.restore_failed",
-            { scope: "task", taskId },
-            { diagnostic: errorText(error) },
-          ),
-          snapshot.securityEpoch,
-        );
-        return;
-      }
-      await refreshCommittedView();
-      if (!current()) return;
-      publishArchiveResult(taskId, archived);
-      settleOperationFeedback(feedbackToken, null);
-    } finally {
-      endTaskPendingOperation(scope, generation);
-    }
+        publishArchiveResult(taskId, archived);
+        settleOperationFeedback(feedbackToken, null);
+      },
+      { key: `task:${taskId}` },
+    );
   }
   async function deleteTask(task = deleteTarget) {
-    if (
-      !task ||
-      appMutationDisabled ||
-      `task:${task.id}` in taskPending ||
-      task.deleteBlocker !== null
-    )
-      return;
+    if (!task || appMutationDisabled || task.deleteBlocker !== null) return;
     const taskId = task.id;
-    const scope = `task:${taskId}`;
-    if (!beginTaskPendingOperation(scope, "delete")) return;
-    const feedbackToken = beginOperationFeedback(`task-delete:${taskId}`, {
-      scope: "task",
-      taskId,
-    });
-    const dialogRevision = deleteDialogRevision.current;
-    const generation = bridgeGenerationRef.current;
-    const current = () =>
-      generation === bridgeGenerationRef.current &&
-      dialogRevision === deleteDialogRevision.current;
-    setDeleteError(null);
-    try {
-      try {
-        await client.tasks.delete(task.id);
-      } catch (error) {
+    await taskOperation.run(
+      async () => {
+        const feedbackToken = beginOperationFeedback(`task-delete:${taskId}`, {
+          scope: "task",
+          taskId,
+        });
+        const dialogRevision = deleteDialogRevision.current;
+        const generation = bridgeGenerationRef.current;
+        const current = () =>
+          generation === bridgeGenerationRef.current &&
+          dialogRevision === deleteDialogRevision.current;
+        setDeleteError(null);
+        const outcome = await taskListRequest.run(() =>
+          client.tasks.delete(taskId),
+        );
+        if (outcome.kind === "settled") {
+          if (current()) setDeleteTargetId(null);
+          settleOperationFeedback(feedbackToken, null);
+          await refreshCommittedView();
+          return;
+        }
+        // An answer of an older generation reads no view and shows nothing.
+        if (outcome.kind !== "failed") return;
+        const error = outcome.error;
         if (await refreshAfterTimeout(error)) {
           if (current()) setDeleteError("task.delete_unconfirmed");
           settleOperationFeedback(
@@ -3932,14 +3943,9 @@ function AppContent() {
           ),
           snapshot.securityEpoch,
         );
-        return;
-      }
-      if (current()) setDeleteTargetId(null);
-      settleOperationFeedback(feedbackToken, null);
-      await refreshCommittedView();
-    } finally {
-      endTaskPendingOperation(scope, generation);
-    }
+      },
+      { key: `task:${taskId}` },
+    );
   }
   function handleTaskAction(task: TaskSummary, action: TaskMenuAction) {
     if (action === "rename") {
@@ -5249,9 +5255,20 @@ function AppContent() {
                             }
                             disabled={bridgeUnavailable}
                             onConfirm={async () => {
-                              const result = await client.tasks.recoverHistory(
-                                snapshot.revision,
-                              );
+                              let result;
+                              try {
+                                result = await settledValue(
+                                  taskListRequest.run(() =>
+                                    client.tasks.recoverHistory(
+                                      snapshot.revision,
+                                    ),
+                                  ),
+                                );
+                              } catch (error) {
+                                // An older generation's answer shows nothing.
+                                if (isStaleHostCommand(error)) return undefined;
+                                throw error;
+                              }
                               return result.outcome === "recovered"
                                 ? null
                                 : t(
@@ -5479,7 +5496,11 @@ function AppContent() {
             onOpenExternalLink={openExternalLink}
             archive={{
               query: archivedQuery,
-              pending: taskPending,
+              pending: Object.fromEntries(
+                snapshot.taskIndex
+                  .filter((task) => taskOperationPending(`task:${task.id}`))
+                  .map((task) => [`task:${task.id}`, "pending"]),
+              ),
               errors: taskArchiveErrors,
               onQuery: setArchivedQuery,
               onRestore: (task) => void setArchived(false, task),
@@ -5779,7 +5800,7 @@ function AppContent() {
             !noticeTask ||
             !noticeTask.archived ||
             noticeTask.archiveBlocker !== null ||
-            `task:${noticeTask.id}` in taskPending
+            taskOperationPending(`task:${noticeTask.id}`)
           }
           onDismiss={() => setArchiveNotice(null)}
           onUndo={() => {
@@ -5927,7 +5948,7 @@ function AppContent() {
                   size="md"
                   disabled={
                     appMutationDisabled ||
-                    `task:${deleteTarget.id}` in taskPending ||
+                    taskOperationPending(`task:${deleteTarget.id}`) ||
                     deleteTarget.deleteBlocker !== null
                   }
                   title={

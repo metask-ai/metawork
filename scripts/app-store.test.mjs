@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
-import { PendingScopes } from "../frontend/src/stores/pendingScopes.ts";
 import { navigableTasks } from "../frontend/src/stores/task-visibility.ts";
 
 function task(id, workspaceId, archived = false) {
@@ -72,25 +71,6 @@ test("App starts with automatic review but defers to the remembered Host mode", 
     });
     assert.equal(accepted.snapshot.permissions.defaultMode, mode);
   }
-});
-
-test("pending scopes isolate unrelated mutations and reject duplicate admission", () => {
-  const pending = new PendingScopes();
-  assert.equal(pending.begin("task:2"), true);
-  assert.equal(pending.begin("task:2"), false);
-  assert.equal(pending.begin("task:3"), true);
-  assert.equal(pending.has("task:2"), true);
-  assert.equal(pending.has("task:3"), true);
-
-  assert.equal(pending.move("task:2", "task:4"), true);
-  assert.equal(pending.has("task:2"), false);
-  assert.equal(pending.has("task:4"), true);
-  assert.equal(pending.move("task:4", "task:3"), false);
-  assert.equal(pending.has("task:4"), true);
-
-  assert.equal(pending.end("task:3"), true);
-  assert.equal(pending.has("task:4"), true);
-  assert.equal(pending.end("task:4"), true);
 });
 
 test("snapshot receipt time survives task selection and rejects stale generations", () => {

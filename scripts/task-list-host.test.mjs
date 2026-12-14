@@ -126,7 +126,10 @@ const command = {
   archive: "metawork.tasks.archive",
   delete: "metawork.tasks.delete",
   setPinned: "metawork.tasks.setPinned",
+  setProject: "metawork.tasks.setProject",
   recoverHistory: "metawork.tasks.recoverHistory",
+  stop: "metawork.tasks.stop",
+  selectModel: "metawork.tasks.selectModel",
 };
 
 function deferred() {
@@ -159,11 +162,11 @@ function assertShown(element, what) {
  * task), and an archived one, "4" (Earlier archive). `refreshes` holds each
  * wait for a committed view, which the test ends; `sent` records the Task
  * commands the bridge was given. Each command is answered by a deferred
- * the test settles, `reply(name)` for the latest of a name; a command
- * `replies` names is answered at once. `setup` changes the Host's snapshot
- * first.
+ * the test settles, the latest of a name through `answer` or `fail`.
+ * Task 3 has no Run, unless `running` keeps the fixture's running one.
+ * `setup` changes the Host's snapshot first.
  */
-async function renderApp(ctx, { setup = () => {} } = {}) {
+async function renderApp(ctx, { setup = () => {}, running = false } = {}) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -205,6 +208,7 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
 
   const snapshot = structuredClone(fixture);
   const task = snapshot.tasks[0];
+  const runningTask = structuredClone(task);
   Object.assign(task, {
     title: "Archive target",
     currentRunId: "0",
@@ -228,6 +232,14 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
     },
   );
   snapshot.workspaces[0].signals.running = 0;
+  if (running)
+    Object.assign(task, {
+      currentRunId: runningTask.currentRunId,
+      currentRunPhase: runningTask.currentRunPhase,
+      activeOperation: runningTask.activeOperation,
+      inputReady: runningTask.inputReady,
+      runs: runningTask.runs,
+    });
   setup(snapshot);
   render(
     createElement(
@@ -264,6 +276,7 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
     snapshot,
     sent,
     refreshes,
+    raise,
     publish,
     connect,
     named,
@@ -273,17 +286,22 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
       assert.ok(found, `${name} was sent`);
       return found[1];
     },
-    /** Settles the answer to the latest command of `name` with `value`. */
+    /**
+     * Settles the answer to the latest command of `name` with `value`, and
+     * lets what follows it run.
+     */
     answer: (name, value) =>
       act(async () => {
         const found = answers.filter(([answered]) => answered === name).at(-1);
         found[1].resolve(value);
+        await settled();
       }),
     /** Fails the answer to the latest command of `name` with `error`. */
     fail: (name, error) =>
       act(async () => {
         const found = answers.filter(([answered]) => answered === name).at(-1);
         found[1].reject(error);
+        await settled();
       }),
     /** Waits until `count` waits for a committed view were asked for. */
     refreshed: (count) => waitFor(() => assert.equal(refreshes.length, count)),
@@ -300,6 +318,9 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
     },
   };
 }
+
+/** A few turns of the event loop, for an answer's continuation to run. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 function taskRows(id) {
   return document.querySelectorAll(`.task-list [data-task-id="${id}"]`);
@@ -582,6 +603,104 @@ test("a deletion whose answer is lost reads the view, does not resend, and says 
   assert.equal(app.named(command.delete).length, 1);
 });
 
+// The Task's other operations, whichever feature starts them, wait while
+// one holds `task:<id>`: the Composer's /compact while a rename does, and
+// the Task list's archive while the Task's model choice does.
+
+/** Whether the Composer offers /compact for the Task it writes to. */
+async function compactDisabled() {
+  const input = document.querySelector(".ai-composer textarea");
+  assert.ok(input, "the Composer is shown");
+  fireEvent.change(input, { target: { value: "/compact" } });
+  const option = await screen.findByRole("option", {
+    name: /Compact context/,
+  });
+  const disabled = option.getAttribute("aria-disabled") === "true";
+  fireEvent.change(input, { target: { value: "" } });
+  return disabled;
+}
+
+test("a rename holds its Task's other mutations until the view is read: the Composer's /compact waits", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      // A Task with a finished Run in its conversation can be compacted.
+      const run = structuredClone(fixture.tasks[0].runs[0]);
+      Object.assign(run, {
+        phase: "completed",
+        activity: null,
+        terminal: {
+          outcome: "completed",
+          cause: null,
+          diagnosticDisposition: "absent",
+          recordingIncomplete: false,
+          feedback: {
+            guidance: "none",
+            reason: null,
+            offerInputPreparation: false,
+          },
+          environmentFault: null,
+          modelError: null,
+        },
+      });
+      Object.assign(snapshot.tasks[0], { runs: [run], compactBlocker: null });
+    },
+  });
+  // Opening the Task scopes the next view to it.
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  assert.equal(await compactDisabled(), false);
+  // Opening the Task and its Composer wait for views of their own: end
+  // them, and count the rename's from here.
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+  });
+  const before = app.refreshes.length;
+  await rename(app.user, "3", "Held");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 1));
+  await app.answer(command.rename, { taskId: "3", renamed: true });
+  await waitFor(() => assert.ok(app.refreshes.length > before));
+  await waitFor(() => assertNotShown(renameDialog(), "the rename dialog"));
+  assert.equal(await compactDisabled(), true);
+  await act(async () => {
+    for (const gate of app.refreshes.slice(before)) gate.resolve();
+  });
+  await waitFor(async () => assert.equal(await compactDisabled(), false));
+});
+
+test("a model choice holds its Task until the view is read: its archive waits", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      const provider = snapshot.models.providers[0];
+      provider.models.push({
+        ...provider.models[0],
+        id: "second-model",
+        displayName: "Second model",
+      });
+    },
+  });
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  await app.user.click(screen.getByRole("combobox", { name: "Model" }));
+  await app.user.click(
+    await screen.findByRole("option", { name: "Second model", exact: true }),
+  );
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 1));
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+  await app.answer(command.selectModel, {
+    accepted: true,
+    taskId: "3",
+    selectionRevision: "2",
+    reason: null,
+  });
+  await app.refreshed(1);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+  await app.viewRead(0);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+});
+
 // A new generation.
 
 test("a new generation closes the rename and delete dialogs and the archive notice, clears the archived rows' errors, and frees the Task", async (ctx) => {
@@ -743,4 +862,148 @@ test("a damaged Task history offers recovery with the revision it shows and read
       "the Task history notice",
     ),
   );
+});
+
+// A stop is the Run's own, one at a time for a Task; a new generation lets
+// it be asked again. (It replaces a unit test of the PendingScopes class
+// the stop latch was kept in; the latch is a Set now.)
+
+test("a stop left unanswered by an older generation does not hold the Task's stop in a new one", async (ctx) => {
+  const app = await renderApp(ctx, { running: true });
+  const stop = () => screen.getByRole("button", { name: t("task.stop") });
+  // Opening the Task scopes the next view to it.
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  await waitFor(() => assert.equal(stop().disabled, false));
+  fireEvent.click(stop());
+  await waitFor(() => assert.equal(app.named(command.stop).length, 1));
+  await waitFor(() => assert.equal(stop().disabled, true));
+
+  await app.connect("2");
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  await waitFor(() => assert.equal(stop().disabled, false));
+  fireEvent.click(stop());
+  await waitFor(() => assert.equal(app.named(command.stop).length, 2));
+});
+
+// Generation semantics (D9): a Task list command's answer that arrives in a
+// newer generation ends the command there. It reads no committed view and
+// shows nothing; main read one in the new generation.
+
+test("a rename answered in a newer generation reads no view and shows nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await rename(app.user, "3", "Late name");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 1));
+  await app.connect("2");
+  await app.answer(command.rename, { taskId: "3", renamed: true });
+  assert.equal(app.refreshes.length, 0);
+  assertNotShown(renameDialog(), "the rename dialog");
+
+  await rename(app.user, "5", "Late failure");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 2));
+  await app.connect("3");
+  await app.fail(command.rename, new Error("late failure"));
+  assert.equal(app.refreshes.length, 0);
+});
+
+test("a deletion answered in a newer generation reads no view and shows nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await confirmDeletion(app.user, "3");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 1));
+  await app.connect("2");
+  await app.fail(command.delete, new Error("late failure"));
+  assert.equal(app.refreshes.length, 0);
+
+  await confirmDeletion(app.user, "5");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 2));
+  await app.connect("3");
+  await app.answer(command.delete, { taskId: "5", deleting: true });
+  assert.equal(app.refreshes.length, 0);
+});
+
+test("a pin answered in a newer generation reads no view and shows nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.pin"));
+  await waitFor(() => assert.equal(app.named(command.setPinned).length, 1));
+  await app.connect("2");
+  await app.answer(command.setPinned, {
+    applied: false,
+    taskId: "3",
+    pinned: null,
+    reason: "task_unavailable",
+  });
+  assert.equal(app.refreshes.length, 0);
+  assertNotShown(screen.queryByText(t("task.pin_failed")), "the pin failure");
+
+  await chooseFromMenu(app.user, "3", t("task.pin"));
+  await waitFor(() => assert.equal(app.named(command.setPinned).length, 2));
+  await app.connect("3");
+  await app.fail(command.setPinned, new Error("late failure"));
+  assert.equal(app.refreshes.length, 0);
+  assertNotShown(screen.queryByText(t("task.pin_failed")), "the pin failure");
+});
+
+test("a project change answered in a newer generation reads no view and shows nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  const moveOut = async () => {
+    await chooseFromMenu(app.user, "3", t("task.change_project"));
+    const dialog = await screen.findByRole("dialog", {
+      name: t("task.change_project"),
+    });
+    await app.user.click(
+      within(dialog).getByRole("combobox", { name: t("task.project") }),
+    );
+    await app.user.click(
+      await screen.findByRole("option", { name: t("task.no_project") }),
+    );
+  };
+  await moveOut();
+  await waitFor(() => assert.equal(app.named(command.setProject).length, 1));
+  assert.deepEqual(app.named(command.setProject)[0][1], {
+    taskId: "3",
+    projectId: null,
+  });
+  await app.connect("2");
+  await app.fail(command.setProject, new Error("late failure"));
+  assert.equal(app.refreshes.length, 0);
+  assertNotShown(
+    screen.queryByText(t("task.project_change_failed")),
+    "the project failure",
+  );
+});
+
+test("a history recovery confirmed after the session became unavailable is not sent", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.capabilities.taskHistoryPersistenceHealth = "read_failed";
+      snapshot.capabilities.taskHistoryRecoveryAvailable = true;
+    },
+  });
+  fireEvent.click(
+    within(document.querySelector(".task-persistence-error")).getByRole(
+      "button",
+      { name: t("persistence.recovery.action") },
+    ),
+  );
+  const dialog = await waitFor(() => {
+    const found = deleteDialog();
+    assertShown(found, "the recovery confirmation");
+    return found;
+  });
+  await app.raise("onViewSyncFailed", true);
+  fireEvent.click(
+    within(dialog).getByRole("button", {
+      name: t("persistence.recovery.confirm"),
+    }),
+  );
+  // The notice says the recovery failed, as for any call that did not end.
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".task-persistence-error small[role=status]")
+        ?.textContent,
+      t("persistence.recovery.failed"),
+    ),
+  );
+  assert.equal(app.named(command.recoverHistory).length, 0);
 });
