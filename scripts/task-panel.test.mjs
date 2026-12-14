@@ -18,10 +18,8 @@ import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
-import {
-  sidePanelFocusReturnTarget,
-  shouldDismissSidePanelForEscape,
-} from "../frontend/src/app/side-panel-interaction.ts";
+import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-interaction.ts";
+import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
 import {
   closeTaskPanelTab,
   createTaskPanelPreviewTab,
