@@ -336,7 +336,11 @@ export function useTaskList({
       );
       return;
     } else {
-      // An answer of an older generation reads no view and shows nothing.
+      // Not sent (the session became unavailable after the render that
+      // asked): what began ends, with nothing to show. An answer of an older
+      // generation reads no view and settles nothing: the new generation
+      // reset the feedback it began.
+      if (outcome.kind !== "stale") feedback.settle(token, null);
       return;
     }
     await refresh().catch(() => undefined);
@@ -385,7 +389,11 @@ export function useTaskList({
       );
       return;
     } else {
-      // An answer of an older generation reads no view and shows nothing.
+      // Not sent (the session became unavailable after the render that
+      // asked): what began ends, with nothing to show. An answer of an older
+      // generation reads no view and settles nothing: the new generation
+      // reset the feedback it began.
+      if (outcome.kind !== "stale") feedback.settle(token, null);
       return;
     }
     await refresh().catch(() => undefined);

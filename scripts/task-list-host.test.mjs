@@ -120,6 +120,7 @@ const { TaskHistoryRecovery } = await vite.ssrLoadModule(
 const { feedbackWriter } = await vite.ssrLoadModule(
   "/src/stores/feedback-writer.ts",
 );
+const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 test.beforeEach(() => {
@@ -1241,5 +1242,77 @@ test("without a remount, a history recovery answered in a newer generation shows
       }).disabled,
       false,
     ),
+  );
+});
+
+// A Task's pin and project change begin their feedback before the command
+// is asked for. A handler of a render from before the session became
+// unavailable still asks; nothing is sent, and what began must end.
+
+test("a pin or project change the session cannot take leaves no feedback pending", async (ctx) => {
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const sent = [];
+  ctx.mock.method(BridgeClient.prototype, "bridge", () => ({
+    invoke(name, payload) {
+      sent.push([name, payload]);
+      return new Promise(() => {});
+    },
+    on: () => () => {},
+  }));
+  feedbackWriter.clear();
+  const rendered = [];
+  function Pins() {
+    rendered.push(
+      useTaskList({
+        snapshot: { ...fixture, taskIndex: [] },
+        snapshotLoaded: true,
+        feedback: feedbackWriter,
+        generationNow: { current: "1" },
+        openTask() {},
+      }),
+    );
+    return null;
+  }
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(
+        HostProvider,
+        { client: new BridgeClient() },
+        createElement(Pins),
+      ),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const raise = (name, ...values) =>
+    act(() => connections.at(-1).callbacks[name](...values));
+  await raise("onGeneration", "1");
+  await raise("onSecurityInvalidated", "1", "1");
+  await raise("onReady", true);
+  // The render the person acted on still had the session available.
+  const asked = rendered.at(-1);
+  await raise("onViewSyncFailed", true);
+  const task = {
+    id: "3",
+    archived: false,
+    historyReadOnly: false,
+    lifecycle: "open",
+    deletionStatus: "idle",
+  };
+  await act(() => asked.setPinned(task, true));
+  await act(() => asked.setProject(task, null));
+  assert.deepEqual(sent, []);
+  const entries = feedbackStore.get().entries;
+  assert.equal(entries["task:pin:3"], undefined, "the pin's feedback ended");
+  assert.equal(
+    entries["task:project:3"],
+    undefined,
+    "the project change's feedback ended",
   );
 });
