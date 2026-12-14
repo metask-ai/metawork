@@ -349,6 +349,8 @@ export const zhCN: Record<MessageId, string> = {
   "report.privacy_note":
     "报告包含 MetaWork 版本、系统信息和运行日志。常规日志不含对话内容、文件路径或密钥。",
   "report.session_note": "会话包含工具的输入和输出，预览并确认后才会发送。",
+  "report.error_privacy_note":
+    "报告将发送给 Metask，包含应用版本、系统信息和运行日志。常规日志不含对话内容、文件路径或密钥。",
   "report.detail_logs_note":
     "日志中有详细诊断记录，可能含有文件路径和外部服务返回的原文。",
   "report.description_label": "描述",
@@ -356,14 +358,26 @@ export const zhCN: Record<MessageId, string> = {
     "遇到了什么问题，或者希望有什么改进？（必填）",
   "report.description_optional": "补充说明（可选）",
   "report.attach_session": "附上「{title}」的完整会话",
+  "report.attach_error_session":
+    "附上「{title}」的完整会话（含工具输入和输出）",
   "report.preparing": "正在准备…",
   "report.preview": "预览会话",
+  "report.preview_report": "预览报告",
+  "report.preview_title": "报告预览",
+  "report.preview_model": "运行模型：{model}",
   "report.send": "发送",
+  "report.send_report": "发送报告",
   "report.sending": "正在发送…",
   "report.preview_description":
     "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，发送前请检查。不会发送原始会话检查点。",
+  "report.preview_recent":
+    "仅预览最近 {shown} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
+  "report.preview_single":
+    "仅预览第 {turn} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
+  "report.preview_range":
+    "仅预览第 {range} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
   "report.preview_truncated":
-    "预览只显示前 {shown} 个字符（共 {total} 个），上传的是完整内容。",
+    "仅预览第 {turn} 轮的前 {shown} 个字符，共 {total} 轮。发送报告时将附上完整会话。",
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
   "report.upload_session": "上传",

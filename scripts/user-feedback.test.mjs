@@ -3,7 +3,10 @@ import test from "node:test";
 
 import { BridgeClient, utf8Parts } from "../frontend/src/services/client.ts";
 import { decodeFeedbackDescription } from "../frontend/src/contracts/feedback.ts";
-import { buildTranscript } from "../frontend/src/features/feedback/transcript.ts";
+import {
+  buildTranscript,
+  transcriptPreviewCharacters,
+} from "../frontend/src/features/feedback/transcript.ts";
 
 const key = "11111111-2222-4333-8444-555555555555";
 
@@ -135,10 +138,10 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
           : { beforeRunId: scope.beforeRunId, nextBeforeRunId: null, runs },
     };
   };
-  const transcript = await buildTranscript("9", read, async () => {
+  const { text, excerpt } = await buildTranscript("9", read, async () => {
     throw new Error("no tools");
   });
-  const users = transcript
+  const users = text
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line))
@@ -149,6 +152,48 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
     ids.map((id) => `ask ${id}`),
   );
   assert.deepEqual(scopes, [null, "5"]);
+  assert.equal(excerpt.first, 4);
+  assert.equal(excerpt.last, 8);
+  assert.equal(excerpt.total, 8);
+  assert.doesNotMatch(excerpt.text, /ask [123]/);
+  assert.match(excerpt.text, /ask 4.*answer 8/s);
+});
+
+test("historical previews count Runs, including additional inputs and tools, and preserve the full transcript", async () => {
+  const runs = ["1", "2", "3", "4", "5", "6", "7", "8"].map(run);
+  runs[5].additionalInputs.push({ state: "adopted", text: "follow-up" });
+  runs[5].toolLog.count = "1";
+  const read = async () => ({
+    taskPage: { task: { id: "9", runs }, runManifest: runs },
+  });
+  const tools = async () => ({
+    entries: [
+      {
+        id: "read",
+        name: "Read",
+        input: "file",
+        content: "read result",
+        isError: false,
+      },
+    ],
+    nextAfterOrder: null,
+  });
+  const { text, excerpt } = await buildTranscript("9", read, tools, "6");
+  assert.deepEqual([excerpt.first, excerpt.last, excerpt.total], [2, 6, 8]);
+  assert.match(excerpt.text, /ask 2.*follow-up.*read result.*answer 6/s);
+  assert.doesNotMatch(excerpt.text, /ask 1|ask 7|ask 8/);
+  assert.match(text, /ask 1.*answer 8/s);
+  const early = await buildTranscript("9", read, tools, "2");
+  assert.deepEqual([early.excerpt.first, early.excerpt.last], [1, 2]);
+  assert.doesNotMatch(early.excerpt.text, /ask 3/);
+  assert.equal(early.text, text);
+
+  runs[4].output.response = "x".repeat(transcriptPreviewCharacters);
+  const large = await buildTranscript("9", read, tools, "6");
+  assert.equal(large.excerpt.first, 6);
+  assert.match(large.excerpt.text, /ask 6/);
+  assert.doesNotMatch(large.excerpt.text, /ask 5/);
+  assert.ok(large.text.length > transcriptPreviewCharacters);
 });
 
 test("a report the service refused as too large is exported with the same key and whole session", async () => {

@@ -112,6 +112,16 @@ function text(value: string): Block[] {
   return value.trim() ? [{ type: "text", text: value }] : [];
 }
 
+export const transcriptPreviewCharacters = 200_000;
+const previewTurns = 5;
+
+export type TranscriptExcerpt = {
+  text: string;
+  first: number;
+  last: number;
+  total: number;
+};
+
 /**
  * The Task's conversation as the metacodes transcript the feedback service
  * renders: one `{role, blocks}` per line. It is built from what the Host
@@ -121,9 +131,20 @@ export async function buildTranscript(
   taskId: string,
   readSnapshot: SnapshotReader,
   read: ToolReader,
+  previewThroughRunId?: string,
 ) {
-  const messages: Message[] = [];
-  for (const run of await readAllRuns(readSnapshot, taskId)) {
+  const runs = await readAllRuns(readSnapshot, taskId);
+  const last =
+    previewThroughRunId === undefined
+      ? runs.length
+      : runs.findIndex((run) => run.id === previewThroughRunId) + 1;
+  if (previewThroughRunId !== undefined && !last)
+    throw new Error("Reported run unavailable");
+
+  // A Run can contribute several user and assistant lines, including tool results.
+  const turns: string[] = [];
+  for (const run of runs) {
+    const messages: Message[] = [];
     messages.push({ role: "user", blocks: text(inputText(run)) });
     for (const input of run.additionalInputs)
       if (input.state === "adopted")
@@ -152,9 +173,28 @@ export async function buildTranscript(
       });
     const response = text(run.output.response || run.output.provisional);
     if (response.length) messages.push({ role: "assistant", blocks: response });
+    turns.push(
+      messages
+        .filter((message) => message.blocks.length)
+        .map((message) => JSON.stringify(message) + "\n")
+        .join(""),
+    );
   }
-  return messages
-    .filter((message) => message.blocks.length)
-    .map((message) => JSON.stringify(message) + "\n")
-    .join("");
+
+  // Keep the selected Run even if it alone needs clipping in the preview.
+  let start = Math.max(0, last - 1);
+  let length = turns[start]?.length ?? 0;
+  while (start > 0 && last - start < previewTurns) {
+    const previous = turns[start - 1]!;
+    if (length + previous.length > transcriptPreviewCharacters) break;
+    length += previous.length;
+    start--;
+  }
+  const excerpt: TranscriptExcerpt = {
+    text: turns.slice(start, last).join(""),
+    first: start + 1,
+    last,
+    total: turns.length,
+  };
+  return { text: turns.join(""), excerpt };
 }

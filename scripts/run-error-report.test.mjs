@@ -122,6 +122,7 @@ test.after(async () => {
 async function renderApp(
   ctx,
   describe = { crashBytes: null, detailLogs: false, automaticReports: true },
+  runCount = 1,
 ) {
   const snapshot = structuredClone(fixture);
   const run = structuredClone(fixture.tasks[0].runs[0]);
@@ -147,6 +148,12 @@ async function renderApp(
     currentRunPhase: null,
     runs: [run],
   });
+  if (runCount > 1)
+    failed.runs = Array.from({ length: runCount }, (_, index) => ({
+      ...run,
+      id: String(index + 1),
+      input: { ...run.input, text: `prompt ${index + 1}` },
+    }));
   failed.skillCatalog.availability = "unavailable";
   const other = structuredClone(failed);
   Object.assign(other, { id: "4", recentOrder: "2", title: "Other task" });
@@ -341,7 +348,7 @@ test("the title bar reports only the latest failure and keeps its primary cause"
   assert.equal(request().errorSummary, undefined);
 });
 
-test("unchecking the conversation lets the user send an error without text or a transcript", async (ctx) => {
+test("the report can still be previewed and sent after removing the conversation", async (ctx) => {
   hostSettings.automaticErrorReports = false;
   const app = await renderApp(ctx);
   await app.open("Failed task");
@@ -349,16 +356,13 @@ test("unchecking the conversation lets the user send an error without text or a 
     screen.getByRole("button", { name: "Report a problem" }),
   );
   const dialog = within(await screen.findByRole("dialog"));
+  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(await dialog.findByRole("button", { name: "Back" }));
+  assert.equal(app.sent.length, 0);
   const attach = dialog.getByRole("checkbox");
   assert.equal(attach.getAttribute("aria-checked"), "true");
   await app.user.click(attach);
   assert.equal(attach.getAttribute("aria-checked"), "false");
-  assert.equal(
-    dialog.queryByText(translate("en-US", "report.session_note")),
-    null,
-  );
-  const send = dialog.getByRole("button", { name: "Send" });
-  assert.equal(send.disabled, false);
   assert.equal(dialog.queryAllByRole("radio").length, 0);
   assert.equal(dialog.getByRole("textbox").required, false);
   assert.equal(dialog.getByRole("textbox").value, "");
@@ -371,7 +375,12 @@ test("unchecking the conversation lets the user send an error without text or a 
       translate("en-US", "run.model_error.category.invalid_request"),
     ),
   );
-  await app.user.click(send);
+  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await dialog.findByText("logs.zip");
+  assert.equal(dialog.queryByText("transcript.jsonl"), null);
+  assert.equal(dialog.queryByText("Show conversation"), null);
+  assert.equal(app.sent.length, 0);
+  await app.user.click(dialog.getByRole("button", { name: "Send report" }));
   assert.equal(app.sent.length, 1);
   const [report] = app.sent;
   assert.equal(report.kind, "error");
@@ -409,7 +418,9 @@ test("the Run menu opens feedback directly with its conversation preselected", a
     ),
   );
   assert.equal(
-    dialog.textContent.includes(translate("en-US", "report.privacy_note")),
+    dialog.textContent.includes(
+      translate("en-US", "report.error_privacy_note"),
+    ),
     true,
   );
   assert.equal(
@@ -422,7 +433,7 @@ test("the Run menu opens feedback directly with its conversation preselected", a
   await app.user.type(within(dialog).getByRole("textbox"), "Failed twice");
   await app.user.click(
     within(dialog).getByRole("button", {
-      name: translate("en-US", "report.send"),
+      name: translate("en-US", "report.send_report"),
     }),
   );
   await waitFor(() => assert.equal(app.sent.length, 2));
@@ -435,7 +446,7 @@ test("the Run menu opens feedback directly with its conversation preselected", a
   assert.equal(app.sent[1].automatic, undefined);
 });
 
-test("the title bar preselects the conversation but waits for preview and confirmation", async (ctx) => {
+test("an error report sends the preselected conversation once without a preview or confirmation", async (ctx) => {
   hostSettings.automaticErrorReports = false;
   const app = await renderApp(ctx);
   await app.open("Failed task");
@@ -444,11 +455,94 @@ test("the title bar preselects the conversation but waits for preview and confir
   );
   const dialog = within(await screen.findByRole("dialog"));
   const attach = dialog.getByRole("checkbox", {
-    name: /full conversation for “Failed task”/,
+    name: /full conversation for “Failed task”.*tool inputs and outputs/,
   });
   assert.equal(attach.getAttribute("aria-checked"), "true");
-  assert.ok(dialog.getByText(translate("en-US", "report.session_note")));
+  assert.ok(dialog.getByRole("button", { name: "Preview report" }));
+  assert.equal(
+    dialog.queryByRole("button", { name: "Preview conversation" }),
+    null,
+  );
   assert.equal(app.sent.length, 0);
+  await app.user.click(dialog.getByRole("button", { name: "Send report" }));
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  assert.equal(screen.queryByRole("alertdialog"), null);
+  assert.equal(app.sent[0].kind, "error");
+  assert.equal(app.sent[0].description, "");
+  assert.ok(app.sent[0].transcript);
+});
+
+test("the error report preview shows the reason, model, description and attachments before sending", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const app = await renderApp(ctx);
+  await app.open("Failed task");
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const popup = await screen.findByRole("dialog");
+  const dialog = within(popup);
+  await app.user.type(dialog.getByRole("textbox"), "Failed twice");
+  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await dialog.findByText("Report preview");
+  assert.ok(
+    dialog.getByText(
+      translate("en-US", "run.model_error.category.invalid_request"),
+    ),
+  );
+  assert.ok(
+    dialog.getByText(
+      translate("en-US", "report.preview_model", {
+        model: fixture.tasks[0].runs[0].execution.model,
+      }),
+    ),
+  );
+  assert.ok(dialog.getByText("Failed twice"));
+  assert.ok(dialog.getByText("logs.zip"));
+  assert.ok(dialog.getByText("transcript.jsonl"));
+  assert.equal(popup.querySelector("details").open, false);
+  await app.user.click(dialog.getByText("Show conversation"));
+  const transcript = popup.querySelector("details[open] pre").textContent;
+  assert.ok(transcript);
+  assert.equal(app.sent.length, 0);
+  await app.user.click(dialog.getByRole("button", { name: "Send report" }));
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  assert.equal(screen.queryByRole("alertdialog"), null);
+  assert.equal(app.sent[0].description, "Failed twice");
+  assert.equal(app.sent[0].transcript, transcript);
+});
+
+test("a historical error preview stops at the selected Run but sends the full conversation", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const app = await renderApp(ctx, undefined, 3);
+  await app.open("Failed task");
+  const actions = await screen.findAllByRole("button", { name: "Run actions" });
+  await app.user.click(actions[1]);
+  await app.user.click(
+    await screen.findByRole("menuitem", { name: "Report this error" }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await dialog.findByText(/Showing turns 1–2 of 3/);
+  await app.user.click(dialog.getByText("Show conversation"));
+  assert.ok(dialog.getByText(/prompt 2/));
+  assert.equal(dialog.queryByText(/prompt 3/), null);
+  assert.equal(app.sent.length, 0);
+  await app.user.click(dialog.getByRole("button", { name: "Send report" }));
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  assert.equal(app.sent[0].runId, "2");
+  assert.match(app.sent[0].transcript, /prompt 1.*prompt 2.*prompt 3/s);
+});
+
+test("attaching a conversation to an ordinary problem still requires preview and confirmation", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const app = await renderApp(ctx);
+  await app.open("Other task");
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  await app.user.type(dialog.getByRole("textbox"), "Wrong result");
+  await app.user.click(dialog.getByRole("checkbox"));
   await app.user.click(
     dialog.getByRole("button", { name: "Preview conversation" }),
   );
@@ -456,10 +550,8 @@ test("the title bar preselects the conversation but waits for preview and confir
   const confirm = within(await screen.findByRole("alertdialog"));
   assert.equal(app.sent.length, 0);
   await app.user.click(confirm.getByRole("button", { name: "Upload" }));
-  assert.equal(app.sent.length, 1);
-  assert.equal(app.sent[0].kind, "error");
-  assert.equal(app.sent[0].description, "");
-  assert.ok(app.sent[0].transcript);
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  assert.equal(app.sent[0].kind, "bug");
 });
 
 test("a task with no failure still needs a description", async (ctx) => {
