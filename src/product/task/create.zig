@@ -1,11 +1,18 @@
 //! Task creation (docs/plans/product-owner-architecture.md §5.1, S7): a
 //! new Task's candidate, its Session and its record, and the prepared
 //! create Control commits or rolls back.
+//!
+//! What a create admits is Task's to decide: the approval mode a request
+//! means (and the collection's remembered default), whether a refused MCP
+//! selection is dropped for one more attempt, and what Session capacity means
+//! for the request. Control hands in the facts and executes what Task reports
+//! (`CreateReport`).
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const task_state = @import("product_task_state");
+const task_execution = @import("product_task_execution");
 const task_attachment = @import("product_task_attachment");
 const task_agent_session = @import("product_task_agent_session");
 const owned_task_execution = @import("product_task_execution_binding");
@@ -39,6 +46,27 @@ pub const CreateCandidate = struct {
     mcp_digest: [32]u8,
 };
 
+/// What a creation request asks of the Task's approval mode.
+pub const ApprovalRequest = union(enum) {
+    /// A person's: the mode they chose, or the collection's default.
+    interactive: ?task_state.ApprovalMode,
+    /// A Task a schedule creates, in the plan's approval mode.
+    noninteractive: task_state.ApprovalMode,
+};
+
+/// Which way a Task comes to be created: the new-Task flow, a handed-over
+/// MetaTeam task, or a scheduled occurrence.
+pub const CreateEntry = enum { new_task, handoff, schedule };
+
+/// What a create did that Control executes: whether the MCP selection the
+/// candidate carried was refused and dropped (MCP recovers its expired
+/// catalog and releases the reference it retained for the Task), and whether
+/// Task began releasing an idle Session (the change is published).
+pub const CreateReport = struct {
+    mcp_dropped: bool = false,
+    session_release_started: bool = false,
+};
+
 pub const CreateWorkspaceTrust = union(enum) {
     explicitly_trusted,
     temporary: []const u8,
@@ -53,9 +81,8 @@ pub const CreateTaskInput = struct {
     model_ref: ?models_contract.ModelRef = null,
     source_generation: u64 = 0,
     credential_generation: u64 = 0,
-    permission_profile: task_state.PermissionProfile,
-    permission_review_delegated: bool = false,
-    permission_interaction: task_state.PermissionInteraction,
+    approval: ApprovalRequest,
+    entry: CreateEntry,
     workspace_id: u64,
     workspace_epoch: u64,
     workspace_root: []const u8,
@@ -67,6 +94,14 @@ pub const CreateTaskInput = struct {
     mcp_authority: task_attachment.McpAuthority,
     /// Membership digest of `mcp_selection`, from Product MCP.
     mcp_digest: [32]u8,
+    /// The membership of no MCP tool, for a Session that opens without the
+    /// selection MCP refused.
+    empty_mcp_digest: [32]u8,
+    /// The history writer lets a Session be detached for a checkpoint now,
+    /// and the checkpoint store is ready: an idle Session may be released.
+    idle_release_open: bool = false,
+    /// What a released Session's close worker wakes.
+    close_notifier: ?task_execution.Notifier = null,
     pinned_catalog: *?product_skill.catalog.Snapshot,
     max_workspace_bytes: usize,
     max_title_bytes: usize,
@@ -79,8 +114,10 @@ pub const CreateTaskInput = struct {
     release: ReleaseEffects,
 };
 
-pub const CreateTaskError = CreateError || agent.Error || error{
+pub const CreateTaskError = CreateError || agent.Error || std.Thread.SpawnError || error{
     ProjectionCapacity,
+    SessionReleasing,
+    SessionReleaseFailed,
 };
 
 pub const CreateError = std.mem.Allocator.Error || error{
@@ -97,6 +134,8 @@ pub const PreparedCreate = struct {
     task_id: u64,
     previous_next_recent_order: u64,
     release: ReleaseEffects,
+    /// The collection's default before this create remembered its mode.
+    previous_default_approval_mode: ?task_state.ApprovalMode = null,
     active: bool = true,
 
     /// Keep an unconfirmed create alive and reserve its slot without publishing it.
@@ -131,16 +170,52 @@ pub const PreparedCreate = struct {
         if (self.runtime.next_task_id == self.task_id + 1) self.runtime.next_task_id = self.task_id;
         if (self.runtime.next_recent_order == self.previous_next_recent_order + 1)
             self.runtime.next_recent_order = self.previous_next_recent_order;
+        if (self.previous_default_approval_mode) |mode| self.runtime.default_approval_mode = mode;
         deinitTask(self.runtime, removed, self.release);
         self.runtime.allocator.destroy(removed);
         self.active = false;
     }
 };
 
+/// The mode a request means: a person's choice, or the collection's default
+/// when they made none; a schedule's plan mode.
+pub fn requestedMode(self: *const Runtime, request: ApprovalRequest) task_state.ApprovalMode {
+    return switch (request) {
+        .interactive => |mode| mode orelse self.default_approval_mode,
+        .noninteractive => |mode| mode,
+    };
+}
+
+/// A person's new Task leaves its mode as the default for the next one. A
+/// handed-over task's mode and a schedule's are their own.
+fn remembersMode(input: *const CreateTaskInput) bool {
+    return input.entry == .new_task and input.approval == .interactive;
+}
+
+/// Why a create found no Session capacity, after releasing an idle Session
+/// when that is open. The caller asks again once the release completes; no
+/// work is cancelled and a failed close is never retried here.
+fn sessionPressure(self: *Runtime, input: *const CreateTaskInput, report: *CreateReport) CreateTaskError {
+    if (input.idle_release_open) if (input.close_notifier) |notifier| {
+        if (self.releaseIdleSession(null, notifier) catch |err| return err) {
+            report.session_release_started = true;
+            return error.SessionReleasing;
+        }
+    };
+    const blockers = self.sessionCloseBlockers();
+    if (blockers.closing != null) return error.SessionReleasing;
+    if (blockers.close_failed != null) return error.SessionReleaseFailed;
+    return error.SessionCapacity;
+}
+
+/// Opens a new Task's Session and record. `report` says what Control
+/// executes for it, whether the create succeeds or not.
 pub fn openTask(
     self: *Runtime,
     input: CreateTaskInput,
+    report: *CreateReport,
 ) CreateTaskError!PreparedCreate {
+    const mode = requestedMode(self, input.approval);
     var model_intent = if (input.model_ref) |model|
         task_state.ModelIntent.init(self.allocator, model, 1) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -192,7 +267,7 @@ pub fn openTask(
         "{d}",
         .{input.workspace_epoch},
     ) catch unreachable;
-    const permission = agentSessionPermission(input.permission_profile);
+    const permission = agentSessionPermission(mode.profile());
     // Read, not taken. A Session now carries the Task it belongs to, so
     // the identity has to exist before the Session does -- but *taking*
     // it here would burn an id whenever opening the Session fails, and
@@ -205,7 +280,13 @@ pub fn openTask(
     var model_declarations: [models_contract.max_model_declarations]agent.ModelDeclaration = undefined;
     std.debug.assert(input.execution.target.model_declarations.len <= model_declarations.len);
     for (input.execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
-    var binding = try task_agent_session.Binding.open(input.agent_runtime, .{
+    // An MCP-bearing candidate whose selection MCP refuses opens once more
+    // without it: the membership is optional authority. A refusal of a
+    // create that carries no selection is not recoverable here.
+    var mcp_selection = input.mcp_selection;
+    var mcp_authority = input.mcp_authority;
+    var mcp_digest = input.mcp_digest;
+    var binding = while (true) break task_agent_session.Binding.open(input.agent_runtime, .{
         .durable_budget = input.durable_budget,
         .task_id = task_id,
         // A fresh Task starts at the durable default, and this is the one
@@ -239,8 +320,19 @@ pub fn openTask(
         .skill_policy = if (input.skill_catalog != null) .{
             .granted_skill_ids = input.granted_skill_ids,
         } else null,
-        .mcp_selection = input.mcp_selection,
-    });
+        .mcp_selection = mcp_selection,
+    }) catch |err| switch (err) {
+        error.SessionCapacity => return sessionPressure(self, &input, report),
+        error.McpNotRefreshed, error.InvalidMcpSelection, error.StaleMcpSelection => {
+            if (mcp_selection == null) return err;
+            report.mcp_dropped = true;
+            mcp_selection = null;
+            mcp_authority = .unavailable;
+            mcp_digest = input.empty_mcp_digest;
+            continue;
+        },
+        else => return err,
+    };
     var pinned: ?product_skill.catalog.Snapshot = input.pinned_catalog.*;
     input.pinned_catalog.* = null;
     var candidate = CreateCandidate{
@@ -248,9 +340,12 @@ pub fn openTask(
         .execution_protocol = input.protocol,
         .execution_model = execution_model,
         .model_intent = model_intent,
-        .permission_profile = input.permission_profile,
-        .permission_review_delegated = input.permission_review_delegated,
-        .permission_interaction = input.permission_interaction,
+        .permission_profile = mode.profile(),
+        .permission_review_delegated = mode == .auto_review,
+        .permission_interaction = switch (input.approval) {
+            .interactive => .interactive,
+            .noninteractive => .noninteractive,
+        },
         .workspace_id = input.workspace_id,
         .workspace_epoch = input.workspace_epoch,
         .workspace_root = projected_workspace.value,
@@ -258,8 +353,8 @@ pub fn openTask(
         .binding = binding.take(),
         .execution = execution.take(),
         .pinned_catalog = pinned,
-        .mcp_authority = input.mcp_authority,
-        .mcp_digest = input.mcp_digest,
+        .mcp_authority = mcp_authority,
+        .mcp_digest = mcp_digest,
     };
     model_live = false;
     intent_live = false;
@@ -267,7 +362,7 @@ pub fn openTask(
     title_live = false;
     pinned = null;
     input.workspace_order.apply();
-    const result = create(
+    var result = create(
         self,
         &candidate,
         task_id,
@@ -279,6 +374,10 @@ pub fn openTask(
         input.workspace_order.rollback();
         return err;
     };
+    if (remembersMode(&input)) {
+        result.previous_default_approval_mode = self.default_approval_mode;
+        self.default_approval_mode = mode;
+    }
     return result;
 }
 

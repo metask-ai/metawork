@@ -690,6 +690,9 @@ pub const CreateWorkspaceTrust = task_create.CreateWorkspaceTrust;
 pub const CreateTaskInput = task_create.CreateTaskInput;
 
 pub const CreateTaskError = task_create.CreateTaskError;
+pub const CreateReport = task_create.CreateReport;
+pub const ApprovalRequest = task_create.ApprovalRequest;
+pub const CreateEntry = task_create.CreateEntry;
 
 pub const CreateError = task_create.CreateError;
 
@@ -1168,6 +1171,7 @@ pub const HistoryFrames = struct {
     next_task_id: u64,
     next_recent_order: u64,
     owned_task_floor: u64,
+    default_approval_mode: task_state.ApprovalMode,
 
     pub fn deinit(self: *HistoryFrames) void {
         task_persistence.deinitTaskWires(self.allocator, self.tasks);
@@ -1294,6 +1298,9 @@ pub const Runtime = struct {
     /// may judge.
     metask_unauthorized: ?MetaskUnauthorizedSink = null,
     held_create: ?struct { slot: usize, task: *task_state.Task } = null,
+    /// The approval mode a person's new Task starts in when they choose
+    /// none: the mode of the last one they created (task/create.zig).
+    default_approval_mode: task_state.ApprovalMode = .auto_review,
     /// Key of MetaWork's own data directory. A built-in Write or Edit into
     /// it is denied however the Task answers (permission hard limit). Null
     /// when Composition named none or the path cannot be keyed.
@@ -1626,8 +1633,19 @@ pub const Runtime = struct {
         return self.next_task_id != std.math.maxInt(u64);
     }
 
-    pub fn openTask(self: *Runtime, input: CreateTaskInput) CreateTaskError!PreparedCreate {
-        return task_create.openTask(self, input);
+    pub fn openTask(self: *Runtime, input: CreateTaskInput, report: *CreateReport) CreateTaskError!PreparedCreate {
+        return task_create.openTask(self, input, report);
+    }
+
+    /// The approval mode a person's new Task starts in when they choose none.
+    pub fn defaultApprovalMode(self: *const Runtime) task_state.ApprovalMode {
+        return self.default_approval_mode;
+    }
+
+    /// The remembered default as history recovered it: a preference, so an
+    /// unreadable value falls back rather than failing the restore.
+    pub fn restoreApprovalDefault(self: *Runtime, mode: task_state.ApprovalMode) void {
+        self.default_approval_mode = mode;
     }
 
     pub fn create(self: *Runtime, candidate: *CreateCandidate, task_id: u64, max_runs: usize, max_compacts: usize, max_ui_history: usize, release: ReleaseEffects) CreateError!PreparedCreate {
@@ -3795,6 +3813,7 @@ pub const Runtime = struct {
             .next_task_id = self.next_task_id,
             .next_recent_order = self.next_recent_order,
             .owned_task_floor = self.owned_task_floor,
+            .default_approval_mode = self.default_approval_mode,
         };
     }
 
@@ -11030,5 +11049,95 @@ test "a remembered allow is offered only for what the card can state, judged wit
             std.debug.print("remember allow for {s} {s}\n", .{ case.tool, case.arguments });
             return err;
         };
+    }
+}
+
+test "a create whose MCP selection is refused opens once more without it, and Session capacity is Task's answer (S7)" {
+    const Port = struct {
+        var calls: usize = 0;
+        var with_selection: [4]bool = @splat(false);
+        /// A refusal of a create without a selection too.
+        var refuse_without: bool = false;
+        const Create = @typeInfo(@typeInfo(@TypeOf(agent.RuntimePort.quiet.vtable.create_session_route)).pointer.child).@"fn";
+        fn create(_: ?*anyopaque, options: Create.params[1].type.?) Create.return_type.? {
+            with_selection[calls] = options.mcp_selection != null;
+            calls += 1;
+            if (options.mcp_selection != null or refuse_without) return error.StaleMcpSelection;
+            return error.CoreCallFailed;
+        }
+        const vtable = blk: {
+            var copy = agent.RuntimePort.quiet.vtable.*;
+            copy.create_session_route = create;
+            break :blk copy;
+        };
+        fn order(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    const effects = projection.effects();
+    var provider_id = "custom_provider:service-a".*;
+    const selection: *const agent.McpSelection = @ptrFromInt(0x10000);
+    for ([_]struct {
+        port: agent.RuntimePort,
+        selection: ?*const agent.McpSelection,
+        refuse_without: bool = false,
+        failure: anyerror,
+        opens: []const bool,
+        dropped: bool,
+    }{
+        .{ .port = .{ .context = null, .vtable = &Port.vtable }, .selection = selection, .failure = error.CoreCallFailed, .opens = &.{ true, false }, .dropped = true },
+        .{ .port = .{ .context = null, .vtable = &Port.vtable }, .selection = selection, .refuse_without = true, .failure = error.StaleMcpSelection, .opens = &.{ true, false }, .dropped = true },
+        .{ .port = .{ .context = null, .vtable = &Port.vtable }, .selection = null, .refuse_without = true, .failure = error.StaleMcpSelection, .opens = &.{false}, .dropped = false },
+        // No Session is free and none may be released: Task says so.
+        .{ .port = .quiet, .selection = selection, .failure = error.SessionCapacity, .opens = &.{}, .dropped = false },
+    }) |case| {
+        Port.calls = 0;
+        Port.refuse_without = case.refuse_without;
+        var pinned: ?product_skill.catalog.Snapshot = null;
+        var report: CreateReport = .{};
+        const next_task_id = runtime.next_task_id;
+        try std.testing.expectError(case.failure, runtime.openTask(.{
+            .agent_runtime = case.port,
+            .execution = .{
+                .target = .{ .provider_id = &provider_id, .protocol = .anthropic_messages, .model = "model", .base_url = "https://example.test/v1/messages" },
+                .api_key = "fixture-secret",
+                .execution_generation = 7,
+            },
+            .protocol = .anthropic_messages,
+            .model = "model",
+            .approval = .{ .interactive = null },
+            .entry = .new_task,
+            .workspace_id = 1,
+            .workspace_epoch = 1,
+            .workspace_root = "/tmp/metawork-test",
+            .workspace_trust = .explicitly_trusted,
+            .canonical_user_home = "",
+            .skill_catalog = null,
+            .granted_skill_ids = &.{},
+            .mcp_selection = case.selection,
+            .mcp_authority = .unavailable,
+            .mcp_digest = @splat(1),
+            .empty_mcp_digest = @splat(0),
+            .pinned_catalog = &pinned,
+            .max_workspace_bytes = 1024,
+            .max_title_bytes = 128,
+            .max_model_id_bytes = 128,
+            .max_runs = 1,
+            .max_compacts = 1,
+            .max_ui_history = 1,
+            .workspace_order = .{ .context = &runtime, .manual = false, .recent_order = 0, .apply_fn = Port.order, .rollback_fn = Port.order },
+            .text = effects.text,
+            .release = effects.release,
+        }, &report));
+        try std.testing.expectEqual(case.opens.len, Port.calls);
+        try std.testing.expectEqualSlices(bool, case.opens, Port.with_selection[0..Port.calls]);
+        try std.testing.expectEqual(case.dropped, report.mcp_dropped);
+        try std.testing.expect(!report.session_release_started);
+        // Nothing of the refused create stays: no Task, no id, no charge.
+        try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
+        try std.testing.expectEqual(next_task_id, runtime.next_task_id);
+        try std.testing.expectEqual(@as(usize, 0), projection.charged);
+        try std.testing.expectEqual(.auto_review, runtime.defaultApprovalMode());
     }
 }

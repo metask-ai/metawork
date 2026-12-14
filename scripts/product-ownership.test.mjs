@@ -33,7 +33,10 @@ const RATCHET = {
   // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
   taskCallbacks: 30,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 187,
+  // PR 4 (S7): the new-Task default approval mode is Task's, so Control asks
+  // it (`defaultApprovalMode`) and restores it (`restoreApprovalDefault`);
+  // Task answers Session pressure in its own create (`releaseIdleSession`).
+  taskMethodsCalledByControl: 188,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -41,15 +44,16 @@ const RATCHET = {
   controlInternalReads: 43,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
-  // (a component: its reentry tripwire and end-of-pass publication).
-  controlFields: 78,
+  // (a component: its reentry tripwire and end-of-pass publication); PR 4
+  // moved the new-Task default approval mode into the Task collection.
+  controlFields: 77,
   // G1: the Task Port by category: every Task method Control calls is
   // registered in `task_port` (src/product/control/ownership.zig) as a
   // command, a query, a protocol entry or the migration remainder `other`.
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
   portCommands: 26,
-  portQueries: 88,
+  portQueries: 89,
   portProtocol: 9,
   portOther: 64,
   // G4: paths from the execution table, an owner callback or any function
@@ -58,8 +62,11 @@ const RATCHET = {
   // callbacks (21 -> 14). The scheduled launch's renewal and its failure
   // accounting became one Task method, so their two paths became one
   // (14 -> 13): the launch still changes Task inside Schedule's transaction,
-  // under `schedule_launch`, until PR 5.
-  g4ExceptionPaths: 13,
+  // under `schedule_launch`, until PR 5. PR 4 (S7): Task answers Session
+  // pressure inside its own create and drops a refused MCP selection there,
+  // so the launch's release of an idle Session and its second open are gone
+  // (13 -> 11).
+  g4ExceptionPaths: 11,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -197,6 +204,9 @@ const TASK_EXPORTS = [
   "writeSearchCursor",
   "CreateTaskInput",
   "PreparedCreate",
+  "ApprovalRequest",
+  "CreateEntry",
+  "CreateReport",
   "HandoffLink",
   "PreparedModelIntent",
   "ModelIntentError",

@@ -759,11 +759,7 @@ pub const TaskCreateInput = struct {
     approval_mode: ?ApprovalMode = null,
 };
 
-pub const TaskPermissionRequest = union(enum) {
-    interactive: ?ApprovalMode,
-    /// A Task a schedule creates, in the plan's approval mode.
-    noninteractive: ApprovalMode,
-};
+pub const TaskPermissionRequest = product_task.ApprovalRequest;
 
 pub const TaskWorkspaceRequest = union(enum) {
     manual: struct {
@@ -2043,7 +2039,6 @@ pub const Runtime = struct {
     assembling_snapshot: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     projection_history_epoch: u64 = 1,
     account_credentials: ?account_contract.AccessTokenProjection = null,
-    default_approval_mode: ApprovalMode = .auto_review,
     account_projection: account_projection.Projection,
     execution_generations: execution_state.Generations = .{},
     custom_providers: models_aggregate.Runtime,
@@ -4751,11 +4746,7 @@ pub const Runtime = struct {
         };
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         errdefer granted_skill_ids.deinit(self.allocator);
-        for (authority.snapshot.skills) |skill|
-            if (skill.enabled) try granted_skill_ids.append(
-                self.allocator,
-                skill.skill_id,
-            );
+        try catalog_snapshot.grantsFor(authority.snapshot, self.allocator, &granted_skill_ids);
         return .{
             .snapshot = authority.snapshot,
             .lease = authority.lease,
@@ -5135,12 +5126,7 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        const remembered_mode: ?ApprovalMode = switch (permission) {
-            .interactive => |mode| mode orelse self.default_approval_mode,
-            .noninteractive => null,
-        };
-        const previous_default_mode = self.default_approval_mode;
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -5151,8 +5137,6 @@ pub const Runtime = struct {
             .workspace => workspace_id,
         };
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
-        if (remembered_mode) |mode| self.default_approval_mode = mode;
-        errdefer self.default_approval_mode = previous_default_mode;
         try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
@@ -5267,7 +5251,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -5300,6 +5284,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
+        entry: task_runtime.CreateEntry,
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -5315,19 +5300,26 @@ pub const Runtime = struct {
         };
         var catalog_lease: ?*lifecycle.CatalogLease = null;
         const authority = if (self.skill.hasWorkspace(workspace_view.id)) try self.skill.workspaceCatalogAuthority(workspace_view.id, workspace_view.epoch) else .uninitialized;
+        const current: ?*const CatalogSnapshot = switch (authority) {
+            .ready, .degraded => |binding| binding.snapshot,
+            .loading, .uninitialized, .unavailable => null,
+        };
+        try catalog_snapshot.expectCatalog(
+            switch (authority) {
+                .ready => .ready,
+                .degraded => .degraded,
+                .loading => .loading,
+                .uninitialized => .uninitialized,
+                .unavailable => .unavailable,
+            },
+            if (current) |snapshot| snapshot.revision else "",
+            if (current) |snapshot| snapshot.selection_revision else null,
+            expected_skill_catalog_revision,
+            expected_skill_selection_revision,
+        );
         switch (authority) {
             .ready, .degraded => |binding| {
-                const current = binding.snapshot;
-                if (expected_skill_catalog_revision) |expected|
-                    if (!std.mem.eql(u8, expected, current.revision))
-                        return error.StaleCatalog;
-                if ((expected_skill_catalog_revision == null) !=
-                    (expected_skill_selection_revision == null))
-                    return error.StaleCatalog;
-                if (expected_skill_selection_revision) |expected|
-                    if (expected != current.selection_revision)
-                        return error.StaleCatalog;
-                pinned_catalog = try current.clone(
+                pinned_catalog = try binding.snapshot.clone(
                     self.allocator,
                     catalogSnapshotLimits(self.limits),
                     self.historyByteLimit() - self.projection_bytes,
@@ -5335,21 +5327,11 @@ pub const Runtime = struct {
                 self.projection_bytes += pinned_catalog.?.projected_bytes;
                 catalog_lease = binding.lease;
             },
-            .loading => if (expected_skill_catalog_revision != null)
-                return error.CatalogLoading,
-            .uninitialized, .unavailable => if (expected_skill_catalog_revision != null)
-                return error.CatalogUnavailable,
+            .loading, .uninitialized, .unavailable => {},
         }
-        if (expected_skill_catalog_revision == null and
-            expected_skill_selection_revision != null)
-            return error.StaleCatalog;
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         defer granted_skill_ids.deinit(self.allocator);
-        if (pinned_catalog) |*snapshot| for (snapshot.skills) |skill|
-            if (skill.enabled) try granted_skill_ids.append(
-                self.allocator,
-                skill.skill_id,
-            );
+        if (pinned_catalog) |*snapshot| try catalog_snapshot.grantsFor(snapshot, self.allocator, &granted_skill_ids);
         var source = (try resolveError(self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation))) orelse return error.ExecutionUnavailable;
         defer source.deinit();
         const credential_generation = source.input().credential_generation;
@@ -5358,14 +5340,6 @@ pub const Runtime = struct {
         defer execution.deinit();
         const execution_input = execution.input();
         try self.prepareTaskCredential(execution_input.projectedKey());
-        const permission_profile: PermissionProfile = switch (permission) {
-            .interactive => |mode| (mode orelse self.default_approval_mode).profile(),
-            .noninteractive => |mode| mode.profile(),
-        };
-        const permission_interaction: PermissionInteraction = switch (permission) {
-            .interactive => .interactive,
-            .noninteractive => .noninteractive,
-        };
         var order_preparation = if (workspace_view.kind == .manual)
             try self.workspace.prepareOrder(workspace_view.id)
         else
@@ -5377,9 +5351,8 @@ pub const Runtime = struct {
             .preparation = &order_preparation,
         };
         const mcp_admission = try self.taskMcpTarget();
-        var mcp_authority = taskMcpAuthorityFor(mcp_admission);
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
-        var task_input: task_runtime.CreateTaskInput = .{
+        const task_input: task_runtime.CreateTaskInput = .{
             .agent_runtime = self.agent_runtime.*,
             .durable_budget = durable_budget,
             .execution = execution_input,
@@ -5388,12 +5361,8 @@ pub const Runtime = struct {
             .model_ref = model_selection.target,
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
-            .permission_profile = permission_profile,
-            .permission_review_delegated = switch (permission) {
-                .interactive => |mode| (mode orelse self.default_approval_mode) == .auto_review,
-                .noninteractive => |mode| mode == .auto_review,
-            },
-            .permission_interaction = permission_interaction,
+            .approval = permission,
+            .entry = entry,
             .workspace_id = workspace_id,
             .workspace_epoch = workspace_view.epoch,
             .workspace_root = workspace_view.canonical_root,
@@ -5405,8 +5374,12 @@ pub const Runtime = struct {
             .skill_catalog = catalog_lease,
             .granted_skill_ids = granted_skill_ids.items,
             .mcp_selection = mcp_admission.selection,
-            .mcp_authority = mcp_authority,
+            .mcp_authority = taskMcpAuthorityFor(mcp_admission),
             .mcp_digest = mcp_admission.digest,
+            .empty_mcp_digest = mcp_runtime.emptyMembershipDigest(),
+            .idle_release_open = self.history_writer.gate(.checkpoint_detach) == .open and self.checkpoint_store != null and
+                self.checkpoint_store_health.load(.acquire) == .ready,
+            .close_notifier = self.taskRuntimeOperationEffects().worker.notifier,
             .pinned_catalog = &pinned_catalog,
             .max_workspace_bytes = self.limits.max_workspace_bytes,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -5427,26 +5400,16 @@ pub const Runtime = struct {
         const task_id = self.task_runtime.next_task_id;
         if (self.mcp) |*mcp| try mcp.retainTaskReference(task_id, task_input.mcp_selection);
         errdefer if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
-        const prepared = self.task_runtime.openTask(task_input) catch |err| switch (err) {
-            error.SessionCapacity => return self.sessionPressureError(null),
-            error.McpNotRefreshed, error.InvalidMcpSelection, error.StaleMcpSelection => retry: {
-                // Only an MCP-bearing candidate may lose its optional
-                // authority. A malformed null create is not recoverable here.
-                if (task_input.mcp_selection == null) return err;
-                self.recoverExpiredMcpCatalogNoFail();
-                if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
-                mcp_authority = .unavailable;
-                task_input.mcp_selection = null;
-                task_input.mcp_authority = mcp_authority;
-                task_input.mcp_digest = mcp_runtime.emptyMembershipDigest();
-                break :retry self.task_runtime.openTask(task_input) catch |retry_err| switch (retry_err) {
-                    error.SessionCapacity => return self.sessionPressureError(null),
-                    else => return retry_err,
-                };
-            },
-            else => return err,
-        };
-        return .{ .task = prepared, .order = order_preparation };
+        // Task decides what the create admits; Control executes what it
+        // reports, whether the create succeeded or not.
+        var report: task_runtime.CreateReport = .{};
+        const opened = self.task_runtime.openTask(task_input, &report);
+        if (report.mcp_dropped) {
+            self.recoverExpiredMcpCatalogNoFail();
+            if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
+        }
+        if (report.session_release_started) self.bumpRevision();
+        return .{ .task = try opened, .order = order_preparation };
     }
 
     fn createAutomaticTask(
@@ -5461,15 +5424,9 @@ pub const Runtime = struct {
         try self.validateNewTaskModelAdmission(model_selection);
         if ((expected_skill_catalog_revision == null) != (expected_skill_selection_revision == null))
             return error.StaleCatalog;
-        const personal_revision = if (expected_skill_catalog_revision) |expected| blk: {
+        const personal_revision = if (expected_skill_catalog_revision != null) blk: {
             const personal = self.skill.personalCatalogProjection();
-            switch (personal.availability) {
-                .ready, .degraded => {},
-                .loading => return error.CatalogLoading,
-                .uninitialized, .unavailable => return error.CatalogUnavailable,
-            }
-            if (!std.mem.eql(u8, personal.revision, expected) or personal.selection_revision != expected_skill_selection_revision)
-                return error.StaleCatalog;
+            try catalog_snapshot.expectCatalog(personal.availability, personal.revision, personal.selection_revision, expected_skill_catalog_revision, expected_skill_selection_revision);
             break :blk try self.allocator.dupe(u8, personal.revision);
         } else null;
         errdefer if (personal_revision) |revision| self.allocator.free(revision);
@@ -5502,7 +5459,7 @@ pub const Runtime = struct {
         // The catalog generation the due-time judgment admitted, under the
         // Task's own admission.
         const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true);
+        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
         var task_live = true;
         errdefer if (task_live) task.rollback(self);
         self.workspace.setAutomaticOwner(workspace.id, task.id());
@@ -5556,27 +5513,10 @@ pub const Runtime = struct {
         };
     }
 
-    fn releaseIdleTaskSession(self: *Runtime, except_task_id: ?u64) Error!bool {
-        if (self.history_writer.gate(.checkpoint_detach) != .open or self.checkpoint_store == null or
-            self.checkpoint_store_health.load(.acquire) != .ready) return false;
-        return self.task_runtime.releaseIdleSession(except_task_id, self.taskRuntimeOperationEffects().worker.notifier);
-    }
-
-    /// Only a Task still owning a live/closing Session can block capacity.
+    /// The Task whose failed Session close blocks capacity, for the Bridge
+    /// to name with `SessionReleaseFailed`.
     pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
         return self.task_runtime.sessionCloseBlockers().close_failed;
-    }
-
-    fn sessionPressureError(self: *Runtime, except_task_id: ?u64) Error {
-        const started = self.releaseIdleTaskSession(except_task_id) catch |err| return err;
-        if (started) {
-            self.bumpRevision();
-            return error.SessionReleasing;
-        }
-        const blockers = self.task_runtime.sessionCloseBlockers();
-        if (blockers.closing != null) return error.SessionReleasing;
-        if (blockers.close_failed != null) return error.SessionReleaseFailed;
-        return error.SessionCapacity;
     }
 
     /// The capability filters a restore takes from what its Session
@@ -6782,11 +6722,11 @@ pub const Runtime = struct {
     }
 
     pub fn defaultPermissionProfile(self: *const Runtime) PermissionProfile {
-        return self.default_approval_mode.profile();
+        return self.defaultApprovalMode().profile();
     }
 
     pub fn defaultApprovalMode(self: *const Runtime) ApprovalMode {
-        return self.default_approval_mode;
+        return self.task_runtime.defaultApprovalMode();
     }
 
     pub fn taskApprovalMode(self: *Runtime, task_id: u64) Error!ApprovalMode {
@@ -7917,8 +7857,8 @@ pub const Runtime = struct {
         else
             writer.writeAll("[]") catch return error.SnapshotTooLarge;
         writer.print(",\"defaultProfile\":\"{s}\",\"availableModes\":[\"manual\",\"auto_review\",\"full_access\"],\"defaultMode\":\"{s}\"}},\"account\":", .{
-            @tagName(self.default_approval_mode.profile()),
-            @tagName(self.default_approval_mode),
+            @tagName(self.defaultApprovalMode().profile()),
+            @tagName(self.defaultApprovalMode()),
         }) catch return error.SnapshotTooLarge;
         try self.writeAccount(writer, text);
         writer.writeAll(",\"updates\":") catch return error.SnapshotTooLarge;
@@ -8783,7 +8723,7 @@ pub const Runtime = struct {
         // Defaults are a preference, not history; an unreadable value falls
         // back instead of discarding every restorable record.
         const defaults = task_persistence.recoveredDefaults(recovered.value);
-        self.default_approval_mode = defaults.mode;
+        self.task_runtime.restoreApprovalDefault(defaults.mode);
         recovered.degraded = recovered.degraded or defaults.degraded;
         for (recovered.value.failures) |failure|
             try self.recordTaskFailure(failure.task_id, failure.recent_order, failure.reason);
@@ -8992,8 +8932,8 @@ pub const Runtime = struct {
                 .retained = task_frames.retained,
             },
             .state = .{
-                .default_permission_profile = @tagName(self.default_approval_mode.profile()),
-                .default_approval_mode = @tagName(self.default_approval_mode),
+                .default_permission_profile = @tagName(ApprovalMode.profile(task_frames.default_approval_mode)),
+                .default_approval_mode = @tagName(task_frames.default_approval_mode),
                 .next_workspace_id = identity.next_id,
                 .next_workspace_recent_order = identity.next_recent_order,
                 .next_task_id = task_frames.next_task_id,
