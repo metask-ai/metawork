@@ -2680,6 +2680,10 @@ const McpDeclarationRun = struct {
                 self.remembers = offered;
                 if (self.to_person) {
                     try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+                    // What the Renderer shows a card by, in the Task list and the
+                    // Task alike: no review in progress.
+                    try std.testing.expect(std.mem.indexOf(u8, page, "\"permissionReviewState\":\"needs_user\"") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, page, "\"permissionReviewState\":\"reviewing\"") == null);
                     try std.testing.expect(std.mem.indexOf(u8, page, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
                 }
                 try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
