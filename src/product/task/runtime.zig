@@ -10120,6 +10120,39 @@ test "a message that waited through a failed rebind to the Task's intent does no
     _ = runtime.settle(step.need.ticket, .{ .binding = .{ .refused = error.TaskBusy } }, leaves);
 }
 
+test "Product ownership: a Metask message's reason by gate is pinned (S6 table)" {
+    // What a message to a Task that uses Metask is held by, for each pair of
+    // Account and Models facts, pinned before PR 3 (S6) hands Task the pair
+    // itself. A row that changes is an intended behavior change and is listed
+    // in that PR. Control's consumers of the same pair are pinned in
+    // "Product ownership: Metask admissions by Account and Models ...".
+    const Row = struct { gate: ?protocol.MetaskGate, blocker: ?SendInputReason, epoch: ?u64 = null };
+    const rows = [_]Row{
+        .{ .gate = .{ .ready = 1 }, .blocker = null },
+        .{ .gate = .{ .account_wait = 4 }, .blocker = .metask_authorization_recovering, .epoch = 4 },
+        .{ .gate = .catalog_loading, .blocker = .models_catalog_loading },
+        .{ .gate = .catalog_failed, .blocker = .models_catalog_failed },
+        .{ .gate = .stop, .blocker = .metask_authorization_required },
+        .{ .gate = .absent, .blocker = .metask_authorization_required },
+        .{ .gate = null, .blocker = null },
+    };
+    var task = testModelIntentTask();
+    task.durable.model_intent = try task_state.ModelIntent.init(std.testing.allocator, .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" }, 1);
+    defer task.durable.model_intent.?.deinit(std.testing.allocator);
+    var authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available };
+    for (rows) |row| {
+        errdefer std.debug.print("gate {any}\n", .{row.gate});
+        authority.metask_gate = row.gate;
+        const input = metaskInput(&task, authority);
+        try std.testing.expectEqual(row.blocker, input.blocker);
+        try std.testing.expectEqual(row.epoch, input.recovery_epoch);
+    }
+    // A Task that does not use Metask is not held by it.
+    var custom = testModelIntentTask();
+    authority.metask_gate = .stop;
+    try std.testing.expectEqual(@as(?SendInputReason, null), metaskInput(&custom, authority).blocker);
+}
+
 test "Task queue logs a message's waits as they change and nothing after its Run starts" {
     // Drives the queue through the protocol as Control's driver does, with
     // scripted outcomes in place of the other owners.

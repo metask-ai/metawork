@@ -321,6 +321,102 @@ test "Product ownership: restore refusal dispositions by caller are pinned (S0 t
     }
 }
 
+// What each consumer answers for one Account sample and the Models answer for
+// the account it follows, pinned before PR 3 (S6) moves the Metask facts and
+// the binding plan into their owners (docs/plans/product-owner-architecture.md
+// §2.3, common issue 2). A row that changes is an intended behavior change and
+// is listed in that PR. A Task message's reason is Task's own table
+// ("Product ownership: a Metask message's reason by gate ...").
+const metask_gate_dispositions = struct {
+    const Catalog = enum { absent, loading, failed, ready };
+    const Row = struct {
+        account: account_contract.Authorization,
+        catalog: Catalog,
+        gate: product_task.protocol.MetaskGate,
+        /// What a due Scheduled Task on the fixture's Metask model does.
+        schedule: std.meta.Tag(product_schedule.Admission),
+        /// What a new Task on the fixture's Metask model is refused with.
+        new_task: ?Error,
+        /// What the model menu offers a Task whose intent is Metask's.
+        selection: @typeInfo(@TypeOf(models_aggregate.Runtime.selectionCatalogAvailability)).@"fn".return_type.?,
+        /// What choosing the Metask model for an open Task is refused with.
+        /// It asks Models for the exact choice and never asks Account.
+        select: ?Error,
+    };
+    const signed_in: account_contract.Authorization = .{ .available = .{ .account_id = "account-1", .generation = 1 } };
+    const rows = [_]Row{
+        .{ .account = signed_in, .catalog = .ready, .gate = .{ .ready = 1 }, .schedule = .run, .new_task = null, .selection = .available, .select = null },
+        .{ .account = signed_in, .catalog = .loading, .gate = .catalog_loading, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_loading, .select = error.ModelSelectionChanged },
+        .{ .account = signed_in, .catalog = .failed, .gate = .catalog_failed, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged },
+        .{ .account = signed_in, .catalog = .absent, .gate = .absent, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged },
+        .{ .account = .{ .checking = 4 }, .catalog = .ready, .gate = .{ .account_wait = 4 }, .schedule = .wait, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null },
+        .{ .account = .signed_out, .catalog = .ready, .gate = .stop, .schedule = .hold, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null },
+    };
+
+    /// Puts the fixture's Models into `catalog` for the Metask account.
+    fn arrange(fixture: *MetaskScheduleFixture, catalog: Catalog) !void {
+        const generation = models_aggregate.TestSupport.shared_credentials.generation;
+        switch (catalog) {
+            .absent => {},
+            .ready => try fixture.loadCatalog("token-a"),
+            .loading, .failed => {
+                const control = &fixture.control;
+                models_aggregate.TestSupport.useSharedCredentials(&control.custom_providers, "account-1", "token-a");
+                _ = control.followMetaskPrincipal("account-1", generation);
+                const id = switch (control.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = generation } }, 0).outcome) {
+                    .started => |value| value,
+                    .skipped, .rejected => return error.TestUnexpectedResult,
+                };
+                if (catalog == .failed) _ = control.failMetaskCatalogRequest(id, .{ .code = .catalog_unavailable, .retryable = false }, 0);
+            },
+        }
+    }
+};
+
+test "Product ownership: Metask admissions by Account and Models are pinned (S6 table)" {
+    const metask_model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    for (metask_gate_dispositions.rows) |row| {
+        errdefer std.debug.print("metask row {s} {s}\n", .{ @tagName(row.account), @tagName(row.catalog) });
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const control = &fixture.control;
+        try metask_gate_dispositions.arrange(&fixture, row.catalog);
+        // The selection a person makes while the catalog is ready; later
+        // states keep it.
+        const found: ?models_aggregate.Present = switch (control.custom_providers.lookup(metask_model, .current)) {
+            .present => |value| value,
+            .source_changed, .not_ready, .missing => null,
+        };
+        var account: TestAccount = .{ .value = row.account };
+        control.setAccountAuthorization(account.query());
+        try std.testing.expectEqualDeep(@as(?product_task.protocol.MetaskGate, row.gate), control.metaskGate(control.metaskUse()));
+        const binding: product_schedule.ModelBinding = .{
+            .model_ref = metask_model,
+            .source_generation = if (found) |value| value.target.source_generation else 1,
+            .protocol = if (found) |value| value.target.protocol else .anthropic_messages,
+        };
+        try std.testing.expectEqual(row.schedule, std.meta.activeTag(control.scheduleAdmission(control.metaskUse(), binding)));
+        const selection: NewTaskModelSelectionInput = .{
+            .target = metask_model,
+            .expected_source_generation = if (found) |value| value.target.source_generation else 1,
+            .expected_catalog_generation = if (found) |value| value.catalog_generation else 1,
+        };
+        if (row.new_task) |refused|
+            try std.testing.expectError(refused, control.validateNewTaskModelAdmission(selection))
+        else
+            try control.validateNewTaskModelAdmission(selection);
+        try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view(), models_contract.metask_source_id));
+        const select = control.selectTaskModel(3, .{
+            .expected_selection_revision = if (control.task_runtime.modelFacts(3).?.intent) |intent| intent.revision else 0,
+            .target = metask_model,
+            .expected_source_generation = selection.expected_source_generation,
+            .expected_catalog_generation = selection.expected_catalog_generation,
+        });
+        if (row.select) |refused| try std.testing.expectError(refused, select) else _ = try select;
+    }
+}
+
 pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {
     return .{
         .max_workspaces = @max(workspace_slots, std.math.maxInt(u32)),
