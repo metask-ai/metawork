@@ -154,11 +154,16 @@ pub const Command = union(enum) {
     cancel: Job,
 };
 
+/// Application's name for one published generation of the component. Product
+/// only carries it back to ask for that generation's interpreter (`Jobs`).
+pub const Generation = [43]u8;
+
 /// How a job ended.
 pub const Result = union(enum) {
     /// Nothing is published.
     absent,
-    ready,
+    /// The generation that verified.
+    ready: Generation,
     repair: Failure,
     failed: Failure,
     cancelled,
@@ -196,6 +201,15 @@ pub const Answer = struct {
     command: ?Command = null,
 };
 
+/// How Product Control reaches the jobs Application runs, on the main thread.
+pub const Jobs = struct {
+    context: *anyopaque,
+    run_fn: *const fn (*anyopaque, Command) void,
+    /// The absolute path of `generation`'s interpreter, written to `buffer`.
+    /// Null unless it is the generation Application last verified.
+    interpreter_fn: *const fn (*anyopaque, Generation, []u8) ?[]const u8,
+};
+
 /// The component's state and the user's actions on it. It runs on the main
 /// thread and does no I/O: Application runs each job it starts and reports
 /// back by job id.
@@ -209,6 +223,8 @@ pub const Runtime = struct {
     job: ?Job = null,
     kind: enum { recover, install } = .recover,
     next: Job = 1,
+    /// The generation the last job verified, while the component is ready.
+    verified: ?Generation = null,
 
     pub fn recover(self: *Runtime, description: Description) Command {
         std.debug.assert(self.job == null);
@@ -243,6 +259,7 @@ pub const Runtime = struct {
         self.view.phase = .downloading;
         self.view.reason = null;
         self.view.received = 0;
+        self.verified = null;
         // Installing and repairing keep a published generation that verifies
         // in full; only reinstalling always assembles a new one.
         return .{ .accepted = true, .command = .{ .install = .{ .job = self.begin(), .reuse = action != .reinstall } } };
@@ -259,6 +276,7 @@ pub const Runtime = struct {
             .progress => |bytes| self.view.received = @min(bytes, self.view.bytes),
             .finished => |result| {
                 self.job = null;
+                self.verified = if (result == .ready) result.ready else null;
                 self.view.reason = switch (result) {
                     .repair, .failed => |reason| reason,
                     else => null,
@@ -273,6 +291,11 @@ pub const Runtime = struct {
             },
         }
         return true;
+    }
+
+    /// The generation to run while the component is ready.
+    pub fn ready(self: *const Runtime) ?Generation {
+        return if (self.view.phase == .ready) self.verified else null;
     }
 
     /// Valid while the Runtime is neither changed nor moved.
@@ -292,6 +315,7 @@ pub const Runtime = struct {
 };
 
 const test_description: Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 1000, .installed_bytes = 4000 };
+const test_generation: Generation = ("generation-" ++ "a" ** 32).*;
 
 fn testLock(a: std.mem.Allocator, schema: []const u8, version: []const u8) ![]const u8 {
     const runtime = "cpython-3.14.11+20261211-x-install_only_stripped.tar.gz";
@@ -373,20 +397,27 @@ test "Office component installation runs once per revision and reports progress"
     try std.testing.expect(runtime.report(job, .{ .stage = .installing }));
     try std.testing.expect(runtime.report(job, .{ .stage = .ready })); // not a stage: ignored
     try std.testing.expectEqual(Phase.installing, runtime.snapshot().phase);
-    try std.testing.expect(runtime.report(job, .{ .finished = .ready }));
+    try std.testing.expectEqual(@as(?Generation, null), runtime.ready());
+    try std.testing.expect(runtime.report(job, .{ .finished = .{ .ready = test_generation } }));
     try std.testing.expectEqual(Phase.ready, runtime.snapshot().phase);
+    // The generation that verified is the one to run.
+    try std.testing.expectEqualStrings(&test_generation, &runtime.ready().?);
     // A stale revision is refused; reinstalling the current one starts anew.
     try std.testing.expect(!runtime.request(revision, .reinstall).accepted);
     const reinstall = runtime.request(runtime.snapshot().revision, .reinstall);
     try std.testing.expect(reinstall.command.?.install.job != job);
     try std.testing.expect(!reinstall.command.?.install.reuse);
+    // While it runs, and after it fails, nothing is offered to run.
+    try std.testing.expectEqual(@as(?Generation, null), runtime.ready());
+    try std.testing.expect(runtime.report(reinstall.command.?.install.job, .{ .finished = .{ .failed = .network } }));
+    try std.testing.expectEqual(@as(?Generation, null), runtime.ready());
 }
 
 test "Office component drops reports for any job but the current one" {
     var runtime = testRuntime();
     const recovery = runtime.recover(test_description).recover;
     _ = runtime.report(recovery, .{ .finished = .absent });
-    try std.testing.expect(!runtime.report(recovery, .{ .finished = .ready }));
+    try std.testing.expect(!runtime.report(recovery, .{ .finished = .{ .ready = test_generation } }));
     try std.testing.expectEqual(Phase.not_installed, runtime.snapshot().phase);
     const first = runtime.request(runtime.snapshot().revision, .install).command.?.install.job;
     _ = runtime.report(first, .{ .finished = .{ .failed = .network } });
@@ -394,12 +425,12 @@ test "Office component drops reports for any job but the current one" {
     // The first job's late reports neither move nor end the second one.
     try std.testing.expect(!runtime.report(first, .{ .stage = .installing }));
     try std.testing.expect(!runtime.report(first, .{ .progress = 900 }));
-    try std.testing.expect(!runtime.report(first, .{ .finished = .ready }));
+    try std.testing.expect(!runtime.report(first, .{ .finished = .{ .ready = test_generation } }));
     try std.testing.expectEqual(Phase.downloading, runtime.snapshot().phase);
     try std.testing.expectEqual(@as(u64, 0), runtime.snapshot().received);
     try std.testing.expect(runtime.report(second, .{ .finished = .cancelled }));
     try std.testing.expectEqual(Phase.cancelled, runtime.snapshot().phase);
-    try std.testing.expect(!runtime.report(999, .{ .finished = .ready }));
+    try std.testing.expect(!runtime.report(999, .{ .finished = .{ .ready = test_generation } }));
 }
 
 test "Office component cancellation is idempotent and never moves a finished job back" {
@@ -417,7 +448,7 @@ test "Office component cancellation is idempotent and never moves a finished job
     }
     try std.testing.expect(!runtime.request(current -% 1, .cancel).accepted);
     // The job committed before the cancellation reached it.
-    try std.testing.expect(runtime.report(job, .{ .finished = .ready }));
+    try std.testing.expect(runtime.report(job, .{ .finished = .{ .ready = test_generation } }));
     for (0..2) |_| {
         const late = runtime.request(current, .cancel);
         try std.testing.expect(!late.accepted);

@@ -10991,9 +10991,9 @@ test "Office component state lives in Control and is logged as it changes" {
     const answer = management.request_fn(management.context, 20, control.office_python.snapshot().revision, .repair);
     try std.testing.expect(answer.accepted);
     const job = answer.command.?.install.job;
-    management.report_fn(management.context, 25, job + 1, .{ .finished = .ready }); // not the current job
+    management.report_fn(management.context, 25, job + 1, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }); // not the current job
     try std.testing.expectEqual(office_component.Phase.downloading, control.office_python.snapshot().phase);
-    management.report_fn(management.context, 520, job, .{ .finished = .ready });
+    management.report_fn(management.context, 520, job, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } });
     try std.testing.expectEqual(office_component.Phase.ready, control.office_python.snapshot().phase);
     try records.expect(2, .@"component.state_changed", .info, .{
         .stage = "ready",
