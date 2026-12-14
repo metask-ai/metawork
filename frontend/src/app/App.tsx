@@ -283,11 +283,7 @@ import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { useNavigation } from "./navigation.ts";
-import { modelOptionId } from "../stores/new-task-model-selection.ts";
-import {
-  taskModelCandidates,
-  taskModelSelectionPolicy,
-} from "./task-model-selection.ts";
+import { taskModelSelectionState } from "./task-model-selection.ts";
 import { AttachmentRemovalCoordinator } from "./attachment-removal.ts";
 import {
   metaskAdmission,
@@ -1785,25 +1781,17 @@ function AppContent() {
     (provider) => provider.id === "metask",
   );
   const taskIntent = activeTask?.modelIntent;
-  const taskModelOptions = taskModelCandidates(
-    snapshot.models,
-    taskIntent?.modelRef ?? null,
+  const taskModelState = taskModelSelectionState(
+    activeTask,
+    newTaskModelState.options,
   );
-  const displayedTaskModelId = taskIntent
-    ? modelOptionId(taskIntent.modelRef)
-    : "";
-  const taskModelOption = taskModelOptions.find(
-    (option) => option.selectionId === displayedTaskModelId,
+  const { options: modelOptions, selectedModelId } = newTaskDraftActive
+    ? newTaskModelState
+    : taskModelState;
+  const composerModelOption = modelOptions.find(
+    (option) => option.selectionId === selectedModelId,
   );
-  const composerModelMetadata = newTaskDraftActive
-    ? newTaskModelState.selectedMetadata
-    : (taskModelOption?.metadata ?? null);
-  // The effort choice belongs to the model, so a draft and a Task read the same.
-  const composerModelOption = newTaskDraftActive
-    ? newTaskModelState.options.find(
-        (option) => option.selectionId === newTaskModelState.selectedModelId,
-      )
-    : taskModelOption;
+  const composerModelMetadata = composerModelOption?.metadata;
   const imageDeclaredUnsupported =
     composerDraft.kind === "multimodal" &&
     composerModelMetadata?.capabilities.imageInput === false &&
@@ -1967,7 +1955,6 @@ function AppContent() {
     : activeTask
       ? activeTask.binding.model
       : selectedModelLabel;
-  const taskModelPolicy = taskModelSelectionPolicy(activeTask);
   // The Host result is already committed. A failed follow-up refresh is
   // published by the connection owner, never reported as a failed operation.
   async function refreshCommittedView() {
@@ -2309,7 +2296,7 @@ function AppContent() {
   }
   async function selectModelForTask(selectionId: string) {
     const task = activeTask;
-    const option = taskModelOptions.find(
+    const option = taskModelState.options.find(
       (option) => option.selectionId === selectionId,
     );
     if (!task || !option || bridgeUnavailable) return;
@@ -2321,7 +2308,7 @@ function AppContent() {
   }
   async function sendTaskModelChoice(
     task: NonNullable<typeof activeTask>,
-    option: (typeof taskModelOptions)[number],
+    option: (typeof taskModelState.options)[number],
   ) {
     const feedbackToken = beginOperationFeedback(`task-model:${task.id}`, {
       scope: "task",
@@ -4301,37 +4288,26 @@ function AppContent() {
               : selectedModelLabel
             : taskModelLabel || null
         }
-        modelOptions={
-          newTaskDraftActive
-            ? newTaskModelState.options
-            : taskModelPolicy.showsSelector
-              ? taskModelOptions
-              : []
-        }
-        selectedModelId={
-          newTaskDraftActive
-            ? newTaskModelState.selectedModelId
-            : displayedTaskModelId
-        }
+        modelOptions={modelOptions}
+        selectedModelId={selectedModelId}
         modelEditable={
           newTaskDraftActive
             ? newTaskModelState.editable &&
               !taskIdentityPending &&
               !handoffLocked
-            : taskModelPolicy.showsSelector
+            : taskModelState.showsSelector
         }
         modelSelectionDisabled={
           handoffLocked ||
           bridgeUnavailable ||
-          (newTaskDraftActive
-            ? newTaskModelState.options.length === 0
-            : taskModelOptions.length === 0 || !taskModelPolicy.selectable)
+          modelOptions.length === 0 ||
+          (!newTaskDraftActive && !taskModelState.selectable)
         }
         modelSelectionPending={
           newTaskDraftActive
-            ? newTaskModelState.options.length === 0 &&
+            ? modelOptions.length === 0 &&
               snapshot.models.operation === "refreshing_catalog"
-            : taskModelPolicy.pending
+            : taskModelState.pending
         }
         modelContextTitle={
           modelSetup.notice
@@ -4345,8 +4321,7 @@ function AppContent() {
                 : newTaskDraftActive
                   ? undefined
                   : t(
-                      taskModelPolicy.selectable &&
-                        taskModelOptions.length === 0
+                      taskModelState.selectable && modelOptions.length === 0
                         ? "settings.task_model_catalog_unavailable"
                         : taskModelSelectionMessageId(
                             activeTask?.modelSelectionAvailability,

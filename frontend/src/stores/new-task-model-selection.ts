@@ -47,7 +47,6 @@ export type NewTaskModelSelectionState = {
   options: NewTaskModelOption[];
   selectedModelId: string;
   selectedModelLabel: string;
-  selectedMetadata: ModelMetadata | null;
   intent: NewTaskModelSelectionIntent | null;
 };
 
@@ -129,7 +128,6 @@ export function newTaskModelSelectionState(
       : selected
         ? modelDisplayLabel(models, selected)
         : "",
-    selectedMetadata: selectedOption?.metadata ?? null,
     intent,
   };
 }

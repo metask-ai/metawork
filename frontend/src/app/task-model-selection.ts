@@ -1,5 +1,8 @@
-import { readyModelOptions } from "../stores/new-task-model-selection.ts";
-import type { ModelsView, ModelRef, TaskView } from "../contracts/contracts.ts";
+import {
+  modelOptionId,
+  type NewTaskModelOption,
+} from "../stores/new-task-model-selection.ts";
+import type { TaskView } from "../contracts/contracts.ts";
 
 export type TaskModelSelectionPolicy = {
   showsSelector: boolean;
@@ -25,13 +28,17 @@ export function taskModelSelectionPolicy(
   }
 }
 
-/** Missing historical sources require an explicit choice, never inference. */
-export function taskModelCandidates(
-  models: ModelsView,
-  intent: ModelRef | null,
+/** Share the draft's catalog, never its selection or starting preference. */
+export function taskModelSelectionState(
+  task: TaskView | null,
+  options: NewTaskModelOption[],
 ) {
-  const sources = [...models.providers, ...models.customProviders];
-  if (intent && sources.some((provider) => provider.id === intent.sourceId))
-    return readyModelOptions(models, intent.sourceId);
-  return sources.flatMap((provider) => readyModelOptions(models, provider.id));
+  const policy = taskModelSelectionPolicy(task);
+  return {
+    ...policy,
+    options: policy.showsSelector ? options : [],
+    selectedModelId: task?.modelIntent
+      ? modelOptionId(task.modelIntent.modelRef)
+      : "",
+  };
 }
