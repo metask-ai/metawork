@@ -475,15 +475,21 @@ pub const State = struct {
         errdefer enablement_store.deinit();
         // A store read in an earlier schema is written back once in the
         // current one, so the old schema stops being read at the next start.
-        if (enablement_health == .ready and !enablement_abandoned and configuration.enablement.restored_bytes != null) {
-            const output = try allocator.alloc(u8, enablement.max_store_bytes);
+        // The old bytes still decode to the same store, so a write that fails
+        // only logs, the store stays ready and the next start tries again.
+        if (enablement_health == .ready and !enablement_abandoned and configuration.enablement.restored_bytes != null) rewrite: {
+            const restored = configuration.enablement.restored_bytes.?;
+            const output = allocator.alloc(u8, enablement.max_store_bytes) catch |err| {
+                noteRewriteFailed(configuration.log_sink, err);
+                break :rewrite;
+            };
             defer allocator.free(output);
-            const bytes = try enablement.encode(output, &enablement_store);
-            if (!std.mem.eql(u8, bytes, configuration.enablement.restored_bytes.?))
-                configuration.enablement.file_store.?.commit(bytes) catch |err| {
-                    log.storageHealthChanged(configuration.log_sink, .skills, enablement_health, .write_failed, log.storageFailureOrigin(err));
-                    enablement_health = .write_failed;
-                };
+            const bytes = enablement.encode(output, &enablement_store) catch |err| {
+                noteRewriteFailed(configuration.log_sink, err);
+                break :rewrite;
+            };
+            if (std.mem.eql(u8, bytes, restored)) break :rewrite;
+            configuration.enablement.file_store.?.commit(bytes) catch |err| noteRewriteFailed(configuration.log_sink, err);
         }
         return .{
             .inventory = if (transactions == null) inventory else null,
@@ -495,6 +501,10 @@ pub const State = struct {
             .enablement_health = enablement_health,
             .staging_root = staging_root,
         };
+    }
+
+    fn noteRewriteFailed(sink: ?log.Sink, err: anyerror) void {
+        if (sink) |observer| observer.record(.warn, .@"storage.rewrite_failed", .{ .store = log.Store.skills, .kind = .enablement, .reason = err, .origin = log.storageFailureOrigin(err) });
     }
 
     pub fn deinit(
@@ -622,6 +632,43 @@ test "an enablement store read in an earlier schema is written back once in the 
         try std.testing.expectEqualStrings(current, bytes);
     }
     try std.testing.expectEqual(0, records.count);
+}
+
+test "an enablement store that cannot be written back stays ready and is written at the next start" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var storage = std.testing.tmpDir(.{});
+    defer storage.cleanup();
+    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    const earlier = "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}";
+    // A directory in the file's place refuses the write.
+    try storage.dir.createDir(std.testing.io, enablement.file_name, .default_dir);
+    var records: log.testing.Records = .{};
+    {
+        var value = try State.init(std.testing.io, std.testing.allocator, .{
+            .log_sink = records.sink(),
+            .enablement = .{ .file_store = &file_store, .restored_bytes = earlier },
+        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+        try std.testing.expect(!value.enablement_store.isUserEnabled("review"));
+    }
+    try std.testing.expectEqual(1, records.count);
+    try std.testing.expectEqual(log.Event.@"storage.rewrite_failed", records.entries[0].event);
+    try storage.dir.deleteDir(std.testing.io, enablement.file_name);
+    {
+        var value = try State.init(std.testing.io, std.testing.allocator, .{
+            .log_sink = records.sink(),
+            .enablement = .{ .file_store = &file_store, .restored_bytes = earlier },
+        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+    }
+    try std.testing.expectEqual(1, records.count);
+    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "{\"schema\":2,"));
 }
 
 test "failed abandoned management replacement remains corrupt" {
