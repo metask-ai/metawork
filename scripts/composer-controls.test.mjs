@@ -3067,6 +3067,30 @@ test("Composer reports failed history reads and permits an explicit retry", asyn
   await waitFor(() => assert.equal(composer.textarea.value, "recovered"));
 });
 
+test("model picker separates add and management without selecting a model or submitting the draft", async () => {
+  const calls = [];
+  const composer = renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [{ selectionId: "alpha", displayName: "Alpha" }],
+    modelMenuActions: {
+      add: () => calls.push("add"),
+      manage: () => calls.push("manage"),
+    },
+    onSelectModel: () => calls.push("select"),
+  });
+  const user = userEvent.setup({ document });
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  for (const name of ["Configure custom models", "Manage"]) {
+    await user.click(trigger);
+    await user.click(await screen.findByRole("button", { name, exact: true }));
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  }
+  assert.deepEqual(calls, ["add", "manage"]);
+  assert.equal(composer.submissions(), 0);
+});
+
 test("Task model trigger keeps the model name when the selection leaves the catalog", () => {
   for (const options of [
     [],
@@ -5564,28 +5588,4 @@ test("Model picker details show only the name and Host-declared inputs without s
   await waitFor(() => assert.deepEqual(choices, ["beta"]));
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, trigger);
-});
-
-test("model picker separates add and management without selecting a model or submitting the draft", async () => {
-  const calls = [];
-  const composer = renderComposer({
-    modelEditable: true,
-    modelLabel: "Alpha",
-    selectedModelId: "alpha",
-    modelOptions: [{ selectionId: "alpha", displayName: "Alpha" }],
-    modelMenuActions: {
-      add: () => calls.push("add"),
-      manage: () => calls.push("manage"),
-    },
-    onSelectModel: () => calls.push("select"),
-  });
-  const user = userEvent.setup({ document });
-  const trigger = screen.getByRole("combobox", { name: "Model" });
-  for (const name of ["Configure custom models", "Manage"]) {
-    await user.click(trigger);
-    await user.click(await screen.findByRole("button", { name, exact: true }));
-    assert.equal(trigger.getAttribute("aria-expanded"), "false");
-  }
-  assert.deepEqual(calls, ["add", "manage"]);
-  assert.equal(composer.submissions(), 0);
 });
