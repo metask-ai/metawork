@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { CodeBlock, Intervention } from "../../components/ai/index.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -39,6 +45,7 @@ type ApprovalPanelProps = {
     | "restorePermission"
     | "permissionReviewState"
     | "permissionReviewExplanation"
+    | "permissionReviewStartedAtUnixMs"
     | "approvalMode"
   >;
   busy: boolean;
@@ -46,12 +53,44 @@ type ApprovalPanelProps = {
   respond: (payload: UiResponsePayload) => void;
 };
 
-export function ApprovalPanel(props: ApprovalPanelProps) {
-  if (props.task.permissionReviewState === "reviewing") return null;
-  return <ApprovalPanelContent {...props} />;
+/** Whole seconds since the Host began the review, by the wall clock now. */
+export function reviewElapsedSeconds(startedAtUnixMs: string, now: number) {
+  return Math.max(0, Math.floor((now - Number(startedAtUnixMs)) / 1000));
 }
 
-function ApprovalPanelContent({
+/**
+ * The review under way, with the seconds it has run. The seconds tick for
+ * the eye only: a screen reader hears the review start, not every second.
+ */
+function ReviewingStatus({
+  startedAtUnixMs,
+}: {
+  startedAtUnixMs: string | null;
+}) {
+  const { t } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAtUnixMs === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAtUnixMs]);
+  return (
+    <p className="approval-reviewing" role="status" aria-live="polite">
+      <span className="sr-only">{t("approval.reviewing_status")}</span>
+      <span aria-hidden="true">
+        {startedAtUnixMs === null
+          ? t("approval.reviewing_status")
+          : t("approval.reviewing", {
+              seconds: reviewElapsedSeconds(startedAtUnixMs, now),
+            })}
+      </span>
+    </p>
+  );
+}
+
+// Shown while the reviewer holds the request too: a person may decide first.
+export function ApprovalPanel({
   pending,
   task,
   busy,
@@ -279,6 +318,12 @@ function ApprovalPanelContent({
         }
         status={status}
       >
+        {task.permissionReviewState === "reviewing" && (
+          <ReviewingStatus
+            // Older test objects may lack it; the Host always sends it.
+            startedAtUnixMs={task.permissionReviewStartedAtUnixMs ?? null}
+          />
+        )}
         {pending.previousPolicy && (
           <p role="status">{t("approval.previous_policy")}</p>
         )}

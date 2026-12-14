@@ -7387,7 +7387,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-purpose,
 .approval-target,
 .approval-concern,
-.approval-unavailable {
+.approval-unavailable,
+.approval-reviewing {
   margin: 0;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -7403,7 +7404,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-purpose > span,
 .approval-concern > span,
 .approval-target,
-.approval-unavailable {
+.approval-unavailable,
+.approval-reviewing {
   color: var(--ui-content-muted);
   font-size: var(--text-label);
 }
@@ -7576,6 +7578,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-frame[data-layout="vertical"] .approval-target,
 .approval-frame[data-layout="vertical"] .approval-concern,
 .approval-frame[data-layout="vertical"] .approval-unavailable,
+.approval-frame[data-layout="vertical"] .approval-reviewing,
 .approval-frame[data-layout="vertical"] .approval-session-scope {
   text-align: center;
 }

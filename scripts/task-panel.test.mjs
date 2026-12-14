@@ -859,7 +859,7 @@ test("Run process distinguishes automatic review from manual attention in both l
   }
 });
 
-test("Task only renders a permission card when the current request needs a user", () => {
+test("Task renders the permission card whenever a request waits, automatic review included", () => {
   const waiting = run({
     phase: "waiting_ui",
     activity: { kind: "waiting_user" },
@@ -883,7 +883,7 @@ test("Task only renders a permission card when the current request needs a user"
     unattendedDeadlineUnixMs: null,
   };
   for (const [approvalMode, permissionReviewState, visible] of [
-    ["auto_review", "reviewing", false],
+    ["auto_review", "reviewing", true],
     ["auto_review", "needs_user", true],
     ["manual", "idle", true],
     ["full_access", "idle", true],
@@ -931,7 +931,7 @@ test("Task only renders a permission card when the current request needs a user"
       );
       assert.ok(document.body.textContent.includes(pendingUi.args));
     }
-    if (!visible) {
+    if (permissionReviewState === "reviewing") {
       assert.ok(screen.getByText("Automatic review"));
       assert.equal(
         document
@@ -939,7 +939,8 @@ test("Task only renders a permission card when the current request needs a user"
           .getAttribute("aria-live"),
         "polite",
       );
-    }
+      assert.ok(document.querySelector(".approval-reviewing"));
+    } else assert.equal(document.querySelector(".approval-reviewing"), null);
     cleanup();
   }
 });
@@ -6924,25 +6925,83 @@ test("permission actions remeasure card width and option text without changing t
   }
 });
 
-test("ApprovalPanel does not expose an intervention during automatic review", () => {
-  const markup = renderToStaticMarkup(
-    localizedView(
-      createElement(ApprovalPanel, {
-        pending: {},
-        task: {
-          uiHistory: [],
-          restorePermission: null,
-          permissionReviewState: "reviewing",
-        },
-        busy: false,
-        responsePhase: "idle",
-        respond() {
-          assert.fail("automatic review must not render manual actions");
-        },
-      }),
-    ),
-  );
-  assert.equal(markup, "");
+test("ApprovalPanel shows the review under way and its seconds, and takes an answer during it", (ctx) => {
+  const started = Date.UTC(2026, 11, 14, 9, 0, 0);
+  ctx.mock.timers.enable({
+    apis: ["setInterval", "Date"],
+    now: started + 2400,
+  });
+  const pending = {
+    requestId: "request-review",
+    runId: "7",
+    order: "1",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    presentation: { kind: "command", command: "git status", description: "" },
+    args: '{"command":"git status"}',
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest-review",
+    candidate: null,
+    availableChoices: ["deny_once", "allow_once"],
+    unattendedDeadlineUnixMs: null,
+  };
+  for (const [locale, at, later, spoken, allow] of [
+    [
+      "en-US",
+      "Automatic review in progress · 2s. You can also decide now.",
+      "Automatic review in progress · 3s. You can also decide now.",
+      "Automatic review in progress. You can also decide now.",
+      "Allow once",
+    ],
+    [
+      "zh-CN",
+      "自动审核中 · 已用 2 秒。你也可以直接决定。",
+      "自动审核中 · 已用 3 秒。你也可以直接决定。",
+      "自动审核中。你也可以直接决定。",
+      "允许一次",
+    ],
+  ]) {
+    const responses = [];
+    render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending,
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            approvalMode: "auto_review",
+            permissionReviewState: "reviewing",
+            permissionReviewExplanation: null,
+            permissionReviewStartedAtUnixMs: String(started),
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond: (payload) => responses.push(payload),
+        }),
+        locale,
+      ),
+    );
+    const status = document.querySelector(".approval-reviewing");
+    assert.equal(status.getAttribute("role"), "status");
+    // The seconds are for the eye: what a screen reader hears stays put.
+    assert.equal(status.querySelector(".sr-only").textContent, spoken);
+    const shown = status.querySelector('[aria-hidden="true"]');
+    assert.equal(shown.textContent, at);
+    act(() => ctx.mock.timers.tick(1000));
+    assert.equal(shown.textContent, later);
+    assert.equal(status.querySelector(".sr-only").textContent, spoken);
+    const button = screen.getByRole("button", { name: allow });
+    assert.equal(button.disabled, false);
+    fireEvent.click(button);
+    assert.deepEqual(responses, [
+      { kind: "permission", permission: "allow_once" },
+    ]);
+    cleanup();
+    ctx.mock.timers.setTime(started + 2400);
+  }
 });
 
 test("permission intervention never exposes internal Run identity", () => {
@@ -10416,14 +10475,19 @@ test("App attention only locates the original approval in docked and overlay lay
     await act(async () => publish());
     await screen.findAllByText("Automatic review");
     assert.equal(screen.queryByText("Your confirmation"), null);
+    // Under review the card shows and takes an answer, but nothing calls
+    // for attention: the Host signals it only once a person is needed.
     assert.equal(
       screen.queryByRole("button", { name: "Needs your attention" }),
       null,
     );
-    assert.equal(document.querySelector("#ui-request-request-1"), null);
-    assert.equal(document.querySelector(".ai-exchange-intervention"), null);
-    assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
-    assert.equal(screen.queryByRole("button", { name: "Allow once" }), null);
+    assert.ok(document.querySelector("#ui-request-request-1"));
+    assert.ok(document.querySelector(".approval-reviewing"));
+    assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
+    assert.equal(
+      screen.getByRole("button", { name: "Allow once" }).disabled,
+      false,
+    );
     assertTaskPanelShellHidden();
     assert.ok(document.activeElement === info);
     snapshot.tasks[0].permissionReviewState = "needs_user";

@@ -1894,6 +1894,10 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
+  "approval.reviewing":
+    "Automatic review in progress · {seconds}s. You can also decide now.",
+  "approval.reviewing_status":
+    "Automatic review in progress. You can also decide now.",
   "approval.tool_not_run": "{tool} did not run because you denied permission.",
   "approval.operation_not_run":
     "The operation did not run because you denied permission.",

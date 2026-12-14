@@ -1453,7 +1453,6 @@ export function TaskContent({
               pendingUi={
                 isCurrent &&
                 task.pendingUi &&
-                task.permissionReviewState !== "reviewing" &&
                 renderPendingUi({
                   taskId: task.id,
                   task,

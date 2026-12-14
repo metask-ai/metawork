@@ -1675,6 +1675,8 @@ export const zhCN: Record<MessageId, string> = {
   "approval.action.web_fetch": "是否授权访问这个网址？",
   "approval.manual_mode": "当前为人工审批模式，请确认本次操作。",
   "approval.confirm_request": "请确认是否继续执行本次操作。",
+  "approval.reviewing": "自动审核中 · 已用 {seconds} 秒。你也可以直接决定。",
+  "approval.reviewing_status": "自动审核中。你也可以直接决定。",
   "approval.tool_not_run": "你拒绝了授权，本次 {tool} 未执行。",
   "approval.operation_not_run": "你拒绝了授权，本次操作未执行。",
   "approval.tool_unanswered": "没人确认，本次 {tool} 已跳过。",
