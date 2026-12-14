@@ -1099,7 +1099,10 @@ test("every step that did not run reads on its own line; the reviewed ones that 
     // The reviewer's allow and the person's allow after review ran: one
     // closed line. A person's own allow and cancelled requests read nowhere.
     const handled = screen.getByRole("button", {
-      name: locale === "zh-CN" ? "自动处理了 2 项" : "2 handled automatically",
+      name:
+        locale === "zh-CN"
+          ? "自动处理了 1 项，你允许了 1 项"
+          : "1 handled automatically, you allowed 1",
     });
     assert.equal(handled.getAttribute("aria-expanded"), "false");
     assert.doesNotMatch(
@@ -1216,9 +1219,9 @@ test("a step's review reads as its record keeps it: reason, time, tokens, and a 
         "MetaWork doesn't allow writing to its own data folder, so Write did not run.",
         "Bash did not run: this task remembers to deny it.",
       ],
-      "2 handled automatically",
+      "1 handled automatically, you allowed 1",
       [
-        "Bashgit statusYou allowed it onceYou decided before automatic review finished.Reviewed in 1.5s · cost unknown",
+        "Bashgit statusYou allowed it onceYou decided before automatic review finished; it had run 1.5s.",
         "WebFetchhttps://example.com/aAllowed: you named this site in this task",
       ],
     ],
@@ -1230,9 +1233,9 @@ test("a step's review reads as its record keeps it: reason, time, tokens, and a 
         "MetaWork 不允许写入自己的数据目录，本次 Write 未执行。",
         "按本任务记住的选择，本次 Bash 未执行。",
       ],
-      "自动处理了 2 项",
+      "自动处理了 1 项，你允许了 1 项",
       [
-        "Bashgit status你允许了一次你在自动审核完成前作了决定。审核用时 1.5 秒 · 花费未知",
+        "Bashgit status你允许了一次你在自动审核完成前作了决定，审核当时已进行 1.5 秒。",
         "WebFetchhttps://example.com/a你在本任务里写过这个网站，直接允许",
       ],
     ],
@@ -1256,6 +1259,118 @@ test("a step's review reads as its record keeps it: reason, time, tokens, and a 
     const button = screen.getByRole("button", { name: toggle });
     fireEvent.click(button);
     assert.equal(button.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(
+      within(document.getElementById(button.getAttribute("aria-controls")))
+        .getAllByRole("listitem")
+        .map((listItem) => listItem.textContent),
+      items,
+    );
+    cleanup();
+  }
+});
+
+test("a step handed over by review reads as the reviewer's concern, whoever then answered", () => {
+  const waiting = run({ phase: "running", terminal: null });
+  const usage = {
+    input: "900",
+    output: "250",
+    cacheRead: "50",
+    cacheCreation: "0",
+  };
+  // What Product writes when the third denial in a row goes to a person.
+  const limit = {
+    outcome: "deny",
+    cause: "rejection_limit",
+    reason: "Third denial.",
+    durationMs: "2000",
+    usage,
+  };
+  const failed = (cause) => ({
+    outcome: "failed",
+    cause,
+    reason: null,
+    durationMs: "500",
+    usage: null,
+  });
+  const records = [
+    { state: "denied", permission: { toolName: "Write" }, review: limit },
+    { state: "allowed_once", review: limit },
+    { state: "denied", review: failed("state_changed") },
+    { state: "denied", review: failed("input_changed") },
+    { state: "denied", review: failed(null) },
+    {
+      state: "allowed_always",
+      review: {
+        outcome: "needs_user",
+        cause: "reviewer_concern",
+        reason: "Check it.",
+        durationMs: "1200",
+        usage,
+      },
+    },
+  ].map((record, index) => ({
+    requestId: `request-limit-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    answeredBy: "user",
+    reviewReason: null,
+    agentRequestId: `agent-limit-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
+  for (const [locale, notes, toggle, items] of [
+    [
+      "en-US",
+      [
+        "Write did not run because you denied permission.Automatic review disagreed three times in a row, so this one was yours to decide.Review's concern: Third denial.Reviewed in 2s · 1.2K tokens",
+        "Bash did not run because you denied permission.Permission settings changed, so this review no longer counted.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Automatic review hadn't yet considered your new instructions.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Automatic review reached no decision.Reviewed in 0.5s · cost unknown",
+      ],
+      "You allowed 2",
+      [
+        "Bashgit statusYou allowed it onceAutomatic review disagreed three times in a row, so this one was yours to decide.Review's concern: Third denial.Reviewed in 2s · 1.2K tokens",
+        "Bashgit statusYou allowed it, and this task remembers the choiceReview's concern: Check it.Reviewed in 1.2s · 1.2K tokens",
+      ],
+    ],
+    [
+      "zh-CN",
+      [
+        "你拒绝了授权，本次 Write 未执行。自动审核已连续三次不同意，这一次交给了你。审核意见：Third denial.审核用时 2 秒 · 1200 tokens",
+        "你拒绝了授权，本次 Bash 未执行。授权设置变了，这次审核不再作数。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。自动审核当时还没考虑你的新指令。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。自动审核没有给出结论。审核用时 0.5 秒 · 花费未知",
+      ],
+      "你允许了 2 项",
+      [
+        "Bashgit status你允许了一次自动审核已连续三次不同意，这一次交给了你。审核意见：Third denial.审核用时 2 秒 · 1200 tokens",
+        "Bashgit status你允许了，并为本任务记住了这个选择审核意见：Check it.审核用时 1.2 秒 · 1200 tokens",
+      ],
+    ],
+  ]) {
+    render(
+      taskContentElement(
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    const shown = screen.getAllByRole("note").map((note) => note.textContent);
+    assert.deepEqual(shown, notes);
+    // The reviewer's reason is never presented as the person's.
+    assert.ok(shown.every((note) => !/Reason:|理由：/.test(note)));
+    const button = screen.getByRole("button", { name: toggle });
+    fireEvent.click(button);
     assert.deepEqual(
       within(document.getElementById(button.getAttribute("aria-controls")))
         .getAllByRole("listitem")

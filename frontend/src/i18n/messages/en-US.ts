@@ -1925,7 +1925,15 @@ export const enUS = {
     "Automatic review lacked the information it needs and made no judgment. That doesn't mean the operation is unsafe.",
   "approval.review.failed.capacity":
     "Automatic review was busy and made no judgment. That doesn't mean the operation is unsafe.",
-  "approval.review.superseded": "You decided before automatic review finished.",
+  "approval.review.failed.state_changed":
+    "Permission settings changed, so this review no longer counted.",
+  "approval.review.failed.input_changed":
+    "Automatic review hadn't yet considered your new instructions.",
+  "approval.review.failed.no_cause": "Automatic review reached no decision.",
+  "approval.review.superseded":
+    "You decided before automatic review finished; it had run {seconds}s.",
+  "approval.review.superseded_untimed":
+    "You decided before automatic review finished.",
   "approval.review.meta": "Reviewed in {seconds}s · {tokens} tokens",
   "approval.review.meta_no_cost": "Reviewed in {seconds}s · cost unknown",
   "approval.policy.hard_limit":
@@ -1940,10 +1948,13 @@ export const enUS = {
   "approval.handled.user_named_host":
     "Allowed: you named this site in this task",
   "approval.auto_handled": "{count} handled automatically",
+  "approval.you_allowed": "You allowed {count}",
+  "approval.handled_mixed":
+    "{automatic} handled automatically, you allowed {yours}",
   "approval.handled.reviewer": "Automatic review allowed it once",
   "approval.handled.user_once": "You allowed it once",
   "approval.handled.user_always":
-    "You allowed it and matching operations from now on",
+    "You allowed it, and this task remembers the choice",
   "approval.unattended_deadline":
     "This scheduled run is unattended: if nobody answers by {time}, this step is skipped and the run continues.",
   "approval.reviewer_note": "Reviewer’s note:",

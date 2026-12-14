@@ -1700,7 +1700,12 @@ export const zhCN: Record<MessageId, string> = {
     "自动审核缺少必要信息，未作判断，这不代表操作不安全。",
   "approval.review.failed.capacity":
     "自动审核繁忙，未作判断，这不代表操作不安全。",
-  "approval.review.superseded": "你在自动审核完成前作了决定。",
+  "approval.review.failed.state_changed": "授权设置变了，这次审核不再作数。",
+  "approval.review.failed.input_changed": "自动审核当时还没考虑你的新指令。",
+  "approval.review.failed.no_cause": "自动审核没有给出结论。",
+  "approval.review.superseded":
+    "你在自动审核完成前作了决定，审核当时已进行 {seconds} 秒。",
+  "approval.review.superseded_untimed": "你在自动审核完成前作了决定。",
   "approval.review.meta": "审核用时 {seconds} 秒 · {tokens} tokens",
   "approval.review.meta_no_cost": "审核用时 {seconds} 秒 · 花费未知",
   "approval.policy.hard_limit":
@@ -1713,9 +1718,11 @@ export const zhCN: Record<MessageId, string> = {
   "approval.handled.grant": "按本任务记住的选择允许",
   "approval.handled.user_named_host": "你在本任务里写过这个网站，直接允许",
   "approval.auto_handled": "自动处理了 {count} 项",
+  "approval.you_allowed": "你允许了 {count} 项",
+  "approval.handled_mixed": "自动处理了 {automatic} 项，你允许了 {yours} 项",
   "approval.handled.reviewer": "自动审核允许了这一次",
   "approval.handled.user_once": "你允许了一次",
-  "approval.handled.user_always": "你允许了，此后相同的操作直接允许",
+  "approval.handled.user_always": "你允许了，并为本任务记住了这个选择",
   "approval.unattended_deadline":
     "这是无人值守的定时任务：{time} 前没人确认，这一步会被跳过，任务继续。",
   "approval.reviewer_note": "审核意见：",

@@ -7,15 +7,30 @@ import type {
 import { useI18n } from "../../i18n/context.ts";
 import type { DeniedOperation, HandledOperation } from "./assistant-output.ts";
 
-/** Review failures: the review made no judgment, which is no verdict. */
-const failureCauses = new Set<PermissionReviewCause>([
+/**
+ * Why a review that ended without a decision did, as the card said it for
+ * the same request: a failure that made no judgment, the approval settings
+ * changing, or a newer instruction the review had not considered.
+ */
+const failedCauses = [
   "unavailable",
   "context_incomplete",
   "timeout",
   "call_failed",
   "invalid_response",
   "capacity",
-]);
+  "state_changed",
+  "input_changed",
+] as const satisfies readonly PermissionReviewCause[];
+type FailedCause = (typeof failedCauses)[number];
+
+function failedLine(cause: PermissionReviewCause | null) {
+  // A cause a failed review never carries says nothing of why: no reason
+  // is given rather than a borrowed one.
+  return failedCauses.includes(cause as FailedCause)
+    ? (`approval.review.failed.${cause as FailedCause}` as const)
+    : ("approval.review.failed.no_cause" as const);
+}
 
 function numberLocale(locale: string) {
   return locale === "pseudo" ? "en-US" : locale;
@@ -47,9 +62,10 @@ export function reviewTokens(
 
 /**
  * What the review said about a step, as its record keeps it: the reviewer's
- * reason for its decision, its concern when it handed the step over, a
- * failure that made no judgment, or a person deciding first. Then how long
- * it took and what it used, when it ran at all.
+ * reason when the reviewer answered; its concern when it handed the step to
+ * a person (after three denials in a row too); why it ended without a
+ * decision; or a person deciding before it finished. Then how long a review
+ * that finished took and what it used.
  */
 function ReviewLines({
   review,
@@ -69,36 +85,40 @@ function ReviewLines({
       </span>
     ) : null;
   if (review.outcome === "not_started") return null;
-  const lines: string[] = [];
-  if (review.outcome === "allow_once" || review.outcome === "deny") {
-    if (review.reason)
-      lines.push(t("approval.review.reason", { reason: review.reason }));
-  } else if (review.outcome === "needs_user") {
-    if (review.cause === "rejection_limit")
-      lines.push(t("approval.review.rejection_limit"));
-    if (review.reason)
-      lines.push(t("approval.review.concern", { reason: review.reason }));
-  } else if (review.outcome === "failed") {
-    lines.push(
-      t(
-        `approval.review.failed.${
-          review.cause !== null && failureCauses.has(review.cause)
-            ? (review.cause as
-                | "unavailable"
-                | "context_incomplete"
-                | "timeout"
-                | "call_failed"
-                | "invalid_response"
-                | "capacity")
-            : "unavailable"
-        }`,
-      ),
-    );
-  } else if (review.outcome === "superseded" && answeredBy === "user")
-    lines.push(t("approval.review.superseded"));
   // Older test objects may lack these; the Host always sends them.
   const durationMs = review.durationMs ?? null;
   const usage = review.usage ?? null;
+  const lines: string[] = [];
+  if (review.outcome === "superseded") {
+    // The review did not finish: what it spent is not a review's cost.
+    if (answeredBy === "user")
+      lines.push(
+        durationMs === null
+          ? t("approval.review.superseded_untimed")
+          : t("approval.review.superseded", {
+              seconds: reviewSeconds(locale, durationMs),
+            }),
+      );
+    return <ReviewLineList lines={lines} />;
+  }
+  if (review.cause === "rejection_limit") {
+    // The third denial in a row went to a person: the reason is the
+    // reviewer's concern, whatever the person then answered.
+    lines.push(t("approval.review.rejection_limit"));
+    if (review.reason)
+      lines.push(t("approval.review.concern", { reason: review.reason }));
+  } else if (review.outcome === "allow_once" || review.outcome === "deny") {
+    if (review.reason)
+      lines.push(
+        answeredBy === "reviewer"
+          ? t("approval.review.reason", { reason: review.reason })
+          : t("approval.review.concern", { reason: review.reason }),
+      );
+  } else if (review.outcome === "needs_user") {
+    if (review.reason)
+      lines.push(t("approval.review.concern", { reason: review.reason }));
+  } else if (review.outcome === "failed")
+    lines.push(t(failedLine(review.cause)));
   if (durationMs !== null)
     lines.push(
       usage === null
@@ -110,6 +130,10 @@ function ReviewLines({
             tokens: reviewTokens(locale, usage),
           }),
     );
+  return <ReviewLineList lines={lines} />;
+}
+
+function ReviewLineList({ lines }: { lines: readonly string[] }) {
   return (
     <>
       {lines.map((line, index) => (
@@ -214,6 +238,24 @@ function handledBy(
 }
 
 /**
+ * The line's title counts what it holds truthfully: the steps the reviewer
+ * or MetaWork's rules let through are automatic, the ones a person allowed
+ * after review are that person's.
+ */
+function handledTitle(
+  handled: readonly HandledOperation[],
+  t: ReturnType<typeof useI18n>["t"],
+) {
+  const yours = handled.filter(
+    (operation) => operation.answeredBy === "user",
+  ).length;
+  const automatic = handled.length - yours;
+  if (yours === 0) return t("approval.auto_handled", { count: automatic });
+  if (automatic === 0) return t("approval.you_allowed", { count: yours });
+  return t("approval.handled_mixed", { automatic, yours });
+}
+
+/**
  * The steps that ran after the reviewer, MetaWork's rules, or a person
  * after review let them through: one line under their process group,
  * opened on request to show each step, who allowed it and what the review
@@ -229,11 +271,12 @@ export function HandledSteps({
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const listId = useId();
+  const title = handledTitle(handled, t);
   return (
     <section
       className="permission-handled"
       data-reading-id={identity}
-      aria-label={t("approval.auto_handled", { count: handled.length })}
+      aria-label={title}
     >
       <button
         type="button"
@@ -243,7 +286,7 @@ export function HandledSteps({
         onClick={() => setOpen(!open)}
       >
         <Icon name="chevron" aria-hidden="true" />
-        {t("approval.auto_handled", { count: handled.length })}
+        {title}
       </button>
       {open && (
         <ul id={listId} className="permission-handled-list">
