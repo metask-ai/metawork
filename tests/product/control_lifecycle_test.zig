@@ -5440,6 +5440,10 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         "\"logical_session_id\":\"000000000000000000000001\"",
     ) != null);
 
+    // The checkpoint is committed while the Run's worker still holds the
+    // Task's leases; with a checkpoint store, compaction waits for them.
+    // Compact once the Task offers it.
+    try waitControlSnapshot(&control, "\"compactBlocker\":null");
     fake_core.setCheckpointGeneration(1);
     _ = try control.compactTaskAtBinding(
         task_id,
@@ -5459,6 +5463,14 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     try checkpoint_store.verify(compact_identity);
     try std.testing.expectError(error.BlobMissing, checkpoint_store.verify(identity));
 
+    // So is the compaction's terminal, and a Run waits for the same leases
+    // (a pending checkpoint mutation).
+    const task = control.testTask(task_id).?;
+    var released = beginControlWait(&control);
+    while (true) : (try released.next()) {
+        try control.drainAgentEvents();
+        if (!task.runtime.worker_leases.hasLive()) break;
+    }
     fake_core.setCheckpointGeneration(2);
     _ = try runPreparedTask(&control, task_id, .{ .text = "checkpoint after compact" });
     try waitHistoryNeedle(
