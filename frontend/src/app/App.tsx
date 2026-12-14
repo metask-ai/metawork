@@ -14,10 +14,6 @@ import {
 } from "./conversation-files.ts";
 import { notificationTextRegistration } from "../features/tasks/notification-text.ts";
 import {
-  SkillMessageBody,
-  UserInputMessage,
-} from "../features/tasks/UserInputMessage.tsx";
-import {
   FileMenuProvider,
   type FileMenuHandler,
 } from "../components/FileMenu.tsx";
@@ -25,12 +21,6 @@ import {
   performFileMenuAction,
   type FileReferenceResult,
 } from "../features/tasks/reply-files.ts";
-import {
-  historyProgress,
-  earlierHistoryGoal,
-  narrowHistoryGoals,
-  type HistoryGoal,
-} from "../stores/history.ts";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import {
@@ -156,11 +146,10 @@ import {
 } from "../components/MediaLightbox.tsx";
 import { TaskList } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
-import {
-  TaskContent,
-  createTaskReadingMemory,
-  taskProblemRequest,
-} from "../features/tasks/TaskContent.tsx";
+import { taskProblemRequest } from "../features/tasks/TaskContent.tsx";
+import { TaskConversation } from "../features/tasks/TaskConversation.tsx";
+import { LocalSubmissionMessage } from "../features/tasks/LocalSubmissionMessage.tsx";
+import { useTaskRun } from "../features/tasks/hooks/task-run.ts";
 import {
   useNewTaskDrafts,
   useTaskDrafts,
@@ -332,7 +321,6 @@ export default function App() {
 
 function AppContent() {
   const { locale, t } = useI18n();
-  const inputRetryActions = useRef(new Set<string>());
   const [appState, dispatchApp] = useReducer(appReducer, initialAppState);
   // Where the person is (stores/navigation.ts). The navigation below writes
   // it, never while rendering.
@@ -682,7 +670,7 @@ function AppContent() {
               ) {
                 if (activeTaskIdRef.current === taskId) {
                   if (oldestMatchedRun)
-                    retainTaskHistory(taskId, oldestMatchedRun);
+                    run.retainHistory(taskId, oldestMatchedRun);
                   void refreshSnapshot().catch(() => undefined);
                 }
                 setLocalSubmissions((entries) =>
@@ -796,70 +784,22 @@ function AppContent() {
   const newTaskApprovalMode =
     newTaskApprovalOverride ?? snapshot.permissions.defaultMode;
   const activeTask = useMemo(() => selectActiveTask(appState), [appState]);
-  const [taskReadingMemory] = useState(createTaskReadingMemory);
-  const [inputHistoryReader] = useState(createTaskInputHistoryReader);
-  useEffect(() => {
-    // A security epoch leaves no snapshot until the next read; reading
-    // positions are ids and offsets, kept for it, not reclaimed.
-    if (!snapshotLoaded) return;
-    // Reclaim after TaskContent's unmount cleanup has saved its last position.
-    taskReadingMemory.prune(
-      new Set(snapshot.taskIndex.map((task) => task.id)),
-      snapshot.taskPage?.task
-        ? {
-            taskId: snapshot.taskPage.task.id,
-            runIds: new Set(snapshot.taskPage.runManifest.map((run) => run.id)),
-          }
-        : undefined,
-    );
-  }, [
-    snapshot.taskIndex,
-    snapshot.taskPage,
-    snapshotLoaded,
-    taskReadingMemory,
-  ]);
-  function retainTaskHistory(taskId: string, runId: string) {
-    setHistoryRequests((goals) => {
-      const previous = goals[taskId];
-      return previous && BigInt(previous.oldestRunId) <= BigInt(runId)
-        ? goals
-        : { ...goals, [taskId]: { taskId, oldestRunId: runId } };
-    });
-  }
-  const [historyRequests, setHistoryRequests] = useState<
-    Record<string, HistoryGoal>
-  >({});
-  /** Ends an open-ended history request: keep what reaches `runId`, no more. */
-  function releaseTaskHistory(taskId: string, runId: string) {
-    setHistoryRequests((goals) =>
-      goals[taskId] && BigInt(goals[taskId].oldestRunId) < BigInt(runId)
-        ? { ...goals, [taskId]: { taskId, oldestRunId: runId } }
-        : goals,
-    );
-  }
-  const history = historyProgress(
+  // The shown Task's Run (features/tasks): its history pages and reading
+  // positions, the reads of its process and files, and its commands.
+  const run = useTaskRun({
     snapshot,
-    appState.activeTaskId,
-    historyRequests[appState.activeTaskId ?? ""] ?? null,
-  );
-  const historyCursor = history.beforeRunId;
-  const historyLoading =
-    history.loading || snapshot.scope.taskId !== appState.activeTaskId;
-  const nextHistoryCursor = history.nextBeforeRunId;
+    activeTask,
+    activeTaskId: appState.activeTaskId,
+    snapshotLoaded,
+    feedback: feedbackWriter,
+    onQueuedInputsReturned: restoreQueuedDraftText,
+  });
+  const [inputHistoryReader] = useState(createTaskInputHistoryReader);
   const selectedTaskSummary = snapshot.taskIndex.find(
     (task) => task.id === appState.activeTaskId,
   );
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = appState.activeTaskId;
-  const loadRunTools = useCallback(
-    (
-      taskId: string,
-      runId: string,
-      afterOrder: string,
-      throughOrder?: string,
-    ) => client.tasks.process(taskId, runId, afterOrder, throughOrder),
-    [client],
-  );
   // The Task panel beside the shown Task (features/task-panel): its tabs,
   // the previews, the review of a Run's changes, the outputs and the
   // workspace file tree.
@@ -867,7 +807,7 @@ function AppContent() {
     snapshot,
     activeTask,
     activeTaskId: appState.activeTaskId,
-    retainHistory: retainTaskHistory,
+    retainHistory: run.retainHistory,
   });
   const loadAttachmentThumbnail = useCallback(
     (
@@ -881,20 +821,6 @@ function AppContent() {
       target: import("../contracts/contracts.ts").MediaTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
     ) => client.previewAttachment(target, options),
-    [client],
-  );
-  const loadFilePreview = useCallback(
-    (
-      target: FileTarget,
-      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.files.preview(target, options),
-    [client],
-  );
-  const describeFile = useCallback(
-    (
-      target: FileTarget,
-      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.files.describe(target, options),
     [client],
   );
   const runFileAction = useCallback<
@@ -1454,10 +1380,7 @@ function AppContent() {
     const removeHub = hostConnection.listen({
       onSnapshot: (next, generation) => {
         const previous = snapshotStore.get();
-        if (previous && previous.securityEpoch !== next.securityEpoch)
-          setHistoryRequests((goals) =>
-            narrowHistoryGoals(goals, taskReadingMemory.reading),
-          );
+        run.observeSnapshot(previous, next);
         if (
           previous &&
           (previous.securityEpoch !== next.securityEpoch ||
@@ -1498,16 +1421,8 @@ function AppContent() {
           }),
         );
         reconcileSubmissionProjection(next, generation);
+        run.acceptSnapshot(next);
         const projectedTaskIds = next.taskIndex.map((task) => task.id);
-        setHistoryRequests((goals) => {
-          if (Object.keys(goals).every((id) => projectedTaskIds.includes(id)))
-            return goals;
-          return Object.fromEntries(
-            Object.entries(goals).filter(([id]) =>
-              projectedTaskIds.includes(id),
-            ),
-          );
-        });
         const discardedAttachments = taskDrafts.pruneDrafts([
           ...projectedTaskIds,
           ...pendingTaskDraftRetention.current,
@@ -1567,11 +1482,7 @@ function AppContent() {
         inputHistoryReader.clear();
         invalidateFeedbackSecurity();
         snapshotWriter.clear();
-        // Where each Task was read holds no Host content: keep it, and ask
-        // again only for the history it needs.
-        setHistoryRequests((goals) =>
-          narrowHistoryGoals(goals, taskReadingMemory.reading),
-        );
+        run.securityInvalidated();
         taskPanel.securityInvalidated();
         dispatchApp({
           type: "security.invalidated",
@@ -1582,10 +1493,7 @@ function AppContent() {
       onGeneration: (generation) => {
         inputHistoryReader.clear();
         resetFeedbackContext();
-        setHistoryRequests({});
-        taskReadingMemory.reading.clear();
-        taskReadingMemory.processDisclosure.clear();
-        taskReadingMemory.toolDisclosure.clear();
+        run.startGeneration();
         approvals.startGeneration(generation);
         snapshotWriter.clear();
         if (attachmentOperation.current) {
@@ -1612,7 +1520,7 @@ function AppContent() {
     void hostConnection
       .setScope({
         taskId: route === "workbench" ? appState.activeTaskId : null,
-        beforeRunId: route === "workbench" ? historyCursor : null,
+        beforeRunId: route === "workbench" ? run.history.cursor : null,
         runLimit: 4,
         management,
         search: searchOpen,
@@ -1635,7 +1543,7 @@ function AppContent() {
     bridgeGeneration,
     searchOpen,
     localSubmissions,
-    historyCursor,
+    run.history.cursor,
     search.hostQuery,
     search.cursor,
   ]);
@@ -2312,90 +2220,8 @@ function AppContent() {
     await refreshSnapshot().catch(() => undefined);
   }
 
-  async function actOnFailedInput(
-    taskId: string,
-    original: string,
-    discard: boolean,
-  ) {
-    const key = `${taskId}:${original}`;
-    if (bridgeUnavailable || inputRetryActions.current.has(key)) return;
-    inputRetryActions.current.add(key);
-    const audience = { scope: "task" as const, taskId };
-    const feedback = beginOperationFeedback(`input-retry:${key}`, audience);
-    const operationId = newComposerOperationId();
-    try {
-      if (discard) {
-        await client.tasks.discardInputRetry(taskId, original);
-        settleOperationFeedback(feedback, null);
-      } else {
-        const result = await client.tasks.retryInput(
-          taskId,
-          original,
-          operationId,
-        );
-        settleOperationFeedback(
-          feedback,
-          result.outcome === "accepted"
-            ? null
-            : attentionStatus(mutationReasonMessageId(result.reason), audience),
-        );
-      }
-    } catch {
-      const observed = discard
-        ? false
-        : await client
-            .fetchSnapshot({
-              taskId,
-              beforeRunId: null,
-              runLimit: 1,
-              management: "none",
-              search: false,
-              searchQuery: "",
-              searchCursor: null,
-              receipts: [{ taskId, operationId }],
-            })
-            .then(
-              (snapshot) =>
-                snapshot.receipts.some(
-                  (receipt) =>
-                    receipt.taskId === taskId &&
-                    receipt.operationId === operationId &&
-                    receipt.observed,
-                ),
-              () => false,
-            );
-      settleOperationFeedback(
-        feedback,
-        observed ? null : attentionStatus("feedback.unconfirmed", audience),
-      );
-    } finally {
-      inputRetryActions.current.delete(key);
-      await refreshSnapshot().catch(() => undefined);
-    }
-  }
-  /**
-   * Replaces one earlier message and reruns the conversation from it. The
-   * text is that run's own recorded input as the user edited it; Product
-   * knows which conversation position it belongs to, so nothing is sent from
-   * here but the run it replaces.
-   */
-  // The messages the user had queued behind the turns an edit replaces never
-  // ran, and the Host drops them along with those turns. Their text comes back
-  // to the composer instead of disappearing: it is read before the command and
-  // applied only once the edit is accepted, so a rejected edit leaves the
-  // queue and the draft exactly as they were.
-  function queuedDraftText(taskId: string): readonly string[] {
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    return (task?.inputSubmissions ?? [])
-      .filter((record) => record.state === "waiting")
-      .map((record) =>
-        record.input.kind === "text" && !record.input.redacted
-          ? record.input.text
-          : "",
-      )
-      .filter((part) => part.trim().length !== 0);
-  }
-
+  // The messages an accepted edit dropped from the queue come back to the
+  // Task's draft (the Run reads them before its edit, features/tasks).
   function restoreQueuedDraftText(taskId: string, queued: readonly string[]) {
     if (queued.length === 0) return;
     const draft = taskDrafts.getDraft(taskId);
@@ -2415,66 +2241,6 @@ function AppContent() {
       if (!composerDraftWithinLimits(candidate)) continue;
       if (candidate.text !== draft.text) taskDrafts.setDraft(taskId, candidate);
       return;
-    }
-  }
-
-  async function editRunInput(taskId: string, runId: string, text: string) {
-    const key = `input-edit:${taskId}:${runId}`;
-    if (bridgeUnavailable || inputRetryActions.current.has(key)) return false;
-    inputRetryActions.current.add(key);
-    const audience = { scope: "task" as const, taskId };
-    const feedback = beginOperationFeedback(key, audience);
-    const operationId = newComposerOperationId();
-    const queued = queuedDraftText(taskId);
-    try {
-      const result = await client.tasks.editInput(operationId, taskId, runId, {
-        kind: "text",
-        text,
-      });
-      if (result.outcome === "accepted") restoreQueuedDraftText(taskId, queued);
-      settleOperationFeedback(
-        feedback,
-        result.outcome === "accepted"
-          ? null
-          : attentionStatus(mutationReasonMessageId(result.reason), audience),
-      );
-      return result.outcome === "accepted";
-    } catch {
-      settleOperationFeedback(
-        feedback,
-        attentionStatus("feedback.unconfirmed", audience),
-      );
-      return false;
-    } finally {
-      inputRetryActions.current.delete(key);
-      await refreshSnapshot().catch(() => undefined);
-    }
-  }
-  async function retryFailedSessionClose(taskId: string, bindingEpoch: string) {
-    const key = `session-close:${taskId}`;
-    if (bridgeUnavailable || inputRetryActions.current.has(key)) return;
-    inputRetryActions.current.add(key);
-    const audience = { scope: "task" as const, taskId };
-    const feedback = beginOperationFeedback(key, audience);
-    try {
-      const accepted = await client.tasks.retrySessionClose(
-        taskId,
-        bindingEpoch,
-      );
-      settleOperationFeedback(
-        feedback,
-        accepted
-          ? null
-          : attentionStatus("input.session_close_failed", audience),
-      );
-    } catch {
-      settleOperationFeedback(
-        feedback,
-        attentionStatus("feedback.unconfirmed", audience),
-      );
-    } finally {
-      await refreshSnapshot().catch(() => undefined);
-      inputRetryActions.current.delete(key);
     }
   }
 
@@ -2809,72 +2575,6 @@ function AppContent() {
       if (current() && taskId) setCancelPendingForTask(taskId, false);
     }
   }
-  async function compactTask() {
-    if (
-      viewSyncFailed ||
-      !bridgeReady ||
-      !activeTask ||
-      activeTask.compactBlocker !== null
-    )
-      return;
-    const task = activeTask;
-    // Held under the Task's key; what the compaction does after its answer
-    // is as it was, until the Run moves (PR 13–15).
-    await taskOperation.run(() => sendCompaction(task), {
-      key: `task:${task.id}`,
-    });
-  }
-  async function sendCompaction(task: NonNullable<typeof activeTask>) {
-    const taskId = task.id;
-    const feedbackToken = beginOperationFeedback(`compact:${taskId}`, {
-      scope: "task",
-      taskId,
-    });
-    try {
-      const result = await client.tasks.compact(taskId, task.binding.epoch);
-      if (!result.accepted) {
-        await refreshSnapshot().catch(() => undefined);
-        settleOperationFeedback(
-          feedbackToken,
-          attentionStatus(mutationReasonMessageId(result.reason), {
-            scope: "task",
-            taskId,
-          }),
-        );
-        return;
-      }
-    } catch (error) {
-      if (error instanceof BridgeCommandTimeoutError) {
-        settleOperationFeedback(
-          feedbackToken,
-          attentionStatus(
-            "feedback.unconfirmed",
-            { scope: "task", taskId },
-            {
-              values: { operation: t("operation.compact") },
-              diagnostic: errorText(error),
-            },
-          ),
-          snapshot.securityEpoch,
-        );
-        await refreshCommittedView();
-        return;
-      }
-      await refreshSnapshot().catch(() => undefined);
-      settleOperationFeedback(
-        feedbackToken,
-        attentionStatus(
-          "compact.start_failed",
-          { scope: "task", taskId },
-          { diagnostic: errorText(error) },
-        ),
-        snapshot.securityEpoch,
-      );
-      return;
-    }
-    settleOperationFeedback(feedbackToken, null);
-    await refreshCommittedView();
-  }
   function composerDraftFromRunInput(
     input: RunInputView,
   ): ComposerDraft | null {
@@ -2972,7 +2672,7 @@ function AppContent() {
         navigation.beginNewTask();
         return;
       case "compact":
-        void compactTask();
+        void run.compact();
         return;
     }
   }
@@ -3225,95 +2925,32 @@ function AppContent() {
         : entry.taskId === appState.activeTaskId) &&
       !taskHasSubmission(activeTask ?? undefined, entry.operationId),
   );
+  // The message back in the Composer, if it holds nothing else; a rejected
+  // one's record goes with it.
+  function reuseLocalSubmission(entry: LocalTaskSubmission) {
+    if (!composerDraftHasContent(composerDraftRef.current)) {
+      updateComposerDraft(
+        entry.draft.kind === "multimodal" && !entry.reusableDraft
+          ? draftWithoutAttachments(entry.draft, true)
+          : entry.draft,
+      );
+      if (entry.reusableDraft)
+        setLocalSubmissions((items) =>
+          items.filter((item) => item.operationId !== entry.operationId),
+        );
+    }
+    composer.current?.focus();
+  }
   const localReadingInputs = visibleSubmissions.map((entry) => ({
     operationId: entry.operationId,
     anchor: entry.anchor,
     content: (
-      <UserInputMessage
-        className="local-input-submissions"
-        operationId={entry.operationId}
+      <LocalSubmissionMessage
         key={entry.operationId}
-        notice={
-          <>
-            <p className="projection-note">
-              {t(
-                entry.state === "submitting"
-                  ? "input.submitting"
-                  : entry.state === "accepted"
-                    ? "input.waiting"
-                    : entry.state === "unknown"
-                      ? "input.unknown"
-                      : entry.state === "cancelled"
-                        ? "input.cancelled"
-                        : "input.unexecuted",
-              )}
-            </p>
-            {entry.reason && (
-              <p className="projection-note">
-                {t(mutationReasonMessageId(entry.reason), {
-                  task:
-                    snapshot.taskIndex.find(
-                      (task) => task.id === entry.blockingTaskId,
-                    )?.title ||
-                    entry.blockingTaskId ||
-                    "",
-                })}
-              </p>
-            )}
-            {entry.inputSize && (
-              <p className="projection-note">
-                {t("input.size_limit", entry.inputSize)}
-              </p>
-            )}
-            {(entry.state === "failed" || entry.state === "cancelled") && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  if (!composerDraftHasContent(composerDraftRef.current)) {
-                    updateComposerDraft(
-                      entry.draft.kind === "multimodal" && !entry.reusableDraft
-                        ? draftWithoutAttachments(entry.draft, true)
-                        : entry.draft,
-                    );
-                    if (entry.reusableDraft)
-                      setLocalSubmissions((items) =>
-                        items.filter(
-                          (item) => item.operationId !== entry.operationId,
-                        ),
-                      );
-                  }
-                  composer.current?.focus();
-                }}
-              >
-                {t(
-                  entry.reason === "combined_input_too_large"
-                    ? "run.review_draft"
-                    : "run.prepare_retry",
-                )}
-              </Button>
-            )}
-          </>
-        }
-      >
-        {entry.draft.kind === "skill" ? (
-          <SkillMessageBody skill={entry.draft} />
-        ) : entry.draft.kind === "multimodal" && entry.draft.skill ? (
-          <SkillMessageBody
-            skill={{
-              ...entry.draft.skill,
-              argumentValues: entry.draft.text ? [entry.draft.text] : [],
-            }}
-          />
-        ) : (
-          <div className="task-input-copy">{entry.draft.text}</div>
-        )}
-        {entry.draft.kind === "multimodal" &&
-          entry.draft.attachments.map((attachment) => (
-            <p key={attachment.token}>{attachment.displayName}</p>
-          ))}
-      </UserInputMessage>
+        entry={entry}
+        tasks={snapshot.taskIndex}
+        onReuse={() => reuseLocalSubmission(entry)}
+      />
     ),
   }));
   const pendingMessages = localReadingInputs.length ? (
@@ -3418,10 +3055,7 @@ function AppContent() {
             variant="secondary"
             disabled={bridgeUnavailable}
             onClick={() =>
-              void retryFailedSessionClose(
-                activeTask.id,
-                activeTask.binding.epoch,
-              )
+              run.retrySessionClose(activeTask.id, activeTask.binding.epoch)
             }
           >
             {t("input.retry_session_close")}
@@ -3600,21 +3234,8 @@ function AppContent() {
         onChooseReference={(file, detail) =>
           void chooseConversationFile(file, detail)
         }
-        onLoadEarlierFiles={
-          nextHistoryCursor && !historyLoading
-            ? () => {
-                if (activeTask) {
-                  const goal = earlierHistoryGoal(
-                    snapshot,
-                    activeTask.id,
-                    nextHistoryCursor,
-                  );
-                  if (goal) retainTaskHistory(goal.taskId, goal.oldestRunId);
-                }
-              }
-            : undefined
-        }
-        loadingEarlierFiles={historyLoading}
+        onLoadEarlierFiles={run.history.loadEarlierFiles}
+        loadingEarlierFiles={run.history.loading}
         attachmentsEnabled={snapshot.capabilities.attachments.enabled}
         attachmentMaxFileBytes={snapshot.capabilities.attachments.maxFileBytes}
         attachmentBusy={attachmentBusy}
@@ -4222,7 +3843,7 @@ function AppContent() {
               taskPanel.task?.conversationOutputs ? (
                 <RunOutputs
                   outputs={taskPanel.task.conversationOutputs}
-                  loadPreview={loadFilePreview}
+                  loadPreview={run.loadFilePreview}
                   taskId={taskPanel.task.id}
                   disabled={bridgeUnavailable}
                   onPreview={
@@ -4230,7 +3851,7 @@ function AppContent() {
                       ? taskPanel.openWorkspaceFile
                       : undefined
                   }
-                  describe={describeFile}
+                  describe={run.describeFile}
                 />
               ) : null
             }
@@ -4392,79 +4013,34 @@ function AppContent() {
             composer={composerFooter}
             pendingContent={pendingMessages}
             taskContent={
-              <TaskContent
+              <TaskConversation
+                run={run}
+                task={activeTask}
+                snapshot={snapshot}
+                activeTaskId={appState.activeTaskId}
                 onReport={feedback.open}
                 onRunError={feedback.reportRunError}
-                key={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
-                task={activeTask}
                 renderRunSupplement={renderRunSupplement}
-                memory={taskReadingMemory}
-                history={{
-                  available: Boolean(nextHistoryCursor),
-                  loading: historyLoading,
-                  onLoad: () => {
-                    if (nextHistoryCursor && appState.activeTaskId) {
-                      const goal = earlierHistoryGoal(
-                        snapshot,
-                        appState.activeTaskId,
-                        nextHistoryCursor,
-                      );
-                      if (goal)
-                        setHistoryRequests((current) => ({
-                          ...current,
-                          [goal.taskId]: goal,
-                        }));
-                    }
-                  },
-                  onRequest: (runId) => {
-                    if (appState.activeTaskId)
-                      retainTaskHistory(appState.activeTaskId, runId);
-                  },
-                  onRelease: releaseTaskHistory,
-                }}
-                runManifest={
-                  snapshot.taskPage?.task.id === appState.activeTaskId
-                    ? snapshot.taskPage.runManifest
-                    : undefined
-                }
                 localSubmissions={localReadingInputs}
                 webLink={markdownWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}
-                synchronized={!bridgeUnavailable}
                 requestingStop={Boolean(
                   stopRequestPending &&
                   currentStopFeedback?.runId === activeTask?.currentRunId,
                 )}
-                revision={snapshot.revision}
                 composerHasDraft={composerDraftHasContent(composerDraft)}
                 retryAvailable={
                   taskDraftAction.allowed && taskDraftAction.prepareRunInput
                 }
-                responseDisabled={bridgeUnavailable}
-                fileChangesEnabled={snapshot.capabilities.typedFileChanges}
-                outputsEnabled={snapshot.capabilities.typedOutputs}
                 onShowOutputs={taskPanel.showOutputs}
-                onCompact={compactTask}
                 onInspectDraft={() => composer.current?.focus()}
                 onPrepareRetry={prepareRetry}
-                onRetryInput={(taskId, operationId) =>
-                  void actOnFailedInput(taskId, operationId, false)
-                }
-                onDiscardInputRetry={(taskId, operationId) =>
-                  void actOnFailedInput(taskId, operationId, true)
-                }
-                onEditInput={editRunInput}
-                onOpenSettings={navigation.openSettings}
-                onOpenConnectors={() => navigation.openAppPage("mcp")}
-                connectorName={connectorName}
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
                   onOpen: account.openRecharge,
                 }}
                 onPreviewFile={taskPanel.openFilePreview}
-                loadRunTools={loadRunTools}
-                securityEpoch={snapshot.securityEpoch}
                 workspaceRoot={
                   taskPanel.workspace && !taskPanel.workspace.redacted
                     ? taskPanel.workspace.canonicalRoot || null
@@ -4483,9 +4059,6 @@ function AppContent() {
                     ? taskPanel.openWorkspaceFile
                     : undefined
                 }
-                loadFilePreview={loadFilePreview}
-                describeFile={describeFile}
-                loadAttachmentThumbnail={loadAttachmentThumbnail}
                 onOpenSentAttachment={(target, name, opener) => {
                   attachmentViewerOpener.current = opener;
                   setAttachmentViewer({ media: target, name });

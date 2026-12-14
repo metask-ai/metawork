@@ -1,0 +1,515 @@
+import { useCallback, useEffect, useState } from "react";
+import type {
+  AppSnapshot,
+  FilePreviewLoadOptions,
+  FileTarget,
+  MediaTarget,
+  SendInputReason,
+  TaskCompactReason,
+  TaskView,
+} from "../../../contracts/contracts.ts";
+import type { BridgeClient } from "../../../services/client.ts";
+import { BridgeCommandTimeoutError } from "../../../services/command-timeout.ts";
+import { useHostCommand } from "../../../services/react/host-command.ts";
+import {
+  useHostClient,
+  useHostSession,
+} from "../../../services/react/host.tsx";
+import type { FileRequests } from "../../../services/requests/files.ts";
+import type { TaskRequests } from "../../../services/requests/tasks.ts";
+import { useI18n, type MessageId } from "../../../i18n/context.ts";
+import {
+  attentionStatus,
+  type FeedbackToken,
+  type ShellStatus,
+  type StatusAudience,
+} from "../../../stores/feedback-state.ts";
+import {
+  earlierHistoryGoal,
+  historyProgress,
+  narrowHistoryGoals,
+  type HistoryGoal,
+} from "../history.ts";
+import { createTaskReadingMemory } from "../TaskContent.tsx";
+
+/**
+ * The Host requests the Run sends (D13): its commands in `metawork.tasks`,
+ * the previews and descriptions of its files in `metawork.files`, the
+ * thumbnails of the images a message was sent with, and the receipt read of
+ * a resend whose answer was lost.
+ */
+type TaskRunHost = {
+  tasks: Pick<
+    TaskRequests,
+    | "process"
+    | "retryInput"
+    | "discardInputRetry"
+    | "editInput"
+    | "retrySessionClose"
+    | "compact"
+  >;
+  files: Pick<FileRequests, "preview" | "describe">;
+} & Pick<BridgeClient, "attachmentThumbnail" | "fetchSnapshot">;
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function mutationReasonMessageId(
+  reason: SendInputReason | TaskCompactReason,
+): MessageId {
+  return `mutation.reason.${reason}`;
+}
+
+/**
+ * A new operation identity for a resend or an edit: the Host takes any
+ * bounded printable identity (the Composer makes its own the same way).
+ */
+function newOperationId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+/**
+ * The command bar's operation feedback, as the Run writes it: each command
+ * begins pending and settles with its result. The feedback store's writer,
+ * which only the app layer holds (R8), is handed in.
+ */
+export type TaskRunFeedback = {
+  begin(source: string, audience: StatusAudience): FeedbackToken;
+  settle(
+    token: FeedbackToken,
+    status: ShellStatus | null,
+    diagnosticSecurityEpoch?: string,
+  ): void;
+};
+
+export type TaskRunInput = {
+  /** The snapshot the App renders: the shown Task's page and its history. */
+  snapshot: AppSnapshot;
+  /** The Task shown in the workbench, if any. */
+  activeTask: TaskView | null;
+  activeTaskId: string | null;
+  /** Whether this generation has had its first snapshot. */
+  snapshotLoaded: boolean;
+  feedback: TaskRunFeedback;
+  /**
+   * An accepted edit drops the messages queued behind the turns it
+   * replaces; their text goes back to the Composer, which owns the draft.
+   */
+  onQueuedInputsReturned(taskId: string, texts: readonly string[]): void;
+};
+
+/**
+ * The Run of the Task shown (plan §10.19): its history pages and reading
+ * positions, the reads of its process and files, and its commands — the
+ * compaction, the resend or discard of a failed message, the edit of a sent
+ * one and the retry of a Session close. The App holds the one instance; the
+ * snapshot acceptance hub calls the four functions at the end, in its order.
+ */
+export function useTaskRun(input: TaskRunInput) {
+  const { snapshot, activeTask, activeTaskId, snapshotLoaded, feedback } =
+    input;
+  const { t } = useI18n();
+  const client: TaskRunHost = useHostClient();
+  const {
+    ready: bridgeReady,
+    viewSyncFailed,
+    unavailable: bridgeUnavailable,
+    refresh: refreshSnapshot,
+  } = useHostSession();
+  // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
+  // whichever feature starts them; the compaction is the Run's.
+  const taskOperation = useHostCommand({ exclusive: true });
+  const [inputRetryActions] = useState(() => new Set<string>());
+  const [taskReadingMemory] = useState(createTaskReadingMemory);
+  useEffect(() => {
+    // A security epoch leaves no snapshot until the next read; reading
+    // positions are ids and offsets, kept for it, not reclaimed.
+    if (!snapshotLoaded) return;
+    // Reclaim after TaskContent's unmount cleanup has saved its last position.
+    taskReadingMemory.prune(
+      new Set(snapshot.taskIndex.map((task) => task.id)),
+      snapshot.taskPage?.task
+        ? {
+            taskId: snapshot.taskPage.task.id,
+            runIds: new Set(snapshot.taskPage.runManifest.map((run) => run.id)),
+          }
+        : undefined,
+    );
+  }, [
+    snapshot.taskIndex,
+    snapshot.taskPage,
+    snapshotLoaded,
+    taskReadingMemory,
+  ]);
+  const [historyRequests, setHistoryRequests] = useState<
+    Record<string, HistoryGoal>
+  >({});
+  function retainTaskHistory(taskId: string, runId: string) {
+    setHistoryRequests((goals) => {
+      const previous = goals[taskId];
+      return previous && BigInt(previous.oldestRunId) <= BigInt(runId)
+        ? goals
+        : { ...goals, [taskId]: { taskId, oldestRunId: runId } };
+    });
+  }
+  /** Ends an open-ended history request: keep what reaches `runId`, no more. */
+  function releaseTaskHistory(taskId: string, runId: string) {
+    setHistoryRequests((goals) =>
+      goals[taskId] && BigInt(goals[taskId].oldestRunId) < BigInt(runId)
+        ? { ...goals, [taskId]: { taskId, oldestRunId: runId } }
+        : goals,
+    );
+  }
+  const history = historyProgress(
+    snapshot,
+    activeTaskId,
+    historyRequests[activeTaskId ?? ""] ?? null,
+  );
+  const historyCursor = history.beforeRunId;
+  const historyLoading =
+    history.loading || snapshot.scope.taskId !== activeTaskId;
+  const nextHistoryCursor = history.nextBeforeRunId;
+  const loadRunTools = useCallback(
+    (
+      taskId: string,
+      runId: string,
+      afterOrder: string,
+      throughOrder?: string,
+    ) => client.tasks.process(taskId, runId, afterOrder, throughOrder),
+    [client],
+  );
+  const loadAttachmentThumbnail = useCallback(
+    (target: MediaTarget, options?: FilePreviewLoadOptions) =>
+      client.attachmentThumbnail(target, options),
+    [client],
+  );
+  const loadFilePreview = useCallback(
+    (target: FileTarget, options?: FilePreviewLoadOptions) =>
+      client.files.preview(target, options),
+    [client],
+  );
+  const describeFile = useCallback(
+    (target: FileTarget, options?: FilePreviewLoadOptions) =>
+      client.files.describe(target, options),
+    [client],
+  );
+
+  // The Host result is already committed. A failed follow-up refresh is
+  // published by the connection owner, never reported as a failed operation.
+  async function refreshCommittedView() {
+    await refreshSnapshot().catch(() => undefined);
+  }
+
+  async function actOnFailedInput(
+    taskId: string,
+    original: string,
+    discard: boolean,
+  ) {
+    const key = `${taskId}:${original}`;
+    if (bridgeUnavailable || inputRetryActions.has(key)) return;
+    inputRetryActions.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const token = feedback.begin(`input-retry:${key}`, audience);
+    const operationId = newOperationId();
+    try {
+      if (discard) {
+        await client.tasks.discardInputRetry(taskId, original);
+        feedback.settle(token, null);
+      } else {
+        const result = await client.tasks.retryInput(
+          taskId,
+          original,
+          operationId,
+        );
+        feedback.settle(
+          token,
+          result.outcome === "accepted"
+            ? null
+            : attentionStatus(mutationReasonMessageId(result.reason), audience),
+        );
+      }
+    } catch {
+      const observed = discard
+        ? false
+        : await client
+            .fetchSnapshot({
+              taskId,
+              beforeRunId: null,
+              runLimit: 1,
+              management: "none",
+              search: false,
+              searchQuery: "",
+              searchCursor: null,
+              receipts: [{ taskId, operationId }],
+            })
+            .then(
+              (snapshot) =>
+                snapshot.receipts.some(
+                  (receipt) =>
+                    receipt.taskId === taskId &&
+                    receipt.operationId === operationId &&
+                    receipt.observed,
+                ),
+              () => false,
+            );
+      feedback.settle(
+        token,
+        observed ? null : attentionStatus("feedback.unconfirmed", audience),
+      );
+    } finally {
+      inputRetryActions.delete(key);
+      await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  // The messages the user had queued behind the turns an edit replaces never
+  // ran, and the Host drops them along with those turns. Their text comes back
+  // to the composer instead of disappearing: it is read before the command and
+  // applied only once the edit is accepted, so a rejected edit leaves the
+  // queue and the draft exactly as they were.
+  function queuedDraftText(taskId: string): readonly string[] {
+    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
+    return (task?.inputSubmissions ?? [])
+      .filter((record) => record.state === "waiting")
+      .map((record) =>
+        record.input.kind === "text" && !record.input.redacted
+          ? record.input.text
+          : "",
+      )
+      .filter((part) => part.trim().length !== 0);
+  }
+  /**
+   * Replaces one earlier message and reruns the conversation from it. The
+   * text is that run's own recorded input as the user edited it; Product
+   * knows which conversation position it belongs to, so nothing is sent from
+   * here but the run it replaces.
+   */
+  async function editRunInput(taskId: string, runId: string, text: string) {
+    const key = `input-edit:${taskId}:${runId}`;
+    if (bridgeUnavailable || inputRetryActions.has(key)) return false;
+    inputRetryActions.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const token = feedback.begin(key, audience);
+    const operationId = newOperationId();
+    const queued = queuedDraftText(taskId);
+    try {
+      const result = await client.tasks.editInput(operationId, taskId, runId, {
+        kind: "text",
+        text,
+      });
+      if (result.outcome === "accepted")
+        input.onQueuedInputsReturned(taskId, queued);
+      feedback.settle(
+        token,
+        result.outcome === "accepted"
+          ? null
+          : attentionStatus(mutationReasonMessageId(result.reason), audience),
+      );
+      return result.outcome === "accepted";
+    } catch {
+      feedback.settle(token, attentionStatus("feedback.unconfirmed", audience));
+      return false;
+    } finally {
+      inputRetryActions.delete(key);
+      await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  async function retryFailedSessionClose(taskId: string, bindingEpoch: string) {
+    const key = `session-close:${taskId}`;
+    if (bridgeUnavailable || inputRetryActions.has(key)) return;
+    inputRetryActions.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const token = feedback.begin(key, audience);
+    try {
+      const accepted = await client.tasks.retrySessionClose(
+        taskId,
+        bindingEpoch,
+      );
+      feedback.settle(
+        token,
+        accepted
+          ? null
+          : attentionStatus("input.session_close_failed", audience),
+      );
+    } catch {
+      feedback.settle(token, attentionStatus("feedback.unconfirmed", audience));
+    } finally {
+      await refreshSnapshot().catch(() => undefined);
+      inputRetryActions.delete(key);
+    }
+  }
+  async function compactTask() {
+    if (
+      viewSyncFailed ||
+      !bridgeReady ||
+      !activeTask ||
+      activeTask.compactBlocker !== null
+    )
+      return;
+    const task = activeTask;
+    // Held under the Task's key; what the compaction does after its answer
+    // is as it was.
+    await taskOperation.run(() => sendCompaction(task), {
+      key: `task:${task.id}`,
+    });
+  }
+  async function sendCompaction(task: TaskView) {
+    const taskId = task.id;
+    const token = feedback.begin(`compact:${taskId}`, {
+      scope: "task",
+      taskId,
+    });
+    try {
+      const result = await client.tasks.compact(taskId, task.binding.epoch);
+      if (!result.accepted) {
+        await refreshSnapshot().catch(() => undefined);
+        feedback.settle(
+          token,
+          attentionStatus(mutationReasonMessageId(result.reason), {
+            scope: "task",
+            taskId,
+          }),
+        );
+        return;
+      }
+    } catch (error) {
+      if (error instanceof BridgeCommandTimeoutError) {
+        feedback.settle(
+          token,
+          attentionStatus(
+            "feedback.unconfirmed",
+            { scope: "task", taskId },
+            {
+              values: { operation: t("operation.compact") },
+              diagnostic: errorText(error),
+            },
+          ),
+          snapshot.securityEpoch,
+        );
+        await refreshCommittedView();
+        return;
+      }
+      await refreshSnapshot().catch(() => undefined);
+      feedback.settle(
+        token,
+        attentionStatus(
+          "compact.start_failed",
+          { scope: "task", taskId },
+          { diagnostic: errorText(error) },
+        ),
+        snapshot.securityEpoch,
+      );
+      return;
+    }
+    feedback.settle(token, null);
+    await refreshCommittedView();
+  }
+
+  // The acceptance hub's steps of the Run, in the hub's order. Each uses
+  // setters and the reading memory only, so it stays the same function.
+  /** Before a snapshot is accepted: a new security epoch narrows history. */
+  const observeSnapshot = useCallback(
+    (previous: AppSnapshot | null, next: AppSnapshot) => {
+      if (previous && previous.securityEpoch !== next.securityEpoch)
+        setHistoryRequests((goals) =>
+          narrowHistoryGoals(goals, taskReadingMemory.reading),
+        );
+    },
+    [taskReadingMemory],
+  );
+  /** After it is accepted: history is kept only for the Tasks it lists. */
+  const acceptSnapshot = useCallback((next: AppSnapshot) => {
+    const projectedTaskIds = next.taskIndex.map((task) => task.id);
+    setHistoryRequests((goals) => {
+      if (Object.keys(goals).every((id) => projectedTaskIds.includes(id)))
+        return goals;
+      return Object.fromEntries(
+        Object.entries(goals).filter(([id]) => projectedTaskIds.includes(id)),
+      );
+    });
+  }, []);
+  /**
+   * A security epoch: where each Task was read holds no Host content, so it
+   * is kept, and only the history it needs is asked for again.
+   */
+  const securityInvalidated = useCallback(() => {
+    setHistoryRequests((goals) =>
+      narrowHistoryGoals(goals, taskReadingMemory.reading),
+    );
+  }, [taskReadingMemory]);
+  /** A new generation reads every Task from its start again. */
+  const startGeneration = useCallback(() => {
+    setHistoryRequests({});
+    taskReadingMemory.reading.clear();
+    taskReadingMemory.processDisclosure.clear();
+    taskReadingMemory.toolDisclosure.clear();
+  }, [taskReadingMemory]);
+
+  return {
+    memory: taskReadingMemory,
+    history: {
+      /** The cursor the view scope reads the shown Task's history from. */
+      cursor: historyCursor,
+      loading: historyLoading,
+      /** TaskContent's history: what it shows and asks for. */
+      content: {
+        available: Boolean(nextHistoryCursor),
+        loading: historyLoading,
+        onLoad: () => {
+          if (nextHistoryCursor && activeTaskId) {
+            const goal = earlierHistoryGoal(
+              snapshot,
+              activeTaskId,
+              nextHistoryCursor,
+            );
+            if (goal)
+              setHistoryRequests((current) => ({
+                ...current,
+                [goal.taskId]: goal,
+              }));
+          }
+        },
+        onRequest: (runId: string) => {
+          if (activeTaskId) retainTaskHistory(activeTaskId, runId);
+        },
+        onRelease: releaseTaskHistory,
+      },
+      /** The Composer's file picker asks for earlier files through it. */
+      loadEarlierFiles:
+        nextHistoryCursor && !historyLoading
+          ? () => {
+              if (activeTask) {
+                const goal = earlierHistoryGoal(
+                  snapshot,
+                  activeTask.id,
+                  nextHistoryCursor,
+                );
+                if (goal) retainTaskHistory(goal.taskId, goal.oldestRunId);
+              }
+            }
+          : undefined,
+    },
+    /** Keeps the shown Task's history loaded down to a Run. */
+    retainHistory: retainTaskHistory,
+    loadRunTools,
+    loadAttachmentThumbnail,
+    loadFilePreview,
+    describeFile,
+    compact: compactTask,
+    retryInput: (taskId: string, operationId: string) =>
+      void actOnFailedInput(taskId, operationId, false),
+    discardInputRetry: (taskId: string, operationId: string) =>
+      void actOnFailedInput(taskId, operationId, true),
+    editInput: editRunInput,
+    retrySessionClose: (taskId: string, bindingEpoch: string) =>
+      void retryFailedSessionClose(taskId, bindingEpoch),
+    observeSnapshot,
+    acceptSnapshot,
+    securityInvalidated,
+    startGeneration,
+  };
+}
+
+export type TaskRun = ReturnType<typeof useTaskRun>;
