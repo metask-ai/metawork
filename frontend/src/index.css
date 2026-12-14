@@ -3650,6 +3650,11 @@ button.run-process-tool:hover {
   border-bottom: 1px solid var(--ui-border);
 }
 
+/* Count only the space the skill items can use, after the page gutters. */
+.skills-page .skill-group {
+  container: skill-catalog / inline-size;
+}
+
 .skills-page .skill-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -3768,7 +3773,7 @@ button.run-process-tool:hover {
   clip-path: inset(50%);
 }
 
-@container skills-center (min-width: 760px) {
+@container skill-catalog (min-width: 620px) {
   .skills-page .skill-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
