@@ -108,18 +108,9 @@ export function ApprovalPanel({
   // Older test objects may lack these; the Host always sends them.
   const remember = pending.remember ?? null;
   const reason = pending.reason ?? null;
-  const candidateAvailable =
-    !pending.previousPolicy &&
-    (remember !== null ||
-      pending.candidate?.scope === "exact_arguments" ||
-      pending.candidate?.scope === "file_target");
-  const choices = new Set(
-    pending.availableChoices.filter(
-      (choice) =>
-        candidateAvailable ||
-        (choice !== "allow_session" && choice !== "deny_session"),
-    ),
-  );
+  // The Host decides what may be remembered (it hides a remembered allow
+  // the card cannot state in full); the card shows exactly what it offers.
+  const choices = new Set(pending.availableChoices);
   const sessionChoiceAvailable =
     choices.has("allow_session") || choices.has("deny_session");
   const fileCandidate =
@@ -392,7 +383,12 @@ export function ApprovalPanel({
                   ? t(`approval.scope_place_${remember.access}`)
                   : fileCandidate
                     ? t("approval.scope_file_session", { tool: pending.tool })
-                    : t("approval.scope_session_available")}
+                    : isCommand
+                      ? t("approval.scope_command_session")
+                      : t("approval.scope_session_available")}
+              {remember === null && !fileCandidate && partialPreview && (
+                <> {t("approval.scope_full_request")}</>
+              )}
             </p>
             {remember?.kind === "sensitive_read" &&
               remember.target !== null &&

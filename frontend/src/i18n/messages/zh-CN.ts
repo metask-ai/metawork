@@ -1749,6 +1749,8 @@ export const zhCN: Record<MessageId, string> = {
   "approval.more_allow_options": "更多授权选项",
   "approval.scope_once": "只允许当前这一次操作",
   "approval.scope_session_available": "操作内容必须与本次完全一致。",
+  "approval.scope_command_session": "命令和 Agent 说明都必须与本次完全一致。",
+  "approval.scope_full_request": "完整内容见「请求信息」。",
   "approval.session_expiry": "只对当前任务有效，不会用于其他任务。",
   "approval.handoff.sensitive_location": "涉及敏感位置，需要你确认。",
   "approval.handoff.unverifiable_target":

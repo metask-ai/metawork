@@ -6935,7 +6935,49 @@ test("permission actions expose all and only Host choices without granting on re
   }
 });
 
-test("permission actions withhold Session choices without a valid candidate", () => {
+test("the card offers exactly the choices the Host publishes, and judges none itself", () => {
+  // The Host hides a remembered allow the card cannot state, keeping the
+  // remembered denial; the card does not second-guess what it publishes.
+  for (const availableChoices of [
+    ["deny_once", "allow_once"],
+    ["deny_once", "allow_once", "deny_session"],
+    ["deny_once", "allow_once", "deny_session", "allow_session"],
+  ]) {
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "host-choices",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate: { ruleId: "rule-1", scope: "exact_arguments" },
+            availableChoices,
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond() {},
+        }),
+      ),
+    );
+    assert.deepEqual(
+      Array.from(
+        view.container.querySelectorAll("button.approval-choice"),
+        (button) => button.dataset.choice,
+      ).sort(),
+      [...availableChoices].sort(),
+    );
+    assert.equal(
+      view.container.querySelector(".approval-session-scope") !== null,
+      availableChoices.includes("deny_session"),
+    );
+    cleanup();
+  }
   for (const candidate of [null, undefined]) {
     const responses = [];
     const view = render(
@@ -6947,12 +6989,7 @@ test("permission actions withhold Session choices without a valid candidate", ()
             presentation: null,
             args: "{}",
             candidate,
-            availableChoices: [
-              "deny_once",
-              "allow_once",
-              "deny_session",
-              "allow_session",
-            ],
+            availableChoices: ["deny_once", "allow_once"],
           },
           task: {
             uiHistory: [],
@@ -7299,7 +7336,7 @@ test("permission intervention exposes Session scope before deciding and explains
     screen.getByRole("button", { name: "Deny future identical operations" }),
   );
   assert.ok(
-    screen.getByText(translate("en-US", "approval.scope_session_available")),
+    screen.getByText(translate("en-US", "approval.scope_command_session")),
   );
   assert.ok(screen.getByText(translate("en-US", "approval.session_expiry")));
   assert.equal(screen.queryByRole("note"), null);
@@ -7309,8 +7346,9 @@ test("permission intervention exposes Session scope before deciding and explains
     /matches the previous session rule/,
   );
   assert.match(
-    screen.getByText(/The full operation details must match/).textContent,
-    /match this request exactly/,
+    screen.getByText(/The command and the Agent's description must/)
+      .textContent,
+    /both match this request exactly/,
   );
 
   const sessionAllow = screen.getByRole("button", {
@@ -11341,7 +11379,7 @@ test("same-operation Session approval says on the card that it stays with this t
       ),
     );
     assert.ok(
-      screen.getByText(translate(locale, "approval.scope_session_available")),
+      screen.getByText(translate(locale, "approval.scope_command_session")),
     );
     assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.ok(
@@ -11350,6 +11388,83 @@ test("same-operation Session approval says on the card that it stays with this t
       }),
     );
     cleanup();
+  }
+});
+
+test("a remembered operation's scope says what must match, and where to read a cut preview in full", () => {
+  const long = Array.from({ length: 6 }, (_, line) => `line ${line}`).join(
+    "\n",
+  );
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const [tool, presentation, args, sentence, full] of [
+      [
+        "Bash",
+        { kind: "command", command: "git status", description: "" },
+        '{"command":"git status"}',
+        "approval.scope_command_session",
+        false,
+      ],
+      [
+        "Bash",
+        { kind: "command", command: long, description: "" },
+        JSON.stringify({ command: long }),
+        "approval.scope_command_session",
+        true,
+      ],
+      [
+        "mcp__notes__save",
+        null,
+        '{"title":"a"}',
+        "approval.scope_session_available",
+        false,
+      ],
+      [
+        "mcp__notes__save",
+        null,
+        long,
+        "approval.scope_session_available",
+        true,
+      ],
+    ]) {
+      const view = render(
+        localizedView(
+          createElement(ApprovalPanel, {
+            pending: {
+              requestId: "scope",
+              toolNamespace: tool === "Bash" ? "builtin" : "mcp",
+              tool,
+              presentation,
+              args,
+              candidate: { ruleId: "rule-1", scope: "exact_arguments" },
+              availableChoices: [
+                "deny_once",
+                "allow_once",
+                "deny_session",
+                "allow_session",
+              ],
+            },
+            task: {
+              uiHistory: [],
+              restorePermission: null,
+              permissionReviewState: "idle",
+            },
+            busy: false,
+            responsePhase: "idle",
+            respond() {},
+          }),
+          locale,
+        ),
+      );
+      const scope = view.container.querySelector(
+        ".approval-session-scope p",
+      ).textContent;
+      assert.equal(
+        scope,
+        translate(locale, sentence) +
+          (full ? " " + translate(locale, "approval.scope_full_request") : ""),
+      );
+      cleanup();
+    }
   }
 });
 

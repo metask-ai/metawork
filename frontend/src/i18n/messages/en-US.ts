@@ -1987,6 +1987,10 @@ export const enUS = {
   "approval.scope_once": "Only this operation",
   "approval.scope_session_available":
     "The full operation details must match this request exactly.",
+  "approval.scope_command_session":
+    "The command and the Agent's description must both match this request exactly.",
+  "approval.scope_full_request":
+    "See Request information for the full content.",
   "approval.session_expiry": "Applies only to this task, never to other tasks.",
   "approval.handoff.sensitive_location":
     "This involves a sensitive location. Please confirm.",
