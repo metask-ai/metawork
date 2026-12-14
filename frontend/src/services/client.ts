@@ -57,10 +57,6 @@ import type {
   NewTaskModelSelectionIntent,
   TaskRunInput,
   TaskWorkspaceIntent,
-  AttachmentThumbnailResult,
-  FilePreview,
-  FilePreviewLoadOptions,
-  MediaTarget,
   NotificationTextRegistration,
   InboxConversationPage,
   InboxTaskDetail,
@@ -93,12 +89,6 @@ import {
   decodeTaskCreateResult,
   decodeTaskRestoreResult,
   decodeTaskRunResult,
-  decodeTaskModelSelectionResult,
-  decodeAttachmentReleaseResult,
-  decodeAttachmentAddBegin,
-  decodeAttachmentAddAcceptance,
-  decodeAttachmentAddResult,
-  decodeAttachmentCancelResult,
   decodeExternalLinkOpenResult,
 } from "../contracts/decode-contracts.ts";
 import { RendererBridgeContractError } from "../contracts/contract-error.ts";
