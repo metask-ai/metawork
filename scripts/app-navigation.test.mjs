@@ -206,7 +206,7 @@ test("automatic review is processing until the current request needs a user", ()
     currentRunPhase: "running",
     recentOrder: "11",
   });
-  assert.deepEqual(taskDisplayState(reviewing), { kind: "permission_review" });
+  assert.deepEqual(taskDisplayState(reviewing), taskDisplayState(working));
   assert.deepEqual(
     orderedTasks([reviewing, working, manual]).map((item) => item.id),
     ["working", "reviewing", "manual"],

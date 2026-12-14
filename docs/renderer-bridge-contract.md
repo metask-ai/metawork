@@ -111,7 +111,7 @@ Host-only command 精确为 `metawork.workspaces.chooseAutomaticRoot`、`metawor
 
 `metawork.tasks.create` 必须提交非空 `modelSelection = { targetModelRef: { sourceId, modelId }, expectedSourceGeneration, expectedCatalogGeneration }`；generation 是非零 canonical decimal u64。删除 expectedExecutionGeneration、默认 expectedSelectionRevision 与 null 选择 shape。Host 校验具体来源、目录 membership、协议与 credential，建立 Task-owned 配置，不消费起始偏好作为执行 authority。
 
-每个 Task 根对象必须发布 Host-owned `modelSelectionAvailability`，精确取 `available | catalog_loading | catalog_unavailable | task_unavailable`。Product Control 根据 Task 生命周期与各来源 Models catalog 的跨 owner 事实一次性计算；意图在 Metask 上、Account 已就绪而 Metask 目录尚未建立时为 `catalog_loading`；`task_unavailable` 表示 Task 历史只读、归档、删除、关闭或 Host 退出所造成的不可编辑状态。detached attachment 与 Custom Provider 来源不撤销 Task 的模型选择能力。Renderer 只消费该枚举决定菜单可编辑、暂时禁用或只读及其原因，不得再比较根 `models`、`newTaskAdmission` 与 Task 字段重建 authority。缺失、已退休或未知值属于 snapshot contract failure。
+每个 Task 根对象必须发布 Host-owned `modelSelectionAvailability`，精确取 `available | catalog_loading | catalog_unavailable | task_unavailable`。Product Control 根据 Task 生命周期与各来源 Models catalog 的跨 owner 事实一次性计算；可编辑 Task 只要任一来源有 ready 候选即为 `available`，与当前意图无关。没有候选时，目录加载中或 Account 已就绪而 Metask 目录尚未建立则为 `catalog_loading`，否则为 `catalog_unavailable`。`task_unavailable` 表示 Task 历史只读、归档、删除、关闭或 Host 退出所造成的不可编辑状态。detached attachment 与 Custom Provider 来源不撤销 Task 的模型选择能力。Renderer 只消费该枚举决定菜单可编辑、暂时禁用或只读及其原因，不得再比较根 `models`、`newTaskAdmission` 与 Task 字段重建 authority。缺失、已退休或未知值属于 snapshot contract failure。
 
 每个 Task snapshot 必须发布 `modelIntent: null | { modelRef: { sourceId, modelId }, selectionRevision, state }`。非空时 revision 为非零 canonical decimal u64；`state = committed | outcome_unknown`。前者是已保存的 Task 意图，后者是等待 canonical 读回的精确候选，不表示选择成功，也不能接纳新 Run。该字段不包含 credential、endpoint 或连接句柄，可以与实际 `binding.model`、历史 Run 和 global default 不同，也允许目标暂时离开目录。旧记录缺少可证明的完整来源时发布 null；Renderer 不猜测来源或拒绝这类合法历史。
 
@@ -267,7 +267,7 @@ Permission occurrence 在 `uiHistory` 中额外携带 `agentRequestId` 与 nulla
 
 Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason }`，只在当前请求的 `permissionReviewState=needs_user` 时发布对象；导航 summary 不携带理由。`cause` 只接受 `unavailable | reviewer_concern | rejection_limit | context_incomplete | timeout | call_failed | invalid_response | capacity | input_changed | state_changed | sensitive_location | unverifiable_target`；最后两个表示 MetaWork 自己的判断把请求直接交给人，没有询问审核。分类来自 Host 的实际退出路径，不从模型理由推断。`reason` 仅在 `reviewer_concern | rejection_limit` 时可以是非空、无控制字符、最多 512 UTF-8 字节的 Host 脱敏文本，其他 cause 必须为 null。对象绑定 Task 当前 pending request，不跨请求复用，也不进入持久化或 `uiHistory`。Renderer 将理由标明为审核模型说明，不将它用作 authority 或系统效果证明。
 
-Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal string（Unix 毫秒）或 null。只有 `permissionReviewState=reviewing` 时可以非 null，表示当前审核开始的墙钟时刻；审核中没有时钟可读时也是 null。Renderer 只用它显示已用时间，不显示倒计时，不据此推断审核结果或超时。
+Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal string（Unix 毫秒）或 null。只有 `permissionReviewState=reviewing` 时可以非 null，表示当前审核开始的墙钟时刻；审核中没有时钟可读时也是 null。Renderer 不得据此推断审核结果或超时。
 
 `uiHistory` 的 `state` 另有 `unanswered`：定时任务触发记录开出的 Run 里，没人在 2 小时或计划下一次到期之前回答，Host 以无人应答结束了这一步。它的 `answeredBy` 必为 null，可以带 outcome 为 `needs_user` 的 `review`；对话里显示为「没人确认，这一步已跳过」，不按用户拒绝显示。待答请求 `pendingUi` 另带必填可空的 `unattendedDeadlineUnixMs`（canonical decimal u64 毫秒）：只有这类 Run 在等人时非空，值是这一步会被跳过的时间（2 小时和计划下一次到期中较早的一个），卡片据此写明截止时间；用户发起的 Run 为 null。
 

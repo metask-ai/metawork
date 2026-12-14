@@ -1868,7 +1868,7 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   assert.equal(screen.queryByRole("radiogroup"), null);
 });
 
-test("App new Task lists all Providers while existing Tasks preserve their source and actual Run model", async (ctx) => {
+test("App new Task and existing Tasks list every source while existing Tasks keep their actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];
   const model = provider.models[0];
@@ -1923,8 +1923,8 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   });
   assert.equal(customOption.textContent, "gpt-5.6-sol");
   const customGroup = screen.getByRole("group", { name: "Custom models" });
-  assert.equal(customOption.closest('[role="group"]'), customGroup);
-  assert.equal(customGroup.querySelector("small"), null);
+  assert.equal(customOption.closest('[role="group"]') === customGroup, true);
+  assert.equal(customGroup.querySelector("small") === null, true);
   // Rows carry only the Host name, in Host catalog order.
   assert.deepEqual(
     screen.getAllByRole("option").map((option) => option.textContent),
@@ -2019,7 +2019,25 @@ test("App new Task lists all Providers while existing Tasks preserve their sourc
   fixture.snapshot.models.defaultSelectionDisplayName = null;
   await fixture.publish();
   await user.click(screen.getByRole("combobox", { name: "Model" }));
-  assert.equal(screen.queryByRole("option", { name: /gpt-5.6-sol/ }), null);
+  // An existing Task offers the same catalog as a new Task, Custom included.
+  const existingCustomOption = await screen.findByRole("option", {
+    name: /gpt-5.6-sol/,
+  });
+  assert.equal(
+    existingCustomOption.closest('[role="group"]') ===
+      screen.getByRole("group", { name: "Custom models" }),
+    true,
+  );
+  assert.deepEqual(
+    screen.getAllByRole("option").map((option) => option.textContent),
+    [
+      "minimax-m3",
+      "glm-5.3-flash",
+      "DeepSeek-V4.1-Flash-1017",
+      "kimi-k3.1-pro",
+      "gpt-5.6-sol",
+    ],
+  );
   await user.click(await screen.findByRole("option", { name: /minimax-m3/ }));
   await waitFor(() => {
     const label = document.querySelector(".composer-model-trigger").textContent;
