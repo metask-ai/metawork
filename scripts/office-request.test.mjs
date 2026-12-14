@@ -215,8 +215,12 @@ test("the card shows only under the Run that raised the request", async (ctx) =>
 
 test("a download is sent once for the revision shown, and the card waits for the committed view", async (ctx) => {
   const { refreshes, sent } = await renderCard(ctx, {});
-  fireEvent.click(button("Download"));
-  fireEvent.click(button("Download"));
+  // Both clicks land before React renders the first one's pending state.
+  const download = button("Download");
+  act(() => {
+    download.click();
+    download.click();
+  });
   assert.deepEqual(sent, [["3", "7", 3, "install", null]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.equal(button("Download").disabled, true);

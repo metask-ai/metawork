@@ -9517,6 +9517,37 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
 }
 
+test "an Office request is continued by the Task's own input once, and stays answered when that input fails" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var runs = [_]?task_state.RunRecord{office_request.completedRun(4)};
+    var task_fixture = testModelIntentTask();
+    task_fixture.durable.runs = &runs;
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const text = "I approved the Office component download. Continue the Office task.";
+    const continuation: OfficeAnswer = .{ .@"continue" = .{ .operation_id = "office-continue-4", .text = text } };
+    try std.testing.expect(runtime.raiseOfficeRequest(1, 4));
+    // Not ready: refused, and nothing is taken.
+    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, continuation, .{}, effects));
+    try std.testing.expectEqual(@as(usize, 0), runtime.find(1).?.input_submissions.items.len);
+    // The component's own actions go back to Control; nothing changes here.
+    try std.testing.expectEqual(OfficeAnswerResult.component, try runtime.answerOfficeRequest(1, 4, .install, .{}, null));
+    try std.testing.expectEqual(OfficeAnswerResult.continued, try runtime.answerOfficeRequest(1, 4, continuation, .{ .ready = true }, effects));
+    const task = runtime.find(1).?;
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    try std.testing.expectEqualStrings(text, task.input_submissions.items[0].input.text.value);
+    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, continuation, .{ .ready = true }, effects));
+    // The continuation fails before it starts a Run: the request stays
+    // answered, so the card does not come back to continue again.
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
+    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, continuation, .{ .ready = true }, effects));
+    try std.testing.expectEqual(@as(?office_request.Projection, null), office_request.projection(task, .{ .ready = true }));
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+}
+
 test "Task message acceptance rejects real limits atomically without depending on a Session" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();

@@ -95,7 +95,8 @@ fn runCompleted(task: *const Task, run_id: u64) bool {
     return task_state.runPhase(run) == .completed;
 }
 
-fn completedRun(id: u64) task_state.RunRecord {
+/// A Run that completed, for the Task's tests.
+pub fn completedRun(id: u64) task_state.RunRecord {
     return .{
         .id = id,
         .coverage = .covered,
