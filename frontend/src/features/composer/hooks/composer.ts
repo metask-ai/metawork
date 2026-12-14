@@ -7,6 +7,7 @@ import type {
   RunInputView,
   SendInputReason,
   SkillCatalogView,
+  SkillManagementView,
   TaskCreateReason,
   TaskModelSelectionReason,
   TaskSummary,
@@ -51,16 +52,23 @@ import {
   workspaceConversationFile,
   type ConversationFile,
 } from "../conversation-files.ts";
-import { appendHandoffQuote, prepareRetryDraft } from "../drafts.ts";
+import {
+  appendHandoffQuote,
+  prepareRetryDraft,
+  unscopedNewTaskDraftId,
+} from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
 import {
   composerDraftHasContent,
+  composerDraftText,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillSelection,
+  draftWithSkillCandidate,
   isSkillDraftCurrent,
   maxSkillArguments,
   reconcileSkillDraft,
+  resolveSlashCandidates,
   resolveSlashCommandStates,
   type ComposerDraft,
   type ComposerSkillSelection,
@@ -76,6 +84,10 @@ import {
   type LocalDraftRecord,
 } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
+
+/** What starting a new task with a Skill came to (skills' `SkillUseResult`). */
+export type SkillStartResult =
+  "opened" | "skill_unavailable" | "draft_too_large" | "connection_unavailable";
 
 /**
  * The Host requests the Composer sends itself (D13): the shown Task's model
@@ -160,6 +172,8 @@ export type ComposerInput = {
   ): boolean;
   /** The slash commands that act elsewhere: a new task, the compaction. */
   slash: { newTask(): void; compact(): void };
+  /** Opens the unscoped new task's draft (App's navigation). */
+  openNewTaskDraft(): void;
   /**
    * What the submission knows, in the App until it moves here (PR 15): the
    * local records, whether this scope is creating its Task, and its
@@ -684,6 +698,54 @@ export function useComposer(input: ComposerInput) {
       composerCatalogRefreshPending.current.delete(key);
     }
   }
+  // The new task's starter card puts a prompt in the draft (App had it).
+  function applyStarterPrompt(prompt: string) {
+    const current = composerDraftRef.current;
+    const blocked =
+      composerLocked ||
+      !newTaskDraftActive ||
+      handoff.draftId !== null ||
+      current.kind === "skill";
+    if (blocked) {
+      return false;
+    }
+    const next = {
+      ...current,
+      text: prompt,
+    };
+    composerDraftRef.current = next;
+    updateComposerDraft(next);
+    return true;
+  }
+  // Skills' "Use Skill": the Skill goes into the unscoped new task's
+  // draft, which then opens (App had it).
+  function startWithSkill(
+    asset: SkillManagementView["assets"][number],
+    catalog: SkillCatalogView,
+  ): SkillStartResult {
+    if (bridgeUnavailable) return "connection_unavailable";
+    const draft = newTaskDrafts.getDraft(unscopedNewTaskDraftId);
+    const candidate = resolveSlashCandidates({
+      input: {
+        query: asset.invocationName,
+        tail: composerDraftText(draft),
+        explicitSkill: true,
+      },
+      commands: [],
+      catalog,
+      skillsOnly: true,
+    }).find(
+      (item) =>
+        item.kind === "skill" && item.skillPolicyKey === asset.skillPolicyKey,
+    );
+    if (!candidate || candidate.kind !== "skill" || !candidate.enabled)
+      return "skill_unavailable";
+    const next = draftWithSkillCandidate(draft, candidate);
+    if (!composerDraftWithinLimits(next)) return "draft_too_large";
+    newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
+    input.openNewTaskDraft();
+    return "opened";
+  }
   function runSlashCommand(command: SlashCommandName) {
     switch (command) {
       case "new":
@@ -973,6 +1035,8 @@ export function useComposer(input: ComposerInput) {
     restoreQueuedDraftText,
     refreshComposerSkillCatalog,
     runSlashCommand,
+    applyStarterPrompt,
+    startWithSkill,
     fileReferenceAllowed,
     chooseConversationFile,
     prepareFileReferenceRef,

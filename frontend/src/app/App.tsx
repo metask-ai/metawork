@@ -149,9 +149,6 @@ import {
 } from "../features/composer/submitTaskInstruction.ts";
 import {
   composerDraftHasContent,
-  composerDraftText,
-  draftWithSkillCandidate,
-  resolveSlashCandidates,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftWithoutAttachments,
@@ -926,6 +923,7 @@ function AppContent() {
       newTask: () => navigation.beginNewTask(),
       compact: () => void run.compact(),
     },
+    openNewTaskDraft: () => navigation.openNewTaskDraft(null),
     submission: {
       localSubmissionCount,
       taskIdentityPending,
@@ -989,6 +987,8 @@ function AppContent() {
     prepareFileReferenceRef,
     prepareRetry,
     composerLocked,
+    applyStarterPrompt,
+    startWithSkill,
   } = composerState;
   const modelSetup = useModelSetup({
     snapshot,
@@ -2699,31 +2699,7 @@ function AppContent() {
           onQuery={setPluginQuery}
           covered={settingsOpen}
           catalogRefresh={skillCatalogRefresh}
-          onUseSkill={(asset, catalog) => {
-            if (bridgeUnavailable) return "connection_unavailable";
-            const draft = newTaskDrafts.getDraft(unscopedNewTaskDraftId);
-            const candidate = resolveSlashCandidates({
-              input: {
-                query: asset.invocationName,
-                tail: composerDraftText(draft),
-                explicitSkill: true,
-              },
-              commands: [],
-              catalog,
-              skillsOnly: true,
-            }).find(
-              (item) =>
-                item.kind === "skill" &&
-                item.skillPolicyKey === asset.skillPolicyKey,
-            );
-            if (!candidate || candidate.kind !== "skill" || !candidate.enabled)
-              return "skill_unavailable";
-            const next = draftWithSkillCandidate(draft, candidate);
-            if (!composerDraftWithinLimits(next)) return "draft_too_large";
-            newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
-            navigation.openNewTaskDraft(null);
-            return "opened";
-          }}
+          onUseSkill={startWithSkill}
         />
       ) : route === "mcp" ? (
         <McpManagement
@@ -2756,24 +2732,7 @@ function AppContent() {
                       snapshot.capabilities.scheduledTaskPersistenceHealth !==
                       "unavailable",
                     targetTextareaRef: composer,
-                    onApplyPrompt: (prompt) => {
-                      const current = composerDraftRef.current;
-                      const blocked =
-                        composerLocked ||
-                        !newTaskDraftActive ||
-                        Boolean(handoff) ||
-                        current.kind === "skill";
-                      if (blocked) {
-                        return false;
-                      }
-                      const next = {
-                        ...current,
-                        text: prompt,
-                      };
-                      composerDraftRef.current = next;
-                      updateComposerDraft(next);
-                      return true;
-                    },
+                    onApplyPrompt: applyStarterPrompt,
                   }
                 : undefined
             }
