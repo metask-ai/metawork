@@ -857,7 +857,7 @@ function AppContent() {
       runId: string,
       afterOrder: string,
       throughOrder?: string,
-    ) => client.readRunProcess(taskId, runId, afterOrder, throughOrder),
+    ) => client.tasks.process(taskId, runId, afterOrder, throughOrder),
     [client],
   );
   // The Task panel beside the shown Task (features/task-panel): its tabs,
@@ -2325,10 +2325,14 @@ function AppContent() {
     const operationId = newComposerOperationId();
     try {
       if (discard) {
-        await client.discardInputRetry(taskId, original);
+        await client.tasks.discardInputRetry(taskId, original);
         settleOperationFeedback(feedback, null);
       } else {
-        const result = await client.retryInput(taskId, original, operationId);
+        const result = await client.tasks.retryInput(
+          taskId,
+          original,
+          operationId,
+        );
         settleOperationFeedback(
           feedback,
           result.outcome === "accepted"
@@ -2423,7 +2427,7 @@ function AppContent() {
     const operationId = newComposerOperationId();
     const queued = queuedDraftText(taskId);
     try {
-      const result = await client.editInput(operationId, taskId, runId, {
+      const result = await client.tasks.editInput(operationId, taskId, runId, {
         kind: "text",
         text,
       });
@@ -2453,7 +2457,10 @@ function AppContent() {
     const audience = { scope: "task" as const, taskId };
     const feedback = beginOperationFeedback(key, audience);
     try {
-      const accepted = await client.retrySessionClose(taskId, bindingEpoch);
+      const accepted = await client.tasks.retrySessionClose(
+        taskId,
+        bindingEpoch,
+      );
       settleOperationFeedback(
         feedback,
         accepted
@@ -2824,7 +2831,7 @@ function AppContent() {
       taskId,
     });
     try {
-      const result = await client.compact(taskId, task.binding.epoch);
+      const result = await client.tasks.compact(taskId, task.binding.epoch);
       if (!result.accepted) {
         await refreshSnapshot().catch(() => undefined);
         settleOperationFeedback(

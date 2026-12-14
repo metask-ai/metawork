@@ -80,6 +80,9 @@ const { WorkspaceRequests } = await vite.ssrLoadModule(
 const { FileRequests } = await vite.ssrLoadModule(
   "/src/services/requests/files.ts",
 );
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -8799,7 +8802,7 @@ async function renderAppFixture(
       ),
     "files.diff": (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
-    readRunProcess: (taskId, runId, afterOrder) =>
+    "tasks.process": (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
         snapshot.tasks.find((task) => task.id === taskId)?.runs ?? [],
         snapshot.securityEpoch ?? "1",
@@ -8820,6 +8823,8 @@ async function renderAppFixture(
       );
     else if (name.startsWith("files."))
       ctx.mock.method(FileRequests.prototype, name.slice("files.".length), fn);
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -8964,7 +8969,7 @@ test("App compact errors stay local and their diagnostics survive dismissing the
     1440,
     {},
     {
-      compact: async () => {
+      "tasks.compact": async () => {
         throw new Error("safe-compact-diagnostic");
       },
       "workspaces.refreshSkillCatalog": async () => ({

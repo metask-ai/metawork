@@ -277,7 +277,7 @@ function FeedbackDialog({
               session,
               (scope) => client.fetchSnapshot(scope),
               (taskId, runId, after) =>
-                client.readRunProcess(taskId, runId, after),
+                client.tasks.process(taskId, runId, after),
               action === "preview" && taskError ? request.runId : undefined,
             )
           : null;

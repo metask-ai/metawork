@@ -914,7 +914,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
       reason: null,
     },
   );
-  assert.deepEqual(await client.compact("11", "13"), {
+  assert.deepEqual(await client.tasks.compact("11", "13"), {
     accepted: true,
     taskId: "11",
     operationId: "19",
@@ -1151,7 +1151,7 @@ test("editInput decodes a busy Task refusal without sending Stop", async () => {
   const input = { kind: "text", text: "edited message" };
   const { operationId, taskId } = result;
   assert.deepEqual(
-    await client.editInput(operationId, taskId, "2", input),
+    await client.tasks.editInput(operationId, taskId, "2", input),
     result,
   );
   assert.deepEqual(calls, [
