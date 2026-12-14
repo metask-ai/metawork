@@ -1,0 +1,746 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+import { JSDOM } from "jsdom";
+import { createElement } from "react";
+import { createServer } from "vite";
+
+import { productStateFixture } from "./test-support/product-view-fixture.mjs";
+
+// The Task list's commands as the whole App runs them (features/tasks):
+// rename, archive and restore, delete, a Task's pin, and the recovery of
+// the Task history store, with what each holds under `task:<id>` (plan §6,
+// D4). The AppConnection never talks to a Host: the test raises its
+// callbacks, so a snapshot, a new generation and each wait for a committed
+// view happen where the test says. The `metawork.tasks` commands are
+// answered at the client's native bridge, by command name, the same however
+// the client sends them.
+
+const fixture = JSON.parse(
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+    "utf8",
+  ),
+);
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  pretendToBeVisual: true,
+  url: "http://localhost/",
+});
+dom.window.PointerEvent ??= dom.window.MouseEvent;
+Object.assign(
+  globalThis,
+  Object.fromEntries(
+    [
+      "window",
+      "document",
+      "Node",
+      "NodeFilter",
+      "DocumentFragment",
+      "Element",
+      "HTMLElement",
+      "HTMLButtonElement",
+      "HTMLInputElement",
+      "MutationObserver",
+      "CustomEvent",
+      "PointerEvent",
+    ].map((key) => [key, key === "window" ? dom.window : dom.window[key]]),
+  ),
+);
+Object.assign(globalThis, {
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+  requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+  cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+  ResizeObserver: class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  },
+});
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: dom.window.navigator,
+});
+window.matchMedia = (media) => ({
+  media,
+  matches: false,
+  addEventListener() {},
+  removeEventListener() {},
+});
+for (const method of [
+  "setPointerCapture",
+  "releasePointerCapture",
+  "scrollIntoView",
+])
+  HTMLElement.prototype[method] ??= () => {};
+HTMLElement.prototype.hasPointerCapture ??= () => false;
+HTMLButtonElement.prototype.getBoundingClientRect = () => ({
+  x: 16,
+  y: 16,
+  width: 320,
+  height: 44,
+  top: 16,
+  right: 336,
+  bottom: 60,
+  left: 16,
+  toJSON() {
+    return this;
+  },
+});
+globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
+
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
+  await import("./renderer-testing-library.mjs");
+const { default: userEvent } = await import("@testing-library/user-event");
+const vite = await createServer({
+  root: join(process.cwd(), "frontend"),
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true },
+});
+const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
+const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { BridgeCommandTimeoutError } = await vite.ssrLoadModule(
+  "/src/services/command-timeout.ts",
+);
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
+);
+const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+
+test.beforeEach(() => {
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+});
+test.afterEach(() => cleanup());
+test.after(async () => {
+  await vite.close();
+  dom.window.close();
+});
+
+const t = (id, values) => translate("en-US", id, values);
+const command = {
+  rename: "metawork.tasks.rename",
+  archive: "metawork.tasks.archive",
+  delete: "metawork.tasks.delete",
+  setPinned: "metawork.tasks.setPinned",
+  recoverHistory: "metawork.tasks.recoverHistory",
+};
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * Asserts that nothing is shown, comparing presence and never the element:
+ * a failed assert.equal on a jsdom element builds its message by inspecting
+ * the element through its getters, the whole document and React's fibers
+ * included, which runs to gigabytes in a second.
+ */
+function assertNotShown(element, what) {
+  assert.ok(element === null, `${what} is still shown`);
+}
+
+function assertShown(element, what) {
+  assert.ok(element !== null, `${what} is not shown`);
+}
+
+/**
+ * The whole App over an AppConnection the test drives, in generation "1".
+ * The Host lists two open Tasks, "3" (Archive target) and "5" (Second
+ * task), and an archived one, "4" (Earlier archive). `refreshes` holds each
+ * wait for a committed view, which the test ends; `sent` records the Task
+ * commands the bridge was given. Each command is answered by a deferred
+ * the test settles, `reply(name)` for the latest of a name; a command
+ * `replies` names is answered at once. `setup` changes the Host's snapshot
+ * first.
+ */
+async function renderApp(ctx, { setup = () => {} } = {}) {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const refreshes = [];
+  ctx.mock.method(AppConnection.prototype, "refresh", () => {
+    const gate = deferred();
+    refreshes.push(gate);
+    return gate.promise;
+  });
+  let shortcut = () => {};
+  for (const [name, fn] of Object.entries({
+    available: () => true,
+    onShortcut: (callback) => {
+      shortcut = callback;
+      return () => {};
+    },
+    onHostSignal: () => () => {},
+    onTaskOpen: () => () => {},
+    onFileDrop: () => () => {},
+  }))
+    ctx.mock.method(BridgeClient.prototype, name, fn);
+  const sent = [];
+  const answers = [];
+  const bridge = {
+    invoke(name, payload) {
+      if (!Object.values(command).includes(name))
+        return Promise.reject(new Error("Native Host bridge is unavailable"));
+      sent.push([name, payload]);
+      const answer = deferred();
+      answers.push([name, answer]);
+      return answer.promise;
+    },
+    on: () => () => {},
+  };
+  ctx.mock.method(BridgeClient.prototype, "bridge", () => bridge);
+
+  const snapshot = structuredClone(fixture);
+  const task = snapshot.tasks[0];
+  Object.assign(task, {
+    title: "Archive target",
+    currentRunId: "0",
+    currentRunPhase: null,
+    activeOperation: null,
+    inputReady: true,
+    runs: [],
+  });
+  snapshot.tasks.push(
+    {
+      ...structuredClone(task),
+      id: "5",
+      title: "Second task",
+      recentOrder: "2",
+    },
+    {
+      ...structuredClone(task),
+      id: "4",
+      title: "Earlier archive",
+      archived: true,
+    },
+  );
+  snapshot.workspaces[0].signals.running = 0;
+  setup(snapshot);
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(App),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const connection = () => connections.at(-1);
+  const raise = (name, ...values) =>
+    act(() => connection().callbacks[name](...values));
+  const view = () => productStateFixture(snapshot, connection().scope);
+  let generation = "1";
+  /** The Host's snapshot, as the connection delivers its next revision. */
+  const publish = () => {
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return raise("onSnapshot", view(), generation);
+  };
+  /** A new connection generation, connected as AppConnection does it. */
+  const connect = async (next) => {
+    generation = next;
+    await raise("onGeneration", next);
+    await raise("onSecurityInvalidated", "1", next);
+    await publish();
+    await raise("onReady", true);
+    await raise("onStatus", { kind: "connected", recovered: false });
+  };
+  await connect("1");
+  await waitFor(() => assert.equal(taskRows("3").length > 0, true));
+  const named = (name) => sent.filter(([sentName]) => sentName === name);
+  return {
+    user: userEvent.setup({ document }),
+    snapshot,
+    sent,
+    refreshes,
+    publish,
+    connect,
+    named,
+    /** The answer to the latest command of `name`, for the test to settle. */
+    reply(name) {
+      const found = answers.filter(([answered]) => answered === name).at(-1);
+      assert.ok(found, `${name} was sent`);
+      return found[1];
+    },
+    /** Settles the answer to the latest command of `name` with `value`. */
+    answer: (name, value) =>
+      act(async () => {
+        const found = answers.filter(([answered]) => answered === name).at(-1);
+        found[1].resolve(value);
+      }),
+    /** Fails the answer to the latest command of `name` with `error`. */
+    fail: (name, error) =>
+      act(async () => {
+        const found = answers.filter(([answered]) => answered === name).at(-1);
+        found[1].reject(error);
+      }),
+    /** Waits until `count` waits for a committed view were asked for. */
+    refreshed: (count) => waitFor(() => assert.equal(refreshes.length, count)),
+    /** Ends the wait for a committed view `index`. */
+    viewRead: (index) => act(async () => refreshes[index].resolve()),
+    async openArchives() {
+      await act(async () => shortcut({ id: "settings.open" }));
+      fireEvent.click(
+        await screen.findByRole("link", { name: t("settings.archived_tasks") }),
+      );
+      await screen.findByRole("heading", {
+        name: t("settings.archived_tasks"),
+      });
+    },
+  };
+}
+
+function taskRows(id) {
+  return document.querySelectorAll(`.task-list [data-task-id="${id}"]`);
+}
+
+/** Chooses `item` in a Task's menu, without opening the Task. */
+async function chooseFromMenu(user, id, item) {
+  const row = taskRows(id)[0];
+  assert.ok(row, `Task ${id} is listed`);
+  fireEvent.contextMenu(row);
+  await user.click(
+    await screen.findByRole("menuitem", { name: item, exact: true }),
+  );
+}
+
+const renameDialog = () =>
+  screen.queryByRole("dialog", { name: t("task.rename_title") });
+
+/** Opens the rename of Task `id` and asks for `title`. */
+async function rename(user, id, title) {
+  await chooseFromMenu(user, id, t("task.rename"));
+  const input = await waitFor(() => {
+    const dialog = renameDialog();
+    assertShown(dialog, "the rename dialog");
+    return within(dialog).getByRole("textbox", { name: t("task.rename_name") });
+  });
+  await user.clear(input);
+  await user.type(input, title);
+  fireEvent.click(
+    within(renameDialog()).getByRole("button", { name: t("common.save") }),
+  );
+}
+
+const deleteDialog = () => screen.queryByRole("alertdialog");
+
+/** Opens the deletion of Task `id` and confirms it. */
+async function confirmDeletion(user, id) {
+  await chooseFromMenu(user, id, t("task.delete"));
+  const dialog = await waitFor(() => {
+    const found = deleteDialog();
+    assertShown(found, "the delete confirmation");
+    return found;
+  });
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: t("task.delete") }),
+  );
+}
+
+const noticeText = () =>
+  document.querySelector(".archive-notice p")?.textContent ?? null;
+
+function archivedRow(id) {
+  const row = document.querySelector(`[data-archived-task-id="${id}"]`);
+  assertShown(row, `archived Task ${id}`);
+  return within(row);
+}
+
+// Rename: the dialog belongs to one Task's rename. The command holds the
+// Task, `task:<id>`, through the committed view it waits for.
+
+test("a rename closes its dialog when the Host renames, before the view is read, and holds the Task until it is", async (ctx) => {
+  const app = await renderApp(ctx);
+  await rename(app.user, "3", "Renamed");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 1));
+  assert.deepEqual(app.named(command.rename)[0][1], {
+    taskId: "3",
+    title: "Renamed",
+  });
+  await waitFor(() =>
+    assert.equal(
+      within(renameDialog()).getByRole("textbox").disabled,
+      true,
+      "the pending rename is not edited",
+    ),
+  );
+
+  await app.answer(command.rename, { taskId: "3", renamed: true });
+  await app.refreshed(1);
+  await waitFor(() => assertNotShown(renameDialog(), "the rename dialog"));
+  // Held until the view is read: another operation on the Task is not sent,
+  // one on another Task is.
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await chooseFromMenu(app.user, "5", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  assert.equal(app.named(command.archive)[0][1].taskId, "5");
+
+  await app.viewRead(0);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 2));
+  assert.equal(app.named(command.archive)[1][1].taskId, "3");
+});
+
+test("a rename the Host refuses is explained after the view is read, with the draft kept", async (ctx) => {
+  const app = await renderApp(ctx);
+  await rename(app.user, "3", "Refused name");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 1));
+  await app.fail(command.rename, new Error("rename refused"));
+  await app.refreshed(1);
+  assertNotShown(
+    within(renameDialog()).queryByRole("alert"),
+    "the rename failure",
+  );
+
+  await app.viewRead(0);
+  await waitFor(() =>
+    assert.equal(
+      within(renameDialog()).getByRole("alert").textContent,
+      t("task.rename_failed"),
+    ),
+  );
+  const input = within(renameDialog()).getByRole("textbox");
+  assert.equal(input.value, "Refused name");
+  assert.equal(input.disabled, false);
+});
+
+// Archive and restore.
+
+test("an archive shows its notice once the view it waits for is read; the Task is held until then", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  assert.deepEqual(app.named(command.archive)[0][1], {
+    taskId: "3",
+    archived: true,
+  });
+  app.snapshot.tasks.find((task) => task.id === "3").archived = true;
+  await app.answer(command.archive, { taskId: "3", archived: true });
+  await app.refreshed(1);
+  assert.equal(noticeText(), null);
+  // The Task is held: its deletion is not offered.
+  await chooseFromMenu(app.user, "3", t("task.delete"));
+  const dialog = await waitFor(() => {
+    const found = deleteDialog();
+    assertShown(found, "the delete confirmation");
+    return found;
+  });
+  assert.equal(
+    within(dialog).getByRole("button", { name: t("task.delete") }).disabled,
+    true,
+  );
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: t("common.cancel") }),
+  );
+  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+
+  await app.publish();
+  await app.viewRead(0);
+  await waitFor(() => assert.equal(noticeText(), t("archive.success")));
+  assert.equal(
+    screen.getByRole("button", { name: t("archive.undo") }).disabled,
+    false,
+  );
+});
+
+test("an archive the Host refuses shows its failure before the view is read", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  await app.fail(command.archive, new Error("archive refused"));
+  await app.refreshed(1);
+  await waitFor(() => assert.equal(noticeText(), t("task.archive_failed")));
+  await app.viewRead(0);
+  assert.equal(taskRows("3").length > 0, true);
+});
+
+test("a restore holds its archived row until the view is read, then explains a failure there", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.openArchives();
+  fireEvent.click(
+    archivedRow("4").getByRole("button", { name: t("task.restore") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  assert.deepEqual(app.named(command.archive)[0][1], {
+    taskId: "4",
+    archived: false,
+  });
+  await waitFor(() =>
+    assert.equal(
+      archivedRow("4").getByRole("button", { name: t("task.restore") })
+        .disabled,
+      true,
+    ),
+  );
+  await app.fail(command.archive, new Error("restore refused"));
+  await app.refreshed(1);
+  assertNotShown(archivedRow("4").queryByRole("alert"), "the restore failure");
+  assert.equal(
+    archivedRow("4").getByRole("button", { name: t("task.restore") }).disabled,
+    true,
+  );
+
+  await app.viewRead(0);
+  await waitFor(() =>
+    assert.equal(
+      archivedRow("4").getByRole("alert").textContent,
+      t("task.restore_failed"),
+    ),
+  );
+  assert.equal(
+    archivedRow("4").getByRole("button", { name: t("task.restore") }).disabled,
+    false,
+  );
+});
+
+test("a restore whose answer is lost reads the view, does not resend, and says it is unconfirmed while the Task stays archived", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.openArchives();
+  fireEvent.click(
+    archivedRow("4").getByRole("button", { name: t("task.restore") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  await app.fail(
+    command.archive,
+    new BridgeCommandTimeoutError(command.archive, 1),
+  );
+  await app.refreshed(1);
+  await app.viewRead(0);
+  await waitFor(() =>
+    assert.equal(
+      archivedRow("4").getByRole("alert").textContent,
+      t("task.archive_unconfirmed"),
+    ),
+  );
+  assert.equal(app.named(command.archive).length, 1);
+});
+
+// Delete.
+
+test("a deletion closes its confirmation when the Host accepts, before the view is read, and holds the Task until it is", async (ctx) => {
+  const app = await renderApp(ctx);
+  await confirmDeletion(app.user, "3");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 1));
+  assert.deepEqual(app.named(command.delete)[0][1], { taskId: "3" });
+  await app.answer(command.delete, { taskId: "3", deleting: true });
+  await app.refreshed(1);
+  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+
+  await app.viewRead(0);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+});
+
+test("a deletion the Host refuses is explained in its confirmation after the view is read", async (ctx) => {
+  const app = await renderApp(ctx);
+  await confirmDeletion(app.user, "3");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 1));
+  await app.fail(command.delete, new Error("delete refused"));
+  await app.refreshed(1);
+  assertNotShown(within(deleteDialog()).queryByRole("alert"), "the failure");
+  await app.viewRead(0);
+  await waitFor(() =>
+    assert.equal(
+      within(deleteDialog()).getByRole("alert").textContent,
+      t("task.delete_failed"),
+    ),
+  );
+});
+
+// What "timed-out mutations resync from Host state without automatic
+// replay" read in App.tsx's source, as behavior: a deletion whose answer
+// is lost reads the Host's view and is not sent again.
+test("a deletion whose answer is lost reads the view, does not resend, and says it is unconfirmed", async (ctx) => {
+  const app = await renderApp(ctx);
+  await confirmDeletion(app.user, "3");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 1));
+  await app.fail(
+    command.delete,
+    new BridgeCommandTimeoutError(command.delete, 1),
+  );
+  await app.refreshed(1);
+  await app.viewRead(0);
+  await waitFor(() =>
+    assert.equal(
+      within(deleteDialog()).getByRole("alert").textContent,
+      t("task.delete_unconfirmed"),
+    ),
+  );
+  assert.equal(app.named(command.delete).length, 1);
+});
+
+// A new generation.
+
+test("a new generation closes the rename and delete dialogs and the archive notice, clears the archived rows' errors, and frees the Task", async (ctx) => {
+  const app = await renderApp(ctx);
+  // An archived row's error.
+  await app.openArchives();
+  fireEvent.click(
+    archivedRow("4").getByRole("button", { name: t("task.restore") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  await app.fail(command.archive, new Error("restore refused"));
+  await app.refreshed(1);
+  await app.viewRead(0);
+  await waitFor(() => assertShown(archivedRow("4").queryByRole("alert"), "x"));
+  fireEvent.click(screen.getByRole("button", { name: t("settings.back") }));
+  await waitFor(() =>
+    assertNotShown(
+      document.querySelector('[data-archived-task-id="4"]'),
+      "Settings",
+    ),
+  );
+  // An archive notice.
+  await chooseFromMenu(app.user, "5", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 2));
+  await app.fail(command.archive, new Error("archive refused"));
+  await app.refreshed(2);
+  await app.viewRead(1);
+  await waitFor(() => assert.equal(noticeText(), t("task.archive_failed")));
+  // A rename in flight, and its dialog.
+  await rename(app.user, "3", "In flight");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 1));
+
+  await app.connect("2");
+  await waitFor(() => assert.equal(taskRows("3").length > 0, true));
+  assertNotShown(renameDialog(), "the rename dialog");
+  assert.equal(noticeText(), null);
+  // The Task is free in the new generation.
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 3));
+  assert.equal(app.named(command.archive)[2][1].taskId, "3");
+  await app.openArchives();
+  assertNotShown(archivedRow("4").queryByRole("alert"), "the restore failure");
+});
+
+test("a new generation closes the delete confirmation", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.delete"));
+  await waitFor(() => assertShown(deleteDialog(), "the confirmation"));
+  await app.connect("2");
+  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+});
+
+// A Task's pin: its result shows before the view is read, a failure after.
+
+test("a pin the Host does not apply shows its failure before the view is read; one that fails, after", async (ctx) => {
+  const app = await renderApp(ctx);
+  // The feedback shows under the Task's entry in Recent.
+  const failure = () =>
+    within(
+      document
+        .querySelector('.task-list [data-task-recent="true"][data-task-id="3"]')
+        .closest(".task-list-entry"),
+    ).queryByText(t("task.pin_failed"));
+  await chooseFromMenu(app.user, "3", t("task.pin"));
+  await waitFor(() => assert.equal(app.named(command.setPinned).length, 1));
+  assert.deepEqual(app.named(command.setPinned)[0][1], {
+    taskId: "3",
+    pinned: true,
+  });
+  await app.answer(command.setPinned, {
+    applied: false,
+    taskId: "3",
+    pinned: null,
+    reason: "task_unavailable",
+  });
+  await app.refreshed(1);
+  await waitFor(() => assertShown(failure(), "the pin failure"));
+  await app.viewRead(0);
+
+  await chooseFromMenu(app.user, "3", t("task.pin"));
+  await waitFor(() => assert.equal(app.named(command.setPinned).length, 2));
+  await waitFor(() => assertNotShown(failure(), "the earlier pin failure"));
+  await app.fail(command.setPinned, new Error("pin failed"));
+  await app.refreshed(2);
+  assertNotShown(failure(), "the pin failure before the view is read");
+  await app.viewRead(1);
+  await waitFor(() => assertShown(failure(), "the pin failure"));
+});
+
+// The recovery of the Task history store.
+
+test("a damaged Task history offers recovery with the revision it shows and reads no view; a degraded one offers nothing", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.capabilities.taskHistoryPersistenceHealth = "read_failed";
+      snapshot.capabilities.taskHistoryRecoveryAvailable = true;
+    },
+  });
+  const notice = document.querySelector(".task-persistence-error");
+  assertShown(notice, "the Task history notice");
+  const confirm = async () => {
+    fireEvent.click(
+      within(document.querySelector(".task-persistence-error")).getByRole(
+        "button",
+        { name: t("persistence.recovery.action") },
+      ),
+    );
+    const dialog = await waitFor(() => {
+      const found = deleteDialog();
+      assertShown(found, "the recovery confirmation");
+      return found;
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: t("persistence.recovery.confirm"),
+      }),
+    );
+  };
+  await confirm();
+  await waitFor(() =>
+    assert.equal(app.named(command.recoverHistory).length, 1),
+  );
+  assert.deepEqual(app.named(command.recoverHistory)[0][1], {
+    expectedRevision: app.snapshot.revision,
+  });
+  await app.answer(command.recoverHistory, { outcome: "stale_revision" });
+  await waitFor(() =>
+    assertShown(
+      screen.queryByText(t("persistence.recovery.stale_revision")),
+      "the stale revision",
+    ),
+  );
+  // The confirmation stays open over the notice: confirm there again.
+  await waitFor(() =>
+    assert.equal(
+      within(deleteDialog()).getByRole("button", {
+        name: t("persistence.recovery.confirm"),
+      }).disabled,
+      false,
+    ),
+  );
+  fireEvent.click(
+    within(deleteDialog()).getByRole("button", {
+      name: t("persistence.recovery.confirm"),
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(app.named(command.recoverHistory).length, 2),
+  );
+  await app.answer(command.recoverHistory, { outcome: "recovered" });
+  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+  assert.equal(app.refreshes.length, 0);
+
+  app.snapshot.capabilities.taskHistoryPersistenceHealth = "degraded";
+  await app.publish();
+  await waitFor(() =>
+    assertNotShown(
+      document.querySelector(".task-persistence-error"),
+      "the Task history notice",
+    ),
+  );
+});
