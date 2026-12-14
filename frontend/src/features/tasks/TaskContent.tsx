@@ -99,6 +99,7 @@ import {
   formatRunTimestamp,
   modelErrorMessageVisible,
 } from "./run-presentation.ts";
+import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
 import {
   copyCodeText,
   copyResponseMarkdown,
@@ -1499,7 +1500,6 @@ export function TaskContent({
               pendingUi={
                 isCurrent &&
                 task.pendingUi &&
-                task.permissionReviewState !== "reviewing" &&
                 renderPendingUi({
                   taskId: task.id,
                   task,
@@ -2122,51 +2122,62 @@ const RunExchange = memo(function RunExchange({
       // Once it ends they keep their summaries, failure reasons and review
       // links only.
       const live = presentation.active;
+      // One root whatever the group holds: a handled step arriving or
+      // leaving must not remount the group (its focus, its loaded tools).
       return (
-        <RunProcess
-          key={entry.identity}
-          segment={segment}
-          terminal={!live}
-          expanded={
-            live &&
-            (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
-              false)
-          }
-          onExpandedChange={
-            live ? (open) => toggle(entry.identity, open) : undefined
-          }
-          toolSource={{
-            loader: loadRunTools,
-            cache: toolsCache,
-            taskId,
-            runId: run.id,
-            securityEpoch,
-            revision: run.process.revision,
-          }}
-          fileChanges={fileChangesEnabled ? run.fileChanges : null}
-          expandedToolIds={expandedToolIds}
-          onToolExpandedChange={setToolExpanded}
-          onReviewFileChanges={(path, opener) =>
-            onReviewFileChanges(taskId, run.id, opener, path)
-          }
-        />
+        <Fragment key={entry.identity}>
+          <RunProcess
+            segment={segment}
+            terminal={!live}
+            expanded={
+              live &&
+              (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
+                false)
+            }
+            onExpandedChange={
+              live ? (open) => toggle(entry.identity, open) : undefined
+            }
+            toolSource={{
+              loader: loadRunTools,
+              cache: toolsCache,
+              taskId,
+              runId: run.id,
+              securityEpoch,
+              revision: run.process.revision,
+            }}
+            fileChanges={fileChangesEnabled ? run.fileChanges : null}
+            expandedToolIds={expandedToolIds}
+            onToolExpandedChange={setToolExpanded}
+            onReviewFileChanges={(path, opener) =>
+              onReviewFileChanges(taskId, run.id, opener, path)
+            }
+          />
+          {/* The steps the reviewer or MetaWork's rules let through read
+            under the group that ran them. */}
+          {entry.handled.length > 0 && (
+            <HandledSteps
+              identity={`${entry.identity}:handled`}
+              handled={entry.handled}
+            />
+          )}
+        </Fragment>
       );
     }
     if (entry.kind === "permission-denied")
       return (
-        <p
-          className="projection-notice"
-          data-reading-id={entry.identity}
-          role="note"
-        >
-          {entry.unanswered
-            ? entry.toolName
-              ? t("approval.tool_unanswered", { tool: entry.toolName })
-              : t("approval.operation_unanswered")
-            : entry.toolName
-              ? t("approval.tool_not_run", { tool: entry.toolName })
-              : t("approval.operation_not_run")}
-        </p>
+        <DeniedStep
+          key={entry.identity}
+          identity={entry.identity}
+          denial={entry.denial}
+        />
+      );
+    if (entry.kind === "permission-handled")
+      return (
+        <HandledSteps
+          key={entry.identity}
+          identity={entry.identity}
+          handled={entry.handled}
+        />
       );
     if (entry.kind === "pending")
       return (

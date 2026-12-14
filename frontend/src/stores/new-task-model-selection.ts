@@ -19,6 +19,7 @@ export type ModelVendor =
   | "gemini"
   | "mimo"
   | "deepseek"
+  | "doubao"
   | "glm"
   | "kimi"
   | "minimax"
@@ -60,6 +61,7 @@ function catalogModelVendor(modelId: string): ModelVendor {
     case "gemini":
     case "mimo":
     case "deepseek":
+    case "doubao":
     case "glm":
     case "kimi":
     case "minimax":

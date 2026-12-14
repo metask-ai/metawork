@@ -284,3 +284,20 @@ export function useHostCommandPending(key: HostCommandKey): boolean {
   const { generation, securityEpoch } = useHostSession();
   return isPending(useHostPendingEntries(), generation, key, securityEpoch);
 }
+
+/**
+ * The same observation for a view that asks about keys it chooses as it
+ * renders, many of one kind: a list of Tasks, each `task:<id>` (TanStack's
+ * `useMutationState` filtered by a mutation key). The test answers for a
+ * key what useHostCommandPending answers for it, and a new test comes
+ * whenever what is in flight, the generation or the security epoch
+ * changes, so its observer renders then.
+ */
+export function useHostCommandsPending(): (key: HostCommandKey) => boolean {
+  const { generation, securityEpoch } = useHostSession();
+  const entries = useHostPendingEntries();
+  return useCallback(
+    (key: HostCommandKey) => isPending(entries, generation, key, securityEpoch),
+    [entries, generation, securityEpoch],
+  );
+}

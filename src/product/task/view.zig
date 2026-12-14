@@ -2394,77 +2394,88 @@ fn writeUiHistory(
     for (0..task.durable.ui_history_count) |offset| {
         if (offset != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         const index = (start + offset) % history.len;
-        const record = &(history[index] orelse unreachable);
-        writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"kind\":\"{s}\",\"state\":\"{s}\",\"detail\":", .{
-            record.request_id,
-            record.run_id,
-            record.order,
-            @tagName(record.kind),
-            @tagName(record.state),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, record.detailSlice());
-        if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
-        if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
-        if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;
-        if (record.review) |*review| {
-            writer.print("{{\"outcome\":\"{s}\",\"cause\":", .{@tagName(review.outcome)}) catch return error.SnapshotTooLarge;
-            if (review.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
-            if (review.reasonText()) |reason| try text.writeJson(writer, reason) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"durationMs\":") catch return error.SnapshotTooLarge;
-            if (review.duration_ms) |duration| writer.print("\"{d}\"", .{duration}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"usage\":") catch return error.SnapshotTooLarge;
-            if (review.usage) |usage| writer.print("{{\"input\":\"{d}\",\"output\":\"{d}\",\"cacheRead\":\"{d}\",\"cacheCreation\":\"{d}\"}}", .{
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_input_tokens,
-                usage.cache_creation_input_tokens,
-            }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"itemCount\":{d},\"detailTruncated\":{},\"redacted\":{},\"agentRequestId\":", .{
-            record.item_count,
-            record.detail_truncated,
-            record.redacted,
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(
-            writer,
-            record.agent_request_id[0..record.agent_request_id_len],
-        );
-        writer.writeAll(",\"permission\":") catch return error.SnapshotTooLarge;
-        if (record.permission) |permission| {
-            writer.writeAll("{\"requestId\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.requestId()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"matchedRuleId\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.matchedRuleId()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"toolNamespace\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, @tagName(permission.tool_namespace)) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"toolName\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.toolName()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"toolBinding\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.toolBinding()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"canonicalArgumentsDigest\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.canonicalArgumentsDigest()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"decision\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, @tagName(permission.decision)) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"source\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, @tagName(permission.source)) catch return error.SnapshotTooLarge;
-            writer.print(",\"policyGeneration\":\"{d}\",\"usedSessionRule\":{},\"callbackOutcome\":", .{
-                permission.policy_generation,
-                permission.used_session_rule,
-            }) catch return error.SnapshotTooLarge;
-            if (permission.callback_outcome) |outcome|
-                jsonValue(writer, @tagName(outcome)) catch return error.SnapshotTooLarge
-            else
-                writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        try writeUiRecord(writer, text, &(history[index] orelse unreachable));
     }
+}
+
+/// One permission record as the Renderer reads it (`renderer-bridge-contract.md`).
+fn writeUiRecord(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    record: *const task_state.UiRecord,
+) Error!void {
+    writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"kind\":\"{s}\",\"state\":\"{s}\",\"detail\":", .{
+        record.request_id,
+        record.run_id,
+        record.order,
+        @tagName(record.kind),
+        @tagName(record.state),
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, record.detailSlice());
+    if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
+    if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    // Why MetaWork's own rules answered: present exactly on a policy answer.
+    writer.writeAll(",\"policyBasis\":") catch return error.SnapshotTooLarge;
+    if (record.policy_basis) |basis| jsonValue(writer, @tagName(basis)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
+    if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;
+    if (record.review) |*review| {
+        writer.print("{{\"outcome\":\"{s}\",\"cause\":", .{@tagName(review.outcome)}) catch return error.SnapshotTooLarge;
+        if (review.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
+        if (review.reasonText()) |reason| try text.writeJson(writer, reason) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"durationMs\":") catch return error.SnapshotTooLarge;
+        if (review.duration_ms) |duration| writer.print("\"{d}\"", .{duration}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"usage\":") catch return error.SnapshotTooLarge;
+        if (review.usage) |usage| writer.print("{{\"input\":\"{d}\",\"output\":\"{d}\",\"cacheRead\":\"{d}\",\"cacheCreation\":\"{d}\"}}", .{
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+        }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"itemCount\":{d},\"detailTruncated\":{},\"redacted\":{},\"agentRequestId\":", .{
+        record.item_count,
+        record.detail_truncated,
+        record.redacted,
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(
+        writer,
+        record.agent_request_id[0..record.agent_request_id_len],
+    );
+    writer.writeAll(",\"permission\":") catch return error.SnapshotTooLarge;
+    if (record.permission) |permission| {
+        writer.writeAll("{\"requestId\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.requestId()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"matchedRuleId\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.matchedRuleId()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"toolNamespace\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, @tagName(permission.tool_namespace)) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"toolName\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.toolName()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"toolBinding\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.toolBinding()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"canonicalArgumentsDigest\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.canonicalArgumentsDigest()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"decision\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, @tagName(permission.decision)) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"source\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, @tagName(permission.source)) catch return error.SnapshotTooLarge;
+        writer.print(",\"policyGeneration\":\"{d}\",\"usedSessionRule\":{},\"callbackOutcome\":", .{
+            permission.policy_generation,
+            permission.used_session_rule,
+        }) catch return error.SnapshotTooLarge;
+        if (permission.callback_outcome) |outcome|
+            jsonValue(writer, @tagName(outcome)) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 pub fn catalogProjection(task: *const task_state.Task) product_skill.catalog.CatalogProjection {
@@ -2523,6 +2534,51 @@ test "interrupted Compact serializer matches the independent Renderer fixture" {
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").interrupted_compact, "\r\n"), writer.buffered());
     writer = std.Io.Writer.fixed(storage[0..8]);
     try std.testing.expectError(error.SnapshotTooLarge, writeCompact(&writer, &compact));
+}
+
+test "a policy answer names its basis and no other answer does, as the Renderer fixture reads them" {
+    const Text = struct {
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
+            std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) Error!bool {
+            unreachable;
+        }
+    };
+    const text: TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Text.contains,
+        .write_json_fn = Text.write,
+        .write_json_output_fn = Text.output,
+        .write_json_parts_fn = Text.parts,
+    };
+    var records = [_]task_state.UiRecord{
+        // Each basis MetaWork's own rules answer for.
+        .{ .request_id = 1, .run_id = 7, .order = 1, .kind = .permission, .state = .allowed_once, .answered_by = .policy, .grant_id = 3, .policy_basis = .grant },
+        .{ .request_id = 2, .run_id = 7, .order = 2, .kind = .permission, .state = .denied, .answered_by = .policy, .policy_basis = .hard_limit },
+        .{ .request_id = 3, .run_id = 7, .order = 3, .kind = .permission, .state = .allowed_once, .answered_by = .policy, .policy_basis = .user_named_host },
+        // The reviewer and a person name none.
+        .{ .request_id = 4, .run_id = 7, .order = 4, .kind = .permission, .state = .allowed_once, .answered_by = .reviewer },
+        .{ .request_id = 5, .run_id = 7, .order = 5, .kind = .permission, .state = .denied, .answered_by = .user },
+    };
+    const reason = "Within the task.";
+    @memcpy(records[3].review_reason[0..reason.len], reason);
+    records[3].review_reason_len = reason.len;
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writer.writeByte('[');
+    for (&records, 0..) |*record, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writeUiRecord(&writer, text, record);
+    }
+    try writer.writeByte(']');
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_policy_records, "\r\n"), writer.buffered());
 }
 
 test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {

@@ -3115,8 +3115,9 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
     result.policy_basis = if (wire.policy_basis) |basis| parseEnum(task_state.UiRecord.PolicyBasis, basis).? else null;
     if (wire.answered_by) |source| {
         result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else if (std.mem.eql(u8, source, "policy")) .policy else .user;
-    } else if (result.state != .cancelled) {
+    } else if (result.state != .cancelled and result.state != .unanswered) {
         // Previously supported history could only contain user answers.
+        // A cancelled or unanswered request names no one: nobody answered.
         result.answered_by = .user;
     }
     if (wire.review) |review| {
@@ -6470,6 +6471,17 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
     }};
     task.ui_history = &records;
     try validateTask(task, testLimits());
+    // A restart keeps nobody as its source, so the next commit of this
+    // history writes it back as it was read.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var restored = try restoreTestTask(&arena, task);
+        try std.testing.expect(restored.durable.ui_history[0].?.answered_by == null);
+        const projected = try projectTask(arena.allocator(), &restored, null);
+        try std.testing.expect(projected.ui_history[0].answered_by == null);
+        try validateTask(projected, testLimits());
+    }
     // The reviewer handed it to a person, who did not answer.
     records[0].review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Sends data out." };
     try validateTask(task, testLimits());
