@@ -49,6 +49,7 @@ test("Native test and distribution changes select their respective jobs", () => 
     "assets/icons/MetaWork.icon/icon.json",
     "scripts/macos-icon-preflight.mjs",
     "scripts/main-package-contents.mjs",
+    "scripts/office-skill-assets.mjs",
   ];
   assert.deepEqual(classifyChangedPaths([...native, ...packaging]), {
     native,

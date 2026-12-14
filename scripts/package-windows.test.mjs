@@ -339,6 +339,18 @@ test("Windows runtime gate requires the Native release package and GUI executabl
     writeFileSync(path.join(root, "app-icon.ico"), "icon");
     stageWindowsTrayIcon(root);
     stageWindowsWindowIcon(root);
+    const officeSkill = path.join(
+      root,
+      "resources",
+      "skills",
+      "office",
+      "SKILL.md",
+    );
+    mkdirSync(path.dirname(officeSkill), { recursive: true });
+    copyFileSync(
+      new URL("../src/product/skill/builtin/office/SKILL.md", import.meta.url),
+      officeSkill,
+    );
     writeFileSync(
       path.join(root, "resources", "frontend", "dist", "index.html"),
       "<main></main>",
@@ -394,6 +406,20 @@ test("Windows runtime gate requires the Native release package and GUI executabl
       /missing .*assets.*app-icon\.ico/u,
     );
     stageWindowsWindowIcon(root);
+    const shippedSkill = readFileSync(officeSkill);
+    writeFileSync(officeSkill, "changed");
+    assert.throws(
+      () => verifyWindowsRuntimeStage(root, distribution, manifest),
+      /built-in Skill differs from source: office\/SKILL\.md/u,
+    );
+    writeFileSync(officeSkill, shippedSkill);
+    writeFileSync(path.join(path.dirname(officeSkill), "extra.md"), "extra");
+    assert.throws(
+      () => verifyWindowsRuntimeStage(root, distribution, manifest),
+      /Unexpected built-in Skill resources/u,
+    );
+    rmSync(path.join(path.dirname(officeSkill), "extra.md"));
+    verifyWindowsRuntimeStage(root, distribution, manifest);
     writeFileSync(
       path.join(root, "bin", "WebView2Loader.dll"),
       guiExecutableBytes(512, 0xaa64),

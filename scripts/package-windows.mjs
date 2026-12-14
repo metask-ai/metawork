@@ -18,6 +18,7 @@ import { readNativePackageManifest } from "./package-metadata.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
+import { verifyOfficeSkill } from "./office-skill-assets.mjs";
 import { verifyMainPackageStage } from "./main-package-contents.mjs";
 import {
   stageAgentCoreRuntimeAssets,
@@ -358,6 +359,7 @@ export function verifyWindowsRuntimeStage(
   ]) {
     requireRegularFile(path.join(stagePath, relativePath));
   }
+  verifyOfficeSkill(path.join(stagePath, "resources"));
   verifyWindowsIcon(
     stagePath,
     windowsTrayIconSourcePath,

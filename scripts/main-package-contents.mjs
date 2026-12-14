@@ -10,11 +10,10 @@ import path from "node:path";
 // digest of what it produced, and the authoritative record of a released
 // artifact is its own content-length on the download host.
 export function verifyMainPackageStage(directory) {
-  // Expanded Skill trees are forbidden here; the bounded compressed built-in
-  // resource archive is embedded by the build and is still main package
-  // content.
+  // The built-in office Skill ships as one SKILL.md (office-skill-assets.mjs);
+  // the retired Skill archive and its expanded resources stay out.
   const forbidden =
-    /^(?:node_modules|node(?:\.exe)?|python(?:[0-9.]*|w)?(?:\.exe)?|python[0-9]+\.dll|libpython.*|soffice(?:\.exe|\.bin)?|libreoffice.*|docx|xlsx|pptx)$|\.(?:whl|pyd)$/iu;
+    /^(?:node_modules|node(?:\.exe)?|python(?:[0-9.]*|w)?(?:\.exe)?|python[0-9]+\.dll|libpython.*|soffice(?:\.exe|\.bin)?|libreoffice.*|office-skills\.tar\.gz|office_resources|docx|xlsx|pptx)$|\.(?:whl|pyd)$/iu;
   let files = 0;
   function visit(current) {
     for (const name of readdirSync(current)) {
