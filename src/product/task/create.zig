@@ -276,7 +276,7 @@ pub fn openTask(
     // and asserts it got the one the Session was opened with: nothing
     // else can take an id in between, and that is now checked rather
     // than assumed.
-    const task_id = try self.peekTaskId();
+    const task_id = try runtime.peekCreateTaskId(self);
     var model_declarations: [models_contract.max_model_declarations]agent.ModelDeclaration = undefined;
     std.debug.assert(input.execution.target.model_declarations.len <= model_declarations.len);
     for (input.execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
@@ -398,7 +398,7 @@ pub fn create(
     candidate.* = undefined;
     var owned_live = true;
     errdefer if (owned_live) deinitCreateCandidate(self, &owned, release);
-    const slot = try self.reserveTaskSlot();
+    const slot = try runtime.reserveCreateSlot(self);
     const runs = try self.allocator.alloc(?task_state.RunRecord, max_runs);
     var runs_owned = true;
     errdefer if (runs_owned) self.allocator.free(runs);
@@ -414,7 +414,7 @@ pub fn create(
     // The Session was opened for this id, so the two must be the same id.
     // Checked rather than trusted: the gap between the read and the take
     // is where a second taker would show up.
-    const taken = try self.takeTaskId();
+    const taken = try runtime.takeCreateTaskId(self);
     std.debug.assert(taken == task_id);
     const previous_next_recent_order = self.next_recent_order;
     const record = try self.allocator.create(task_state.Task);

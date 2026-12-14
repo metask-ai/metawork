@@ -10,6 +10,7 @@ const task_deletion = @import("product_task_deletion");
 const task_execution = @import("product_task_execution");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
+const task_permission = @import("permission.zig");
 const failUiRequestIdentityCollision = runtime.failUiRequestIdentityCollision;
 const pushUiRecord = runtime.pushUiRecord;
 const closeReady = runtime.closeReady;
@@ -140,7 +141,7 @@ pub fn beginDetach(
     if (closeReady(task))
         try startCloseWorker(task, effects.worker.notifier, retrying);
     if (cancelled_ui) |record| switch (pushUiRecord(task, record)) {
-        .inserted => self.recordPermissionAnswer(task.durable.id, &record),
+        .inserted => task_permission.recordPermissionAnswer(self, task.durable.id, &record),
         .already_resolved => {},
         .identity_collision => if (observation_access) |*access|
             failUiRequestIdentityCollision(task, access, record.run_id),

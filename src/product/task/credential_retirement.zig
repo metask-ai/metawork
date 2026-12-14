@@ -4,7 +4,7 @@
 //! projection keeps masking it; Control has Schedule prepare to let it go and
 //! scrubs what lies outside Task (`retire_credential`); in `settle` Task
 //! scrubs its own projections and preserved history and only then releases
-//! it, which takes Control's report that the outside is scrubbed.
+//! it. The order is pinned by tests (Task runtime and Control).
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
@@ -38,7 +38,7 @@ pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome
             else
                 self.noteCredentialsLearned(.{ .values = &.{value} }, leaves.redaction);
             // Unfinished history maintenance owns its own secret copy.
-            self.releaseRetiredCredential(ticket.task_id, outside);
+            self.releaseRetiredCredential(ticket.task_id);
             if (value.len == 0) return .{};
             self.settled_effects[0] = .{ .credential_retired = .{
                 .rewrote = outside.rewrote or scrubbed.rewrote,

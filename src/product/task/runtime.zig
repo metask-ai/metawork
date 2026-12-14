@@ -699,10 +699,13 @@ pub const LifecycleSync = struct {
     durable_changed: bool = false,
 };
 
-/// What Task is lent to let go of what it holds. None of it comes back to
-/// Task: a credential Task lets go is scrubbed from every Task by Task
-/// itself (`Runtime.retireCredential`); Control scrubs only what lies
-/// outside Task.
+/// What Task is lent to let go of what it holds. A credential Task lets go
+/// is scrubbed from every Task by Task itself (`Runtime.retireCredential`);
+/// Control scrubs what lies outside Task. Not every field is a pure leaf:
+/// Schedule's release preparation commits Schedule's store and publishes a
+/// revision, and the retirement outside Task syncs the history store, whose
+/// credential maintenance scrubs Task's preserved history with Task's own
+/// function (G3 counts both; G4 `history_scrub`).
 pub const ReleaseEffects = struct {
     context: *anyopaque,
     /// Schedule prepares to let a credential go. False: Task keeps it.
@@ -1190,6 +1193,20 @@ pub const MetaskUnauthorizedSink = struct {
     report_fn: *const fn (*anyopaque, u64, ?[]const u8) void,
 };
 
+/// For task/create.zig: a slot for the new Task and the id it takes, the
+/// same way Runtime's own code does, without widening what Control sees.
+pub fn reserveCreateSlot(self: *Runtime) std.mem.Allocator.Error!usize {
+    return self.reserveTaskSlot();
+}
+
+pub fn takeCreateTaskId(self: *Runtime) error{TaskIdentityExhausted}!u64 {
+    return self.takeTaskId();
+}
+
+pub fn peekCreateTaskId(self: *const Runtime) error{TaskIdentityExhausted}!u64 {
+    return self.peekTaskId();
+}
+
 /// For the Task modules split out of this file: they find a Task record
 /// without Runtime handing one to anyone else.
 pub fn findTask(self: *Runtime, task_id: u64) ?*task_state.Task {
@@ -1570,7 +1587,7 @@ pub const Runtime = struct {
         @memset(self.tasks[old..], null);
     }
 
-    pub fn reserveTaskSlot(self: *Runtime) std.mem.Allocator.Error!usize {
+    fn reserveTaskSlot(self: *Runtime) std.mem.Allocator.Error!usize {
         if (self.emptyIndex()) |slot| return slot;
         const slot = self.tasks.len;
         try self.ensureTaskSlots(slot + 1);
@@ -2150,7 +2167,7 @@ pub const Runtime = struct {
         return cancelCompactRecord(task, compact, origin, effects);
     }
 
-    pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) @typeInfo(@TypeOf(task_permission.recordPermissionAnswer)).@"fn".return_type.? {
+    fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) @typeInfo(@TypeOf(task_permission.recordPermissionAnswer)).@"fn".return_type.? {
         return task_permission.recordPermissionAnswer(self, task_id, record);
     }
 
@@ -2588,11 +2605,11 @@ pub const Runtime = struct {
         return if (execution.retired_credentials.items.len != 0) execution.retired_credentials.items[0] else null;
     }
 
-    /// Releases the retired credential `retiredCredential` named, once
-    /// Control scrubbed every projection outside Task of it and Task its own
-    /// (task/credential_retirement.zig).
-    pub fn releaseRetiredCredential(self: *Runtime, task_id: u64, scrubbed_outside_task: protocol.ScrubbedOutsideTask) void {
-        _ = scrubbed_outside_task;
+    /// Releases the retired credential `retiredCredential` named. In the
+    /// retirement pass only after Control scrubbed every projection outside
+    /// Task of it and Task its own (task/credential_retirement.zig; its
+    /// order is pinned by tests, not by this signature).
+    pub fn releaseRetiredCredential(self: *Runtime, task_id: u64) void {
         const task = self.find(task_id) orelse unreachable;
         const execution = task.runtime.execution() orelse unreachable;
         const value = execution.retired_credentials.swapRemove(0);
@@ -3817,7 +3834,7 @@ pub const Runtime = struct {
         return result;
     }
 
-    pub fn takeTaskId(self: *Runtime) error{TaskIdentityExhausted}!u64 {
+    fn takeTaskId(self: *Runtime) error{TaskIdentityExhausted}!u64 {
         const result = try self.peekTaskId();
         self.next_task_id += 1;
         return result;
@@ -3828,7 +3845,7 @@ pub const Runtime = struct {
     /// For the one caller that has to name a Task before the Task exists:
     /// a Session carries the Task it belongs to, and it is opened before
     /// `create` runs.
-    pub fn peekTaskId(self: *const Runtime) error{TaskIdentityExhausted}!u64 {
+    fn peekTaskId(self: *const Runtime) error{TaskIdentityExhausted}!u64 {
         if (self.next_task_id == 0 or
             self.next_task_id == std.math.maxInt(u64))
             return error.TaskIdentityExhausted;
@@ -7995,7 +8012,7 @@ test "Task model retired credential waits for Compact return and the canonical e
     pending = 0;
     _ = runtime.finalizeMarkedTerminalRunsAfterEventDrain(drain, null, null);
     try std.testing.expectEqualStrings("synthetic-old-key", runtime.retiredCredential(1).?);
-    runtime.releaseRetiredCredential(1, .{ .rewrote = false });
+    runtime.releaseRetiredCredential(1);
     try std.testing.expectEqual(@as(usize, 0), compacts[0].?.redaction_secret.len);
     try std.testing.expectEqual(@as(usize, 0), execution.retired_credentials.capacity);
 }

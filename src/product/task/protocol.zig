@@ -448,9 +448,8 @@ pub const RetirementResult = union(enum) {
     scrubbed_outside_task: ScrubbedOutsideTask,
 };
 
-/// What Task's release of a retired credential takes: Control's report that
-/// Schedule let it go and every projection outside Task was scrubbed of it.
-/// Only the execution of `retire_credential` makes one.
+/// Control's report that Schedule let a retired credential go and every
+/// projection outside Task was scrubbed of it.
 pub const ScrubbedOutsideTask = struct {
     /// A projection outside Task was rewritten.
     rewrote: bool,
