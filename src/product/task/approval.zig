@@ -959,13 +959,14 @@ fn admitRestore(self: *Runtime, task: *task_state.Task, facts: *const protocol.T
 }
 
 /// Takes the writer's capture of the change's confirmed write: the overlay
-/// comes off, and the capture is queued on the approval lane. A ticket that no
-/// longer names the write only releases the capture.
+/// comes off, and the capture is queued on the approval lane. The overlay
+/// comes off whatever the ticket: one that no longer names the write only
+/// releases the capture, and the change's next step prepares the write again.
 pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: runtime.Leaves) protocol.Settled {
     const write = self.approval_write orelse return releaseOutcome(outcome);
-    if (write.ticket.serial != ticket.serial) return releaseOutcome(outcome);
     self.approval_write = null;
     write.prepared.rollback();
+    if (write.ticket.serial != ticket.serial) return releaseOutcome(outcome);
     const task = find(self, ticket.task_id).?;
     const change = task.approval_change.?;
     const restore_required = change.phase == .mode_commit and change.candidate != null;

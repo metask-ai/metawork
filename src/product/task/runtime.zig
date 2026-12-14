@@ -10268,6 +10268,71 @@ test "an approval change whose history capture keeps failing ends or asks for it
     }
 }
 
+test "an approval write settled under a ticket that no longer names it takes its overlay off and is asked for again" {
+    // The driver settles each need before the next step, so today no settle
+    // arrives under another ticket. If one did, the mode the write would
+    // commit must not stay laid over the Task's durable record as if it were
+    // committed: the overlay comes off, and the change asks for its write
+    // again.
+    const Leaf = struct {
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    const task = runtime.find(1).?;
+    task.durable.approval_revision = 1;
+    task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit };
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var unused: u8 = 0;
+    const lane: ApprovalLane = .{ .approval_executor = undefined, .approval_notifier = undefined, .persistence = .{} };
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &unused, .redact_fn = Leaf.ignoreRedaction, .release_projection_bytes_fn = Leaf.ignoreBytes },
+        .workspace_order = .{ .context = &unused, .manual = false, .recent_order = 0, .apply_fn = Leaf.ignoreOrder, .rollback_fn = Leaf.ignoreOrder },
+        .recovery = .{ .agent_runtime = agent.RuntimePort.testUnreachableBorrow(), .durable_budget = null },
+        .approval_lane = lane,
+    };
+    const facts: protocol.TaskFacts = .{
+        .shutting_down = false,
+        .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+        .binding = null,
+        .workspace = .available,
+        .history_blocked = false,
+        .checkpoint_detach_open = true,
+        .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+    };
+    _ = runtime.reapApprovalJobs(.{ .lane = lane, .store = null, .shutting_down = false });
+    const first = runtime.step(1, &facts, leaves).need;
+    try std.testing.expectEqual(protocol.Work{ .persist = .approval_confirmation }, first.work);
+    // While the writer captures it, the Task reads the mode it would commit.
+    try std.testing.expect(task.durable.permission_review_delegated);
+    try std.testing.expectEqual(@as(u64, 2), task.durable.approval_revision);
+    var stale = first.ticket;
+    stale.serial +%= 1;
+    const settled = runtime.settle(stale, .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } }, leaves);
+    try std.testing.expect(!settled.pass_done and !settled.published);
+    try std.testing.expect(runtime.approval_write == null);
+    try std.testing.expect(!task.durable.permission_review_delegated);
+    try std.testing.expectEqual(@as(u64, 1), task.durable.approval_revision);
+    try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
+    // The change goes on: its next step asks for the write under a new
+    // ticket, and that one's outcome is the change's.
+    const again = runtime.step(1, &facts, leaves).need;
+    try std.testing.expect(again.ticket.serial != first.ticket.serial);
+    try std.testing.expect(runtime.settle(again.ticket, .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } }, leaves).published);
+    try std.testing.expect(task.approval_change == null);
+    try std.testing.expectEqual(.persistence_failed, task.approval_result.?.reason.?);
+    try std.testing.expect(!task.durable.permission_review_delegated);
+    try std.testing.expectEqual(@as(u64, 1), task.durable.approval_revision);
+}
+
 test "Run execution reclamation waits for every publication and lease then preserves history" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
