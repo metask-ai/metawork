@@ -597,6 +597,139 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   await fixture.settle();
 });
 
+// The Composer takes files dropped on the window only while the workbench
+// shows it; a draft's image opens in the App's viewer.
+
+test("App takes files dropped on the window only while the workbench shows the Composer, and opens a draft image in the viewer", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  fixture.snapshot.capabilities.attachments.enabled = true;
+  await fixture.publish();
+  const { AttachmentAddOperation } = await vite.ssrLoadModule(
+    "/src/services/attachment-receive.ts",
+  );
+  ctx.mock.getter(
+    AttachmentRequests.prototype,
+    "inputMode",
+    () => "file_bytes",
+  );
+  const file = new File(["image bytes"], "dropped.png", { type: "image/png" });
+  const sources = [];
+  ctx.mock.method(
+    AttachmentRequests.prototype,
+    "add",
+    () =>
+      new AttachmentAddOperation(
+        {
+          begin: async (source) => {
+            sources.push(source);
+            return { status: "accepted" };
+          },
+          append: async () => ({ status: "accepted" }),
+          finish: async () => ({
+            status: "ready",
+            attachments: [
+              {
+                token: "d".repeat(48),
+                kind: "image",
+                format: "png",
+                displayName: "dropped.png",
+                sizeBytes: String(file.size),
+              },
+            ],
+          }),
+          cancel: async () => ({ status: "cleaned", released: true }),
+          recover: async () => assert.fail("No recovery expected"),
+        },
+        3,
+      ),
+  );
+  const drop = () =>
+    act(() => {
+      const event = new window.Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [file], types: ["Files"] },
+      });
+      document.dispatchEvent(event);
+    });
+
+  const user = userEvent.setup({ document });
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Settings", exact: true }),
+  );
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  await drop();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(sources.length, 0, "a drop over Settings adds nothing");
+  fireEvent.keyDown(settings, { key: "Escape" });
+  await waitFor(() =>
+    assert.equal(screen.queryByRole("dialog", { name: "Settings" }), null),
+  );
+
+  await drop();
+  await waitFor(() => assert.equal(sources.length, 1));
+  assert.equal(sources[0].kind, "file_bytes");
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Preview dropped.png" }),
+  );
+  await screen.findByRole("dialog", { name: /dropped\.png/ });
+});
+
+test("App releases a Task draft's attachments once the Task leaves the list", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  fixture.snapshot.capabilities.attachments.enabled = true;
+  await fixture.publish();
+  const { AttachmentAddOperation } = await vite.ssrLoadModule(
+    "/src/services/attachment-receive.ts",
+  );
+  const file = new File(["image bytes"], "kept.png", { type: "image/png" });
+  ctx.mock.method(
+    AttachmentRequests.prototype,
+    "add",
+    () =>
+      new AttachmentAddOperation(
+        {
+          begin: async () => ({ status: "accepted" }),
+          append: async () => ({ status: "accepted" }),
+          finish: async () => ({
+            status: "ready",
+            attachments: [
+              {
+                token: "k".repeat(48),
+                kind: "image",
+                format: "png",
+                displayName: "kept.png",
+                sizeBytes: String(file.size),
+              },
+            ],
+          }),
+          cancel: async () => ({ status: "cleaned", released: true }),
+          recover: async () => assert.fail("No recovery expected"),
+        },
+        3,
+      ),
+  );
+  const released = [];
+  ctx.mock.method(AttachmentRequests.prototype, "release", async (token) => {
+    released.push(token);
+    return { released: true };
+  });
+  fireEvent.change(fixture.textarea, { target: { value: "with a picture" } });
+  pasteItems(fixture.textarea, [imageItem(file)]);
+  await screen.findByText("kept.png");
+  await fixture.publish();
+  assert.deepEqual(released, []);
+
+  fixture.snapshot.tasks = [];
+  await fixture.publish();
+  await waitFor(() => assert.deepEqual(released, ["k".repeat(48)]));
+});
+
 async function renderPendingPasteApp(ctx, options) {
   const fixture = await renderSubmissionApp(ctx, options);
   fixture.snapshot.capabilities.attachments.enabled = true;
