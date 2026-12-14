@@ -3849,10 +3849,9 @@ pub const Dispatcher = struct {
         models_contract.validateCustomProviderSpec(spec) catch
             return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        return encodeExecutionResult(
-            output,
-            control.createCustomProviderWithCredential(parsed.value.apiKey, spec),
-        );
+        const result = control.createCustomProviderWithCredential(parsed.value.apiKey, spec);
+        // Read after Control published the create, in this same call.
+        return encodeProviderCreateResult(output, result, control.projectionSecurityEpoch());
     }
 
     fn builtinProviderCreate(
@@ -3878,15 +3877,14 @@ pub const Dispatcher = struct {
             !models_contract.validProviderBaseUrl(parsed.value.baseUrl))
             return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        return encodeExecutionResult(
-            output,
-            control.createBuiltinProviderWithCredential(
-                parsed.value.apiKey,
-                provider_id,
-                parsed.value.baseUrl,
-                if (parsed.value.model) |model| try parseCustomModel(model) else null,
-            ),
+        const result = control.createBuiltinProviderWithCredential(
+            parsed.value.apiKey,
+            provider_id,
+            parsed.value.baseUrl,
+            if (parsed.value.model) |model| try parseCustomModel(model) else null,
         );
+        // Read after Control published the create, in this same call.
+        return encodeProviderCreateResult(output, result, control.projectionSecurityEpoch());
     }
 
     fn builtinProviderUpdateBaseUrl(
@@ -6950,7 +6948,44 @@ fn encodeExecutionResult(
     output: []u8,
     result: models_contract.CommandResult,
 ) ![]const u8 {
-    const error_code: []const u8 = if (result.accepted)
+    var writer = std.Io.Writer.fixed(output);
+    writer.print(
+        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null}}",
+        .{ result.accepted, executionErrorCode(result) },
+    ) catch return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+/// A provider create's receipt: the Execution command result, the source an
+/// accepted create committed (null otherwise), and the security epoch the
+/// projection is in once Control has published the command.
+fn encodeProviderCreateResult(
+    output: []u8,
+    result: models_contract.CommandResult,
+    security_epoch: u64,
+) ![]const u8 {
+    if (result.accepted != (result.created != null) or security_epoch == 0)
+        return error.InvalidModelsCommandResult;
+    var writer = std.Io.Writer.fixed(output);
+    writer.print(
+        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null,\"provider\":",
+        .{ result.accepted, executionErrorCode(result) },
+    ) catch return error.NoSpaceLeft;
+    if (result.created) |*created| {
+        writer.writeAll("{\"id\":") catch return error.NoSpaceLeft;
+        std.json.Stringify.value(created.id(), .{}, &writer) catch return error.NoSpaceLeft;
+        writer.print(
+            ",\"providerRevision\":\"{d}\",\"sourceGeneration\":\"{d}\",\"catalogGeneration\":\"{d}\"}}",
+            .{ created.provider_revision, created.source_generation, created.catalog_generation },
+        ) catch return error.NoSpaceLeft;
+    } else writer.writeAll("null") catch return error.NoSpaceLeft;
+    writer.print(",\"securityEpoch\":\"{d}\"}}", .{security_epoch}) catch
+        return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+fn executionErrorCode(result: models_contract.CommandResult) []const u8 {
+    return if (result.accepted)
         "none"
     else switch (result.error_code.?) {
         .authorization_unavailable => "authorization_unavailable",
@@ -6967,12 +7002,6 @@ fn encodeExecutionResult(
         .operation_in_progress => "operation_in_progress",
         .user_cancelled => "user_cancelled",
     };
-    var writer = std.Io.Writer.fixed(output);
-    writer.print(
-        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null}}",
-        .{ result.accepted, error_code },
-    ) catch return error.NoSpaceLeft;
-    return writer.buffered();
 }
 
 /// Some public commands deliver domain outcomes through the SDK's
@@ -8526,6 +8555,153 @@ test "Account command response encoding rejects inconsistent attempt metadata" {
             .attempt_id = 0,
         }),
     );
+}
+
+test "a provider create's receipt names the committed source only when accepted" {
+    var output: [512]u8 = undefined;
+    const created: models_contract.CreatedProvider = .of(.{
+        .id = "custom-provider-0123456789abcdef0123456789abcdef",
+        .display_name = "Provider",
+        .protocol = .openai_chat_completions,
+        .normalized_base_url = "https://example.com/v1/chat/completions",
+        .state = .configuring,
+        .credential_status = .ready,
+        .enabled = true,
+        .provider_revision = 7,
+        .source_generation = 11,
+        .catalog_generation = 13,
+    });
+    try std.testing.expectEqualStrings(
+        std.mem.trimEnd(u8, @embedFile("provider_create.fixture"), "\r\n"),
+        try encodeProviderCreateResult(&output, .{ .accepted = true, .created = created }, 2),
+    );
+    // A refusal names no source, and still says which epoch it answered in.
+    try std.testing.expectEqualStrings(
+        "{\"accepted\":false,\"errorCode\":\"custom_provider_persistence_unavailable\",\"attemptId\":null,\"provider\":null,\"securityEpoch\":\"3\"}",
+        try encodeProviderCreateResult(&output, .rejected(.persistence_unavailable), 3),
+    );
+    // Neither half a receipt nor one without an epoch goes out.
+    var named_refusal: models_contract.CommandResult = .rejected(.invalid_provider);
+    named_refusal.created = created;
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, named_refusal, 3));
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, .acceptedResult(), 3));
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, .{ .accepted = true, .created = created }, 0));
+}
+
+test "a provider create answers with the source it committed and the epoch Control published it in" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"q\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, .{ .origin = "zero://app", .window_id = 3 }, output);
+        }
+    };
+    // Each create gets its own slot; keys are kept per slot.
+    const Vault = struct {
+        const prefix = "custom-provider-" ++ "0" ** 31;
+        slots: u8 = 0,
+        secrets: [4][64]u8 = undefined,
+        lengths: [4]usize = @splat(0),
+
+        fn index(slot: []const u8) usize {
+            return slot[slot.len - 1] - '0';
+        }
+        fn generate(context: *anyopaque, output: *[fixture.models_ports.credential_slot_bytes]u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(output[0..prefix.len], prefix);
+            output[output.len - 1] = '0' + self.slots;
+            self.slots += 1;
+        }
+        fn store(context: *anyopaque, slot: []const u8, value: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(self.secrets[index(slot)][0..value.len], value);
+            self.lengths[index(slot)] = value.len;
+        }
+        fn get(context: *anyopaque, slot: []const u8, output: []u8) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const len = self.lengths[index(slot)];
+            if (len == 0) return null;
+            @memcpy(output[0..len], self.secrets[index(slot)][0..len]);
+            return output[0..len];
+        }
+        fn delete(context: *anyopaque, slot: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.lengths[index(slot)] = 0;
+        }
+        fn port(self: *@This()) fixture.models_ports.CredentialVault {
+            return .{ .context = self, .generate_slot_fn = generate, .store_fn = store, .get_fn = get, .delete_fn = delete };
+        }
+    };
+    var control = try product_control.TestSupport.viewFixture();
+    defer control.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var vault: Vault = .{};
+    control.stopCustomProviders();
+    try control.startCustomProviders(root[0..try tmp.dir.realPath(std.testing.io, &root)], vault.port());
+    defer control.stopCustomProviders();
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    var output: [4096]u8 = undefined;
+    _ = Host.dispatch(native, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+
+    const Receipt = struct {
+        fn expect(owner: *product_control.Runtime, response: []const u8, index: usize, epoch: u64) !void {
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{});
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result").?.object;
+            try std.testing.expect(result.get("accepted").?.bool);
+            const provider = result.get("provider").?.object;
+            const source = owner.modelsView().custom_providers[index];
+            var digits: [20]u8 = undefined;
+            try std.testing.expectEqualStrings(source.id, provider.get("id").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.provider_revision}), provider.get("providerRevision").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.source_generation}), provider.get("sourceGeneration").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.catalog_generation}), provider.get("catalogGeneration").?.string);
+            try std.testing.expectEqual(epoch, owner.projectionSecurityEpoch());
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{epoch}), result.get("securityEpoch").?.string);
+        }
+    };
+    // A key nothing knew advances the epoch inside the create: the receipt
+    // carries the advanced one.
+    const first = control.projectionSecurityEpoch();
+    try Receipt.expect(&control, Host.dispatch(native, &output, commands.custom_provider_create, "{\"displayName\":\"Local\",\"protocol\":\"openai_chat_completions\",\"normalizedBaseUrl\":\"http://127.0.0.1:11434/v1/chat/completions\",\"apiKey\":\"first-configured-key-0001\",\"model\":{\"id\":\"model-a\"}}"), 0, first + 1);
+    // A placeholder key is never held, so the epoch stays.
+    try Receipt.expect(&control, Host.dispatch(native, &output, commands.builtin_provider_create, "{\"providerId\":\"deepseek\",\"baseUrl\":\"https://api.deepseek.com\",\"apiKey\":\"ollama\",\"model\":{\"id\":\"deepseek-flash\"}}"), 1, first + 1);
+    // A refusal names no source and answers in the epoch it was refused in.
+    control.stopCustomProviders();
+    var refused = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, Host.dispatch(native, &output, commands.custom_provider_create, "{\"displayName\":\"Local\",\"protocol\":\"openai_chat_completions\",\"normalizedBaseUrl\":\"http://127.0.0.1:11434/v1/chat/completions\",\"apiKey\":\"second-configured-key-02\"}"), .{});
+    defer refused.deinit();
+    const result = refused.value.object.get("result").?.object;
+    try std.testing.expect(!result.get("accepted").?.bool);
+    try std.testing.expect(result.get("provider").? == .null);
+    var digits: [20]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{control.projectionSecurityEpoch()}), result.get("securityEpoch").?.string);
 }
 
 test "Execution command responses preserve the existing Bridge error vocabulary" {
