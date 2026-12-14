@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties, type Ref } from "react";
+import { useLayoutEffect, useState, type CSSProperties, type Ref } from "react";
 import type {
   ModelMetadata,
   ReasoningEffort,
@@ -8,8 +8,61 @@ import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import {
+  ModelLoad,
+  ModelMetrics,
+  type ModelPresentation,
+} from "./ModelPresentation.tsx";
 
-const MODEL_PICKER_CATALOG_WIDTH = 320;
+const detailWidth = 260;
+const detailGap = 12;
+const edgePadding = 12;
+const pickerStyle = {
+  "--model-picker-detail-width": `${detailWidth}px`,
+  "--model-picker-detail-gap": `${detailGap}px`,
+  "--model-picker-padding": `${edgePadding}px`,
+} as CSSProperties;
+
+type Placement = "left" | "right" | "inline";
+
+function useDetailPlacement(positioner: HTMLDivElement | null) {
+  const [placement, setPlacement] = useState<Placement>("inline");
+  useLayoutEffect(() => {
+    if (!positioner) return;
+    const viewport = window.visualViewport;
+    const measure = () => {
+      // The positioner encloses just the catalog and does not scale with its popup.
+      const rect = positioner.getBoundingClientRect();
+      if (!rect.width) return;
+      const left = viewport?.offsetLeft ?? 0;
+      const width = viewport?.width ?? document.documentElement.clientWidth;
+      const required = detailWidth + detailGap + edgePadding;
+      if (left + width - rect.right >= required) setPlacement("right");
+      else if (rect.left - left >= required) setPlacement("left");
+      else setPlacement("inline");
+    };
+    measure();
+    // Changing the sidebar can move the anchor without changing its size.
+    const movement = new MutationObserver(measure);
+    movement.observe(positioner, { attributeFilter: ["style"] });
+    const size =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    size?.observe(positioner);
+    window.addEventListener("resize", measure);
+    viewport?.addEventListener("resize", measure);
+    viewport?.addEventListener("scroll", measure);
+    return () => {
+      movement.disconnect();
+      size?.disconnect();
+      window.removeEventListener("resize", measure);
+      viewport?.removeEventListener("resize", measure);
+      viewport?.removeEventListener("scroll", measure);
+    };
+  }, [positioner]);
+  return placement;
+}
 
 export type ModelSelectorOption = {
   selectionId: string;
@@ -19,6 +72,8 @@ export type ModelSelectorOption = {
   group?: "custom";
   vendor?: Brand;
   metadata?: ModelMetadata | null;
+  /** Optional facts scoped to this source and model. Never inferred from names. */
+  presentation?: ModelPresentation;
 };
 
 export function ModelSelector({
@@ -51,19 +106,19 @@ export function ModelSelector({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [sideDetails, setSideDetails] = useState(false);
-  useEffect(() => {
-    const viewport = window.matchMedia("(min-width: 1101px)");
-    const update = () => {
-      setSideDetails(viewport.matches);
-      setDetailsActive(false);
-    };
-    update();
-    viewport.addEventListener("change", update);
-    return () => viewport.removeEventListener("change", update);
-  }, []);
+  const [positioner, setPositioner] = useState<HTMLDivElement | null>(null);
+  const placement = useDetailPlacement(positioner);
+  const sideDetails = placement !== "inline";
+  const hasLoad = options.some((model) => model.presentation?.load != null);
+  const hasMultiplier = options.some(
+    (model) => model.presentation?.multiplier != null,
+  );
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [detailsActive, setDetailsActive] = useState(false);
+  useLayoutEffect(() => {
+    // A hover preview must never take over the list when the window shrinks.
+    setDetailsActive(false);
+  }, [sideDetails]);
   const selected = options.find((model) => model.selectionId === selectedId);
   const preview =
     options.find((model) => model.selectionId === previewId) ??
@@ -135,23 +190,23 @@ export function ModelSelector({
       </Select.Trigger>
       <Select.Portal>
         <Select.Positioner
+          ref={setPositioner}
+          className="model-picker-positioner"
           side="top"
           align="end"
-          // Align the catalog, rather than the reserved right-hand detail area.
-          alignOffset={({ positioner }) =>
-            -Math.max(0, positioner.width - MODEL_PICKER_CATALOG_WIDTH)
-          }
-          collisionAvoidance={{ side: "flip", align: "shift" }}
+          collisionAvoidance={{
+            side: "flip",
+            align: "shift",
+            fallbackAxisSide: "none",
+          }}
           sideOffset={8}
-          collisionPadding={12}
+          collisionPadding={edgePadding}
         >
           <Select.Popup
             className="composer-model-menu model-picker-popup"
-            style={
-              {
-                "--model-picker-catalog-width": `${MODEL_PICKER_CATALOG_WIDTH}px`,
-              } as CSSProperties
-            }
+            style={pickerStyle}
+            data-detail-placement={placement}
+            data-metrics={hasLoad || hasMultiplier || undefined}
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (
@@ -199,14 +254,45 @@ export function ModelSelector({
                         }}
                         onFocus={() => setPreviewId(model.selectionId)}
                       >
-                        <Select.ItemText
-                          className="model-picker-name"
-                          title={model.menuLabel || model.displayName}
-                        >
-                          {model.menuLabel ||
-                            model.displayName ||
-                            model.selectionId}
-                        </Select.ItemText>
+                        <span className="model-picker-row-copy">
+                          <BrandIcon brand={model.vendor} />
+                          <Select.ItemText
+                            className="model-picker-name"
+                            title={model.menuLabel || model.displayName}
+                          >
+                            {model.menuLabel ||
+                              model.displayName ||
+                              model.selectionId}
+                          </Select.ItemText>
+                          {model.presentation?.recommendation && (
+                            <span className="model-picker-tag">
+                              {model.presentation.recommendation}
+                            </span>
+                          )}
+                        </span>
+                        {hasLoad && (
+                          <span className="model-picker-load-slot">
+                            {model.presentation?.load && (
+                              <ModelLoad
+                                load={model.presentation.load}
+                                compact
+                              />
+                            )}
+                          </span>
+                        )}
+                        {hasMultiplier && (
+                          <span
+                            className="model-picker-multiplier"
+                            title={
+                              model.presentation?.multiplier != null
+                                ? t("model_picker.multiplier")
+                                : undefined
+                            }
+                          >
+                            {model.presentation?.multiplier != null &&
+                              `${model.presentation.multiplier}×`}
+                          </span>
+                        )}
                       </Select.Item>
                     </Select.Group>
                   ))}
@@ -232,6 +318,7 @@ export function ModelSelector({
                     {t("model_picker.back")}
                   </button>
                   <div className="model-picker-detail-title">
+                    <BrandIcon brand={preview.vendor} />
                     <h3 title={preview.menuLabel || preview.displayName}>
                       {preview.menuLabel ||
                         preview.displayName ||
@@ -246,6 +333,24 @@ export function ModelSelector({
                       <Icon name="close" />
                     </button>
                   </div>
+                  {preview.presentation?.recommendation && (
+                    <span className="model-picker-tag">
+                      {preview.presentation.recommendation}
+                    </span>
+                  )}
+                  {preview.presentation?.description && (
+                    <p className="model-picker-description">
+                      {preview.presentation.description}
+                    </p>
+                  )}
+                  {preview.presentation?.load && (
+                    <dl className="model-picker-detail-section model-picker-fact">
+                      <dt>{t("model_picker.current_load")}</dt>
+                      <dd>
+                        <ModelLoad load={preview.presentation.load} />
+                      </dd>
+                    </dl>
+                  )}
                   <section className="model-picker-detail-section">
                     <h4>{t("model_picker.inputs")}</h4>
                     <div className="model-picker-capabilities">
@@ -287,6 +392,9 @@ export function ModelSelector({
                         </div>
                       </section>
                     )}
+                  {preview.presentation && (
+                    <ModelMetrics presentation={preview.presentation} />
+                  )}
                 </aside>
               )}
             </div>
