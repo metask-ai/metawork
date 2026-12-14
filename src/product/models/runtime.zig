@@ -1464,7 +1464,14 @@ pub const Runtime = struct {
                 ) catch |err| return .rejected(mapRegistryError(err));
             },
         }
-        return self.commitCandidate(&candidate, true, .authority);
+        var result = self.commitCandidate(&candidate, true, .authority);
+        // Only a provider's update or removal can change a source's identity.
+        if (result.accepted) result.authority_changed = switch (command) {
+            .update => |value| value.selection.source_id,
+            .remove => |value| value.source_id,
+            else => null,
+        };
+        return result;
     }
 
     pub fn completeTest(

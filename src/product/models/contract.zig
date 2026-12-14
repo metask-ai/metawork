@@ -739,6 +739,9 @@ pub const ManagementError = enum {
 pub const CommandResult = struct {
     accepted: bool,
     error_code: ?ManagementError = null,
+    /// The source whose identity an accepted command may have changed:
+    /// what was bound to it is judged again. Borrowed from the command.
+    authority_changed: ?[]const u8 = null,
 
     pub fn acceptedResult() CommandResult {
         return .{ .accepted = true };

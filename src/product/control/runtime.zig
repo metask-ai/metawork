@@ -3802,12 +3802,13 @@ pub const Runtime = struct {
         if (command == .test_model)
             return .rejected(.test_unavailable);
         const result = self.custom_providers.submitCommand(command);
-        if (result.accepted) switch (command) {
-            // Only these can change a source's identity.
-            .update => |value| self.finishModelsCommandNoFail(value.selection.source_id),
-            .remove => |value| self.finishModelsCommandNoFail(value.source_id),
-            else => self.finishModelsCommitNoFail(),
-        };
+        // Models says which source's identity the command may have changed.
+        if (result.accepted) {
+            if (result.authority_changed) |source_id|
+                self.finishModelsCommandNoFail(source_id)
+            else
+                self.finishModelsCommitNoFail();
+        }
         return result;
     }
 
