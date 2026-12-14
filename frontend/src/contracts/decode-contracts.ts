@@ -4152,6 +4152,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "detailTruncated",
     "redacted",
     "answeredBy",
+    "policyBasis",
     "reviewReason",
     "review",
   ]);
@@ -4172,6 +4173,23 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "reviewer",
     "policy",
   ] as const);
+  const policyBasis = nullableEnum(item.policyBasis, `${path}.policyBasis`, [
+    "grant",
+    "hard_limit",
+    "user_named_host",
+  ] as const);
+  // A policy answer always says why MetaWork's rules answered, and nothing
+  // else names a basis. A hard limit only denies; a host the user wrote
+  // only allows; a remembered choice does either.
+  if (
+    (answeredBy === "policy") !== (policyBasis !== null) ||
+    (policyBasis === "hard_limit" && state !== "denied") ||
+    (policyBasis === "user_named_host" && state !== "allowed_once")
+  )
+    fail(
+      path,
+      "a policy answer names its basis, and only a policy answer does",
+    );
   let reviewAuthority: UiRecord["reviewAuthority"];
   if ("reviewAuthority" in item) {
     const authority = object(item.reviewAuthority, path + ".reviewAuthority", [
@@ -4249,6 +4267,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     kind,
     state,
     answeredBy,
+    policyBasis,
     ...(reviewAuthority ? { reviewAuthority } : {}),
     reviewReason,
     agentRequestId,
