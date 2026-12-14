@@ -3455,6 +3455,12 @@ button.run-process-tool:hover {
   grid-template-columns: 10px minmax(0, 1fr);
 }
 
+.run-service-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .run-terminal-activity .ai-activity-action {
   min-width: 0;
   grid-column: 2;
@@ -10457,27 +10463,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .composer-context [data-severity] {
   color: var(--ui-content-warning);
 }
-.run-diagnostics {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.run-diagnostics .task-facts {
-  margin: 0;
-}
-.run-diagnostics .task-facts > div {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-  align-items: baseline;
-}
-.run-diagnostics .task-facts .diagnostic-block {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-}
-.run-diagnostics .diagnostic-block dd {
-  text-align: start;
-  white-space: pre-wrap;
-  user-select: text;
-}
 .feedback-dialog {
   display: grid;
   gap: 12px;
@@ -10501,15 +10486,41 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-content-muted);
 }
 .feedback-transcript {
+  display: grid;
+  gap: 10px;
   max-height: 240px;
   overflow: auto;
   margin: 8px 0 0;
-  font-size: 12px;
-  white-space: pre-wrap;
+  padding-right: 8px;
+  font-size: 14px;
   user-select: text;
 }
-.run-diagnostics .feedback-diagnostics {
-  border-top: 1px solid var(--ui-border);
+.feedback-transcript [data-speaker] > span,
+.feedback-tool summary {
+  color: var(--ui-content-muted);
+  font-size: 12px;
+}
+.feedback-transcript [data-speaker="user"] {
+  justify-self: end;
+  max-width: 90%;
+}
+.feedback-transcript [data-speaker="user"] > span {
+  display: block;
+  text-align: right;
+}
+.feedback-transcript p,
+.feedback-tool pre {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.feedback-transcript [data-speaker="user"] p {
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: var(--ui-surface-panel-2);
+}
+.feedback-tool pre {
+  font-size: 12px;
 }
 .task-facts {
   display: grid;

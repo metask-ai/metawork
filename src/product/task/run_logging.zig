@@ -106,14 +106,22 @@ pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRe
     }
     const value = model orelse return;
     const detail = value.detail.view();
+    const message = log.ModelErrorMessage.init(detail.message);
     sink.record(classification.level, .@"run.finished_model_error", .{
         .task_id = task.durable.id,
         .run_id = run.id,
         .origin = classification.origin,
         .model_error_category = detail.category,
+        .model_error_code = log.ModelErrorTag.init(detail.code),
+        .model_error_type = log.ModelErrorTag.init(detail.type),
+        .model_error_message = message,
+        .model_error_message_redacted = value.host_redacted or message == null or message.?.redacted,
+        .model_error_message_truncated = detail.truncated or value.host_truncated or (message != null and message.?.truncated),
+        .model_error_message_bytes = detail.message.len,
         .model_error_http_status = detail.http_status,
         .model_error_request_id = if (detail.request_id) |id| log.RequestId.init(id) else null,
         .model_error_retry = detail.retry,
+        .model_error_retry_after_ms = detail.retry_after_ms,
         .model_error_attempts = detail.attempts,
         .model_error_source = value.source,
     });
