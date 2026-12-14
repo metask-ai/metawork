@@ -1038,6 +1038,65 @@ test("active IME composition is not interrupted by delayed startup checks", asyn
   assert.equal(textarea.value, "正在输入");
 });
 
+test("an open Task can switch to a newly added source without creating a Task", async (ctx) => {
+  const state = structuredClone(fixture);
+  const [task] = state.tasks;
+  task.title = "Saved work";
+  task.modelIntent = {
+    modelRef: state.models.defaultSelection,
+    selectionRevision: "7",
+    state: "committed",
+  };
+  const app = await renderApp(ctx, state);
+  const user = userEvent.setup({ document });
+  await user.click(
+    (await screen.findAllByRole("button", { name: /Saved work/ }))[0],
+  );
+  await screen.findByRole("button", { name: "Task information", exact: true });
+
+  // A separate connection can offer the same model ID as Metask.
+  const [source] = customModels().models.customProviders;
+  source.models[0].displayName = "Added model";
+  state.models.customProviders.push(source);
+  await app.publish();
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  assert.match(trigger.textContent, /Fixture model/);
+  await user.click(trigger);
+  const added = await screen.findByRole("option", { name: /Added model/ });
+  assert.ok(screen.getByRole("option", { name: /Fixture model/ }));
+  assert.equal(app.calls.select, 0);
+
+  const select = ctx.mock.method(
+    BridgeClient.prototype,
+    "selectTaskModel",
+    async (taskId, _, modelRef) => {
+      task.modelIntent = {
+        modelRef,
+        selectionRevision: "8",
+        state: "committed",
+      };
+      state.revision = String(BigInt(state.revision) + 1n);
+      return { accepted: true, taskId, selectionRevision: "8", reason: null };
+    },
+  );
+  await user.click(added);
+  await waitFor(() => assert.match(trigger.textContent, /Added model/));
+  assert.deepEqual(
+    select.mock.calls.map((call) => call.arguments),
+    [
+      [
+        task.id,
+        "7",
+        { sourceId: source.id, modelId: source.models[0].id },
+        source.sourceGeneration,
+        source.catalogGeneration,
+      ],
+    ],
+  );
+  assert.equal(app.calls.create, 0);
+  assert.equal(app.calls.input, 0);
+});
+
 test("an existing Task stays selected when model authorization becomes unavailable", async (ctx) => {
   const state = signedOut();
   state.account.state = "checking";

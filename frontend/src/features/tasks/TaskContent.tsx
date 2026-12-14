@@ -1,5 +1,8 @@
 import { useEventCallback } from "../../components/ui/useEventCallback.ts";
-import type { FeedbackRequest } from "../../contracts/feedback.ts";
+import {
+  runDiagnostics,
+  type FeedbackRequest,
+} from "../../contracts/feedback.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
 import { RunFiles } from "./RunFiles.tsx";
@@ -13,7 +16,6 @@ import {
   type ReplyLocalLinks,
   type ReplyReference,
 } from "./ReplyMarkdown.tsx";
-import { RunDiagnostics } from "./RunDiagnostics.tsx";
 import { SkillMessageBody, UserInputMessage } from "./UserInputMessage.tsx";
 import { AdditionalInput } from "./AdditionalInput.tsx";
 import { MessageInfoBar } from "./MessageInfoBar.tsx";
@@ -69,6 +71,7 @@ import {
 } from "../../components/ai/index.ts";
 import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { Menu } from "../../components/ui/menu.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
@@ -92,7 +95,10 @@ import {
   type RunReadingEntry,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
-import { formatRunTimestamp } from "./run-presentation.ts";
+import {
+  formatRunTimestamp,
+  modelErrorMessageVisible,
+} from "./run-presentation.ts";
 import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
 import {
   copyCodeText,
@@ -332,6 +338,46 @@ function terminalNoticeLabel(
       })
     : terminalLabel;
 }
+
+/** Capture the target when the dialog opens. Never reach past a newer Run. */
+export function taskProblemRequest(
+  task: TaskView,
+  t: I18nValue["t"],
+  connectorName?: (namespace: string) => string | null,
+): FeedbackRequest {
+  const currentRunId =
+    task.currentRunId !== "0" ? task.currentRunId : undefined;
+  const last = currentRunId ? undefined : task.runs.at(-1);
+  const target = {
+    sessions: [task.id],
+    taskId: task.id,
+    runId: currentRunId ?? last?.id,
+  };
+  if (last?.phase !== "failed" || !last.terminal)
+    return { ...target, kind: "bug", model: task.binding.model };
+  return {
+    ...target,
+    ...runErrorRequest(last, terminalNoticeLabel(last, t, connectorName)),
+  };
+}
+
+function runErrorRequest(run: RunView, summary: string): FeedbackRequest {
+  // A supplemental model error must not replace the primary failure.
+  const cause = run.terminal?.cause;
+  const modelDiagnostics =
+    cause === "provider_failure" ? runDiagnostics(run) : undefined;
+  return {
+    kind: "error",
+    runId: run.id,
+    errorSummary: summary,
+    model: run.execution.model,
+    diagnostics: modelDiagnostics ?? {
+      source: "run",
+      category: cause ?? undefined,
+    },
+  };
+}
+
 function outcomeState(
   outcome: RunOutcome,
 ): "completed" | "stopped" | "failed" | "interrupted" {
@@ -1453,6 +1499,7 @@ export function TaskContent({
               latestInput={run.id === latestInputId}
               pendingUi={
                 isCurrent &&
+                runPlan.pendingOrder !== null &&
                 task.pendingUi &&
                 renderPendingUi({
                   taskId: task.id,
@@ -1675,6 +1722,7 @@ const RunExchange = memo(function RunExchange({
     terminal?.feedback.offerInputPreparation &&
     !run.input.redacted;
   const prepareInput = () => onPrepareRetry(run.input, taskId, run.id);
+  const prepareInMenu = primarySettingsAction && canPrepareInput;
   const guidanceText =
     guidance &&
     guidance !== "none" &&
@@ -1688,6 +1736,12 @@ const RunExchange = memo(function RunExchange({
         : t(`run.guidance.${guidance}`)
       : undefined;
   const summary = terminalNoticeLabel(run, t, connectorName);
+  const modelError =
+    terminal?.cause === "provider_failure" ? terminal.modelError : null;
+  const reportError =
+    onReport && terminal && (run.phase === "failed" || terminal.modelError)
+      ? () => onReport(runErrorRequest(run, summary))
+      : undefined;
   const responseCopyable = responseCopyEligible(run);
   const finishedTime = formatRunTimestamp(
     locale,
@@ -1880,7 +1934,18 @@ const RunExchange = memo(function RunExchange({
             }
             state={outcomeState(terminal.outcome)}
             label={summary}
-            detail={guidanceText}
+            detail={
+              modelError && modelErrorMessageVisible(modelError) ? (
+                <>
+                  <span className="run-service-message">
+                    {modelError.message}
+                  </span>
+                  {guidanceText && <span>{guidanceText}</span>}
+                </>
+              ) : (
+                guidanceText
+              )
+            }
             announce={announceTerminal}
             action={
               primarySettingsAction || canPrepareInput || compact || unsent ? (
@@ -1972,17 +2037,37 @@ const RunExchange = memo(function RunExchange({
             }
           />
         )}
-        <RunDiagnostics
-          key={`diagnostics:${taskId}:${run.id}`}
-          onReport={onReport}
-          run={run}
-          summary={summary}
-          finishedTime={finishedTime?.absolute}
-          composerHasDraft={composerHasDraft}
-          onPrepareRetry={
-            primarySettingsAction && canPrepareInput ? prepareInput : undefined
-          }
-        />
+        {(prepareInMenu || reportError) && (
+          <Menu.Root>
+            <Menu.Trigger
+              className="icon-button run-options"
+              aria-label={t("run.actions")}
+              title={t("run.actions")}
+            >
+              <Icon name="more" />
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner>
+                <Menu.Popup>
+                  {prepareInMenu && (
+                    <Menu.Item onClick={prepareInput}>
+                      {t(
+                        composerHasDraft
+                          ? "run.review_draft"
+                          : "run.prepare_retry",
+                      )}
+                    </Menu.Item>
+                  )}
+                  {reportError && (
+                    <Menu.Item className="min-h-11" onClick={reportError}>
+                      {t("report.report_error")}
+                    </Menu.Item>
+                  )}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        )}
       </div>
       {!responseInfoAt && responseFooter}
       {run.conversationCoverage === "excluded" && (

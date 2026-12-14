@@ -8,6 +8,7 @@ import type {
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { parseUnifiedDiff, type UnifiedDiffRow } from "./unified-diff.ts";
 
 export type FileChangeDiffViewState =
@@ -186,9 +187,12 @@ type RegisterOutput = (
 function RegisterOutputButton({
   changeId,
   register,
+  disabled,
 }: {
   changeId: string;
   register: RegisterOutput;
+  /** The Host cannot take a registration now: the button shows it. */
+  disabled: boolean;
 }) {
   const { t } = useI18n();
   const active = useRef<AbortController | null>(null);
@@ -205,7 +209,9 @@ function RegisterOutputButton({
     try {
       const state = await register(changeId, controller.signal);
       if (!controller.signal.aborted) setResult(state);
-    } catch {
+    } catch (error) {
+      // An answer of an older generation is not this button's to show.
+      if (isStaleHostCommand(error)) return;
       if (!controller.signal.aborted) setResult("failed");
     } finally {
       active.current = null;
@@ -220,7 +226,7 @@ function RegisterOutputButton({
           type="button"
           variant="secondary"
           size="sm"
-          disabled={working}
+          disabled={working || disabled}
           onClick={() => void addOutput()}
         >
           {t("outputs.register")}
@@ -239,6 +245,7 @@ function RecordedFileSection({
   onExpandedChange,
   onLoad,
   onRegister,
+  registerDisabled,
 }: {
   group: FileChangeGroup;
   index: number;
@@ -247,6 +254,7 @@ function RecordedFileSection({
   onExpandedChange: (expanded: boolean) => void;
   onLoad: (change: FileChangeView) => void;
   onRegister?: RegisterOutput;
+  registerDisabled: boolean;
 }) {
   const { t } = useI18n();
   const latestChange = group.changes.at(-1);
@@ -432,6 +440,7 @@ function RecordedFileSection({
             key={latestChange.id}
             changeId={latestChange.id}
             register={onRegister}
+            disabled={registerDisabled}
           />
         )}
       </div>
@@ -450,6 +459,7 @@ export function FileChangesView({
   onScrollTopChange,
   onLoad,
   onRegister,
+  registerDisabled = false,
 }: {
   changes: FileChangeView[];
   diffs: Record<string, FileChangeDiffViewState>;
@@ -461,6 +471,8 @@ export function FileChangesView({
   onScrollTopChange: (scrollTop: number) => void;
   onLoad: (change: FileChangeView) => void;
   onRegister?: RegisterOutput;
+  /** Registering an output cannot be asked for now. */
+  registerDisabled?: boolean;
 }) {
   const { t } = useI18n();
   const groups = useMemo(() => groupFileChanges(changes), [changes]);
@@ -516,6 +528,7 @@ export function FileChangesView({
             }
             onLoad={onLoad}
             onRegister={onRegister}
+            registerDisabled={registerDisabled}
           />
         ))}
       </div>

@@ -4,6 +4,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -156,6 +157,38 @@ test("installer hooks start Windows PowerShell without an inherited module path"
       `${script} resets PSModulePath before it defines anything`,
     );
   }
+});
+
+test("installer scripts pass a string comparison as the enum, never by name", () => {
+  // Windows PowerShell 5.1, which runs these scripts, binds
+  // IndexOf(string, 'OrdinalIgnoreCase') to IndexOf(string, int) and throws.
+  // The Inno migration's running check did so whenever any WebView2 process
+  // ran. The enum binds the intended overload in every method.
+  const byName =
+    /(['"])(?:Ordinal|OrdinalIgnoreCase|CurrentCulture|CurrentCultureIgnoreCase|InvariantCulture|InvariantCultureIgnoreCase)\1/u;
+  const named = (source) =>
+    source.split(/\r?\n/u).filter((line) => byName.test(line));
+  for (const sample of [
+    "$process.CommandLine.IndexOf($Profile, 'OrdinalIgnoreCase') -ge 0",
+    '$path.StartsWith($prefix, "OrdinalIgnoreCase")',
+    "$link.EndsWith('.lnk', 'InvariantCultureIgnoreCase')",
+  ])
+    assert.notDeepEqual(named(sample), [], sample);
+  assert.deepEqual(
+    named(
+      "$process.CommandLine.IndexOf($Profile, [StringComparison]::OrdinalIgnoreCase) -ge 0",
+    ),
+    [],
+  );
+  const folder = new URL("../packaging/windows/", import.meta.url);
+  const scripts = readdirSync(folder).filter((name) => name.endsWith(".ps1"));
+  assert.deepEqual(scripts.sort(), ["identity-retire.ps1", "migration.ps1"]);
+  for (const script of scripts)
+    assert.deepEqual(
+      named(readFileSync(new URL(script, folder), "utf8")),
+      [],
+      `${script} names a StringComparison as a string`,
+    );
 });
 
 test("Windows packaging stages the canonical tray icon at its runtime path", () => {

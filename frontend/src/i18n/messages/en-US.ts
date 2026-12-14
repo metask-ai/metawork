@@ -164,54 +164,6 @@ export const enUS = {
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
   "run.model_error.open_models": "Open model settings",
-  "run.model_error.supplemental":
-    "The following model error also occurred. The main reason this request ended is shown above.",
-  "run.model_error.message_hidden":
-    "The model error message was removed for privacy.",
-  "run.model_error.upstream_truncated":
-    "The model service detail was truncated upstream.",
-  "run.model_error.host_redacted":
-    "MetaWork removed sensitive content from this detail.",
-  "run.model_error.host_truncated":
-    "MetaWork shows only part of this detail because it is too long.",
-  "run.model_error.diagnostic_withheld":
-    "Additional technical details are stored on this device and cannot be shown here.",
-  "run.diagnostics.finished": "Finished at",
-  "run.diagnostics.unrecorded": "Not recorded",
-  "run.diagnostics.message": "Service message",
-  "run.diagnostics.http": "HTTP status",
-  "run.diagnostics.note": "Note",
-  "run.diagnostics.line": "{label}: {value}",
-  "run.diagnostics.copy": "Copy diagnostics",
-  "run.diagnostics.technical": "Technical details",
-  "run.model_error.kind.authentication": "Authentication",
-  "run.model_error.kind.permission": "Permission",
-  "run.model_error.kind.payment_required": "Payment",
-  "run.model_error.kind.not_found": "Not found",
-  "run.model_error.kind.invalid_request": "Invalid request",
-  "run.model_error.kind.context_window": "Context limit",
-  "run.model_error.kind.rate_limited": "Rate limit",
-  "run.model_error.kind.overloaded": "Busy",
-  "run.model_error.kind.server_error": "Server error",
-  "run.model_error.kind.timeout": "Timeout",
-  "run.model_error.kind.connection": "Connection",
-  "run.model_error.kind.stream_interrupted": "Stream interrupted",
-  "run.model_error.kind.output_limit": "Output limit",
-  "run.model_error.kind.unknown": "Unknown",
-  "run.model_error.category_label": "Error category",
-  "run.model_error.code": "Service error code",
-  "run.model_error.type": "Service error type",
-  "run.model_error.requestId": "Service request ID",
-  "run.model_error.attempts": "Attempts for this request",
-  "run.model_error.retry_label": "Trying the request again",
-  "run.model_error.retry.retryable":
-    "Another request may work. This does not mean earlier tool actions can safely be repeated.",
-  "run.model_error.retry.not_retryable":
-    "Sending the same request unchanged is unlikely to help.",
-  "run.model_error.retry.unknown":
-    "It is unknown whether resending this request would help.",
-  "run.model_error.retry_after": "Suggested retry delay",
-  "run.model_error.empty": "(empty)",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
 
@@ -475,30 +427,45 @@ export const enUS = {
   "report.title.suggestion": "Send feedback",
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
+  "report.connection_privacy_note":
+    "The report includes your MetaWork version, system details and logs. Standard logs exclude conversations, file paths and keys.",
   "report.privacy_note":
-    "The report includes the MetaWork version, system details and MetaWork's logs. The logs contain no conversation, file paths or keys. Your conversation is only sent if you attach it below.",
+    "Metask will receive the app version, system details and logs. Standard logs exclude conversations, file paths and keys.",
   "report.detail_logs_note":
     "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
   "report.description_label": "Description",
   "report.description_placeholder":
-    "What happened, or what would you like to see?",
+    "What happened, or what would you like to see? (required)",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach the conversation of “{title}”",
+  "report.attach_session":
+    "Attach the full conversation for “{title}”, including tool inputs and outputs",
   "report.preparing": "Preparing…",
-  "report.preview": "Preview",
+  "report.preview_report": "Preview",
+  "report.preview_title": "Report preview",
+  "report.preview_model": "Model used: {model}",
   "report.send": "Send",
+  "report.send_report": "Send report",
   "report.sending": "Sending…",
-  "report.preview_description":
-    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with the account and model credentials MetaWork stores hidden. Other keys in file contents or command output can't be recognized, so check it before you send it. The raw session checkpoint is not sent.",
+  "report.preview_recent":
+    "Showing the last {shown} of {total} turns. The full conversation will be sent.",
+  "report.preview_single":
+    "Showing turn {turn} of {total}. The full conversation will be sent.",
+  "report.preview_range":
+    "Showing turns {range} of {total}. The full conversation will be sent.",
   "report.preview_truncated":
-    "The preview shows the first {shown} of {total} characters. The full conversation is uploaded.",
+    "Showing the first {shown} characters of turn {turn} of {total}. The full conversation will be sent.",
+  "report.preview_more": "Show more",
+  "report.user": "You",
+  "report.assistant": "Assistant",
+  "report.tool_input": "{name} · Tool input",
+  "report.tool_output": "{name} · Tool output",
+  "report.tool_error": "{name} · Tool error",
+  "report.preview_page":
+    "Page {page} of {pages}. The full conversation will be sent.",
+  "report.preview_previous_page": "Previous page",
+  "report.preview_next_page": "Next page",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
-  "report.upload_session": "Upload",
-  "report.confirm_title": "Upload this conversation?",
-  "report.confirm_description":
-    "The conversation, including tool input and output, will be sent to Metask to investigate this report.",
-  "report.confirm_upload": "Upload",
   "report.retry": "Try again",
   "report.copy_id": "Copy report number",
   "report.export_zip": "Save as zip",
@@ -528,7 +495,8 @@ export const enUS = {
     "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
   "report.automatic_errors_excluded":
     "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
-  "report.attach_recent_session": "Attach a Task's conversation",
+  "report.attach_recent_session":
+    "Attach a Task’s full conversation, including tool inputs and outputs",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",
   "about.developer": "Developer",
@@ -1295,7 +1263,6 @@ export const enUS = {
   "task.phase.queued": "Queued",
   "task.phase.running": "Working",
   "task.phase.waiting_ui": "Needs attention",
-  "task.phase.reviewing": "Automatic review",
   "task.phase.stopping": "Stopping",
   "task.phase.completed": "Completed",
   "task.phase.stopped": "Stopped",
@@ -1670,11 +1637,8 @@ export const enUS = {
     "No response was generated. You can try again later.",
   "run.provider_failure.partial_impact":
     "The response stopped before it was complete.",
-  "run.provider_failure.diagnostic_withheld":
-    "Additional technical details are stored on this device and cannot be shown here.",
   "run.provider_failure.review_tool_effects":
     "Review the earlier execution records before sending again.",
-  "run.view_diagnostics": "View run details",
   "slash.title": "Composer actions",
   "slash.group.commands": "Commands",
   "slash.group.skills": "Skills",
@@ -1842,10 +1806,6 @@ export const enUS = {
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
   "inspector.needs_attention": "Needs your attention",
-  "inspector.diagnostic_code": "Error identifier",
-  "inspector.diagnostic_run": "Run ID",
-  "inspector.diagnostic_model": "Model for this run",
-  "inspector.diagnostic_protocol": "Execution protocol",
   "inspector.work_process": "Work process",
   "inspector.tool.running": "In progress",
   "inspector.tool.completed": "Completed",
@@ -1953,10 +1913,6 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
-  "approval.reviewing":
-    "Automatic review in progress · {seconds}s. You can also decide now.",
-  "approval.reviewing_status":
-    "Automatic review in progress. You can also decide now.",
   "approval.tool_not_run": "{tool} did not run because you denied permission.",
   "approval.operation_not_run":
     "The operation did not run because you denied permission.",
@@ -2017,8 +1973,6 @@ export const enUS = {
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
-  "approval.partial_preview":
-    "Only part of this operation is shown. Open Request information to see it in full.",
   "approval.command_effects":
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
@@ -2049,21 +2003,14 @@ export const enUS = {
   "approval.arguments": "Arguments",
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
-  "approval.allow_session_file": "Allow further changes to this file",
-  "approval.deny_session_file": "Deny further changes to this file",
-  "approval.scope_file_session":
-    "Only {tool} changes to this file are covered. The changes may differ.",
-  "approval.allow_session": "Allow future identical operations",
-  "approval.deny_session": "Deny future identical operations",
-  "approval.more_allow_options": "More approval options",
-  "approval.scope_once": "Only this operation",
+  "approval.allow_session": "Always allow",
+  "approval.deny_session": "Always deny",
   "approval.scope_session_available":
-    "The full operation details must match this request exactly.",
+    "Only for identical operations in this task.",
   "approval.scope_command_session":
-    "The command and the Agent's description must both match this request exactly.",
-  "approval.scope_full_request":
-    "See Request information for the full content.",
-  "approval.session_expiry": "Applies only to this task, never to other tasks.",
+    "Only in this task, with the same command and Agent description.",
+  "approval.scope_file_session":
+    "Only for {tool} changes to this file in this task, even if the content differs.",
   "approval.handoff.sensitive_location":
     "This involves a sensitive location. Please confirm.",
   "approval.handoff.unverifiable_target":
@@ -2077,18 +2024,13 @@ export const enUS = {
     "MetaWork can't verify whether this path leads to a sensitive location.",
   "approval.note.unverifiable_url":
     "MetaWork can't verify which site this address actually reaches.",
-  "approval.allow_session_place": "Allow future reads of this location",
-  "approval.deny_session_place": "Deny future reads of this location",
-  "approval.allow_session_host": "Allow future visits to {host}",
-  "approval.deny_session_host": "Deny future visits to {host}",
-  "approval.scope_place_read":
-    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_read": "Only for reading this file in this task.",
   "approval.scope_place_list":
-    "Only listing file names in this location is covered, not reading their contents.",
+    "Only for listing file names here in this task, excluding file contents.",
   "approval.scope_place_search":
-    "Only searching file contents in this location is covered. Results show the matching content.",
+    "Only for searching file contents here and showing matches in this task.",
   "approval.scope_host_session":
-    "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
+    "Only for visits to {host} and sites it redirects to in this task.",
   "approval.place.ssh": "SSH keys (~/.ssh)",
   "approval.place.gnupg": "GPG keys (~/.gnupg)",
   "approval.place.aws": "AWS credentials (~/.aws)",

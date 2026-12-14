@@ -467,29 +467,31 @@ export function RunStage({
   const { t, locale } = useI18n();
   const activity = presentation.activity;
   if (!activity) return null;
-  // Streaming text shows its own progress. Every other activity keeps the
-  // line, whether or not the Agent has explained what it is doing.
-  if (synchronized && !requestingStop && activity.kind === "writing_response")
+  // Streaming text shows its own progress. Background review needs no prompt.
+  if (
+    synchronized &&
+    !requestingStop &&
+    (activity.kind === "writing_response" ||
+      (activity.kind === "waiting_user" && reviewingPermission))
+  )
     return null;
   const title = !synchronized
     ? t("run.activity.unsynchronized")
     : requestingStop && activity.kind !== "stopping"
       ? t("run.activity.requesting_stop")
-      : activity.kind === "waiting_user" && reviewingPermission
-        ? t("task.phase.reviewing")
-        : activity.kind === "executing_tools" && runningTool
-          ? [
-              t(keyFor(runningTool.kind, "running")),
-              targetLabel(runningTool.kind, runningTool.target),
-            ]
-              .filter(Boolean)
-              .join(" ")
-          : t(
-              activityMessage(activity, presentation.runningToolName),
-              activity.kind === "executing_tools" && activity.inFlight !== null
-                ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
-                : undefined,
-            );
+      : activity.kind === "executing_tools" && runningTool
+        ? [
+            t(keyFor(runningTool.kind, "running")),
+            targetLabel(runningTool.kind, runningTool.target),
+          ]
+            .filter(Boolean)
+            .join(" ")
+        : t(
+            activityMessage(activity, presentation.runningToolName),
+            activity.kind === "executing_tools" && activity.inFlight !== null
+              ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
+              : undefined,
+          );
   return (
     <section className="run-process run-stage" data-active={synchronized}>
       <ProcessHeader

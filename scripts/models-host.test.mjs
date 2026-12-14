@@ -1091,14 +1091,12 @@ test("quick add offers Host model IDs by click while keeping free text and closi
   });
   assert.equal(screen.queryByRole("listbox"), null);
   await user.click(trigger);
-  await user.click(
-    await screen.findByRole("option", { name: "glm-5.3-flash" }),
-  );
-  assert.equal(input.value, "glm-5.3-flash");
+  await user.click(await screen.findByRole("option", { name: "glm-5.4" }));
+  assert.equal(input.value, "glm-5.4");
   await user.click(input);
   assert.ok(await screen.findByRole("option", { name: "glm-5.3" }));
   await user.keyboard("-custom");
-  assert.equal(input.value, "glm-5.3-flash-custom");
+  assert.equal(input.value, "glm-5.4-custom");
   assert.equal(screen.queryByRole("listbox"), null);
   assert.equal(app.sent.length, 0);
 });

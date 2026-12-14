@@ -20,12 +20,10 @@ import {
 import {
   FileMenuProvider,
   type FileMenuHandler,
-  type MenuFile,
 } from "../components/FileMenu.tsx";
 import {
   performFileMenuAction,
   type FileReferenceResult,
-  menuFile,
 } from "../features/tasks/reply-files.ts";
 import {
   historyProgress,
@@ -150,34 +148,9 @@ import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
-import { findRunFileReference } from "../stores/run-file-references.ts";
-import { TaskPanel } from "../features/task-panel/TaskPanel.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
-import {
-  FilePreviewRefreshAction,
-  FilePreviewView,
-  type FilePreviewViewState,
-} from "../features/task-panel/FilePreviewView.tsx";
-import {
-  FileChangesView,
-  type FileChangeFocus,
-} from "../features/task-panel/FileChangesView.tsx";
-import { sidePanelFocusReturnTarget } from "./side-panel-interaction.ts";
-import { useTaskPanelTarget } from "../features/task-panel/useTaskPanelTarget.ts";
-import { useFilePreviewTabs } from "../features/task-panel/useFilePreviewTabs.ts";
-import { useTaskPanelViewStates } from "../features/task-panel/useTaskPanelViewStates.ts";
-import {
-  createTaskPanelPreviewTab,
-  createTaskPanelWorkspaceTab,
-  createTaskPanelReviewTab,
-  createTaskPanelOutputsTab,
-  taskPanelFileTarget,
-  type TaskPanelTab,
-} from "../features/task-panel/task-panel-state.ts";
-import {
-  WorkspaceFileTree,
-  useWorkspaceFileTree,
-} from "../features/workspaces/WorkspaceFileTree.tsx";
+import { useTaskPanel } from "../features/task-panel/hooks.ts";
+import { TaskSidePanel } from "../features/task-panel/TaskSidePanel.tsx";
 import {
   MediaLightbox,
   type MediaViewerTarget,
@@ -187,6 +160,7 @@ import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
 import {
   TaskContent,
   createTaskReadingMemory,
+  taskProblemRequest,
 } from "../features/tasks/TaskContent.tsx";
 import {
   useNewTaskDrafts,
@@ -264,10 +238,7 @@ import type {
   TaskModelSelectionAvailability,
   ModelRef,
   WorkspaceView,
-  FileReferenceView,
   FileTarget,
-  FileChangeDiffResult,
-  FileChangeView,
   ApprovalMode,
   AppSnapshot,
 } from "../contracts/contracts.ts";
@@ -283,11 +254,7 @@ import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { useNavigation } from "./navigation.ts";
-import { modelOptionId } from "../stores/new-task-model-selection.ts";
-import {
-  taskModelCandidates,
-  taskModelSelectionPolicy,
-} from "./task-model-selection.ts";
+import { taskModelSelectionState } from "./task-model-selection.ts";
 import { AttachmentRemovalCoordinator } from "./attachment-removal.ts";
 import {
   metaskAdmission,
@@ -333,49 +300,6 @@ type MutationReason =
 function mutationReasonMessageId(reason: MutationReason): MessageId {
   return `mutation.reason.${reason}`;
 }
-type FileChangeDiffUiState =
-  | {
-      phase: "idle";
-      diff: null;
-      requestGeneration?: undefined;
-    }
-  | {
-      phase: "loading";
-      diff: null;
-      requestGeneration: number;
-    }
-  | {
-      phase: "settled";
-      diff: FileChangeDiffResult;
-      requestGeneration: number;
-    }
-  | {
-      phase: "failed";
-      diff: null;
-      requestGeneration: number;
-    };
-type FileChangesIdentity = {
-  taskId: string;
-  runId: string;
-  changes: FileChangeView[];
-  sessionGeneration: number;
-  diffs: Record<string, FileChangeDiffUiState>;
-  focus: FileChangeFocus | null;
-};
-type FileChangesUiState =
-  | {
-      kind: "closed";
-    }
-  | (FileChangesIdentity & {
-      kind: "open";
-    });
-function orderedFileChanges(changes: FileChangeView[]): FileChangeView[] {
-  return [...changes].sort((left, right) => {
-    const leftOrder = BigInt(left.order);
-    const rightOrder = BigInt(right.order);
-    return leftOrder < rightOrder ? -1 : leftOrder > rightOrder ? 1 : 0;
-  });
-}
 type LocalTaskSubmission = {
   anchor: LocalReadingInput["anchor"];
   operationId: string;
@@ -389,13 +313,6 @@ type LocalTaskSubmission = {
   reusableDraft?: boolean;
   inputSize?: import("../contracts/contracts.ts").InputSizeLimit;
 };
-
-function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
-  const target = taskPanelFileTarget(tab);
-  return target && "displayPath" in tab
-    ? menuFile(target, tab.displayPath)
-    : null;
-}
 
 function handoffInput(
   draft: ComposerDraft,
@@ -426,8 +343,6 @@ function AppContent() {
   } = useStore(navigationStore);
   const inboxAvailable = appState.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
-  const [rightPanelOpen, setRightPanelOpen] = useState(false);
-  const [fileTreeOpen, setFileTreeOpen] = useState(false);
   const searchButton = useRef<HTMLButtonElement>(null);
   const taskStage = useRef<HTMLElement>(null);
   const [taskStageExposed, setTaskStageExposed] = useState(false);
@@ -437,13 +352,6 @@ function AppContent() {
 
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
-  const [fileChanges, setFileChanges] = useState<FileChangesUiState>({
-    kind: "closed",
-  });
-  const fileChangesGeneration = useRef(0);
-  const fileChangeRequestGeneration = useRef(0);
-  const fileChangeFocusRequest = useRef(0);
-  const fileChangeRequestsInFlight = useRef(new Set<string>());
   const statuses = useStore(feedbackStore);
   const [stopFeedback, setStopFeedback] = useState<TaskStopFeedback[]>([]);
   const stopFeedbackController = useRef(
@@ -549,8 +457,6 @@ function AppContent() {
   const pendingTaskDraftRetention = useRef(new Set<string>());
   // The Tasks with a stop in flight, one at a time each (the Run's own).
   const cancelPendingTasks = useRef(new Set<string>());
-  const taskPanelToggle = useRef<HTMLButtonElement>(null);
-  const taskPanelOpeners = useRef(new Map<string, HTMLButtonElement>());
   const composer = useRef<HTMLTextAreaElement>(null);
   const composerModelTrigger = useRef<HTMLButtonElement>(null);
   const submissionSessions = useRef(new Map<string, TaskSubmissionSession>());
@@ -965,22 +871,6 @@ function AppContent() {
   );
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = appState.activeTaskId;
-  const panelFocusFrame = useRef(0);
-  function focusTaskPanelTab(tabId: string) {
-    window.cancelAnimationFrame(panelFocusFrame.current);
-    panelFocusFrame.current = window.requestAnimationFrame(() => {
-      const tab = [
-        ...document.querySelectorAll<HTMLButtonElement>(
-          "[data-task-panel-tab-id]",
-        ),
-      ].find((candidate) => candidate.dataset.taskPanelTabId === tabId);
-      // Closing or invalidating the tab before this frame must not move
-      // focus to an unrelated control.
-      tab?.focus({
-        preventScroll: true,
-      });
-    });
-  }
   const loadRunTools = useCallback(
     (
       taskId: string,
@@ -990,324 +880,15 @@ function AppContent() {
     ) => client.readRunProcess(taskId, runId, afterOrder, throughOrder),
     [client],
   );
-  function openFilePreview(
-    taskId: string,
-    runId: string,
-    reference: FileReferenceView,
-    opener: HTMLButtonElement,
-  ) {
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    const run = task?.runs.find((candidate) => candidate.id === runId);
-    if (!task || !run || activeTaskIdRef.current !== taskId) return;
-    // The reference may come from a Tool page rather than the snapshot; the
-    // Host resolves it within this Task and Run either way.
-    const selected = findRunFileReference(run, reference.id) ?? reference;
-    const tab = createTaskPanelPreviewTab(taskId, runId, selected);
-    setRightPanelOpen(true);
-    taskPanelOpeners.current.set(tab.tabId, opener);
-    retainTaskHistory(taskId, runId);
-    taskPanel.openPreview(taskId, runId, selected);
-    filePreviewTabs.open(taskId, runId, selected);
-    focusTaskPanelTab(tab.tabId);
-  }
-  function refreshFilePreview() {
-    const active = taskPanel.activeTab;
-    if (active?.kind === "workspace") {
-      filePreviewTabs.refreshWorkspace(
-        active.taskId,
-        active.workspaceId,
-        active.workspaceEpoch,
-        active.path,
-      );
-      return;
-    }
-    if (!active || active.kind !== "preview") return;
-    filePreviewTabs.refresh(active.taskId, active.runId, {
-      id: active.referenceId,
-      title: active.title,
-      displayPath: active.displayPath,
-    });
-  }
-  function clearFileChanges() {
-    fileChangesGeneration.current += 1;
-    fileChangeRequestsInFlight.current.clear();
-    setFileChanges({ kind: "closed" });
-  }
-  function requestFileChangeDiff(
-    taskId: string,
-    runId: string,
-    change: FileChangeView,
-    sessionGeneration: number,
-  ) {
-    if (fileChangesGeneration.current !== sessionGeneration) return;
-    const requestKey = `${sessionGeneration}:${change.id}`;
-    if (fileChangeRequestsInFlight.current.has(requestKey)) return;
-    const requestGeneration = fileChangeRequestGeneration.current + 1;
-    fileChangeRequestGeneration.current = requestGeneration;
-    const updateDiff = (next: FileChangeDiffUiState) =>
-      setFileChanges((current) => {
-        if (
-          current.kind === "closed" ||
-          current.taskId !== taskId ||
-          current.runId !== runId ||
-          current.sessionGeneration !== sessionGeneration ||
-          !current.changes.some((candidate) => candidate.id === change.id)
-        )
-          return current;
-        return {
-          ...current,
-          diffs: { ...current.diffs, [change.id]: next },
-        };
-      });
-    if (!change.diffAvailable) {
-      updateDiff({
-        phase: "settled",
-        requestGeneration,
-        diff: {
-          status: "unavailable",
-          reason: "not_recorded",
-          content: "",
-        },
-      });
-      return;
-    }
-    fileChangeRequestsInFlight.current.add(requestKey);
-    updateDiff({ phase: "loading", diff: null, requestGeneration });
-    void client
-      .fileChangeDiff(taskId, runId, change.id)
-      .then((diff) => {
-        if (
-          fileChangesGeneration.current !== sessionGeneration ||
-          activeTaskIdRef.current !== taskId
-        )
-          return;
-        setFileChanges((current) => {
-          if (
-            current.kind === "closed" ||
-            current.taskId !== taskId ||
-            current.runId !== runId ||
-            current.sessionGeneration !== sessionGeneration ||
-            current.diffs[change.id]?.requestGeneration !== requestGeneration
-          )
-            return current;
-          return {
-            ...current,
-            diffs: {
-              ...current.diffs,
-              [change.id]: { phase: "settled", requestGeneration, diff },
-            },
-          };
-        });
-      })
-      .catch(() => {
-        if (
-          fileChangesGeneration.current !== sessionGeneration ||
-          activeTaskIdRef.current !== taskId
-        )
-          return;
-        setFileChanges((current) => {
-          if (
-            current.kind === "closed" ||
-            current.taskId !== taskId ||
-            current.runId !== runId ||
-            current.sessionGeneration !== sessionGeneration ||
-            current.diffs[change.id]?.requestGeneration !== requestGeneration
-          )
-            return current;
-          return {
-            ...current,
-            diffs: {
-              ...current.diffs,
-              [change.id]: { phase: "failed", diff: null, requestGeneration },
-            },
-          };
-        });
-      })
-      .finally(() => {
-        fileChangeRequestsInFlight.current.delete(requestKey);
-      });
-  }
-  function openFileChanges(
-    taskId: string,
-    runId: string,
-    opener: HTMLButtonElement,
-    displayPath?: string,
-  ) {
-    if (!snapshot.capabilities.typedFileChanges) return;
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    const run = task?.runs.find((candidate) => candidate.id === runId);
-    const recorded = run?.fileChanges;
-    if (
-      !task ||
-      !run ||
-      !recorded ||
-      recorded.changes.length === 0 ||
-      activeTaskIdRef.current !== taskId
-    )
-      return;
-    const focus =
-      displayPath &&
-      recorded.changes.some((change) => change.displayPath === displayPath)
-        ? {
-            displayPath,
-            requestId: ++fileChangeFocusRequest.current,
-          }
-        : null;
-    const changes = orderedFileChanges(recorded.changes);
-    const tab = createTaskPanelReviewTab(taskId, runId);
-    setRightPanelOpen(true);
-    taskPanelOpeners.current.set(tab.tabId, opener);
-    const existingReview = taskPanel.session.tabs.find(
-      (tab) => tab.kind === "review",
-    );
-    if (existingReview?.runId !== runId) taskPanelViews.reset(tab.tabId);
-    retainTaskHistory(taskId, runId);
-    taskPanel.openReview(taskId, runId);
-    if (focus)
-      taskPanelViews.setFileExpanded(tab.tabId, focus.displayPath, true);
-    if (
-      existingReview?.runId === runId &&
-      fileChanges.kind === "open" &&
-      fileChanges.taskId === taskId &&
-      fileChanges.runId === runId
-    ) {
-      setFileChanges((current) =>
-        current.kind === "open" &&
-        current.taskId === taskId &&
-        current.runId === runId
-          ? { ...current, focus }
-          : current,
-      );
-      if (focus) {
-        const focusedChange = changes.find(
-          (change) => change.displayPath === focus.displayPath,
-        );
-        if (focusedChange) loadFileChangeDiff(focusedChange);
-      }
-      if (!focus) focusTaskPanelTab(tab.tabId);
-      return;
-    }
-    const sessionGeneration = fileChangesGeneration.current + 1;
-    fileChangesGeneration.current = sessionGeneration;
-    fileChangeRequestsInFlight.current.clear();
-    setFileChanges({
-      kind: "open",
-      taskId,
-      runId,
-      changes,
-      sessionGeneration,
-      focus,
-      diffs: Object.fromEntries(
-        changes.map((change) => [change.id, { phase: "idle", diff: null }]),
-      ),
-    });
-    requestFileChangeDiff(
-      taskId,
-      runId,
-      (focus
-        ? changes.find((change) => change.displayPath === focus.displayPath)
-        : null) ?? changes[0]!,
-      sessionGeneration,
-    );
-    if (!focus) focusTaskPanelTab(tab.tabId);
-  }
-  function loadFileChangeDiff(change: FileChangeView) {
-    if (fileChanges.kind === "closed") return;
-    const current = fileChanges.diffs[change.id];
-    if (
-      !current ||
-      current.phase === "loading" ||
-      (current.phase === "settled" &&
-        !(
-          current.diff.status === "unavailable" &&
-          current.diff.reason === "capacity"
-        ))
-    )
-      return;
-    requestFileChangeDiff(
-      fileChanges.taskId,
-      fileChanges.runId,
-      change,
-      fileChanges.sessionGeneration,
-    );
-  }
-  useEffect(() => {
-    clearFileChanges();
-  }, [appState.activeTaskId]);
-  useEffect(() => {
-    setFileChanges((current) => {
-      if (current.kind === "closed") return current;
-      const task = snapshot.tasks.find(
-        (candidate) => candidate.id === current.taskId,
-      );
-      if (
-        !task &&
-        snapshot.taskIndex.some((entry) => entry.id === current.taskId)
-      )
-        return current;
-      const run = task?.runs.find(
-        (candidate) => candidate.id === current.runId,
-      );
-      if (
-        !run &&
-        snapshot.taskPage?.task.id === current.taskId &&
-        snapshot.taskPage.runManifest.some(
-          (entry) => entry.id === current.runId,
-        )
-      )
-        return current;
-      const recorded = run?.fileChanges;
-      if (!task || !run || !recorded || recorded.changes.length === 0) {
-        fileChangesGeneration.current += 1;
-        fileChangeRequestsInFlight.current.clear();
-        return { kind: "closed" };
-      }
-      const changes = orderedFileChanges(recorded.changes);
-      const diffs = Object.fromEntries(
-        changes.map((change) => [
-          change.id,
-          current.diffs[change.id] ?? { phase: "idle", diff: null },
-        ]),
-      );
-      return {
-        ...current,
-        changes,
-        diffs,
-      };
-    });
-  }, [snapshot.revision, snapshot.tasks, snapshot.taskIndex]);
-  const panelTask = route === "workbench" ? activeTask : null;
-  const panelWorkspace =
-    snapshot.workspaces.find(
-      (workspace) => workspace.id === panelTask?.workspaceId,
-    ) ?? null;
-  const taskPanel = useTaskPanelTarget(
-    panelTask,
-    snapshot.capabilities.typedFileChanges,
-    snapshot.taskPage?.runManifest,
-    panelWorkspace,
-  );
-  function showConversationOutputs(opener: HTMLButtonElement) {
-    if (!panelTask?.conversationOutputs) return;
-    const tab = createTaskPanelOutputsTab(panelTask.id);
-    taskPanelOpeners.current.set(tab.tabId, opener);
-    taskPanel.selectTarget({ kind: "outputs", taskId: panelTask.id });
-    setRightPanelOpen(true);
-    focusTaskPanelTab(tab.tabId);
-  }
-  const previewTabIds = useMemo(
-    () =>
-      new Set(
-        taskPanel.session.tabs.flatMap((tab) =>
-          tab.kind === "preview" || tab.kind === "workspace" ? [tab.tabId] : [],
-        ),
-      ),
-    [taskPanel.session.tabs],
-  );
-  const taskPanelTabIds = useMemo(
-    () => new Set(taskPanel.session.tabs.map((tab) => tab.tabId)),
-    [taskPanel.session.tabs],
-  );
+  // The Task panel beside the shown Task (features/task-panel): its tabs,
+  // the previews, the review of a Run's changes, the outputs and the
+  // workspace file tree.
+  const taskPanel = useTaskPanel({
+    snapshot,
+    activeTask,
+    activeTaskId: appState.activeTaskId,
+    retainHistory: retainTaskHistory,
+  });
   const loadAttachmentThumbnail = useCallback(
     (
       target: import("../contracts/contracts.ts").MediaTarget,
@@ -1326,134 +907,22 @@ function AppContent() {
     (
       target: FileTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.previewFile(target, options),
+    ) => client.files.preview(target, options),
     [client],
   );
   const describeFile = useCallback(
     (
       target: FileTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.describeFile(target, options),
+    ) => client.files.describe(target, options),
     [client],
   );
   const runFileAction = useCallback<
     import("../contracts/contracts.ts").FileActionHandler
   >(
-    (target, action, signal) => client.fileAction(target, action, signal),
+    (target, action, signal) => client.files.action(target, action, signal),
     [client],
   );
-  const filePreviewTabs = useFilePreviewTabs(
-    route === "workbench" ? appState.activeTaskId : null,
-    previewTabIds,
-    loadFilePreview,
-  );
-  const activePreview =
-    taskPanel.activeTab && taskPanel.activeTab.kind !== "review"
-      ? filePreviewTabs.resources[taskPanel.activeTab.tabId]
-      : undefined;
-  const workspaceFilesAvailable = Boolean(
-    panelTask &&
-    panelTask.lifecycle === "open" &&
-    panelTask.deletionStatus === "idle" &&
-    panelWorkspace?.authorization === "available" &&
-    !panelWorkspace.redacted &&
-    bridgeReady &&
-    !viewSyncFailed,
-  );
-  const workspaceTreeScope = workspaceFilesAvailable
-    ? JSON.stringify([
-        panelTask!.id,
-        panelWorkspace!.id,
-        panelWorkspace!.epoch,
-        snapshot.securityEpoch,
-        bridgeGeneration,
-      ])
-    : null;
-  const workspaceTree = useWorkspaceFileTree(
-    workspaceTreeScope,
-    panelTask?.id ?? null,
-    panelWorkspace?.id ?? null,
-    panelWorkspace?.epoch ?? null,
-    rightPanelOpen && fileTreeOpen && !settingsOpen,
-    useCallback(
-      (
-        taskId: string,
-        workspaceId: string,
-        workspaceEpoch: string,
-        path: string,
-        options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-      ) =>
-        client.listWorkspaceDirectory(
-          taskId,
-          workspaceId,
-          workspaceEpoch,
-          path,
-          options,
-        ),
-      [client],
-    ),
-  );
-  function openWorkspaceFile(path: string, opener: HTMLButtonElement) {
-    if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return;
-    const tab = createTaskPanelWorkspaceTab(
-      panelTask.id,
-      panelWorkspace.id,
-      panelWorkspace.epoch,
-      path,
-    );
-    taskPanelOpeners.current.set(tab.tabId, opener);
-    taskPanel.openWorkspace(
-      panelTask.id,
-      panelWorkspace.id,
-      panelWorkspace.epoch,
-      path,
-    );
-    filePreviewTabs.openWorkspace(
-      panelTask.id,
-      panelWorkspace.id,
-      panelWorkspace.epoch,
-      path,
-    );
-    focusTaskPanelTab(tab.tabId);
-  }
-  function workspaceTreeFile(path: string): MenuFile | null {
-    if (!workspaceFilesAvailable || !panelTask || !panelWorkspace) return null;
-    return menuFile(
-      {
-        kind: "workspace",
-        taskId: panelTask.id,
-        workspaceId: panelWorkspace.id,
-        workspaceEpoch: panelWorkspace.epoch,
-        path,
-      },
-      path,
-    );
-  }
-  function openConversationWorkspaceFile(
-    taskId: string,
-    path: string,
-    opener: HTMLButtonElement,
-  ) {
-    if (activeTaskIdRef.current !== taskId || panelTask?.id !== taskId) return;
-    setRightPanelOpen(true);
-    openWorkspaceFile(path, opener);
-  }
-  const taskPanelViews = useTaskPanelViewStates(taskPanelTabIds);
-  useEffect(() => {
-    for (const tabId of taskPanelOpeners.current.keys())
-      if (!taskPanelTabIds.has(tabId)) taskPanelOpeners.current.delete(tabId);
-  }, [taskPanelTabIds]);
-  const panelTarget = taskPanel.target;
-  const reviewTab = taskPanel.session.tabs.find((tab) => tab.kind === "review");
-  useEffect(() => {
-    if (
-      !reviewTab ||
-      (fileChanges.kind === "open" &&
-        (fileChanges.taskId !== reviewTab.taskId ||
-          fileChanges.runId !== reviewTab.runId))
-    )
-      clearFileChanges();
-  }, [reviewTab?.taskId, reviewTab?.runId]);
   const projects = useMemo(
     () => orderedProjects(snapshot.workspaces),
     [snapshot.workspaces],
@@ -1586,10 +1055,6 @@ function AppContent() {
     const previous = previousBridgeGeneration.current;
     previousBridgeGeneration.current = bridgeGeneration;
     if (previous === "0" || previous === bridgeGeneration) return;
-    taskPanel.clearTarget();
-    filePreviewTabs.clear();
-    clearFileChanges();
-    taskPanelOpeners.current.clear();
     taskDrafts.invalidateAttachments();
     newTaskDrafts.invalidateAttachments();
     setAttachmentError(null);
@@ -1804,25 +1269,17 @@ function AppContent() {
     (provider) => provider.id === "metask",
   );
   const taskIntent = activeTask?.modelIntent;
-  const taskModelOptions = taskModelCandidates(
-    snapshot.models,
-    taskIntent?.modelRef ?? null,
+  const taskModelState = taskModelSelectionState(
+    activeTask,
+    newTaskModelState.options,
   );
-  const displayedTaskModelId = taskIntent
-    ? modelOptionId(taskIntent.modelRef)
-    : "";
-  const taskModelOption = taskModelOptions.find(
-    (option) => option.selectionId === displayedTaskModelId,
+  const { options: modelOptions, selectedModelId } = newTaskDraftActive
+    ? newTaskModelState
+    : taskModelState;
+  const composerModelOption = modelOptions.find(
+    (option) => option.selectionId === selectedModelId,
   );
-  const composerModelMetadata = newTaskDraftActive
-    ? newTaskModelState.selectedMetadata
-    : (taskModelOption?.metadata ?? null);
-  // The effort choice belongs to the model, so a draft and a Task read the same.
-  const composerModelOption = newTaskDraftActive
-    ? newTaskModelState.options.find(
-        (option) => option.selectionId === newTaskModelState.selectedModelId,
-      )
-    : taskModelOption;
+  const composerModelMetadata = composerModelOption?.metadata;
   const imageDeclaredUnsupported =
     composerDraft.kind === "multimodal" &&
     composerModelMetadata?.capabilities.imageInput === false &&
@@ -1986,7 +1443,6 @@ function AppContent() {
     : activeTask
       ? activeTask.binding.model
       : selectedModelLabel;
-  const taskModelPolicy = taskModelSelectionPolicy(activeTask);
   // The Host result is already committed. A failed follow-up refresh is
   // published by the connection owner, never reported as a failed operation.
   async function refreshCommittedView() {
@@ -2136,8 +1592,7 @@ function AppContent() {
         setHistoryRequests((goals) =>
           narrowHistoryGoals(goals, taskReadingMemory.reading),
         );
-        filePreviewTabs.clear();
-        clearFileChanges();
+        taskPanel.securityInvalidated();
         dispatchApp({
           type: "security.invalidated",
           securityEpoch,
@@ -2231,9 +1686,6 @@ function AppContent() {
     });
   }, [client, navigation.settingsShortcut]);
   useEffect(() => {
-    taskPanelOpeners.current.clear();
-  }, [appState.activeTaskId]);
-  useEffect(() => {
     if (
       !snapshot.newTaskAdmission.available ||
       appState.activeTaskId !== null ||
@@ -2250,71 +1702,11 @@ function AppContent() {
     snapshot.newTaskAdmission.available,
     appState.draftOpen,
   ]);
-  function dismissTaskPanel(restoreFocus = true) {
-    const panel = document.getElementById("task-panel");
-    const focusWasInside = panel?.contains(document.activeElement) === true;
-    const activeOpener = taskPanel.activeTab
-      ? (taskPanelOpeners.current.get(taskPanel.activeTab.tabId) ?? null)
-      : null;
-    const focusTarget = sidePanelFocusReturnTarget(
-      activeOpener,
-      taskPanelToggle.current,
-    );
-    setRightPanelOpen(false);
-    if (restoreFocus && focusWasInside && focusTarget)
-      window.requestAnimationFrame(() => focusTarget.focus());
-  }
-  function closeTaskPanelTab(tabId: string) {
-    const tab = taskPanel.session.tabs.find(
-      (candidate) => candidate.tabId === tabId,
-    );
-    if (!tab) return;
-    const closingLastTab = taskPanel.session.tabs.length === 1;
-    const focusTarget = closingLastTab
-      ? sidePanelFocusReturnTarget(
-          taskPanelOpeners.current.get(tabId) ?? null,
-          taskPanelToggle.current,
-        )
-      : null;
-    taskPanelOpeners.current.delete(tabId);
-    if (tab.kind !== "review") filePreviewTabs.close(tabId);
-    else clearFileChanges();
-    taskPanel.closeTab(tabId);
-    if (closingLastTab) {
-      setRightPanelOpen(false);
-      if (focusTarget) window.requestAnimationFrame(() => focusTarget.focus());
-      return;
-    }
-    window.requestAnimationFrame(() => {
-      const active = document.querySelector<HTMLButtonElement>(
-        '#task-panel [role="tab"][aria-selected="true"]',
-      );
-      (active ?? taskPanelToggle.current)?.focus({
-        preventScroll: true,
-      });
-    });
-  }
   function focusPendingFromTaskPanel() {
     const panel = document.getElementById("task-panel");
     if (panel && window.getComputedStyle(panel).position === "fixed")
-      dismissTaskPanel(false);
+      taskPanel.dismiss(false);
     window.requestAnimationFrame(navigation.focusPendingRequest);
-  }
-  function toggleRightPanel(opener: HTMLButtonElement) {
-    if (rightPanelOpen) {
-      dismissTaskPanel(false);
-      return;
-    }
-    if (
-      taskPanel.target.kind === "empty" &&
-      panelTask?.conversationOutputs &&
-      snapshot.capabilities.typedOutputs
-    ) {
-      showConversationOutputs(opener);
-      return;
-    }
-    setRightPanelOpen(true);
-    if (taskPanel.activeTab) focusTaskPanelTab(taskPanel.activeTab.tabId);
   }
   function setCancelPendingForTask(taskId: string, pending: boolean) {
     if (pending) cancelPendingTasks.current.add(taskId);
@@ -2328,7 +1720,7 @@ function AppContent() {
   }
   async function selectModelForTask(selectionId: string) {
     const task = activeTask;
-    const option = taskModelOptions.find(
+    const option = taskModelState.options.find(
       (option) => option.selectionId === selectionId,
     );
     if (!task || !option || bridgeUnavailable) return;
@@ -2340,7 +1732,7 @@ function AppContent() {
   }
   async function sendTaskModelChoice(
     task: NonNullable<typeof activeTask>,
-    option: (typeof taskModelOptions)[number],
+    option: (typeof taskModelState.options)[number],
   ) {
     const feedbackToken = beginOperationFeedback(`task-model:${task.id}`, {
       scope: "task",
@@ -3607,10 +2999,10 @@ function AppContent() {
       activeTask
         ? conversationFiles(
             activeTask,
-            workspaceFilesAvailable ? panelWorkspace : null,
+            taskPanel.workspaceFilesAvailable ? taskPanel.workspace : null,
           )
         : [],
-    [activeTask, workspaceFilesAvailable, panelWorkspace],
+    [activeTask, taskPanel.workspaceFilesAvailable, taskPanel.workspace],
   );
 
   async function chooseConversationFile(
@@ -3790,49 +3182,37 @@ function AppContent() {
   const connectionFailure = connectionFailurePresentation(
     connectionShellStatus,
   );
-  const connectionRetryable = connectionFailure.retryable;
   if (rootRenderBlockReason === "bootstrap_failed")
     return (
-      <>
-        <ConnectionFailureScreen
-          titleId={connectionFailure.titleId}
-          helpId={connectionFailure.helpId}
-          sourceId={connectionShellStatus?.sourceId}
-          diagnostic={connectionShellStatus?.diagnostic}
-          retryable={connectionRetryable}
-          retrying={connectionBusy}
-          onRetry={() => void retryViewSynchronization()}
-          onReport={() =>
-            feedback.open({
-              kind: "error",
-              diagnostics: {
-                source: "connection",
-                code: connectionFailure.titleId,
-              },
-            })
-          }
-        />
-        {feedbackDialog}
-      </>
+      <ConnectionFailureScreen
+        titleId={connectionFailure.titleId}
+        helpId={connectionFailure.helpId}
+        sourceId={connectionShellStatus?.sourceId}
+        diagnostic={connectionShellStatus?.diagnostic}
+        retryable={connectionFailure.retryable}
+        retrying={connectionBusy}
+        onRetry={() => void retryViewSynchronization()}
+      />
     );
   const currentTaskState = activeTask ? taskDisplayState(activeTask) : null;
   const currentTaskStatus = !currentTaskState
     ? t(newTaskDraftActive ? "task.new" : "task.open")
-    : currentTaskState.kind === "permission_review"
-      ? t("task.phase.reviewing")
-      : currentTaskState.kind === "phase"
-        ? t(`task.phase.${currentTaskState.value}`)
-        : currentTaskState.kind === "compact_phase"
-          ? t(`compact.phase.${currentTaskState.value}`)
-          : currentTaskState.kind === "recovery"
-            ? t("run.preparing")
-            : currentTaskState.kind === "lifecycle"
-              ? t(`task.lifecycle.${currentTaskState.value}`)
-              : currentTaskState.kind === "archived"
-                ? t("task.archived")
-                : currentTaskState.kind === "outcome"
-                  ? t(`outcome.${currentTaskState.value}`)
-                  : t("task.ready");
+    : currentTaskState.kind === "phase"
+      ? t(`task.phase.${currentTaskState.value}`)
+      : currentTaskState.kind === "compact_phase"
+        ? t(`compact.phase.${currentTaskState.value}`)
+        : currentTaskState.kind === "recovery"
+          ? t("run.preparing")
+          : currentTaskState.kind === "lifecycle"
+            ? t(`task.lifecycle.${currentTaskState.value}`)
+            : currentTaskState.kind === "archived"
+              ? t("task.archived")
+              : currentTaskState.kind === "outcome"
+                ? t(`outcome.${currentTaskState.value}`)
+                : t("task.ready");
+  const connectorName = (namespace: string) =>
+    snapshot.mcp?.servers.find((server) => server.namespace === namespace)
+      ?.displayName ?? null;
   const activeTaskTitle = activeTask
     ? activeTask.title || t("task.item", { id: activeTask.id })
     : selectedTaskSummary?.title ||
@@ -4332,37 +3712,26 @@ function AppContent() {
               : selectedModelLabel
             : taskModelLabel || null
         }
-        modelOptions={
-          newTaskDraftActive
-            ? newTaskModelState.options
-            : taskModelPolicy.showsSelector
-              ? taskModelOptions
-              : []
-        }
-        selectedModelId={
-          newTaskDraftActive
-            ? newTaskModelState.selectedModelId
-            : displayedTaskModelId
-        }
+        modelOptions={modelOptions}
+        selectedModelId={selectedModelId}
         modelEditable={
           newTaskDraftActive
             ? newTaskModelState.editable &&
               !taskIdentityPending &&
               !handoffLocked
-            : taskModelPolicy.showsSelector
+            : taskModelState.showsSelector
         }
         modelSelectionDisabled={
           handoffLocked ||
           bridgeUnavailable ||
-          (newTaskDraftActive
-            ? newTaskModelState.options.length === 0
-            : taskModelOptions.length === 0 || !taskModelPolicy.selectable)
+          modelOptions.length === 0 ||
+          (!newTaskDraftActive && !taskModelState.selectable)
         }
         modelSelectionPending={
           newTaskDraftActive
-            ? newTaskModelState.options.length === 0 &&
+            ? modelOptions.length === 0 &&
               snapshot.models.operation === "refreshing_catalog"
-            : taskModelPolicy.pending
+            : taskModelState.pending
         }
         modelContextTitle={
           modelSetup.notice
@@ -4376,8 +3745,7 @@ function AppContent() {
                 : newTaskDraftActive
                   ? undefined
                   : t(
-                      taskModelPolicy.selectable &&
-                        taskModelOptions.length === 0
+                      taskModelState.selectable && modelOptions.length === 0
                         ? "settings.task_model_catalog_unavailable"
                         : taskModelSelectionMessageId(
                             activeTask?.modelSelectionAvailability,
@@ -4468,7 +3836,6 @@ function AppContent() {
           }
           void selectModelForTask(id);
         }}
-        reasoningEffort={composerModelOption?.reasoningEffort ?? null}
         reasoningEffortPending={reasoningEffort.pending}
         onSelectReasoningEffort={(effort) =>
           void reasoningEffort.select(composerModelOption, effort)
@@ -4476,38 +3843,8 @@ function AppContent() {
       />
     </>
   );
-  const filePreviewViewState: FilePreviewViewState | null = !activePreview
-    ? null
-    : {
-        selected: activePreview.reference,
-        phase: activePreview.kind === "loading" ? "loading" : "settled",
-        preview:
-          activePreview.kind === "loading" ? null : activePreview.preview,
-      };
-  const activePanelView = taskPanel.activeTab
-    ? taskPanelViews.stateFor(taskPanel.activeTab.tabId)
-    : null;
-  const previewTarget = activePreview?.target;
-  const previewMatchesTarget =
-    panelTarget.kind !== "empty" &&
-    previewTarget !== undefined &&
-    panelTarget.taskId === previewTarget.taskId &&
-    ((panelTarget.kind === "preview" &&
-      previewTarget.kind === "reference" &&
-      panelTarget.runId === previewTarget.runId &&
-      panelTarget.referenceId === previewTarget.fileReferenceId) ||
-      (panelTarget.kind === "workspace" &&
-        previewTarget.kind === "workspace" &&
-        panelTarget.workspaceId === previewTarget.workspaceId &&
-        panelTarget.workspaceEpoch === previewTarget.workspaceEpoch &&
-        panelTarget.path === previewTarget.path));
-  const reviewMatchesTarget =
-    panelTarget.kind === "review" &&
-    fileChanges.kind !== "closed" &&
-    panelTarget.taskId === fileChanges.taskId &&
-    panelTarget.runId === fileChanges.runId;
   const pendingLocator =
-    panelTask?.pendingUi && panelTask.signal === "attention" ? (
+    taskPanel.task?.pendingUi && taskPanel.task.signal === "attention" ? (
       <button
         type="button"
         className="task-attention-locator focus-ring"
@@ -4519,16 +3856,6 @@ function AppContent() {
         <span>{t("inspector.needs_attention")}</span>
       </button>
     ) : null;
-  const panelTitle =
-    panelTarget.kind === "empty"
-      ? t("task_panel.title")
-      : panelTarget.kind === "review"
-        ? t("file_changes.review")
-        : panelTarget.kind === "outputs"
-          ? t("outputs.title")
-          : previewMatchesTarget && filePreviewViewState
-            ? filePreviewViewState.selected.displayPath
-            : t("file_preview.title");
   const shell = (
     <AppShell
       taskTitle={
@@ -4557,17 +3884,9 @@ function AppContent() {
                 title={t("report.report_problem")}
                 disabled={bridgeUnavailable}
                 onClick={() =>
-                  feedback.open({
-                    kind: "bug",
-                    model: activeTask.binding.model,
-                    sessions: [activeTask.id],
-                    taskId: activeTask.id,
-                    // The Run going now, or else the latest one shown.
-                    runId:
-                      activeTask.currentRunId !== "0"
-                        ? activeTask.currentRunId
-                        : activeTask.runs.at(-1)?.id,
-                  })
+                  feedback.open(
+                    taskProblemRequest(activeTask, t, connectorName),
+                  )
                 }
               >
                 <Icon name="report" />
@@ -4901,155 +4220,34 @@ function AppContent() {
               </div>
             )
       }
-      rightPanelOpen={rightPanelOpen && !settingsOpen && !inboxOpen}
-      rightPanelToggleRef={taskPanelToggle}
+      rightPanelOpen={taskPanel.open && !settingsOpen && !inboxOpen}
+      rightPanelToggleRef={taskPanel.toggleRef}
       onTaskStageExposureChange={setTaskStageExposed}
-      onToggleRightPanel={toggleRightPanel}
-      onDismissRightPanel={dismissTaskPanel}
+      onToggleRightPanel={taskPanel.toggle}
+      onDismissRightPanel={taskPanel.dismiss}
       rightPanel={
         !settingsOpen && !inboxOpen ? (
-          <TaskPanel
-            title={panelTitle}
-            fileTreeOpen={fileTreeOpen}
-            onToggleFileTree={() => setFileTreeOpen((open) => !open)}
-            fileTree={
-              <WorkspaceFileTree
-                key={workspaceTreeScope}
-                tree={workspaceTree}
-                available={workspaceFilesAvailable}
-                selectedPath={
-                  taskPanel.activeTab && "displayPath" in taskPanel.activeTab
-                    ? taskPanel.activeTab.displayPath
-                    : null
-                }
-                onOpen={openWorkspaceFile}
-                fileOf={workspaceTreeFile}
-              />
-            }
-            fileOf={taskPanelFile}
-            tabs={taskPanel.session.tabs}
-            activeTabId={taskPanel.session.activeTabId}
+          <TaskSidePanel
+            panel={taskPanel}
             attention={pendingLocator}
-            actions={
-              !taskPanel.waitingForRun &&
-              (panelTarget.kind === "preview" ||
-                panelTarget.kind === "workspace") &&
-              previewMatchesTarget &&
-              filePreviewViewState ? (
-                <FilePreviewRefreshAction
-                  state={filePreviewViewState}
-                  onRefresh={refreshFilePreview}
-                />
-              ) : null
-            }
-            onSelectTab={taskPanel.selectTab}
-            onCloseTab={closeTaskPanelTab}
-          >
-            {taskPanel.waitingForRun ? (
-              <p role="status" aria-busy="true">
-                {t("common.loading")}
-              </p>
-            ) : panelTarget.kind === "empty" ? (
-              <p className="task-panel-empty">{t("task_panel.empty")}</p>
-            ) : (panelTarget.kind === "preview" ||
-                panelTarget.kind === "workspace") &&
-              previewMatchesTarget &&
-              filePreviewViewState ? (
-              <FilePreviewView
-                key={JSON.stringify([
-                  activePreview?.tabId,
-                  activePreview?.requestGeneration,
-                ])}
-                state={filePreviewViewState}
-                file={
-                  taskPanel.activeTab
-                    ? taskPanelFile(taskPanel.activeTab)
-                    : null
-                }
-                webLink={markdownWebLink}
-                mode={activePanelView?.previewMode ?? "preview"}
-                scrollTop={activePanelView?.scrollTop ?? 0}
-                onModeChange={(mode) => {
-                  if (taskPanel.activeTab)
-                    taskPanelViews.setPreviewMode(
-                      taskPanel.activeTab.tabId,
-                      mode,
-                    );
-                }}
-                onScrollTopChange={(scrollTop) => {
-                  if (taskPanel.activeTab)
-                    taskPanelViews.setScrollTop(
-                      taskPanel.activeTab.tabId,
-                      scrollTop,
-                    );
-                }}
-                onRetry={refreshFilePreview}
-              />
-            ) : panelTarget.kind === "outputs" &&
-              panelTask?.conversationOutputs ? (
-              <div className="task-panel-review">
-                {panelTask.conversationOutputs.length === 0 && (
-                  <p className="task-panel-empty">{t("outputs.empty")}</p>
-                )}
+            webLink={markdownWebLink}
+            outputs={
+              taskPanel.task?.conversationOutputs ? (
                 <RunOutputs
-                  outputs={panelTask.conversationOutputs}
+                  outputs={taskPanel.task.conversationOutputs}
                   loadPreview={loadFilePreview}
-                  taskId={panelTask.id}
+                  taskId={taskPanel.task.id}
                   disabled={bridgeUnavailable}
                   onPreview={
-                    workspaceFilesAvailable
-                      ? openConversationWorkspaceFile
+                    taskPanel.workspaceFilesAvailable
+                      ? taskPanel.openWorkspaceFile
                       : undefined
                   }
                   describe={describeFile}
                 />
-              </div>
-            ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
-              <FileChangesView
-                key={`${fileChanges.taskId}:${fileChanges.runId}`}
-                changes={fileChanges.changes}
-                diffs={fileChanges.diffs}
-                expandedFiles={activePanelView?.expandedFiles ?? {}}
-                focus={fileChanges.focus}
-                scrollTop={activePanelView?.scrollTop ?? 0}
-                onFileExpandedChange={(displayPath, expanded) => {
-                  if (taskPanel.activeTab)
-                    taskPanelViews.setFileExpanded(
-                      taskPanel.activeTab.tabId,
-                      displayPath,
-                      expanded,
-                    );
-                }}
-                onFocusHandled={(requestId) =>
-                  setFileChanges((current) =>
-                    current.kind === "open" &&
-                    current.focus?.requestId === requestId
-                      ? { ...current, focus: null }
-                      : current,
-                  )
-                }
-                onScrollTopChange={(scrollTop) => {
-                  if (taskPanel.activeTab)
-                    taskPanelViews.setScrollTop(
-                      taskPanel.activeTab.tabId,
-                      scrollTop,
-                    );
-                }}
-                onLoad={loadFileChangeDiff}
-                onRegister={
-                  client
-                    ? (changeId, signal) =>
-                        client.registerOutput(
-                          fileChanges.taskId,
-                          fileChanges.runId,
-                          changeId,
-                          signal,
-                        )
-                    : undefined
-                }
-              />
-            ) : null}
-          </TaskPanel>
+              ) : null
+            }
+          />
         ) : null
       }
       overlay={
@@ -5258,9 +4456,7 @@ function AppContent() {
                 responseDisabled={bridgeUnavailable}
                 fileChangesEnabled={snapshot.capabilities.typedFileChanges}
                 outputsEnabled={snapshot.capabilities.typedOutputs}
-                onShowOutputs={(taskId, opener) => {
-                  if (panelTask?.id === taskId) showConversationOutputs(opener);
-                }}
+                onShowOutputs={taskPanel.showOutputs}
                 onCompact={compactTask}
                 onInspectDraft={() => composer.current?.focus()}
                 onPrepareRetry={prepareRetry}
@@ -5273,35 +4469,31 @@ function AppContent() {
                 onEditInput={editRunInput}
                 onOpenSettings={navigation.openSettings}
                 onOpenConnectors={() => navigation.openAppPage("mcp")}
-                connectorName={(namespace) =>
-                  snapshot.mcp?.servers.find(
-                    (server) => server.namespace === namespace,
-                  )?.displayName ?? null
-                }
+                connectorName={connectorName}
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
                   onOpen: account.openRecharge,
                 }}
-                onPreviewFile={openFilePreview}
+                onPreviewFile={taskPanel.openFilePreview}
                 loadRunTools={loadRunTools}
                 securityEpoch={snapshot.securityEpoch}
                 workspaceRoot={
-                  panelWorkspace && !panelWorkspace.redacted
-                    ? panelWorkspace.canonicalRoot || null
+                  taskPanel.workspace && !taskPanel.workspace.redacted
+                    ? taskPanel.workspace.canonicalRoot || null
                     : null
                 }
                 workspaceIdentity={
-                  workspaceFilesAvailable && panelWorkspace
+                  taskPanel.workspaceFilesAvailable && taskPanel.workspace
                     ? {
-                        workspaceId: panelWorkspace.id,
-                        workspaceEpoch: panelWorkspace.epoch,
+                        workspaceId: taskPanel.workspace.id,
+                        workspaceEpoch: taskPanel.workspace.epoch,
                       }
                     : null
                 }
                 onPreviewWorkspaceFile={
-                  workspaceFilesAvailable
-                    ? openConversationWorkspaceFile
+                  taskPanel.workspaceFilesAvailable
+                    ? taskPanel.openWorkspaceFile
                     : undefined
                 }
                 loadFilePreview={loadFilePreview}
@@ -5311,7 +4503,7 @@ function AppContent() {
                   attachmentViewerOpener.current = opener;
                   setAttachmentViewer({ media: target, name });
                 }}
-                onReviewFileChanges={openFileChanges}
+                onReviewFileChanges={taskPanel.openFileChanges}
                 onRespond={(payload) =>
                   void approvals.respond(activeTask, payload)
                 }

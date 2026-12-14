@@ -340,7 +340,7 @@ const metask_gate_dispositions = struct {
         schedule: std.meta.Tag(product_schedule.Admission),
         /// What a new Task on the fixture's Metask model is refused with.
         new_task: ?Error,
-        /// What the model menu offers a Task whose intent is Metask's.
+        /// What the catalogs offer independently of the Task's current model.
         selection: @typeInfo(@TypeOf(models_aggregate.Runtime.selectionCatalogAvailability)).@"fn".return_type.?,
         /// What choosing the Metask model for an open Task is refused with.
         /// It asks Models for the exact choice and never asks Account.
@@ -412,7 +412,7 @@ test "Product ownership: Metask admissions by Account and Models are pinned (S6 
             try std.testing.expectError(refused, control.validateNewTaskModelAdmission(selection))
         else
             try control.validateNewTaskModelAdmission(selection);
-        try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view(), models_contract.metask_source_id));
+        try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view()));
         // A Task whose intent is Metask's.
         const task = control.testTask(3).?;
         const previous_intent = task.durable.model_intent;
@@ -8316,19 +8316,13 @@ pub const Runtime = struct {
     /// `gate`: the Metask facts of the same Account sample the projection
     /// reads.
     fn taskModelSelectionAvailability(self: *Runtime, query: task_runtime.ProjectionAuthorityQuery, gate: ?MetaskGate) product_task.ModelSelectionAvailability {
-        if (self.shutting_down) return .task_unavailable;
-        const intent_source = switch (self.task_runtime.modelSelectionScope(query.task_id)) {
-            .unavailable => return .task_unavailable,
-            .editable => |source| source,
-        };
-        // Account has a login and Models has not followed it yet: the Metask
-        // catalog for it is on its way, as every consumer of the pair says.
-        if (intent_source) |source| if (std.mem.eql(u8, source, models_contract.metask_source_id))
-            if (gate) |value| if (value == .absent) return .catalog_loading;
-        return switch (models_aggregate.Runtime.selectionCatalogAvailability(self.custom_providers.view(), intent_source)) {
+        if (self.shutting_down or self.task_runtime.modelSelectionScope(query.task_id) == .unavailable) return .task_unavailable;
+        return switch (models_aggregate.Runtime.selectionCatalogAvailability(self.custom_providers.view())) {
             .available => .available,
             .catalog_loading => .catalog_loading,
-            .catalog_unavailable => .catalog_unavailable,
+            // Wait for the signed-in account's first catalog only if
+            // no other source can already offer a model.
+            .catalog_unavailable => if (gate != null and gate.? == .absent) .catalog_loading else .catalog_unavailable,
         };
     }
 
@@ -13198,7 +13192,7 @@ test "run.finished records the final provider failure after drain exactly once" 
         .category = .payment_required,
         .http_status = 402,
         .code = "insufficient_balance",
-        .message = "private-log-sentinel",
+        .message = "Insufficient balance: private-log-sentinel",
         .type = "private-log-sentinel",
         .request_id = "req-balance-42",
         .attempts = 3,
@@ -13226,6 +13220,13 @@ test "run.finished records the final provider failure after drain exactly once" 
         .run_id = run.id,
         .origin = "external_service",
         .model_error_category = "payment_required",
+        .model_error_code = "insufficient_balance",
+        .model_error_type = null,
+        .model_error_message = "Insufficient balance",
+        .model_error_message_redacted = true,
+        .model_error_message_truncated = false,
+        .model_error_message_bytes = "Insufficient balance: private-log-sentinel".len,
+        .model_error_retry_after_ms = null,
         .model_error_http_status = 402,
         .model_error_request_id = "req-balance-42",
         .model_error_attempts = 3,
@@ -18292,7 +18293,6 @@ test "Product Control publishes Task model selection availability from cross-own
     control.stopCustomProviders();
     try control.startCustomProviders(directory_storage[0..directory_len], vault.port());
     defer control.stopCustomProviders();
-    const custom = try createReadyTestCustomProvider(&control);
     try TestSupport.configureMetaskSource(&control, 17);
 
     const task = control.testTaskSlots()[0].?;
@@ -18330,11 +18330,22 @@ test "Product Control publishes Task model selection availability from cross-own
     var snapshot_storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"modelSelectionAvailability\":\"catalog_loading\"") != null);
+    // Adding a ready source opens the menu even before Metask has a
+    // catalog. The existing Task keeps its choice until explicitly changed.
+    const custom = try createReadyTestCustomProvider(&control);
+    try std.testing.expectEqualStrings(models_contract.metask_source_id, task.durable.model_intent.?.source_id);
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, .absent));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
+    const refreshed = try control.writeAggregateFixture(&snapshot_storage);
+    try std.testing.expect(std.mem.indexOf(u8, refreshed, "\"modelSelectionAvailability\":\"available\"") != null);
     _ = control.failMetaskCatalogRequest(load, .{ .code = .catalog_unavailable, .retryable = false }, 0);
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
+    control.custom_providers.store_healthy = false;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.catalog_unavailable,
         control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
+    control.custom_providers.store_healthy = true;
 
     const ready_models = [_]models_contract.ModelView{.{ .id = "fixture-model", .display_name = "Fixture model" }};
     try TestSupport.replaceMetaskCatalog(&control, &ready_models, "fixture-model");
@@ -18368,10 +18379,9 @@ test "Product Control publishes Task model selection availability from cross-own
         .expected_source_generation = provider.source_generation,
         .expected_catalog_generation = provider.catalog_generation,
     });
-    // Its Custom Provider stands on models.json; while that cannot be
-    // trusted the menu waits, and Metask is not this intent's source.
+    // Metask stays selectable when the chosen Custom Provider is unavailable.
     control.custom_providers.store_healthy = false;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = true;
     try std.testing.expect(control.submitCustomProviderCommand(.{ .update = .{
         .selection = .{ .source_id = custom.source_id, .expected_provider_revision = provider.provider_revision },
@@ -18383,14 +18393,12 @@ test "Product Control publishes Task model selection availability from cross-own
     } }).accepted);
     const configuring = control.modelsView().custom_providers[0];
     try std.testing.expectEqual(models_contract.CustomProviderCredentialStatus.ready, configuring.credential_status);
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     try std.testing.expect(control.submitCustomProviderCommand(.{ .remove = .{
         .source_id = custom.source_id,
         .expected_provider_revision = configuring.provider_revision,
     } }).accepted);
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
-    // The removed source scopes nothing, so the menu is every source's, and
-    // Metask has no say from models.json.
     control.custom_providers.store_healthy = false;
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = true;

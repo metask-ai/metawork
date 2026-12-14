@@ -12,8 +12,11 @@ const vite = await createServer({
   server: { middlewareMode: true },
 });
 
-const { taskModelCandidates, taskModelSelectionPolicy } =
+const { taskModelSelectionState, taskModelSelectionPolicy } =
   await vite.ssrLoadModule("/src/app/task-model-selection.ts");
+const { newTaskModelSelectionState, modelOptionId } = await vite.ssrLoadModule(
+  "/src/stores/new-task-model-selection.ts",
+);
 
 test.after(async () => {
   await vite.close();
@@ -96,27 +99,53 @@ function modelsWithCustomSource() {
   return models;
 }
 
-test("a Task with no model intent lists every ready source without inferring its old provider", () => {
+test("an existing Task sees newly added sources without changing its selection", () => {
   const models = modelsWithCustomSource();
-  const options = taskModelCandidates(models, null);
-  assert.deepEqual(
-    options.map((option) => option.modelRef.sourceId),
-    ["metask", "other"],
+  const [original] = models.customProviders;
+  const modelId = original.models[0].id;
+  const current = { sourceId: original.id, modelId };
+  const existing = { ...task("available"), modelIntent: { modelRef: current } };
+  const before = taskModelSelectionState(
+    existing,
+    newTaskModelSelectionState(models, null).options,
   );
-  assert.notEqual(options[0].selectionId, options[1].selectionId);
+  assert.equal(before.options.length, 2);
+  models.customProviders.push({
+    ...original,
+    id: "added",
+    sourceGeneration: "9",
+    catalogGeneration: "10",
+  });
+  const draft = newTaskModelSelectionState(models, {
+    sourceId: "added",
+    modelId,
+  });
+  const after = taskModelSelectionState(existing, draft.options);
   assert.deepEqual(
-    taskModelCandidates(models, {
-      sourceId: "deleted-provider",
-      modelId: "old-model",
-    }).map((option) => option.modelRef.sourceId),
-    ["metask", "other"],
+    after.options.map(({ modelRef, group }) => [modelRef.sourceId, group]),
+    [
+      ["metask", undefined],
+      ["other", "custom"],
+      ["added", "custom"],
+    ],
+  );
+  assert.equal(after.selectedModelId, before.selectedModelId);
+  assert.equal(after.selectedModelId, modelOptionId(current));
+  assert.notEqual(after.selectedModelId, draft.selectedModelId);
+  assert.equal(
+    new Set(after.options.map((option) => option.selectionId)).size,
+    3,
+  );
+  const added = after.options[2];
+  assert.equal(added.sourceGeneration, "9");
+  assert.equal(added.catalogGeneration, "10");
+  assert.equal(
+    taskModelSelectionState(task("available"), draft.options).selectedModelId,
+    "",
   );
   assert.deepEqual(
-    taskModelCandidates(models, {
-      sourceId: "metask",
-      modelId: "disabled",
-    }).map((option) => option.modelRef.sourceId),
-    ["metask"],
+    taskModelSelectionState(task("task_unavailable"), draft.options).options,
+    [],
   );
 });
 
@@ -135,27 +164,30 @@ test("Task model candidates agree with the Host availability fixture", () => {
     custom.enabled = entry.customEnabled;
     custom.state = entry.customState;
     custom.models[0].ready = custom.state === "ready";
-    const candidates = taskModelCandidates(
-      models,
-      entry.intentSource === null
-        ? null
-        : { sourceId: entry.intentSource, modelId: custom.models[0].id },
-    );
-    const policy = taskModelSelectionPolicy(task(entry.availability));
-    assert.deepEqual(
-      candidates.map((option) => option.modelRef.sourceId),
-      entry.menuSources,
-      JSON.stringify(entry),
-    );
-    assert.equal(
-      policy.selectable,
-      candidates.length !== 0,
-      JSON.stringify(entry),
-    );
-    assert.equal(
-      policy.pending,
-      entry.availability === "catalog_loading",
-      JSON.stringify(entry),
-    );
+    const draft = newTaskModelSelectionState(models, null);
+    for (const sourceId of ["metask", "other", "removed", null]) {
+      const modelRef = sourceId && { sourceId, modelId: custom.models[0].id };
+      const state = taskModelSelectionState(
+        { ...task(entry.availability), modelIntent: modelRef && { modelRef } },
+        draft.options,
+      );
+      const context = JSON.stringify({ sourceId, ...entry });
+      assert.deepEqual(
+        state.options.map((option) => option.modelRef.sourceId),
+        entry.menuSources,
+        context,
+      );
+      assert.equal(
+        state.selectedModelId,
+        modelRef ? modelOptionId(modelRef) : "",
+        context,
+      );
+      assert.equal(state.selectable, state.options.length !== 0, context);
+      assert.equal(
+        state.pending,
+        entry.availability === "catalog_loading",
+        context,
+      );
+    }
   }
 });

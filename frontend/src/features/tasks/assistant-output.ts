@@ -565,7 +565,10 @@ export function deriveTaskReadingPlan(
     const handled =
       handledByRun.get(run.id)?.map((item) => item.operation) ?? noHandled;
     const pendingOrder =
-      task.pendingUi?.runId === run.id ? task.pendingUi.order : null;
+      task.permissionReviewState !== "reviewing" &&
+      task.pendingUi?.runId === run.id
+        ? task.pendingUi.order
+        : null;
     const anchored = byRun.get(run.id) ?? noSubmissions;
     const localInputs = localByRun.get(run.id) ?? noLocal;
     const showRoot =
