@@ -1063,15 +1063,8 @@ pub const PreparedUiResponse = struct {
             self.rollback();
             return err;
         };
-        const review = &self.task.runtime.permission_review;
         const record = &self.task.durable.ui_history[self.history_slot].?;
         self.runtime.recordPermissionAnswer(self.task.durable.id, record);
-        const answered_by = record.answered_by;
-        review.sequence_run_id = self.run_id;
-        review.consecutive_denials = if (answered_by == .reviewer and self.response.permission == .deny_once)
-            (if (self.previous_review_state.sequence_run_id == self.run_id) self.previous_review_state.consecutive_denials else 0) + 1
-        else
-            0;
         self.access.deinit();
         self.active = false;
     }
@@ -3528,7 +3521,6 @@ pub const Runtime = struct {
                 return error.ReviewGenerationExhausted;
         }
         if (task.durable.permission_review_delegated == delegated) return false;
-        task.runtime.permission_review.consecutive_denials = 0;
         task.runtime.permission_review.invalidate();
         task.durable.permission_review_delegated = delegated;
         return true;
@@ -6780,7 +6772,12 @@ fn writePendingUiProjection(
         .{
             .previous_policy = run.prior_policy_request_id == pending.request_id,
             .remember = scope == .core,
-            .remember_allow = rememberAllowAvailable(runtime.allocator, text_projection, parsed.value()) catch return error.OutOfMemory,
+            .remember_allow = rememberAllowAvailable(
+                runtime.allocator,
+                text_projection,
+                parsed.value(),
+                task.runtime.permission_review.reviewerDenied(pending.run_id, pending.request_id),
+            ) catch return error.OutOfMemory,
             .scope = switch (scope) {
                 .own => |remember| remember,
                 .none, .core => null,
@@ -11384,9 +11381,11 @@ test "a remembered allow is offered only for what the card can state, judged wit
             .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
             .candidate = .{ .rule_id = "2" ** 64, .scope = .exact_arguments, .target = null },
         };
-        std.testing.expectEqual(case.allow, try rememberAllowAvailable(std.testing.allocator, text, request)) catch |err| {
+        std.testing.expectEqual(case.allow, try rememberAllowAvailable(std.testing.allocator, text, request, false)) catch |err| {
             std.debug.print("remember allow for {s} {s}\n", .{ case.tool, case.arguments });
             return err;
         };
+        // A request the reviewer judged a deny is never remembered as allowed.
+        try std.testing.expect(!try rememberAllowAvailable(std.testing.allocator, text, request, true));
     }
 }

@@ -37,6 +37,20 @@
   },
   {
     "path": "user_answer",
+    "phase": "handed_deny",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "user_answer",
     "phase": "handed_failure",
     "state": "allowed_once",
     "answeredBy": "user",
@@ -47,20 +61,6 @@
       "reason": false,
       "durationMs": true,
       "usage": false
-    }
-  },
-  {
-    "path": "user_answer",
-    "phase": "handed_limit",
-    "state": "allowed_once",
-    "answeredBy": "user",
-    "policyBasis": null,
-    "review": {
-      "outcome": "deny",
-      "cause": "rejection_limit",
-      "reason": true,
-      "durationMs": true,
-      "usage": true
     }
   },
   {
@@ -85,20 +85,6 @@
     "policyBasis": null,
     "review": {
       "outcome": "allow_once",
-      "cause": null,
-      "reason": true,
-      "durationMs": true,
-      "usage": true
-    }
-  },
-  {
-    "path": "reviewer_answer",
-    "phase": "decided_deny",
-    "state": "denied",
-    "answeredBy": "reviewer",
-    "policyBasis": null,
-    "review": {
-      "outcome": "deny",
       "cause": null,
       "reason": true,
       "durationMs": true,
@@ -135,6 +121,20 @@
     "policyBasis": null,
     "review": {
       "outcome": "needs_user",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "stop",
+    "phase": "handed_deny",
+    "state": "cancelled",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
       "cause": "reviewer_concern",
       "reason": true,
       "durationMs": true,
@@ -213,6 +213,20 @@
     "policyBasis": null,
     "review": {
       "outcome": "needs_user",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "unattended_release",
+    "phase": "handed_deny",
+    "state": "unanswered",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
       "cause": "reviewer_concern",
       "reason": true,
       "durationMs": true,
