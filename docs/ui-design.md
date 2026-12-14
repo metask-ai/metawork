@@ -217,6 +217,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - 已有 Task 的标题附近提供键盘可达的“任务信息”纯图标只读入口，所有宽度均保留图标、完整 accessible name、tooltip 和可见焦点，不常驻文字标签；左栏折叠时仍可用，New task 与无 Task 时隐藏。右侧栏开关由应用外壳提供，在主工作界面的各内容页面常驻，使用匹配实际显隐的 accessible name 和 aria-expanded；无 Task 或无内容时仍可操作，不因任务暂无文件而隐藏或禁用。设置仍使用覆盖层，底层开关与工作面共同 inert，不丢失先前显隐选择。窄窗将命令栏审批定位收为有完整 accessible name 的图标按钮，保证两侧栏开关与搜索不会被长标签遮挡；
 - 根启动或连接失败界面的应用工具栏只保留产品 identity、语言入口与真实窗口控件；语言不能藏进尚不可进入的设置；
 - Renderer 关闭按钮必须进入平台的 user-close 语义并遵循 manifest `close_policy = hide`，后台 Application 与计划任务继续运行；重新打开由 Native SDK 托盘菜单进入 Application 的 `showWindow`/`focusWindow` capability，显式 Quit 才进入应用 shutdown；
+- Windows 上由系统处理任务栏按钮的单击。主窗口在前台时单击可最小化，在后台或已最小化时单击可切回前台。右键单击托盘图标只显示菜单，主窗口保持原有的显示、隐藏或最小化状态；
 - 不使用 `chromeless`；系统 resize frame、Snap Layout、拖动、双击、系统菜单、DPI 与高对比行为只按真实平台验收声明，不由 WebUI 模拟。Renderer 只绘制按钮并提交固定语义意图，不复制这些底层行为；
 - 语言、API、模型和诊断进入设置或对应任务上下文，不常驻命令栏；
 - 不在命令栏放 ABI、protocol、Host mode 等工程状态。
