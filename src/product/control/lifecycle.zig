@@ -1,0 +1,182 @@
+//! Product Control's lifecycle pass (docs/plans/product-owner-architecture.md
+//! §5.2): what one wake reconciles, and in which order each owner moves on
+//! once the others' facts have changed. The order is cross-aggregate: a
+//! finished history write can confirm a restore candidate, settled restores
+//! release Sessions, Task's reconciliation unblocks approval changes, and
+//! every owner's facts have settled before Schedule and notifications look.
+
+const std = @import("std");
+const control = @import("runtime.zig");
+const Runtime = control.Runtime;
+const task_driver = @import("task_driver.zig");
+const product_task = @import("metawork_product_task");
+const task_runtime = product_task;
+const product_schedule = @import("metawork_product_schedule");
+
+/// Reconciles worker-owned lifecycle state into the main-thread product
+/// projection, then schedules/reaps independently owned permission reviews.
+// guard: reentry-root
+pub fn syncLifecycle(self: *Runtime) void {
+    syncLifecycleWithScheduleTimer(self, false);
+}
+
+// guard: reentry-root
+pub fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
+    const mcp_refresh_needed = syncLifecycleFactsWithScheduleTimer(self, timer_elapsed);
+    advanceTaskInputs(self);
+    self.history_writer.flushProjection();
+    self.syncPermissionReviews();
+    // A request the reviewer just handed to a person waits on one from
+    // now: its clock starts here, not on whatever wakes the next pass.
+    if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
+    self.rearmUnattendedWaitTimerNoFail();
+    self.retireQuiescentCredentials();
+    if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+}
+
+/// Lifecycle facts alone never accept or start a reviewer decision. The
+/// manual-response entry point uses this before Task's acceptance boundary.
+// guard: reentry-root
+pub fn syncLifecycleFacts(self: *Runtime) bool {
+    return syncLifecycleFactsWithScheduleTimer(self, false);
+}
+
+// guard: reentry-root
+pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) bool {
+    self.scrubPublishedTerminalData();
+    var changed = self.syncSkillCatalogsNoFail();
+    changed = self.commitMcpRefreshJobNoFail() or changed;
+    changed = self.syncMcpHealthNoFail() or changed;
+    // A completed history writer can confirm a restore candidate. Consume
+    // it before Task reconciliation so this wake also installs/rejects the
+    // candidate; snapshot reads never supply another lifecycle turn.
+    changed = task_driver.driveApproval(self) or changed;
+    // Restore attempts whose jobs finished settle first, so this wake
+    // also installs or rejects their candidates.
+    var recovery = task_driver.driveRecovery(self);
+    // One Account sample serves this pass's plan due times, reconcile
+    // and timer alike.
+    const schedule_authority = self.scheduleAuthority();
+    const task_sync = self.task_runtime.reconcileLifecycle(.{
+        .now_ms = self.run_clock.now(),
+        .now_unix_ms = self.run_clock.nowUnixMs(),
+        .successor_due = self.successor_due_tasks.items,
+        .plan_dues = self.collectPlanDues(schedule_authority.binding()),
+        .events = self.eventDrainStatus(),
+        .join_rebind_closes = self.shutting_down and self.executor_shutdown,
+        .max_title_bytes = self.limits.max_task_title_bytes,
+        .text = self.taskRuntimeTextProjection(),
+        .release = self.taskRuntimeReleaseEffects(),
+        .checkpoint = self.taskRuntimeCheckpointEffects(),
+        .notifier = .{
+            .context = self.change_notifier.context,
+            .notify_fn = self.change_notifier.wake,
+        },
+    });
+    // A rebind's settled close lets its restore go on in this turn.
+    if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
+    changed = task_sync.changed or recovery.changed or changed;
+    self.successor_due_tasks.clearRetainingCapacity();
+    // A member only an ended Run kept can now be released.
+    changed = self.syncMcpTaskRunsNoFail() or changed;
+    changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
+    // Reconciled Task facts can in turn unblock an approval transition.
+    changed = task_driver.driveApproval(self) or changed;
+    var durable_changed = task_sync.durable_changed or recovery.durable_changed;
+    if (self.finalizeWorkspaceRemovalsNoFail()) {
+        changed = true;
+        durable_changed = true;
+    }
+    var pending_continuations = self.task_runtime.continuations(false);
+    while (pending_continuations.next()) |task_id| {
+        if (self.schedule.hasPendingSubmittedOccurrence(task_id)) self.task_runtime.gateScheduledContinuation(task_id);
+    }
+    if (self.schedule.reconcileNoFail(
+        schedule_authority.binding(),
+        self.scheduleRedaction(),
+        self.scheduleTaskEffects(),
+    )) changed = true;
+    var gated_continuations = self.task_runtime.continuations(true);
+    while (gated_continuations.next()) |task_id| {
+        changed = self.task_runtime.settleScheduledContinuation(task_id, scheduleContinuationConfirmation(&self.schedule, task_id)) or changed;
+    }
+    if (durable_changed) self.history_writer.noteDurableChange();
+    if (self.task_runtime.syncDeletions(
+        self.checkpoint_store_health.load(.acquire) != .unavailable,
+        self.taskRuntimeDeletionEffects(),
+    ).changed) changed = true;
+    const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
+        !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
+    if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
+        self.schedule.onTimer(
+            schedule_authority.binding(),
+            self.scheduleRedaction(),
+            self.scheduleTaskEffects(),
+        );
+    }
+    if (self.schedule.takeChanged()) changed = true;
+    // Every owner's facts have settled by here, so each observation is of
+    // a published state: a Run that is terminal stays terminal, and the
+    // scheduled-task notifications for this wake have already gone out.
+    self.task_runtime.notifyRunAttention(
+        self.run_notifier,
+        &self.schedule,
+        scheduleOwnsTerminalNotification,
+    );
+    self.rearmUnattendedWaitTimerNoFail();
+    // Required history commits get this wake before an opportunistic projection.
+    // A confirmed full snapshot already includes the ordinary lifecycle facts.
+    if (durable_changed and self.history_writer.dirty) self.history_writer.commitProjection();
+    for (0..self.skill.catalogScopeCount()) |index| {
+        if (self.skill.retainedScopeAt(index)) |scope| self.releaseUnusedSkillScope(scope);
+    }
+    self.history_writer.flushProjection();
+    if (changed) self.bumpRevision();
+    return task_sync.mcp_refresh_needed or recovery.mcp_refresh_needed;
+}
+
+pub fn scheduleOwnsTerminalNotification(context: *const anyopaque, task_id: u64) bool {
+    const schedule: *const product_schedule.Runtime = @ptrCast(@alignCast(context));
+    return schedule.ownsTerminalNotification(task_id);
+}
+
+pub fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtime, task_id: u64) task_runtime.Runtime.ScheduleConfirmation {
+    return switch (schedule.continuationConfirmation(task_id)) {
+        .confirmed => .confirmed,
+        .pending => .pending,
+        .failed => .failed,
+    };
+}
+
+// guard: reentry-root
+pub fn advanceTaskInputs(self: *Runtime) void {
+    defer reapTaskInputResources(self);
+    task_driver.drive(self);
+}
+
+pub fn reapTaskInputResources(self: *Runtime) void {
+    while (self.task_runtime.takeInputResourceSettlement()) |settlement|
+        settleTaskInputResource(self, settlement.task_id, settlement.resource_id, settlement.disposition);
+    pruneInputRetries(self);
+}
+
+pub fn pruneInputRetries(self: *Runtime) void {
+    var changed = false;
+    var cursor: task_runtime.Runtime.RetryCursor = .{};
+    while (self.task_runtime.nextRetryAttachment(&cursor)) |kept| {
+        if (self.attachments.hasRetryInput(kept.resource_id, kept.task_id)) continue;
+        changed = self.task_runtime.dropRetryInput(kept.task_id, kept.resource_id, self.taskRuntimeReleaseEffects()) or changed;
+    }
+    if (changed) self.bumpRevision();
+}
+
+pub fn settleTaskInputResource(self: *Runtime, task_id: u64, resource_id: u64, disposition: task_runtime.Runtime.InputResourceDisposition) void {
+    if (disposition == .retain_for_retry) {
+        _ = self.attachments.retainTaskInputForRetry(resource_id, task_id, disposition.retain_for_retry);
+        return;
+    }
+    self.attachments.settleTaskInput(resource_id, task_id, disposition == .keep_original) catch |err| switch (err) {
+        error.CleanupFailed => self.bumpRevision(),
+        else => @panic("Task attachment ownership invariant violated"),
+    };
+}
