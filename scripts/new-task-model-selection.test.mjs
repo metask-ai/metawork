@@ -161,6 +161,7 @@ test("official catalog icons identify model families without changing model auth
   const models = metaskModels();
   const ids = [
     "DeepSeek-V4.1-Flash-1017",
+    "doubao-seed-test",
     "glm-5.3",
     "glm-5.3-flash",
     "kimi-k3.1-pro",
@@ -197,6 +198,7 @@ test("official catalog icons identify model families without changing model auth
     options.map((option) => option.vendor),
     [
       "deepseek",
+      "doubao",
       "glm",
       "glm",
       "kimi",

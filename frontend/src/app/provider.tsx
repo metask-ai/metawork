@@ -3,6 +3,7 @@ import type { HostFeedbackPort } from "../services/react/host-command.ts";
 import { HostProvider } from "../services/react/host.tsx";
 import type { ShellStatus, StatusAudience } from "../stores/feedback-state.ts";
 import { feedbackWriter } from "../stores/feedback-writer.ts";
+import { navigationWriter } from "../stores/navigation-writer.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 
 // useHostCommand's feedback speaks the feedback store's types. services/react
@@ -33,9 +34,11 @@ export function AppProvider(props: { children: ReactNode }) {
   useLayoutEffect(() => {
     snapshotWriter.clear();
     feedbackWriter.clear();
+    navigationWriter.reset();
     return () => {
       snapshotWriter.clear();
       feedbackWriter.clear();
+      navigationWriter.reset();
     };
   }, []);
   return <HostProvider feedback={commandBar}>{props.children}</HostProvider>;

@@ -758,7 +758,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 6 | **12-13 已做，实施记录见 §10.13。** 设置（改成组合页） | `SettingsPage` 外壳移到 `app/settings/`，各 section 由各自的功能导出。还有全局指令和自动根目录。依赖 PR 4、5 | −250（`SettingsPage` 的 JSX 约 190 行离开 App.tsx，但仍留在 app 层；实际 −139：到 `d4ad0f4c` 这个元素只剩 138 行，归档的任务列表状态、T4 那一行、账号和模型命令的实例仍由 App 传，见 §10.13） |
 | 7 | **12-13 已做，实施记录见 §10.14。** 审批 | 必须在审批第 2 步之后。约 115 行 | −115（实际 −125：回答权限请求也属于审批，一起搬了；换代时清空请求那一步仍由中枢调用，见 §10.14） |
 | 8 | **12-13 已做，实施记录见 §10.15。** 工作区和项目 | 登记 key `workspace.choose`。草稿目录选择约 180 行和输入框耦合，先留着。文件树放到任务面板那个 PR | −200 ~ −250（实际 −142：草稿目录选择、输入框的目录刷新仍在 App，见 §10.15） |
-| 9 | 导航、搜索、通知、快捷键、完成回执 | 把 `NavigationActions` 的实现从 App.tsx 移到 `app/navigation.ts`，`GlobalSearch` 的状态归 search | −350 ~ −450 |
+| 9 | **12-14 已做，实施记录见 §10.16。** 导航、搜索、通知、快捷键、完成回执 | 把 `NavigationActions` 的实现从 App.tsx 移到 `app/navigation.ts`，`GlobalSearch` 的状态归 search | −350 ~ −450（实际 −343：client 原生事件的订阅、新任务草稿的准备、接纳中枢里打开待选 Task 那一步仍在 App，见 §10.16） |
 | 10 | 任务列表 | 改名、归档、删除的对话框；历史恢复提示；登记 key `task:<id>` | −700 ~ −780 |
 | 11 | 任务面板（含工作区文件树） | 预览、改动 diff、成果，第 4 类局部序号随之迁走 | −650 ~ −700 |
 | 12 | **形状提议**（只写文档） | 输入框、提交引擎、Run、收件箱交接四者的边界。清点显示：`submitRun`、`localSubmissions`、对账、`cancelRun` 被输入框和 Run 共用；`ComposerFooter` 有 70 个 props；交接要经过 4 个功能。先定 owner 再搬 | 0 |
@@ -792,14 +792,14 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | `frontend-boundaries:248` | 历史持久化降级时的提示 | 10 |
 | `frontend-boundaries:256` | `setDraftWorkspaceById…kind: "explicit"`、`onSelectTask={(id) => { openTask(id)` | 8、10（8 没动：用例现在在 `:995`，`setDraftWorkspaceById` 是草稿目录选择，按说明留在 App，归输入框那个 PR（15），断言照样成立，见 §10.15） |
 | `frontend-boundaries:267` | `composerWorkspaceId`、`selectedTaskSummary` | 15 |
-| `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6、9（D 不用改；6 已做：用例现在在 `:1030`，读外壳的几条随外壳改读 `app/settings/SettingsPage.tsx`，读 App 的四条守的是导航状态，PR 6 不搬，照样成立，随导航的实现搬到 `app/navigation.ts` 时在 PR 9 改，见 §10.13） |
+| `frontend-boundaries:287` | `settingsOpen` 的 `useState`、`settingsRestoreFocus`、`overlay={ settingsOpen ?` | D（导航 store）、6、9（D 不用改；6 已做：用例现在在 `:1030`，读外壳的几条随外壳改读 `app/settings/SettingsPage.tsx`，读 App 的四条守的是导航状态，PR 6 不搬，照样成立，随导航的实现搬到 `app/navigation.ts` 时在 PR 9 改，见 §10.13；9 已做：读 App 的四条换成 `navigation-host` 的行为测试，见 §10.16） |
 | `frontend-boundaries:586` | `BridgeCommandTimeoutError…await refreshSnapshot()`、`async function cancelAccountOperation()` | 4（已做：取消的两条改成 `account-host` 的行为测试「an operation holds `account` and a cancellation `account.cancel`, one of each at a time」；超时那条守的是 App 里的 `reconcileCommandTimeout`，不是账号，留在 App，见 §10.11） |
 | `account-panel:607`、`:619` | `runExecutionCommand(() => client.createCustomProvider`；`openSettings` 里不调 `refreshAccountCatalog` | 5、4（`:619` 已做：改成 `feedback-interaction` 的行为测试「opening Account settings sends no account command」；`:607` 的第一条随 `runAccountCommand` 改读 `features/account/hooks.ts`，见 §10.11。第二条 PR 5 已做：改成 `models-host` 的行为测试「a configuration command holds models.configuration, not account, and one runs at a time」；第一条的正则随 D13 改为 `client\.models\.`，见 §10.12） |
 | `new-task-model-selection:270` | `modelEditable={ newTaskDraftActive ? newTaskModelState.editable`、`setNewTaskRequestedModel(option.modelRef)` | 15（PR 5 没动输入框的模型 props，断言照样成立，见 §10.12） |
 | `architecture-boundaries`「Product Models owns custom providers independently of Account」 | `client.ts` 里有 `apiKey: string`（12-13 PR 5 时发现，原表漏了） | 5（已做：自定义 Provider 的请求搬进 `services/requests/models.ts`，改读那个文件，见 §10.12） |
-| `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management；已做，改读 `McpManagement.tsx`，见 §10.9）、9 |
+| `scheduled-tasks:1301` | `primary-navigation` 的路由元组；`<McpPage…management={snapshot.mcp}` | 2（MCP 不再从 props 拿 management；已做，改读 `McpManagement.tsx`，见 §10.9）、9（9 没动：主导航的 JSX 仍是 App 交给外壳的 `navigation` slot，路由元组照样成立，见 §10.16） |
 | `skills-center:302` | `managementSkills.view?.management`、`commitSkillMutation` | 3（已做：改读 `features/skills/SkillsManagement.tsx`，另断言 App 的 Skill 路由挂的是 `<SkillsManagement`；`commitSkillMutation` 的刷新规则改成 `skills-host` 的行为测试，见 §10.10） |
-| `task-completion-receipt:71` | `setCompletionAcknowledgementFailure(key)`、`task: newTaskDraftActive ? null : activeTask` | 9 |
+| `task-completion-receipt:71` | `setCompletionAcknowledgementFailure(key)`、`task: newTaskDraftActive ? null : activeTask` | 9（已做：换成 `navigation-host` 的行为测试，见 §10.16） |
 
 其他影响：
 
@@ -812,6 +812,8 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 **PR 7（审批）**：上表没有标给它的源码文本断言，核对过也没有读审批代码的源码断言。只改了 2 处调用名（D13）：`task-approval-mode` 改调 `client.tasks.setApprovalMode`，`task-panel` 改在 `TaskRequests.prototype` 上打桩 `setApprovalMode`（§10.14）。
 
 **PR 8（工作区和项目）**：上表标给它的两条，`:216` 的 `actionDisabled` 改成行为测试，`:256` 的 `setDraftWorkspaceById` 随草稿目录选择留在 App（见上表）。另外核对过，其他源码断言没有读工作区命令的。调用名（D13）改了 6 个测试文件，清单在 §10.15。
+
+**PR 9（导航）**：上表标给它的三条：`:1030` 读 App 的四条和 `task-completion-receipt:71` 换成 `navigation-host` 的行为测试，`scheduled-tasks:1301` 的主导航没动。另外 `frontend-boundaries`「draft Workspace selection stays local until Task creation」的两条随调用点改：任务列表的选中改成 `navigation.openTask(id)`，搜索结果打开 Task 改读 `features/search/useGlobalSearch.ts`。按路径加载的 `task-completion-receipt` 改从 `features/tasks/` 加载纯逻辑。调用名（D13）只有 `bridge-client` 2 处。清单在 §10.16。
 
 **写死路径的地方**：
 - `text-context-menu.test.mjs:23` 按 `/src/app/App.tsx` 打桩，`renderer-errors.test.mjs:34` 按 `/src/main.tsx` 打桩。所以 `main.tsx` 要一直从 `./app/App.tsx` 导入。
@@ -1078,7 +1080,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - 没有另加 `useSnapshot`：功能读快照写 `useStore(snapshotStore, select)`，第一个读者（PR 1）要别名再加。
 - App 用它渲染反馈。
 
-**`NavigationActions`**（`stores/navigation.ts`）：`openTask(taskId)`、`openNewTaskDraft(projectId | null)`、`openAppPage(route)`、`openSettings(target?)`，取自 §7 的跨功能入口。`ShellRoute`、`SettingsFocusTarget` 随它移进 `stores/navigation.ts`（原在 `feedback-state.ts` 和 `SettingsPage.tsx`）。Context 在 `stores/react/navigation.ts`，`useNavigationActions()` 给功能，`NavigationProvider` 只给 app（R8）。App 提供一个身份不变的对象，调用最近一次渲染的实现；实现留在 App.tsx，PR 9 移到 `app/navigation.ts`。本 PR 没有功能使用它。
+**`NavigationActions`**（`stores/navigation.ts`）：`openTask(taskId)`、`openNewTaskDraft(projectId | null)`、`openAppPage(route)`、`openSettings(target?)`，取自 §7 的跨功能入口。`ShellRoute`、`SettingsFocusTarget` 随它移进 `stores/navigation.ts`（原在 `feedback-state.ts` 和 `SettingsPage.tsx`）。Context 在 `stores/react/navigation.ts`，`useNavigationActions()` 给功能，`NavigationProvider` 只给 app（R8）。App 提供一个身份不变的对象，调用最近一次渲染的实现；实现留在 App.tsx，PR 9 移到 `app/navigation.ts`（12-14 已做：实现在 `useNavigation`，调用最近一次提交的渲染的实现，见 §10.16）。本 PR 没有功能使用它。
 
 **试点调用点：`runExecutionCommand`。**选它的理由：它就是 §5.1 第 2 类的典型（`finally` 里比较代次，加上中枢重置），手写的判断正好是 `useHostCommand` 的语义；它本身只是一个 helper，7 个调用点和 `executionBusy` 的 5 个读者都不用改；`models.configuration` 是 D4 的 key，能同时验证登记。改法：`runExecutionCommand` 变成 key 为 `models.configuration` 的 `run`（`exclusive`、`refresh`、`refreshOnError`），`executionBusy` 改为 `useHostCommandPending("models.configuration")`，删掉 `executionBusyRef`、`setExecutionBusy` 和中枢里重置它的两行。逐条核对等价：不可用、在途都返回 `false`；换代后返回 `false` 且不刷新；成功、失败都在原代次里刷新；忙闲在新代次那一帧变 `false`，和中枢重置的那次渲染相同；渲染批次相同（见「共享登记」）。
 
@@ -1127,7 +1129,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 - App 里 39 处 `bridgeGenerationRef.current`（原 45 处），和 `beginOperationFeedback` 等旧名，随功能 PR 换成 `useHostCommand` 的 `run` 和 `feedback`。
 - 登记 key：`account`、`account.cancel` 在 PR 4（已做，§10.11），`workspace.choose` 在 PR 8，`task:<id>`（连同删 `PendingScopes`）在 PR 10。
 - PR 3 迁 `useSkillScope` 时核对第一份快照前的安全代次（`"0"` 和占位 `"1"`）。
-- `NavigationActions` 的第一个使用方是 PR 1 的 `openTask`；实现在 PR 9 移出 App.tsx。
+- `NavigationActions` 的第一个使用方是 PR 1 的 `openTask`；实现在 PR 9 移出 App.tsx（12-14 已做，见 §10.16）。
 
 **检查**（HEAD 为本节所在提交）：
 - `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。
@@ -1784,7 +1786,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 
 **留给后面 PR 的**：
 - PR 8：`metawork.workspaces` 整个搬进 `services/requests/`，自动工作目录的命令改走 `useHostCommand`（D9 差异见上）。
-- PR 9：设置页的打开、关闭、焦点恢复随 `NavigationActions` 的实现搬到 `app/navigation.ts`；`frontend-boundaries:1030` 读 App 的四条随之改写。
+- PR 9：设置页的打开、关闭、焦点恢复随 `NavigationActions` 的实现搬到 `app/navigation.ts`；`frontend-boundaries:1030` 读 App 的四条随之改写。**12-14 已做**：打开、关闭和焦点恢复在 `app/navigation.ts`，是否打开和焦点目标在 `stores/navigation`，四条换成 `navigation-host` 的行为测试，见 §10.16。
 - PR 10：归档那一节的任务列表状态和命令（查询词、进行中、错误、恢复、删除）离开 App；`ArchivedTaskSettings` 改为自己取。
 
 **检查**（提交 1–4 的数字在提交 4 上量，提交 6 的在末尾）：
@@ -1834,7 +1836,7 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 | `approvalRequests[activeTask.id]` | 审批模式菜单 `ApprovalModeMenu` 的 `request` | 5127 | `App.tsx:5001` | 审批自己的视图，`approvals.request(id)` |
 | `uiResponseStates` | 审批面板 `ApprovalPanel` 的 `responsePhase` | 6323 | `App.tsx:6198` | 审批自己的视图，`approvals.responsePhase(…)` |
 | 快照里的 `task.approvalChange`（Host 事实，不是审批功能的状态） | `TaskContent` 的 `canEdit`（`features/tasks/TaskContent.tsx:780`）、`ApprovalModeMenu.tsx:71`、`mode-state.ts` | — | 不变 | 读快照，不经审批功能 |
-| 快照里的 `task.pendingUi`（Host 事实） | `focusPendingRequest`（通知跳转后聚焦请求） | 2465 | 不变 | 导航，PR 9 |
+| 快照里的 `task.pendingUi`（Host 事实） | `focusPendingRequest`（聚焦需要处理的请求；PR 9 核对：是 Task 头部和任务面板里「需要你处理」按钮用的，不是通知跳转） | 2465 | 不变 | 导航，PR 9（已做，见 §10.16） |
 | 新任务草稿选的审批模式 `newTaskApprovalOverride`（草稿状态，不是进行中） | 建 Task 的两处（交接 3369、提交 3419）、打开草稿和交接时清空（2376、3126、3432）、`NewTaskApprovalModeMenu`（5120） | 同左 | 不变 | 归输入框和交接（PR 12–15） |
 
 审批自己的视图之外，别的功能今天只经 `taskMutationPending` 读审批的状态，就是前两行，都改了，没有漏的。和 §6 表「`approvalRequests`：审批功能对外提供 `taskMutationPending`」一致；D4 的 key 清单不变。
@@ -1915,7 +1917,16 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 | 新端口 | 没写 | `GenerationNow` | 见「中枢」 |
 
 **看到但没改的**（已记入 §13）：
-- 回答不按连接代次过滤，回答状态换代也不清（见「回答为什么不走 useHostCommand」）。
+- 回答不按连接代次过滤，回答状态换代也不清（见「回答为什么不走 useHostCommand」）。**已处理**，见下一段。
+
+**回答的代次（审批第 3 步 PR B，12-14）**：用户定以 Host 为准（审批第 3 步提议待决第 9 项）。
+- 回答改走 `useHostCommand`（不带选项、不 `exclusive`，每个请求自己上锁），结果经 `settledValue`；换代后才回来的结果以 `StaleHostCommandError` 拒绝，`catch` 认出后直接返回，不改阶段、不等视图。
+- 换代时 `startGeneration` 同时清掉回答的状态和锁（`useUiResponseStates.reset`），面板不会锁在「发送中」。新代次的快照里请求还在，就能再答；Host 已经接受过的回答，新快照里不会再有这个请求。
+- 安全代次失效不清回答，和模式切换一样（`useHostCommand` 默认只按代次划界）。
+- **代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/approvals-host.test.mjs`）：
+  1. 换代前发出的回答，新代次开始时就不再锁面板、不再显示「发送中」；它晚到的「被接受」不改阶段、不等已提交视图，请求在新快照里还在就能再答（main：阶段停在「发送中」，被接受后转「等快照」并一直锁着，直到请求消失）。用例「an answer sent in an older generation holds nothing in the new one…」。
+  2. 换代前发出的回答在新代次里失败，不显示「失败」（main：显示「回复结果尚未确认」，可以再答）。用例「an answer that fails in an older generation shows no failure in the new one」。
+  - 不变的一条也钉住：安全代次失效时回答照常进行，被接受照样转「等快照」（用例「a new security epoch keeps an answer in flight…」，main 上也通过）。
 
 **留给后面 PR 的**：
 - `metawork.tasks` 其余 22 个请求随任务列表（PR 10）、任务面板（PR 11）、Run 和输入框（PR 13–15）搬进 `TaskRequests`。
@@ -2082,6 +2093,123 @@ App.tsx 6,463 → 6,321（−142，方案估 −200 ~ −250）：提交 2 +1（
 - `npm run check`、`format:check` 在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
 - `git diff --stat 0cfd05a4..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：三个组装组件渲染的是原来 App 里那几段 JSX，视图的 props 和 DOM 没改。
 
+### 10.16 功能迁移 9 实施记录：导航、搜索、通知、快捷键、完成回执（12-14，基于 main `458638c1`）
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `test(renderer): pin navigation as the whole App runs it`：新测试文件 `navigation-host`，经整页 App 钉住 main 的规则：设置页和搜索盖在页面上、关掉后焦点回到哪里、快捷键、通知打开 Task、待选的 Task 在列出它的那次提交打开、收件箱页随收件箱离开、Task 的「需要你处理」按钮聚焦请求、完成回执。只加测试，19 条在 main 的 App 上全过，后面的提交不改它们的断言。
+2. `refactor(renderer): hold where the person is in stores/navigation`：导航状态放进外部 store，修掉 #543 留下的「渲染期间写 ref」（见「导航 store」）。
+3. `refactor(renderer): move the navigation out of App into app/navigation.ts`：`useNavigation`。
+4. `refactor(renderer): give the global search's state to features/search`：`useGlobalSearch`。
+5. `refactor(renderer): move the completion receipt to features/tasks`：`completion-receipt.ts` 原样搬到 `features/tasks/`，标记已读的 effect 成为 `features/tasks/hooks.ts` 的 `useCompletionReceipt`，请求搬进 `services/requests/tasks.ts`（D13）。R10：39 → 38。
+6. 本节、§10.1 第 9 行、§10.3、§13。
+
+App.tsx 6,321 → 5,978（−343，方案估 −350 ~ −450）：提交 2 +15，提交 3 −230，提交 4 −100，提交 5 −28。留在 App 的见「和方案的差异」第一行。
+
+**结构**：
+
+| 位置 | 归属 | 内容 |
+|---|---|---|
+| `stores/navigation.ts` | stores（读面） | 类型 `ShellRoute`、`SettingsFocusTarget`、`NavigationPlace`、`NavigationState`、`NavigationActions`；读面 `navigationStore`（`get`、`subscribe`） |
+| `stores/navigation-writer.ts` | stores（写面，R8 只给 app） | store 本身：`setRoute`、`openSettings(focus)`、`closeSettings`、`setSearchOpen`、`reset`（随 `AppProvider` 挂载、卸载，和快照、反馈 store 一样） |
+| `stores/react/navigation.ts` | 不变 | `NavigationProvider`（只给 app，R8）、`useNavigationActions` |
+| `app/navigation.ts` | app（跨功能协调，§7） | `useNavigation(input)`：实现 `NavigationActions` 并经 Context 提供给功能；其余跳转：页面、设置页的打开关闭和焦点恢复、搜索的开关和焦点、Cmd+K/N、设置页原生快捷键的规则、通知打开 Task、待选的 Task、收件箱页随收件箱离开、`focusPendingRequest` |
+| `features/search/useGlobalSearch.ts` | search | 查询词、停顿 180 ms 后发给 Host 的查询、结果页和游标、选中的结果直到它的 Task 显示、「该任务已不可用」 |
+| `features/tasks/completion-receipt.ts`、`features/tasks/hooks.ts` | tasks | 完成回执：候选和提示的纯逻辑；标记已读的命令和它的 effect |
+| App | 组合 | 订阅 client 的原生事件（通知点击、快捷键）交给导航；把其他功能还在 App 里的部分交给导航（交接的离开、新任务草稿和它的提交、模型设置、搜索的开始和结束）；接纳中枢里打开待选 Task 那一步；说明 Task 在哪里显示交给完成回执；外壳和对话框的 JSX |
+
+**导航 Context 的形状**：`NavigationActions` 没变，仍是 `openTask(taskId)`、`openNewTaskDraft(projectId)`、`openAppPage(route)`、`openSettings(target?)`、`currentPlace()`，一个对象用到 App 卸载。新增的是读面 `navigationStore`，状态是 `{ place: { route, settingsOpen, searchOpen }, settingsFocus }`：功能读「人在哪里」用 `useStore(navigationStore)` 或 `currentPlace()`，写只有 app。`useNavigation` 返回的其余函数只给 App：`closeSettings`、`openSearch`、`closeSearch`、`showSearchResult`、`restoreSearchFocus`、`showPage`、`beginNewTask`、`settingsShortcut`、`taskOpenRequested`、`notificationUnavailable`、`selectTaskWhenListed`、`forgetPendingTask`、`taskPending`、`openListedTask`、`focusPendingRequest`。
+
+**导航 store，以及 `navigationPlace`（#543）换成了什么**：
+- main：App 每次渲染比较页面、设置、搜索三项，变了就在渲染期间给 `navigationPlace.current` 赋一个新对象，`currentPlace` 读这个 ref；提供给功能的 actions 调 `navigation.current`，它也在渲染期间赋值。
+- 为什么不能留在 React 状态里：`currentPlace()` 既要在渲染期间返回这一次渲染的位置（定时任务页在渲染时记下位置，「立即运行后自动打开」靠它判断人有没有离开），又要在 await 之后返回此刻的位置，而 Context 里的对象身份不变。状态在 React 里时，子组件在渲染期间只能经父组件在渲染时写好的 ref 读到这次渲染的值。
+- 现在：位置对象就是 store 的状态。写入方在页面、设置、搜索任一项变化时换新对象，都没变就保留原对象（「每个位置一个对象」由 store 保证）。写只发生在事件、effect 和 store 的监听里，不在渲染时；`currentPlace = () => navigationStore.get().place`。App 用 `useStore(navigationStore)` 渲染，`useStore` 在渲染时直接读 `store.get()`，所以同一次渲染里 App 和下面的功能读到的是同一个对象。给功能的 actions 调「最近一次提交的渲染」的实现，由 `useInsertionEffect` 更新（在所有 layout effect 之前），不再在渲染期间写。
+- 用例：`navigation-store`「a place is one object until the page, Settings or search changes」「every reader in a render sees the place that render shows」；`navigation-actions`「a feature reads, through the actions, the place its render shows」「the provided actions run the navigation of the latest committed render」；整页 `navigation-host`「a page reads where the person is in the very render that shows it」：定时任务页在搜索开关之后的那次渲染记下位置，Run now 之后打开它建的 Task（main 上也通过）。
+- 变异：写入方总是换新对象、原地改对象；`currentPlace` 改读 layout effect 里更新的 ref（「不在渲染期间写」最顺手的写法，在 App 和 `useNavigation` 各做一次）；actions 不更新到最近的渲染。都拦住。整页用例第一版拦不住 layout effect 那一处：进入定时任务页之后 App 又渲染了一次，页面记下的是后来那次的位置；改成停在页面上开关一次搜索。
+
+**快照接纳中枢里导航的步骤**：
+- 收件箱页随收件箱离开：main 不在中枢里，是 App 渲染中途的 `setRoute("workbench")`（渲染期间更新状态）。页面进了 store 以后不能在渲染时写，改成快照 store 的同步监听（`useNavigation` 在 layout effect 里订阅）：快照被接纳或清空（换代、安全代次失效）时、渲染之前，没有收件箱就把页面换回工作台。要求打开收件箱而当时没有收件箱时直接是工作台，和 main 渲染出来的结果相同。它只写导航 store，和账号、审批的监听互不读写，订阅先后不影响结果，代码注释写明了。用例：「the inbox page leaves in the very commit whose snapshot ends the inbox」，用 `Profiler` 记每次提交：新快照和换代两种情况，都没有一次提交「显示收件箱页却没有收件箱」（main 上也通过）。变异：监听换成渲染后的 `useEffect`、`useLayoutEffect`，或者去掉，都拦住。
+- 打开待选的 Task（`pendingTaskSelection`）：**留在中枢**，位置不变。实现搬进 `useNavigation.openListedTask`，App 在中枢里调用它，「把输入框为这个 Task 留的草稿转给它」（`pendingTaskDraftSource`，归 PR 15）作为回调传进去。不能改成 store 的监听：它必须在 `dispatch(snapshot.accepted)` 之后 dispatch `task.selected`，因为 reducer 用自己的快照判断这个 Task 能不能选；store 的监听在 `accept` 时执行，那时 reducer 还没拿到新快照，新建的 Task 会被拒掉。用例：「a waiting Task opens in the very commit that first lists it」（`Profiler`：列出 Task 9 的每一次提交里它都已打开）。变异：挪到 dispatch 之前（3 个用例失败）、推迟到之后的任务（1 个），都拦住。
+
+**跳转、焦点、Esc、覆盖层的先后**（逐条核对 main `458638c1`，新实现一致；`navigation-host` 每条都有用例，都在 main 的 App 上通过）：
+
+| 入口 | main 的写法 | 用例 |
+|---|---|---|
+| 打开设置页（原生快捷键、账号菜单、命令栏的账号反馈、模型设置、Task 内容） | 模型设置开着就先结束它（不还焦点）；设置页没开时记下焦点（模型设置开着时记输入框）；再盖到页面上，页面 inert、不卸载、视图范围不变 | 「Settings opens over the page…」；从模型设置进来的由 `model-setup`「configure opens Models…」覆盖 |
+| 关设置页（Esc、返回） | 关掉，下一帧把焦点还给记下的元素 | 同上；「Back closes Settings…」 |
+| 设置页原生快捷键 | 会话不可用、正在改名时忽略 | 「Back closes Settings… waits for the session and the rename」 |
+| Cmd+K、搜索按钮 | 已开就不动；记下打开者，关掉后焦点回打开者（打开者已不能聚焦时回搜索按钮）；快捷键在会话不可用、模型设置开着、正在改名时忽略 | 「Cmd+K opens search…」「the search button…」「Cmd+K and Cmd+N wait while a Task is renamed」 |
+| 搜索盖在设置页上时按 Esc | 先关搜索（焦点回设置页里的打开者），再按 Esc 才关设置页 | 「Escape closes search over Settings first…」 |
+| 选中搜索结果 | 打开 Task；它显示后关掉设置页（不还焦点）和搜索，焦点给 Task 的舞台；没显示就说「该任务已不可用」，搜索留着 | 「a query reaches the Host…」「a result the latest view no longer lists…」「a result whose Task the next view drops…」「only the page the search asked for…」 |
+| Cmd+N | 新任务草稿，下一帧聚焦输入框；会话不可用时忽略 | 「Cmd+N opens the new task's draft…」 |
+| 通知点击 | 只在它的代次、会话可用时：关设置页、模型设置、搜索（焦点去「外部」，不还）；到工作台；待选这个 Task；等已提交视图，之后没列出就说不可用；更旧代次的丢掉 | 「a notification opens its Task…」「…does not list says so」「…the client cannot read…」「…waits for the session…」「a notification closes search without giving focus back…」 |
+| 点当前页面的导航 | 什么也不做，待选的 Task 留着；别的页面放掉它 | 「the page already shown keeps a Task waiting to open…」 |
+| 「需要你处理」按钮 | 滚到请求，下一帧聚焦 | 「the request that needs attention gets focus…」 |
+
+刷新规则：导航只有通知跳转等已提交视图（失败归连接报告，只放掉待选）；Cmd+N 和新任务按钮打开的草稿，已有提交建好的 Task 时也等一次。完成回执不等视图。都照原样。
+
+**代次语义差异**（D9）：**没有**，描述用户可见行为的断言一行没改。导航和搜索原来就不跨代次做事：通知按自己的代次走，更旧的丢掉；搜索在新代次、新安全代次时回到第一页（main 就这样，用例「search pages through the Host's results and starts over…」）。完成回执没有改走 `useHostCommand`：effect 的 `current` 已经丢掉作废的答复，换代时快照被清空，候选随之没有，旧答复也就作废；改走 `useHostCommand` 用户看不到任何不同。
+
+核对过的结构变化，都不改用户看到的行为：
+1. 位置对象：要求打开收件箱而没有收件箱时，main 在一次渲染里先后造出「收件箱」「工作台」两个位置对象，现在不换（本来就在工作台时）。读位置的只有定时任务页，在工作台上它没有挂载；而且没有收件箱时这个按钮不显示。
+2. 给功能的 actions 调「最近一次提交的渲染」的实现，main 调「最近一次渲染的」。渲染之外的调用两者相同，没有功能在渲染时调用它们。
+3. 收件箱页的离开从渲染中途挪到快照接纳时，提交序列相同（见上）。
+4. 设置页原生快捷键的订阅依赖从 `[bridgeUnavailable, client, renameEditor]` 换成 `[client, settingsShortcut]`（随会话可用和「是否在改名」变）：改名时 main 每敲一个字重订一次，现在不重订；这期间快捷键本来就被忽略，改名结束时两者在同一次渲染重订，拿到同一个 `openSettings`。Cmd+K/N 的监听同理（`renameEditor` 对象换成 `renaming` 布尔值）。
+5. 通知、Cmd+K/N 两个 effect 和搜索的 effect 在 App 里的先后位置变了，它们和别的 effect 互不读写；搜索选中的 layout effect 现在排在附件的几个 layout effect 之后，同理。
+6. `openNewTaskDraft`：输入框记下草稿来源从 dispatch 之后挪到之前，同一个事件里。
+7. 关搜索时「焦点去处、清内容、关」在同一批，main 是「焦点去处、清选中、关、清查询」，同一批。
+
+**测试改动**（§10.2 允许的两类，PR 正文逐处列出）。描述用户可见行为的断言一行没改。
+- §10.3 `frontend-boundaries:1030`「Settings is a full content overlay that preserves the App mount」：读 App 的四条（`settingsOpen` 的 `useState`、`settingsRestoreFocus` 的 ref、焦点恢复、`overlay={ settingsOpen ?`）换成 `navigation-host` 的行为测试「Settings opens over the page and keeps it mounted; closing returns focus where it was」（在覆盖层里、页面 inert、Task 列表和打开的 Task 都还在、视图范围不变、Esc 后焦点回打开处）和「Back closes Settings and returns focus…」。读外壳、store 的断言和两条 `doesNotMatch` 照旧（提交 2 去第一条，提交 3 去其余三条）。
+- §10.3 `task-completion-receipt:71`：两条源码断言换成 `navigation-host`「an answer for an earlier completion leaves the later one's reminder hidden」「a completion is not marked while Settings or search covers it, or the new task's draft shows」；纯逻辑的导入路径改到 `features/tasks/`（提交 5）。
+- `frontend-boundaries`「draft Workspace selection stays local until Task creation」：`onSelectTask={(id) => { openTask(id)` 改成 `navigation.openTask(id)`（调用名，提交 3）；`openTask(result.taskId)` 改读 `features/search/useGlobalSearch.ts`（提交 4）。
+- 调用名（D13，提交 5）：`bridge-client`「Task completion acknowledgement preserves exact Task and Run identity」2 处 `client.markTaskCompletionSeen` → `client.tasks.markCompletionSeen`。
+- 边界测试：R10 的 `App.tsx` 上限 39 → 38。
+- 新测试 37 个：`navigation-host` 31 个（提交 1 的 19 个，之后加 12 个：渲染时的位置 1、搜索 6、待选的 Task 1、改名时的快捷键 1、通知盖在搜索上 1、完成回执 2；31 个都在 main 的前端上通过），`navigation-store` 4 个，`navigation-actions` 2 个。删掉 `task-completion-receipt` 的源码断言用例 1 个。
+
+**变异检查**，46 处（提交 2：6，提交 3：21，提交 4：12，提交 5：7），每次只跑相关的一两个文件，每个测试限时 30 秒，每个进程堆上限 2 GB（这些文件在看门狗下不变异时峰值 0.6 GB）。42 处被拦住，4 处拦不住，都是用户看不出差别的：
+- 提交 2：写入方总是换新对象、原地改对象；`currentPlace` 改读 layout effect 更新的 ref；收件箱监听换成 `useEffect`、`useLayoutEffect`，或去掉。
+- 提交 3：待选的 Task 在 dispatch 之前打开、推迟到之后；关设置页不还焦点；关搜索不清内容、开搜索不清「已不可用」；通知关搜索时不认「外部」；Cmd+K/N 不看改名、不看会话；设置页快捷键不看改名；通知不关设置页、把焦点还给打开者、不待选、不丢更旧的代次、不等会话；点当前页面也放掉待选；actions 不更新到最近的渲染；`currentPlace` 改读 layout effect 的 ref；从模型设置进设置页时焦点不记输入框、不结束模型设置；不看归档；不监听收件箱。
+- 提交 4：防抖 0 ms；换代、换安全代次不回第一页；过期页不回第一页；空页不自动翻页；选中的 Task 没显示时不说不可用；选中时不核对最新快照的页；输入不清「已不可用」；「回到第一页」不出现；Task 显示后不关搜索；关搜索不清查询；渲染时不核对游标；去掉「已有选中」的守卫。
+- 提交 5：丢掉 `current`；出错不记失败；重新确认时不清失败；提示不看失败；effect 每次渲染都跑；失败后不再确认；App 去掉「草稿时不交 Task」。
+- 拦不住的 4 处：
+  - 通知关搜索时不认「外部」：去处是「外部」时，后面两个分支本来都不动焦点，这个提前返回是多余的。为它补的用例「a notification closes search without giving focus back to what opened it」拦住的是「把焦点还给打开者」。
+  - 不丢更旧代次的通知：它留在状态里，但代次只增不减，永远不会被执行，下一个通知又会覆盖它。
+  - 去掉「已有选中」的守卫：同一次渲染里两次点击读到的都是闭包里的 null；跨渲染时，选中在同一次提交里就由 layout effect 结算掉了。
+  - 去掉「草稿时不交 Task」：reducer 保证打开草稿时没有当前 Task，`activeTask` 本来就是 null。
+- 第一轮漏掉、补了用例的：`currentPlace` 改读 layout effect 的 ref（整页用例改写，见上）；防抖 0 ms、选中的 Task 没显示、选中时不核对页、渲染时不核对游标（补 3 个用例）；丢掉 `current`（补「同一个完成被重新确认、旧答复后到」）。补完重跑，各自只拦住对应的用例。
+
+**和方案的差异**：
+
+| 项 | 方案 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −350 ~ −450 | −343（6,321 → 5,978） | 留在 App 的：client 原生事件的订阅（R7 不让 `app/navigation.ts` 拿 client）；新任务草稿的准备 `prepareNewTaskDraft`（输入框，PR 15）；交接的离开；接纳中枢里打开待选 Task 那一步和草稿转移；搜索对话框的 JSX；文档焦点；通知文案注册；外壳里的主导航 JSX |
+| 导航状态 | §3.2：`stores/navigation` 放页面、当前任务、新任务草稿、设置目标、搜索是否打开 | 页面、设置、设置目标、搜索进了 store；当前任务和草稿（`activeTaskId`、`draftOpen`、`draftProjectId`）还在 App 的 reducer | reducer 用自己的快照判断能不能选中 Task（`task.selected`，以及快照接纳时清掉不能选的），拆开要先拆 reducer；本 PR 不需要，见「留给后面 PR 的」 |
+| 快捷键 | §7：Cmd+K/N 在 `app/navigation.ts` | Cmd+K/N 的监听和设置页原生快捷键的规则在 `app/navigation.ts`；原生事件的订阅留在 App | R7：只有功能的 hooks 和 `provider.tsx` 能拿 client，app 的新文件 R10 上限是 0 |
+| `focusPendingRequest` | §10.14：「通知跳转后聚焦请求」，归导航 | 搬到导航 | 核对代码：它不是通知跳转用的，是 Task 头部和任务面板里「需要你处理」按钮（`focusPendingFromTaskPanel`）用的。按说明归导航 |
+| 中枢 | §7：属于功能的那一步改成同步订阅 | 收件箱页离开改成快照 store 的同步监听；打开待选的 Task 留在中枢 | 见「快照接纳中枢里导航的步骤」 |
+| 完成回执 | §3.3：`completion-receipt.ts` → `features/tasks/` | 搬了，另加 `features/tasks/hooks.ts`；`document-attention.ts` 按 §3.3 留在 app，App 把文档焦点传进去 | — |
+| 方案行号 | §7 的行号 | 以代码为准：main `458638c1` 上通知 2049-2132、`onSnapshot` 2137-2238、`openNewTaskDraft` 和快捷键 2352-2425、`focusPendingRequest` 2446、`openTask` 到 actions 2805-2880、搜索结果打开 Task 4228-4276 | — |
+
+**看到但没改的**（已记入 §13）：
+- 设置页开着时再按一次原生「打开设置」快捷键，之后关掉设置页，焦点丢到 body（main 上就是这样，已用不提交的探针复现）。
+- App 里还有渲染期间写的东西：`feedbackWriter.setContext`（反馈 store 的「在看哪里」）、`attachmentAudience`、`composerDraftRef` 等十几个 ref。和 #543 同一类，归各自的功能。
+
+**留给后面 PR 的**：
+- 当前任务和新任务草稿的导航状态（`activeTaskId`、`draftOpen`、`draftProjectId`）进 `stores/navigation`：要先把 reducer 按快照和导航拆开，任务列表（PR 10）或之后再定。
+- 待选 Task 的草稿转移（`pendingTaskDraftSource`）和新任务草稿的准备（`prepareNewTaskDraft`）随输入框（PR 15）。
+- 原生事件的订阅（通知点击、快捷键）：§3.1 的 `app/native-events.ts`，要先定 app 层怎么拿 client 的事件（R7）。通知文案注册（`metawork.host.notifications`）的归属一起定。
+- 还经 props 拿导航回调的功能视图（`PluginNavigation`、收件箱和 MCP 的「连接器」、`TaskContent` 的 `onOpenSettings`、`AccountIdentity`、`SkillsManagement` 的「使用」）可以改用 `useNavigationActions()`，随各自的 PR。
+- 审批第 3 步的 PR B 要给「工作台」导航图标加角标：主导航还是 App 交给外壳的 `navigation` slot（`primary-navigation` 里的 `Tooltip.Trigger`，「工作台」是第一项），本 PR 没动它的结构。
+
+**检查**（HEAD 为提交 5）：
+- `tsc` 和边界测试每个提交都单独过。
+- 每次跑测试前，脚本都先真正等到机器上没有 `zig`、`node --test` 在跑才开始（审批第 3 步的会话在跑 Zig；这几次开始时都已空闲。单个轻量文件除外）。都在看门狗下：每个进程堆上限 2 GB，整个进程树的工作集超过上限（定向 12 GB，完整 14 GB）就杀。
+- 每个代码提交上跑的定向批次（逐个检出提交，工作区干净）：8 个整页套件，加 `navigation-host`、`navigation-store`、`navigation-actions`（有就跑）、`app-navigation`、`composer-controls`、`task-completion-receipt`、`bridge-client`、`scheduled-tasks-host`、`scheduled-tasks`、`settings-host`、`approvals-host`、`workspaces-host`、`store-bindings`、两个边界套件、`feedback-coordination`、`feedback-store`、`models-host`、`account-menu`、`account-panel`、`task-approval-mode`、`attachment-receive`、`host-session`、`app-connection`、`host-command`、`i18n`：提交 2 1,148/1,148（峰值 6.55 GB），提交 3 1,155/1,155（6.60 GB），提交 4 1,159/1,159（6.64 GB），提交 5 1,160/1,160（6.69 GB），每次 83–97 秒。
+- `navigation-host` 在 main 的前端上跑过（`git checkout 458638c1 -- frontend/src`，跑完还原）：31/31，说明它钉的就是 main 的规则。
+- 完整 `npm run test:node`（提交 5）：2,131 个，2,121 通过、10 跳过、0 失败；比 main 多的 36 个就是本 PR 新增的 37 个减去删掉的 1 个。峰值 8.24 GB，用时 101 秒。
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。它们在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
+- `git diff --stat 458638c1..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：搜索对话框、设置页、主导航渲染的是原来的 JSX，只是状态和回调换了来处；新加的 hook 不渲染元素。
+
 ## 11. 长期文档要改的地方（问题 9）
 
 - **`docs/project-structure.md` §2 Renderer**：
@@ -2121,10 +2249,12 @@ App.tsx 6,463 → 6,321（−142，方案估 −200 ~ −250）：提交 2 +1（
 - 全局指令的读和存不按连接代次过滤：换代后才回来的读取结果或保存结果照样显示（编辑器自己的序号只在重读和卸载时加一）；client 在 `HostProvider` 的生命期里不变，重连后编辑器也不重读。保存靠修订号 CAS，不会写错文件（PR 6 时发现，main 上就是这样）。**已处理**：PR 6 的提交 6 改走 `useHostRead` / `useHostCommand`，五条 D9 差异见 §10.13。
 - 自动工作目录的三个命令（选目录、恢复默认、重试）不走 `useHostCommand`，换代后才回来的结果不丢：只要那时快照里根目录的代次和发出时相同，失败照样显示「命令失败」（PR 6 时发现，main 上就是这样）。建议 PR 8 把 `metawork.workspaces` 搬进 `services/requests/` 时一起改，按 D9 列出并配测试。**已处理**：PR 8 的提交 4 改走 `useHostCommand`，这一行的「进行中」「失败」也按连接代次算，两条 D9 差异见 §10.15。
 - 测试里传了设置页从来不收的 props：`account-panel` 的 `permissionProfiles`、`onSetDefaultPermissionProfile`，`composer-controls` 的 `onRefresh` 和 `initialSection: "permissions"`（没有这一节，页面什么都不显示）。都是已删功能留下的，不影响结果（PR 6 时发现，没动）。
-- 权限请求的回答（`respondUi`）不按连接代次过滤，回答的状态（`useUiResponseStates`：阶段和锁）换代也不清：换代后才回来的结果照样改面板的阶段，例如旧连接上的发送失败在新代次里显示「失败」、可以再答；旧连接上被接受的回答在新代次里仍显示「等快照」、仍锁着，直到快照里请求消失（PR 7 时发现，main 上就是这样）。PR 7 照原样搬，没有走 `useHostCommand`：过期结果不再改状态的话，阶段会停在「发送中」、面板一直锁着。按 D9 改要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，属于审批的 UI 响应规则，交给审批机制的后续步骤（§10.14）。
+- 权限请求的回答（`respondUi`）不按连接代次过滤，回答的状态（`useUiResponseStates`：阶段和锁）换代也不清：换代后才回来的结果照样改面板的阶段，例如旧连接上的发送失败在新代次里显示「失败」、可以再答；旧连接上被接受的回答在新代次里仍显示「等快照」、仍锁着，直到快照里请求消失（PR 7 时发现，main 上就是这样）。PR 7 照原样搬，没有走 `useHostCommand`：过期结果不再改状态的话，阶段会停在「发送中」、面板一直锁着。按 D9 改要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，属于审批的 UI 响应规则，交给审批机制的后续步骤（§10.14）。**已处理**：审批第 3 步 PR B 定为以 Host 为准，回答改走 `useHostCommand`，换代时清掉回答的状态，请求还在就能再答；两条 D9 差异见 §10.14「回答的代次（审批第 3 步）」。
 - 选目录（新任务草稿的「打开本地文件夹」）和移除项目：Host 已经接受之后（目录已登记、移除已生效），如果读不到已提交视图，界面说这次失败了（「未能打开工作区，请重新选择。」「未能移除项目，请重试。」）；加项目、置顶在同样情况下不算失败（读视图的错误归连接报告）。两种写法的规则不一致（PR 8 时发现，main 上就是这样），PR 8 照原样保留，见 §10.15。要不要统一，是这两个视图的规则。
 - 加项目在途时（`workspace.choose`），任务列表的「添加项目」按钮不禁用，点了什么也不发；输入框的目录选择器在途时是禁用的（PR 8 时发现，main 上就是这样）。按钮要不要禁用是任务列表的规则（PR 10）。
 - 置顶项目失败的原因（Host 的理由、超时的错误文字）写进反馈时没有带安全代次，反馈 store 不保留诊断，哪里都看不到（PR 8 时发现，main 上就是这样）。PR 8 保持不保留，见 §10.15。
+- 设置页开着时再按一次原生「打开设置」快捷键，之后关掉设置页，焦点丢到 body，回不到打开设置页之前的地方（PR 9 时发现，main 上就是这样，用不提交的探针复现过）。原因：App 订阅原生快捷键的 effect 只在会话可用和改名状态变化时重订，回调里的 `openSettings` 是那时渲染的闭包，读到的 `settingsOpen` 还是 false，于是把焦点恢复的目标换成了设置页里正聚焦的元素。PR 9 照原样保留（`settingsShortcut` 的依赖和原来一样），见 §10.16。要不要改，是设置页快捷键的规则。
+- App 里还有渲染期间写的东西，和 #543 是同一类：`feedbackWriter.setContext`（反馈 store 记「人在看哪里」，每次渲染写）、`attachmentAudience`、`composerDraftRef`、`composerDraftScopeRef`、`localSubmissionsRef`、`taskDraftActionContext` 等（PR 9 时清点，main 上就是这样）。PR 9 只改了导航的两处（`navigationPlace` 和提供给功能的实现）。其余归反馈 store 和输入框（PR 12–15）；反馈的「在看哪里」里页面和设置两项现在可以直接读导航 store。
 
 ## 14. 决定（12-12 用户已批准）
 

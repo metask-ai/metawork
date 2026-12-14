@@ -1,3 +1,4 @@
+import { WorkbenchNavigationItem } from "./WorkbenchNavigationItem.tsx";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
   localReadingAnchor,
@@ -69,10 +70,7 @@ import {
   documentHasAttention,
   subscribeDocumentAttention,
 } from "./document-attention.ts";
-import {
-  completionAcknowledgementCandidate,
-  completionReminderSuppressionTaskId,
-} from "./completion-receipt.ts";
+import { useCompletionReceipt } from "../features/tasks/hooks.ts";
 import {
   attentionStatus,
   clearSecurityFeedback,
@@ -124,6 +122,7 @@ import { automaticWorkspaceOptionId } from "../features/composer/WorkspaceContex
 import { createTaskInputHistoryReader } from "../features/composer/input-history.ts";
 import { ApprovalPanel } from "../features/approvals/ApprovalPanel.tsx";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
+import { useGlobalSearch } from "../features/search/useGlobalSearch.ts";
 import {
   useSkillCatalogRefresh,
   useSkillScope,
@@ -267,24 +266,17 @@ import type {
 import { useI18n, type MessageId } from "../i18n/context.ts";
 import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
 import {
-  searchApp,
-  boundedSearchQuery,
   selectActiveTask,
   orderedProjects,
   pendingInputContinuation,
   taskDisplayState,
-  type SearchResult,
 } from "../stores/selectors.ts";
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { PendingScopes } from "../stores/pendingScopes.ts";
-import type {
-  NavigationActions,
-  NavigationPlace,
-  SettingsFocusTarget,
-  ShellRoute,
-} from "../stores/navigation.ts";
+import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
+import { useNavigation } from "./navigation.ts";
 import { modelOptionId } from "../stores/new-task-model-selection.ts";
 import {
   taskModelCandidates,
@@ -433,72 +425,22 @@ function AppContent() {
   const [taskArchiveErrors, setTaskArchiveErrors] = useState<
     Record<string, string>
   >({});
-  const [route, setRoute] = useState<ShellRoute>("workbench");
+  // Where the person is (stores/navigation.ts). The navigation below writes
+  // it, never while rendering.
+  const {
+    place: { route, settingsOpen, searchOpen },
+    settingsFocus,
+  } = useStore(navigationStore);
   const inboxAvailable = appState.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
-  if (inboxOpen && !inboxAvailable) setRoute("workbench");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const settingsRestoreFocus = useRef<HTMLElement | null>(null);
-  const [settingsFocus, setSettingsFocus] =
-    useState<SettingsFocusTarget>("title");
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchSelection, setSearchSelection] = useState<string | null>(null);
-  const [searchSelectionUnavailable, setSearchSelectionUnavailable] =
-    useState(false);
-  const searchOpener = useRef<HTMLElement | null>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
-  const searchFocusDestination = useRef<
-    "opener" | "external" | { taskId: string }
-  >("opener");
   const taskStage = useRef<HTMLElement>(null);
   const [taskStageExposed, setTaskStageExposed] = useState(false);
   const [documentAttention, setDocumentAttention] = useState(() =>
     typeof document === "undefined" ? false : documentHasAttention(document),
   );
-  const [
-    completionAcknowledgementFailure,
-    setCompletionAcknowledgementFailure,
-  ] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchHostQuery, setSearchHostQuery] = useState("");
-  const [searchCursor, setSearchCursor] = useState<
-    import("../contracts/contracts.ts").SearchCursor | null
-  >(null);
-  const openGlobalSearch = useCallback(
-    (opener?: HTMLElement) => {
-      if (searchOpen) return;
-      searchOpener.current =
-        opener ??
-        (document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null);
-      searchFocusDestination.current = "opener";
-      setSearchSelectionUnavailable(false);
-      setSearchOpen(true);
-    },
-    [searchOpen],
-  );
-  const closeGlobalSearch = useCallback(
-    (destination: "opener" | "external" | { taskId: string }) => {
-      searchFocusDestination.current = destination;
-      setSearchSelection(null);
-      setSearchOpen(false);
-      setSearchQuery("");
-      setSearchHostQuery("");
-      setSearchCursor(null);
-    },
-    [],
-  );
-  useEffect(() => {
-    if (!searchOpen || searchQuery.trim() === searchHostQuery) return;
-    const timer = setTimeout(() => {
-      setSearchHostQuery(searchQuery.trim());
-      setSearchCursor(null);
-    }, 180);
-    return () => clearTimeout(timer);
-  }, [searchHostQuery, searchOpen, searchQuery]);
 
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
@@ -612,12 +554,6 @@ function AppContent() {
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // Transition T4: old credentials the identity migration left for the user.
   const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
-  const [notificationTarget, setNotificationTarget] = useState<{
-    generation: string;
-    taskId: string;
-  } | null>(null);
-  const notificationRequest = useRef(0);
-  const pendingTaskSelection = useRef<string | null>(null);
   const pendingTaskDraftSource = useRef<{
     taskId: string;
     draftId: string;
@@ -1533,57 +1469,6 @@ function AppContent() {
     () => navigableTasks(snapshot),
     [snapshot],
   );
-  useEffect(() => {
-    setSearchCursor(null);
-  }, [snapshot.securityEpoch, bridgeGeneration]);
-  const searchQueryReady = searchOpen && searchQuery.trim() === searchHostQuery;
-  function matchesSearchPage(view: AppSnapshot) {
-    return (
-      searchQueryReady &&
-      view.scope.search &&
-      view.scope.searchQuery === searchHostQuery &&
-      JSON.stringify(view.scope.searchCursor) === JSON.stringify(searchCursor)
-    );
-  }
-  const searchCurrent = matchesSearchPage(snapshot);
-  const searchPage = searchCurrent ? snapshot.searchIndex : null;
-  const nextSearchCursor = searchPage?.stale
-    ? null
-    : (searchPage?.nextCursor ?? null);
-  const searchResults = useMemo(
-    () => (searchCurrent ? searchApp(snapshot, searchHostQuery) : []),
-    [searchHostQuery, snapshot, searchCurrent],
-  );
-  useEffect(() => {
-    if (searchPage?.stale) setSearchCursor(null);
-  }, [searchPage]);
-  useLayoutEffect(() => {
-    if (searchSelection === null) return;
-    const latest = snapshotStore.get();
-    if (
-      !searchOpen ||
-      route !== "workbench" ||
-      appState.activeTaskId !== searchSelection ||
-      !latest ||
-      !selectableTask(latest, searchSelection)
-    ) {
-      setSearchSelection(null);
-      if (searchOpen) setSearchSelectionUnavailable(true);
-      return;
-    }
-    setSettingsOpen(false);
-    closeGlobalSearch({ taskId: searchSelection });
-  }, [
-    closeGlobalSearch,
-    route,
-    searchOpen,
-    searchSelection,
-    appState.activeTaskId,
-  ]);
-  useEffect(() => {
-    if (nextSearchCursor && searchResults.length === 0)
-      setSearchCursor(nextSearchCursor);
-  }, [nextSearchCursor, searchResults.length]);
   const taskDrafts = useTaskDrafts(draftStore, appState.activeTaskId);
   const handoffDrafts = useMemo(
     () =>
@@ -1735,7 +1620,14 @@ function AppContent() {
     () => ({ failedLabel: t("link.open_failed"), onOpen: openExternalLink }),
     [openExternalLink, t],
   );
-  const completionAcknowledgement = completionAcknowledgementCandidate({
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined")
+      return;
+    return subscribeDocumentAttention(document, window, setDocumentAttention);
+  }, []);
+  // The completion receipt (features/tasks): the Task shown in the
+  // foreground, with nothing over it, has its completion marked seen.
+  const suppressedCompletionTaskId = useCompletionReceipt({
     task: newTaskDraftActive ? null : activeTask,
     workbenchRoute: route === "workbench",
     settingsOpen,
@@ -1745,34 +1637,6 @@ function AppContent() {
     documentAttention,
     bridgeAvailable: !bridgeUnavailable,
   });
-  const suppressedCompletionTaskId = completionReminderSuppressionTaskId(
-    completionAcknowledgement,
-    completionAcknowledgementFailure,
-  );
-  useEffect(() => {
-    if (typeof document === "undefined" || typeof window === "undefined")
-      return;
-    return subscribeDocumentAttention(document, window, setDocumentAttention);
-  }, []);
-  useEffect(() => {
-    if (completionAcknowledgement === null) return;
-    const { taskId, runId, key } = completionAcknowledgement;
-    let current = true;
-    setCompletionAcknowledgementFailure((failure) =>
-      failure === key ? null : failure,
-    );
-    void client
-      .markTaskCompletionSeen(taskId, runId)
-      .then(({ marked }) => {
-        if (current && !marked) setCompletionAcknowledgementFailure(key);
-      })
-      .catch(() => {
-        if (current) setCompletionAcknowledgementFailure(key);
-      });
-    return () => {
-      current = false;
-    };
-  }, [client, completionAcknowledgement?.key]);
   const appMutationDisabled = bridgeUnavailable;
   const currentTaskScope = activeTask ? `task:${activeTask.id}` : "new-task";
   const taskMutationPending =
@@ -1911,10 +1775,10 @@ function AppContent() {
       settingsOpen ||
       searchOpen ||
       route !== "workbench" ||
-      pendingTaskSelection.current === id
+      navigation.taskPending(id)
     )
       return;
-    pendingTaskSelection.current = id;
+    navigation.selectTaskWhenListed(id);
     pendingTaskDraftSource.current = {
       taskId: id,
       draftId: newTaskDraftId,
@@ -2005,6 +1869,81 @@ function AppContent() {
       void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {}),
     composer,
   });
+  // Readies the new task's draft of a project before it shows: what the
+  // handoff, the draft's choices and its submission keep (navigation opens
+  // it, app/navigation.ts).
+  const prepareNewTaskDraft = useCallback(
+    (projectId: string | null) => {
+      setHandoffId(null);
+      setHandoffNotice(null);
+      setNewTaskApprovalOverride(null);
+      setNewTaskRequestedModel(null);
+      const projectKey = projectId ?? unscopedNewTaskDraftId;
+      const instance = newTaskSubmissionInstances.current.get(projectKey) ?? 0;
+      const key = `${bridgeGenerationRef.current}:new-task:${projectKey}:${instance}`;
+      const session = submissionSessions.current.get(key);
+      if (session?.creationUnknown) {
+        releaseNewTaskSubmission(key);
+      }
+      if (
+        (!session || session.creationUnknown) &&
+        projectId !== null &&
+        newTaskDraftId === unscopedNewTaskDraftId &&
+        !submissionSessions.current.has(
+          `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
+        )
+      ) {
+        if (
+          newTaskDrafts.moveDraft(newTaskDraftId, projectKey) ===
+          "preserve_both"
+        )
+          reportDraftPreserved(projectKey);
+      }
+      if (!session?.targetTaskId) return null;
+      pendingTaskDraftSource.current = {
+        taskId: session.targetTaskId,
+        draftId: projectKey,
+        generation: bridgeGenerationRef.current,
+      };
+      return session.targetTaskId;
+    },
+    // The draft store's move stays the same for a store.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [newTaskDrafts.moveDraft, newTaskDraftId],
+  );
+  // Where the person goes, and what that settles (app/navigation.ts).
+  const navigation = useNavigation({
+    snapshot,
+    activeTask,
+    activeTaskId: appState.activeTaskId,
+    dispatch: dispatchApp,
+    composer,
+    modelSetup,
+    renaming: renameEditor !== null,
+    newTaskProjectId: initialNewTaskProjectId,
+    leaveHandoff: () => {
+      setHandoffId(null);
+      setHandoffNotice(null);
+    },
+    prepareNewTaskDraft,
+    // Search's own, below; called only once this render is done.
+    search: {
+      opening: () => search.opening(),
+      closed: () => search.closed(),
+    },
+    searchButton,
+    taskStage,
+  });
+  // What global search shows (features/search).
+  const search = useGlobalSearch({
+    open: searchOpen,
+    snapshot,
+    generation: bridgeGeneration,
+    route,
+    activeTaskId: appState.activeTaskId,
+    openTask: navigation.openTask,
+    showResult: navigation.showSearchResult,
+  });
   function runModelSetupAction(action: ModelSetupAction) {
     switch (action) {
       case "start":
@@ -2028,10 +1967,10 @@ function AppContent() {
         composerModelTrigger.current?.click();
         break;
       case "models":
-        openSettings("models");
+        navigation.openSettings("models");
         break;
       case "schedules":
-        setRoute("scheduled-tasks");
+        navigation.showPage("scheduled-tasks");
         break;
     }
   }
@@ -2046,26 +1985,14 @@ function AppContent() {
   async function refreshCommittedView() {
     await refreshSnapshot().catch(() => undefined);
   }
-  function notificationUnavailable() {
-    updateFeedbackState((current) =>
-      observeFeedback(
-        current,
-        "notification:navigation",
-        "result",
-        attentionStatus("scheduled.notification_unavailable", {
-          scope: "execution",
-        }),
-      ),
-    );
-  }
   // Subscribe before connection bootstrap, including a queued native click.
   useEffect(() => {
     if (!client.available()) return;
-    return client.onTaskOpen((target) => {
-      notificationRequest.current++;
-      setNotificationTarget(target);
-    }, notificationUnavailable);
-  }, [client]);
+    return client.onTaskOpen(
+      navigation.taskOpenRequested,
+      navigation.notificationUnavailable,
+    );
+  }, [client, navigation.taskOpenRequested]);
   // System notifications are written here and shown by the Host, which does
   // not know the language. Register before connection bootstrap, so the first
   // notification of the session is already in the user's language, and again
@@ -2078,58 +2005,6 @@ function AppContent() {
       .registerNotificationText({ ...notificationTextRegistration(t), locale })
       .catch(() => undefined);
   }, [client, locale, t]);
-  useEffect(() => {
-    if (!notificationTarget) return;
-    if (BigInt(notificationTarget.generation) < BigInt(bridgeGeneration)) {
-      setNotificationTarget(null);
-      return;
-    }
-    if (bridgeUnavailable || notificationTarget.generation !== bridgeGeneration)
-      return;
-    const target = notificationTarget;
-    const request = notificationRequest.current;
-    setNotificationTarget(null);
-    setSettingsOpen(false);
-    modelSetup.hide();
-    closeGlobalSearch("external");
-    setRoute("workbench");
-    pendingTaskSelection.current = target.taskId;
-    void refreshSnapshot()
-      .then(() => {
-        if (
-          request !== notificationRequest.current ||
-          target.generation !== bridgeGenerationRef.current
-        )
-          return;
-        if (
-          !snapshotStore
-            .get()
-            ?.taskIndex.some((task) => task.id === target.taskId)
-        ) {
-          pendingTaskSelection.current = null;
-          notificationUnavailable();
-        } else {
-          updateFeedbackState((current) =>
-            observeFeedback(current, "notification:navigation", "result", null),
-          );
-        }
-      })
-      .catch(() => {
-        if (
-          request === notificationRequest.current &&
-          target.generation === bridgeGenerationRef.current
-        ) {
-          pendingTaskSelection.current = null;
-          // Failed observation belongs to the connection, not notification delivery.
-        }
-      });
-  }, [
-    notificationTarget,
-    bridgeGeneration,
-    bridgeUnavailable,
-    closeGlobalSearch,
-    refreshSnapshot,
-  ]);
   // The snapshot acceptance hub. HostProvider owns the connection; the steps
   // below write state of several features, in this order, before rendering.
   useEffect(() => {
@@ -2215,26 +2090,18 @@ function AppContent() {
           receivedAt: performance.now(),
           generation,
         });
-        const pendingTaskId = pendingTaskSelection.current;
-        if (
-          pendingTaskId &&
-          next.taskIndex.some((task) => task.id === pendingTaskId)
-        ) {
+        // The Task waiting to open opens if this snapshot lists it, after
+        // the reducer took the snapshot; the draft kept for it moves first.
+        navigation.openListedTask(next, (taskId) => {
           const source = pendingTaskDraftSource.current;
-          if (source?.taskId === pendingTaskId) {
-            const draft = newTaskDrafts.currentDraft(source.draftId);
-            if (draft && source.generation === bridgeGenerationRef.current) {
-              taskDrafts.setDraft(pendingTaskId, draft);
-              newTaskDrafts.clearDraft(source.draftId);
-            }
-            pendingTaskDraftSource.current = null;
+          if (source?.taskId !== taskId) return;
+          const draft = newTaskDrafts.currentDraft(source.draftId);
+          if (draft && source.generation === bridgeGenerationRef.current) {
+            taskDrafts.setDraft(taskId, draft);
+            newTaskDrafts.clearDraft(source.draftId);
           }
-          pendingTaskSelection.current = null;
-          dispatchApp({
-            type: "task.selected",
-            taskId: pendingTaskId,
-          });
-        }
+          pendingTaskDraftSource.current = null;
+        });
       },
       onStatus: (next) => {
         if (next.kind === "connected") setRootRenderBlockReason(null);
@@ -2307,8 +2174,8 @@ function AppContent() {
         runLimit: 4,
         management,
         search: searchOpen,
-        searchQuery: searchOpen ? searchHostQuery : "",
-        searchCursor: searchOpen ? searchCursor : null,
+        searchQuery: searchOpen ? search.hostQuery : "",
+        searchCursor: searchOpen ? search.cursor : null,
         receipts: localSubmissions.flatMap((entry) =>
           entry.taskId &&
           (entry.state === "submitting" ||
@@ -2327,8 +2194,8 @@ function AppContent() {
     searchOpen,
     localSubmissions,
     historyCursor,
-    searchHostQuery,
-    searchCursor,
+    search.hostQuery,
+    search.cursor,
   ]);
   // A record that turns unknown owns its own reconciliation: the snapshot that
   // reveals it may already have been read, and an idle Host publishes no other.
@@ -2337,7 +2204,6 @@ function AppContent() {
     if (snapshot) reconcileSubmissionProjection(snapshot, bridgeGeneration);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localSubmissions, bridgeGeneration]);
-  const moveNewTaskDraft = newTaskDrafts.moveDraft;
   useEffect(() => {
     if (!appState.activeTaskId || appState.draftOpen) return;
     for (const [key, session] of submissionSessions.current) {
@@ -2349,80 +2215,14 @@ function AppContent() {
       releaseNewTaskSubmission(key);
     }
   }, [appState.activeTaskId, appState.draftOpen]);
-  const openNewTaskDraft = useCallback(
-    (projectId: string | null) => {
-      setHandoffId(null);
-      setHandoffNotice(null);
-      pendingTaskSelection.current = null;
-      setNewTaskApprovalOverride(null);
-      setNewTaskRequestedModel(null);
-      const projectKey = projectId ?? unscopedNewTaskDraftId;
-      const instance = newTaskSubmissionInstances.current.get(projectKey) ?? 0;
-      const key = `${bridgeGenerationRef.current}:new-task:${projectKey}:${instance}`;
-      const session = submissionSessions.current.get(key);
-      if (session?.creationUnknown) {
-        releaseNewTaskSubmission(key);
-      }
-      if (
-        (!session || session.creationUnknown) &&
-        projectId !== null &&
-        newTaskDraftId === unscopedNewTaskDraftId &&
-        !submissionSessions.current.has(
-          `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
-        )
-      ) {
-        if (moveNewTaskDraft(newTaskDraftId, projectKey) === "preserve_both")
-          reportDraftPreserved(projectKey);
-      }
-      setRoute("workbench");
-      dispatchApp({ type: "task.draft.opened", projectId });
-      if (session?.targetTaskId) {
-        pendingTaskSelection.current = session.targetTaskId;
-        pendingTaskDraftSource.current = {
-          taskId: session.targetTaskId,
-          draftId: projectKey,
-          generation: bridgeGenerationRef.current,
-        };
-        void refreshSnapshot();
-      }
-      window.requestAnimationFrame(() => composer.current?.focus());
-    },
-    [moveNewTaskDraft, newTaskDraftId, refreshSnapshot],
-  );
-  const beginNewTask = useCallback(
-    () => openNewTaskDraft(initialNewTaskProjectId),
-    [initialNewTaskProjectId, openNewTaskDraft],
-  );
-  useEffect(() => {
-    const openSearch = (event: KeyboardEvent) => {
-      if (!event.metaKey && !event.ctrlKey) return;
-      const key = event.key.toLowerCase();
-      if (key !== "k" && key !== "n") return;
-      event.preventDefault();
-      if (bridgeUnavailable || modelSetup.open || renameEditor) return;
-      if (key === "k") {
-        openGlobalSearch();
-      } else {
-        beginNewTask();
-      }
-    };
-    window.addEventListener("keydown", openSearch);
-    return () => window.removeEventListener("keydown", openSearch);
-  }, [
-    beginNewTask,
-    bridgeUnavailable,
-    modelSetup.open,
-    openGlobalSearch,
-    renameEditor,
-  ]);
+  // The native shortcut that opens Settings (app/navigation.ts).
   useEffect(() => {
     if (!client.available()) return;
     return client.onShortcut((detail) => {
       if (detail.id !== "settings.open") return;
-      if (bridgeUnavailable || renameEditor) return;
-      openSettings();
+      navigation.settingsShortcut();
     });
-  }, [bridgeUnavailable, client, renameEditor]);
+  }, [client, navigation.settingsShortcut]);
   useEffect(() => {
     taskPanelOpeners.current.clear();
   }, [appState.activeTaskId]);
@@ -2443,13 +2243,6 @@ function AppContent() {
     snapshot.newTaskAdmission.available,
     appState.draftOpen,
   ]);
-  function focusPendingRequest() {
-    const requestId = activeTask?.pendingUi?.requestId;
-    if (!requestId) return;
-    const target = document.getElementById(`ui-request-${requestId}`);
-    target?.scrollIntoView({ block: "center", behavior: "smooth" });
-    window.requestAnimationFrame(() => target?.focus());
-  }
   function dismissTaskPanel(restoreFocus = true) {
     const panel = document.getElementById("task-panel");
     const focusWasInside = panel?.contains(document.activeElement) === true;
@@ -2498,7 +2291,7 @@ function AppContent() {
     const panel = document.getElementById("task-panel");
     if (panel && window.getComputedStyle(panel).position === "fixed")
       dismissTaskPanel(false);
-    window.requestAnimationFrame(focusPendingRequest);
+    window.requestAnimationFrame(navigation.focusPendingRequest);
   }
   function toggleRightPanel(opener: HTMLButtonElement) {
     if (rightPanelOpen) {
@@ -2802,82 +2595,6 @@ function AppContent() {
     }
     await refreshSnapshot().catch(() => undefined);
   }
-  function openTask(taskId: string) {
-    if (
-      snapshot.taskIndex.some((task) => task.id === taskId && task.archived)
-    ) {
-      openSettings("archived");
-      return;
-    }
-    setHandoffId(null);
-    setHandoffNotice(null);
-    pendingTaskSelection.current = null;
-    setRoute("workbench");
-    dispatchApp({ type: "task.selected", taskId });
-  }
-  function openAppPage(destination: ShellRoute) {
-    if (route === destination) return;
-    pendingTaskSelection.current = null;
-    setRoute(destination);
-  }
-  function openSettings(target: SettingsFocusTarget = "title") {
-    if (modelSetup.open) {
-      modelSetup.returnFocus.current = null;
-      modelSetup.finish();
-    }
-    if (!settingsOpen) {
-      settingsRestoreFocus.current = modelSetup.open
-        ? composer.current
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-    }
-    setSettingsFocus(target);
-    setSettingsOpen(true);
-  }
-  function closeSettings() {
-    setSettingsOpen(false);
-    window.requestAnimationFrame(() => {
-      settingsRestoreFocus.current?.focus();
-      settingsRestoreFocus.current = null;
-    });
-  }
-  // Where the person is: one object per place, replaced when the page,
-  // Settings or search changes (stores/navigation.ts).
-  const navigationPlace = useRef<NavigationPlace>({
-    route,
-    settingsOpen,
-    searchOpen,
-  });
-  if (
-    navigationPlace.current.route !== route ||
-    navigationPlace.current.settingsOpen !== settingsOpen ||
-    navigationPlace.current.searchOpen !== searchOpen
-  )
-    navigationPlace.current = { route, settingsOpen, searchOpen };
-  // The navigation features may ask for. Its implementation stays here until
-  // the navigation PR moves it to app/navigation.ts; the provided object is
-  // stable and calls the functions of the latest render.
-  const navigation = useRef<Omit<NavigationActions, "currentPlace"> | null>(
-    null,
-  );
-  navigation.current = {
-    openTask,
-    openNewTaskDraft,
-    openAppPage,
-    openSettings,
-  };
-  const navigationActions = useMemo<NavigationActions>(
-    () => ({
-      openTask: (taskId) => navigation.current?.openTask(taskId),
-      openNewTaskDraft: (projectId) =>
-        navigation.current?.openNewTaskDraft(projectId),
-      openAppPage: (route) => navigation.current?.openAppPage(route),
-      openSettings: (target) => navigation.current?.openSettings(target),
-      currentPlace: () => navigationPlace.current,
-    }),
-    [],
-  );
   function rememberHandoff(draft: HandoffDraft) {
     draftStore.set(
       { kind: "handoff", operationId: draft.operationId },
@@ -2928,7 +2645,7 @@ function AppContent() {
     [draftStore],
   );
   function showHandoffDraft(draft: HandoffDraft) {
-    pendingTaskSelection.current = null;
+    navigation.forgetPendingTask();
     pendingTaskDraftSource.current = null;
     inboxPage.closeTask();
     setHandoffNotice(null);
@@ -2936,7 +2653,7 @@ function AppContent() {
     setNewTaskApprovalOverride(null);
     setNewTaskRequestedModel(draft.model);
     dispatchApp({ type: "task.draft.opened", projectId: null });
-    setRoute("workbench");
+    navigation.showPage("workbench");
   }
   function startHandoffDraft(
     source: HandoffSource,
@@ -2973,7 +2690,7 @@ function AppContent() {
   }
   function openLinkedSession(id: string) {
     inboxPage.closeTask();
-    openTask(id);
+    navigation.openTask(id);
   }
   async function finishDraftCreation(
     draft: HandoffDraft,
@@ -3012,8 +2729,8 @@ function AppContent() {
     );
     pendingTaskDraftRetention.current.add(id);
     pendingTaskDraftSource.current = null;
-    pendingTaskSelection.current = id;
-    setRoute("workbench");
+    navigation.selectTaskWhenListed(id);
+    navigation.showPage("workbench");
     void refreshSnapshot();
   }
   async function reconcileDraft() {
@@ -3241,7 +2958,7 @@ function AppContent() {
             return;
           setNewTaskApprovalOverride(null);
           setNewTaskRequestedModel(null);
-          pendingTaskSelection.current = id;
+          navigation.selectTaskWhenListed(id);
           if (draftId)
             pendingTaskDraftSource.current = {
               taskId: id,
@@ -4001,7 +3718,7 @@ function AppContent() {
   function runSlashCommand(command: SlashCommandName) {
     switch (command) {
       case "new":
-        beginNewTask();
+        navigation.beginNewTask();
         return;
       case "compact":
         void compactTask();
@@ -4225,59 +3942,10 @@ function AppContent() {
       endTaskPendingOperation(scope, generation);
     }
   }
-  function selectSearchResult(result: SearchResult) {
-    if (!searchOpen || searchSelection !== null) return;
-    const latest = snapshotStore.get();
-    if (
-      !latest ||
-      !matchesSearchPage(latest) ||
-      !searchApp(latest, searchHostQuery).some(
-        (candidate) => candidate.key === result.key,
-      )
-    ) {
-      setSearchSelectionUnavailable(true);
-      return;
-    }
-    setSearchSelection(result.taskId);
-    openTask(result.taskId);
-  }
-  function searchFocusTarget(...targets: (HTMLElement | null)[]) {
-    return targets.find(
-      (target) =>
-        target?.isConnected &&
-        target !== document.body &&
-        !target.closest("[inert], [hidden]") &&
-        !target.matches(":disabled") &&
-        target.checkVisibility?.({ visibilityProperty: true }) !== false,
-    );
-  }
-  function restoreSearchFocus() {
-    const destination = searchFocusDestination.current;
-    const focused = document.activeElement;
-    if (
-      searchOpen ||
-      destination === "external" ||
-      (focused &&
-        focused !== document.body &&
-        !focused.closest(".search-dialog"))
-    )
-      return;
-    if (destination === "opener") {
-      searchFocusTarget(searchOpener.current, searchButton.current)?.focus({
-        preventScroll: true,
-      });
-    } else if (
-      route === "workbench" &&
-      !settingsOpen &&
-      appState.activeTaskId === destination.taskId
-    ) {
-      searchFocusTarget(taskStage.current)?.focus({ preventScroll: true });
-    }
-  }
   function handleTaskAction(task: TaskSummary, action: TaskMenuAction) {
     if (action === "rename") {
       renameComposing.current = false;
-      openTask(task.id);
+      navigation.openTask(task.id);
       setRenameEditor({ taskId: task.id, draft: task.title, message: null });
       return;
     }
@@ -4841,7 +4509,7 @@ function AppContent() {
       )}
       <SkillReadFailure scope={composerSkills} />
       <ComposerFooter
-        onOpenConnectors={() => openAppPage("mcp")}
+        onOpenConnectors={() => navigation.openAppPage("mcp")}
         contextHeader={
           handoff && (
             <>
@@ -5312,8 +4980,10 @@ function AppContent() {
           </>
         ) : null
       }
-      onSearch={openGlobalSearch}
-      onNewTask={showingNewTaskDraft || inboxOpen ? undefined : beginNewTask}
+      onSearch={navigation.openSearch}
+      onNewTask={
+        showingNewTaskDraft || inboxOpen ? undefined : navigation.beginNewTask
+      }
       newTaskDisabled={bridgeUnavailable}
       searchButtonRef={searchButton}
       taskStageRef={taskStage}
@@ -5354,7 +5024,7 @@ function AppContent() {
                 type="button"
                 variant="secondary"
                 size="sm"
-                onClick={() => openSettings("account")}
+                onClick={() => navigation.openSettings("account")}
               >
                 {t("feedback.account")}
               </Button>
@@ -5422,33 +5092,18 @@ function AppContent() {
       navigation={(dismissDrawer) => (
         <div className="primary-sidebar">
           <nav className="primary-navigation" aria-label={t("app.navigation")}>
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                type="button"
-                className="primary-navigation-item focus-ring"
-                aria-label={t("app.workbench")}
-                aria-current={route === "workbench" ? "page" : undefined}
-                onClick={() => {
-                  openAppPage("workbench");
-                  dismissDrawer();
-                }}
-              >
-                <Icon name="workbench" />
-                <span className="primary-navigation-label" aria-hidden="true">
-                  {t("app.workbench")}
-                </span>
-              </Tooltip.Trigger>
-              <Tooltip.Portal>
-                <Tooltip.Positioner side="right">
-                  <Tooltip.Popup>{t("app.workbench")}</Tooltip.Popup>
-                </Tooltip.Positioner>
-              </Tooltip.Portal>
-            </Tooltip.Root>
+            <WorkbenchNavigationItem
+              active={route === "workbench"}
+              onOpen={() => {
+                navigation.openAppPage("workbench");
+                dismissDrawer();
+              }}
+            />
             {inboxAvailable && (
               <MessageNavigationItem
                 active={inboxOpen}
                 unread={inboxUnread(snapshot.inbox)}
-                onOpen={() => openAppPage("inbox")}
+                onOpen={() => navigation.openAppPage("inbox")}
               />
             )}
             {(
@@ -5476,7 +5131,7 @@ function AppContent() {
                         : undefined
                     }
                     onClick={() => {
-                      openAppPage(
+                      navigation.openAppPage(
                         destination === "skills" && route === "mcp"
                           ? "mcp"
                           : destination,
@@ -5509,7 +5164,7 @@ function AppContent() {
             active={settingsOpen}
             disabled={bridgeUnavailable || accountBusy}
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
-            onOpenSettings={openSettings}
+            onOpenSettings={navigation.openSettings}
             onBeginLogin={account.beginLogin}
             onRetryRefresh={account.retryRefresh}
             onCancel={account.cancel}
@@ -5532,7 +5187,7 @@ function AppContent() {
                     disabled={bridgeUnavailable}
                     onClick={() => {
                       dismissDrawer();
-                      beginNewTask();
+                      navigation.beginNewTask();
                     }}
                   >
                     <Icon name="new-task" />
@@ -5602,7 +5257,7 @@ function AppContent() {
                         }
                         suppressedCompletionTaskId={suppressedCompletionTaskId}
                         onSelectTask={(id) => {
-                          openTask(id);
+                          navigation.openTask(id);
                           dismissDrawer();
                         }}
                         onTaskAction={handleTaskAction}
@@ -5618,7 +5273,7 @@ function AppContent() {
                             workspace={workspace}
                             onNewTask={() => {
                               dismissDrawer();
-                              openNewTaskDraft(workspace.id);
+                              navigation.openNewTaskDraft(workspace.id);
                             }}
                           >
                             {heading}
@@ -5792,7 +5447,7 @@ function AppContent() {
           <Settings
             snapshot={snapshot}
             focusTarget={settingsFocus}
-            onBack={closeSettings}
+            onBack={navigation.closeSettings}
             legacyImport={
               <LegacyImportSettingsRow
                 control={legacyImport}
@@ -5848,15 +5503,23 @@ function AppContent() {
           <InboxMain
             inbox={snapshot.inbox}
             controller={inboxPage}
-            onOpenConnectors={() => openAppPage("mcp")}
+            onOpenConnectors={() => navigation.openAppPage("mcp")}
           />
         </InboxHandoffProvider>
       ) : route === "skills" ? (
         <SkillsManagement
           pluginNavigation={
-            <PluginNavigation active="skills" onChange={openAppPage} />
+            <PluginNavigation
+              active="skills"
+              onChange={navigation.openAppPage}
+            />
           }
-          loading={<PluginLoadingPage active="skills" onChange={openAppPage} />}
+          loading={
+            <PluginLoadingPage
+              active="skills"
+              onChange={navigation.openAppPage}
+            />
+          }
           query={pluginQuery}
           onQuery={setPluginQuery}
           covered={settingsOpen}
@@ -5883,16 +5546,18 @@ function AppContent() {
             const next = draftWithSkillCandidate(draft, candidate);
             if (!composerDraftWithinLimits(next)) return "draft_too_large";
             newTaskDrafts.setDraft(unscopedNewTaskDraftId, next);
-            openNewTaskDraft(null);
+            navigation.openNewTaskDraft(null);
             return "opened";
           }}
         />
       ) : route === "mcp" ? (
         <McpManagement
           pluginNavigation={
-            <PluginNavigation active="mcp" onChange={openAppPage} />
+            <PluginNavigation active="mcp" onChange={navigation.openAppPage} />
           }
-          loading={<PluginLoadingPage active="mcp" onChange={openAppPage} />}
+          loading={
+            <PluginLoadingPage active="mcp" onChange={navigation.openAppPage} />
+          }
           query={pluginQuery}
           onQuery={setPluginQuery}
         />
@@ -6004,8 +5669,8 @@ function AppContent() {
                   void actOnFailedInput(taskId, operationId, true)
                 }
                 onEditInput={editRunInput}
-                onOpenSettings={openSettings}
-                onOpenConnectors={() => openAppPage("mcp")}
+                onOpenSettings={navigation.openSettings}
+                onOpenConnectors={() => navigation.openAppPage("mcp")}
                 connectorName={(namespace) =>
                   snapshot.mcp?.servers.find(
                     (server) => server.namespace === namespace,
@@ -6067,31 +5732,9 @@ function AppContent() {
       )}
       <GlobalSearch
         open={searchOpen}
-        onClosed={restoreSearchFocus}
-        selectionUnavailable={searchSelectionUnavailable}
-        query={searchQuery}
-        results={searchResults}
-        loading={
-          Boolean(searchQuery.trim()) &&
-          (!searchPage ||
-            searchPage.stale ||
-            (searchResults.length === 0 && nextSearchCursor !== null))
-        }
-        hasMore={searchResults.length > 0 && nextSearchCursor !== null}
-        onMore={
-          nextSearchCursor ? () => setSearchCursor(nextSearchCursor) : undefined
-        }
-        onFirst={
-          searchQueryReady && searchCursor
-            ? () => setSearchCursor(null)
-            : undefined
-        }
-        onQuery={(query) => {
-          setSearchSelectionUnavailable(false);
-          setSearchQuery(boundedSearchQuery(query));
-        }}
-        onClose={() => closeGlobalSearch("opener")}
-        onSelect={selectSearchResult}
+        onClosed={navigation.restoreSearchFocus}
+        {...search.dialog}
+        onClose={() => navigation.closeSearch("opener")}
       />
       <ModelSetupDialog
         open={modelSetup.dialogOpen}
@@ -6100,7 +5743,7 @@ function AppContent() {
         disabled={modelSetup.disabled}
         onClose={modelSetup.finish}
         onLogin={() => runModelSetupAction("login")}
-        onConfigure={() => openSettings("models")}
+        onConfigure={() => navigation.openSettings("models")}
       />
       <LegacyImportNotice
         control={legacyImport}
@@ -6311,7 +5954,7 @@ function AppContent() {
     </AppShell>
   );
   return (
-    <NavigationProvider value={navigationActions}>
+    <NavigationProvider value={navigation.actions}>
       <FileMenuProvider value={fileMenuHandler}>
         {shell}
         {feedbackDialog}

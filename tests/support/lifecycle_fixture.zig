@@ -3874,8 +3874,11 @@ pub const TestCompositionLimits = struct {
     per_session_control_reserved_capacity: ?usize = null,
     max_event_bytes: ?usize = null,
     max_ui_response_bytes: ?usize = null,
-    /// Counted in `default_wakes` unless a test wires its own.
-    event_ready_notifier: ?lifecycle.EventReadyNotifier = .{ .context = &default_wakes, .notify_fn = ControlWakes.eventReady },
+    /// Counted in `default_wakes` unless a test wires its own. Never
+    /// absent: a wait on Product Control counts these wakes, so a
+    /// composition whose events wake nothing leaves every such wait to its
+    /// deadline.
+    event_ready_notifier: lifecycle.EventReadyNotifier = default_event_ready_notifier,
 
     pub fn hostLimits(self: @This()) lifecycle.Limits {
         var limits = lifecycle.Limits{ .max_sessions = self.max_sessions };
@@ -4248,6 +4251,10 @@ pub fn productControlConfiguration() product_control.Configuration {
 
 /// For a configuration a test writes out in full.
 pub const default_change_notifier: product_control.ChangeNotifier = .{ .context = &default_wakes, .wake = ControlWakes.changed };
+
+/// For a composition a test writes out in full: the Agent's event
+/// readiness counted with `default_change_notifier`.
+pub const default_event_ready_notifier: lifecycle.EventReadyNotifier = .{ .context = &default_wakes, .notify_fn = ControlWakes.eventReady };
 
 /// The wakes `productControlConfiguration` and `createTestComposition` count
 /// unless a test wires its own counter. Tests in one process run one at a

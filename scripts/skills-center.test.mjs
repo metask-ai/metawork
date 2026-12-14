@@ -183,6 +183,34 @@ function render(props = {}) {
   );
 }
 
+test("skill columns follow the inner catalog width independently of the header", async () => {
+  const markup = render();
+  assert.match(
+    markup,
+    /<section class="skill-group[^"]*"[^>]*>[\s\S]*?<ul class="skill-list"/,
+  );
+  const css = await readFile(
+    join(process.cwd(), "frontend/src/index.css"),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.skills-page \.skill-group\s*\{[^}]*container:\s*skill-catalog \/ inline-size/,
+  );
+  assert.match(
+    css,
+    /\.skills-page \.skill-list\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/,
+  );
+  assert.match(
+    css,
+    /@container skill-catalog \(min-width: 620px\)\s*\{\s*\.skills-page \.skill-list\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/,
+  );
+  assert.match(
+    css,
+    /@container skills-center \(max-width: 759px\)\s*\{\s*\.skills-page \.skills-page-inner/,
+  );
+});
+
 test("Skills center renders a compact local management surface", () => {
   const markup = render();
   assert.match(markup, /<h1[^>]*tabindex="-1"[^>]*>Skills<\/h1>/);

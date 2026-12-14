@@ -3,6 +3,13 @@ export const enUS = {
   "model_picker.back": "Back to models",
   "model_picker.unknown": "Not provided",
   "model_picker.details": "Model details",
+  "model_picker.current_load": "Current load",
+  "model_picker.load.idle": "Idle",
+  "model_picker.load.normal": "Normal",
+  "model_picker.load.busy": "Busy",
+  "model_picker.load.queued": "Queued",
+  "model_picker.score": "AA score",
+  "model_picker.multiplier": "Usage multiplier",
   "model_picker.inputs": "Capabilities",
   "model_picker.text": "Text",
   "model_picker.image": "Images",
@@ -255,6 +262,8 @@ export const enUS = {
   "app.toggle_navigation": "Toggle navigation drawer",
   "app.navigation": "Primary navigation",
   "app.workbench": "Workbench",
+  "navigation.workbench_waiting":
+    "Workbench, {count} waiting for your approval",
   "app.workbench_tools": "Workbench tools",
   "inbox.title": "Messages",
   "inbox.toggle_conversations": "Toggle conversation list",
@@ -1262,7 +1271,7 @@ export const enUS = {
     "Attempt {attempt} of {max} · retrying in {delay} ms",
   "run.activity.retry_detail_now": "Attempt {attempt} of {max} · retrying now",
   "task.signal.running": "Working",
-  "task.signal.attention": "Attention",
+  "task.signal.attention": "Needs approval",
   "task.signal.failed": "Failed",
   "task.signal.interrupted": "Interrupted",
   "task.signal.completed": "New completion",
@@ -1894,11 +1903,65 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
+  "approval.reviewing":
+    "Automatic review in progress · {seconds}s. You can also decide now.",
+  "approval.reviewing_status":
+    "Automatic review in progress. You can also decide now.",
   "approval.tool_not_run": "{tool} did not run because you denied permission.",
   "approval.operation_not_run":
     "The operation did not run because you denied permission.",
   "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
   "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.review.denied":
+    "Automatic review denied {tool}, so it did not run.",
+  "approval.review.denied_operation":
+    "Automatic review denied this step, so it did not run.",
+  "approval.review.reason": "Reason: {reason}",
+  "approval.review.concern": "Review's concern: {reason}",
+  "approval.review.rejection_limit":
+    "Automatic review disagreed three times in a row, so this one was yours to decide.",
+  "approval.review.failed.unavailable":
+    "Automatic review couldn't finish and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.timeout":
+    "Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.call_failed":
+    "Automatic review was unavailable and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.invalid_response":
+    "Automatic review gave no valid decision. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.context_incomplete":
+    "Automatic review lacked the information it needs and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.capacity":
+    "Automatic review was busy and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.state_changed":
+    "Permission settings changed, so this review no longer counted.",
+  "approval.review.failed.input_changed":
+    "Automatic review hadn't yet considered your new instructions.",
+  "approval.review.failed.no_cause": "Automatic review reached no decision.",
+  "approval.review.superseded":
+    "You decided before automatic review finished; it had run {seconds}s.",
+  "approval.review.superseded_untimed":
+    "You decided before automatic review finished.",
+  "approval.review.meta": "Reviewed in {seconds}s · {tokens} tokens",
+  "approval.review.meta_no_cost": "Reviewed in {seconds}s · cost unknown",
+  "approval.policy.hard_limit":
+    "MetaWork doesn't allow writing to its own data folder, so {tool} did not run.",
+  "approval.policy.hard_limit_operation":
+    "MetaWork doesn't allow writing to its own data folder, so this step did not run.",
+  "approval.policy.denied_grant":
+    "{tool} did not run: this task remembers to deny it.",
+  "approval.policy.denied_grant_operation":
+    "This step did not run: this task remembers to deny it.",
+  "approval.handled.grant": "Allowed: this task remembers to allow it",
+  "approval.handled.user_named_host":
+    "Allowed: you named this site in this task",
+  "approval.auto_handled": "{count} handled automatically",
+  "approval.you_allowed": "You allowed {count}",
+  "approval.handled_mixed":
+    "{automatic} handled automatically, you allowed {yours}",
+  "approval.handled.reviewer": "Automatic review allowed it once",
+  "approval.handled.user_once": "You allowed it once",
+  "approval.handled.user_always":
+    "You allowed it, and this task remembers the choice",
   "approval.unattended_deadline":
     "This scheduled run is unattended: if nobody answers by {time}, this step is skipped and the run continues.",
   "approval.reviewer_note": "Reviewer’s note:",
@@ -1913,19 +1976,21 @@ export const enUS = {
   "approval.full_request": "Request information",
   "approval.hide_request": "Hide request information",
   "approval.handoff.rejection_limit":
-    "Repeated review denials require your decision for this operation. Automatic review resumes afterward.",
+    "Automatic review disagreed three times in a row, so this one is yours to decide. Automatic review resumes afterward.",
   "approval.handoff.unavailable":
-    "Automatic review could not finish. Please confirm.",
+    "Automatic review couldn't finish and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.reviewer_concern":
     "Automatic review raised a concern that needs your confirmation.",
   "approval.handoff.context_incomplete":
-    "Automatic review is missing required information. Please confirm.",
-  "approval.handoff.timeout": "Automatic review timed out. Please confirm.",
+    "Automatic review lacked the information it needs and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
+  "approval.handoff.timeout":
+    "Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.call_failed":
-    "Automatic review is temporarily unavailable. Please confirm.",
+    "Automatic review is unavailable right now and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.invalid_response":
-    "Automatic review returned no valid decision. Please confirm.",
-  "approval.handoff.capacity": "Automatic review is busy. Please confirm.",
+    "Automatic review gave no valid decision. That doesn't mean the operation is unsafe. Please confirm.",
+  "approval.handoff.capacity":
+    "Automatic review is busy and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.input_changed":
     "Automatic review has not considered your new instructions. Please confirm.",
   "approval.handoff.state_changed":
@@ -1944,6 +2009,10 @@ export const enUS = {
   "approval.scope_once": "Only this operation",
   "approval.scope_session_available":
     "The full operation details must match this request exactly.",
+  "approval.scope_command_session":
+    "The command and the Agent's description must both match this request exactly.",
+  "approval.scope_full_request":
+    "See Request information for the full content.",
   "approval.session_expiry": "Applies only to this task, never to other tasks.",
   "approval.handoff.sensitive_location":
     "This involves a sensitive location. Please confirm.",
@@ -1994,14 +2063,6 @@ export const enUS = {
     "The previous denial applied only to that request.",
   "approval.reason_policy_changed":
     "The permission policy changed after the previous decision.",
-  "approval.reason_candidate_changed":
-    "AgentCore issued a different session-rule identity for this request.",
-  "approval.reason_session_choice_unavailable":
-    "AgentCore did not offer a session-scoped choice for this request.",
-  "approval.restore_rules_invalidated":
-    "Some session rules were invalidated during restoration. MetaWork cannot tell whether they relate to this request.",
-  "approval.reason_session_grant_missed":
-    "This request matches the previous session rule, but AgentCore asked again. The earlier grant may not have been applied.",
   "approval.response_failed": "The response could not be sent. Try again.",
   "approval.response_sent": "Response sent.",
   "approval.sending": "Sending your response…",
@@ -2181,12 +2242,12 @@ export const enUS = {
     "Automatic review uses the task model and incurs additional usage charges. It is not a safety guarantee and decides only this operation. Built-in, Host and connector tools are reviewed against your task. Decisions requiring your input or review failures return to manual approval.",
   "permission.new_task.label": "Approval mode",
   "permission.new_task.help":
-    "Remembered across restarts for new Tasks. Existing conversations can change their own mode.",
+    "Remembered across restarts for new Tasks. Existing tasks can change their own mode.",
   "permission.task.label": "Approval mode",
   "permission.task.help":
-    "Shows the current mode of this conversation. Change it in the composer.",
+    "Shows this task's current mode. Change it in the composer.",
   "permission.task.full_access.help":
-    "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
+    "This task uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
   "approval.previous_policy":
     "This request uses the rules in effect before the mode changed.",
   "permission.change.live_help":
@@ -2230,9 +2291,9 @@ export const enUS = {
   "permission.change.rejection.unavailable":
     "This conversation cannot change approval mode right now. Check its recovery notice.",
   "permission.change.rejection.revision_exhausted":
-    "This conversation cannot change approval mode again.",
+    "This task can't change its approval mode again.",
   "permission.change.rejection.review_exhausted":
-    "This conversation cannot enable automatic review.",
+    "This task can't turn on automatic approval.",
   "permission.change.rejection.shutting_down":
     "MetaWork is closing. Restart before choosing.",
   "permission.menu_help":

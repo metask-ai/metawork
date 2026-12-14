@@ -1,4 +1,5 @@
 import deepseekUrl from "@lobehub/icons-static-svg/icons/deepseek.svg?url";
+import doubaoUrl from "@lobehub/icons-static-svg/icons/doubao.svg?url";
 import kimiUrl from "@lobehub/icons-static-svg/icons/kimi.svg?url";
 import minimaxUrl from "@lobehub/icons-static-svg/icons/minimax.svg?url";
 import glmUrl from "@lobehub/icons-static-svg/icons/zai.svg?url";
@@ -12,6 +13,7 @@ import { Icon } from "./Icon.tsx";
 
 const marks = {
   deepseek: deepseekUrl,
+  doubao: doubaoUrl,
   kimi: kimiUrl,
   minimax: minimaxUrl,
   glm: glmUrl,

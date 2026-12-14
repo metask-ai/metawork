@@ -1599,7 +1599,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   assert.match(projects, /Archived tasks are hidden/);
   assert.match(projects, /No tasks in this project yet/);
   assert.equal((markup.match(/aria-current="page"/g) ?? []).length, 2);
-  assert.equal((markup.match(/aria-label="Attention"/g) ?? []).length, 2);
+  assert.equal((markup.match(/aria-label="Needs approval"/g) ?? []).length, 2);
   assert.equal((markup.match(/task-notification-dot/g) ?? []).length, 2);
 
   const suppressed = renderTaskList(tasks, {
@@ -1609,7 +1609,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   });
   assert.doesNotMatch(
     suppressed,
-    /task-notification-dot|aria-label="Attention"|aria-label="Running"/,
+    /task-notification-dot|aria-label="Needs approval"|aria-label="Running"/,
   );
 });
 

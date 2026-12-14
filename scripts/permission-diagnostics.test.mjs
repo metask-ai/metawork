@@ -50,25 +50,22 @@ function record(state = "allowed_always", overrides = {}) {
   };
 }
 
-function task(previous = record(), invalidatedRules = "0") {
-  return {
-    uiHistory: [previous],
-    restorePermission: { restoredRules: "0", invalidatedRules },
-  };
+function task(previous = record()) {
+  return { uiHistory: [previous] };
 }
 
-test("identical request after the same Session grant is diagnosed as a missed grant", () => {
-  assert.equal(
-    diagnoseRepeatedPermission(task(), pending)?.reason,
-    "session_grant_missed",
-  );
-});
-
-test("one-time approval and policy changes remain explicit explanations", () => {
+test("a repeat is explained by the earlier answer when it was once only", () => {
   assert.equal(
     diagnoseRepeatedPermission(task(record("allowed_once")), pending)?.reason,
     "allowed_once",
   );
+  assert.equal(
+    diagnoseRepeatedPermission(task(record("denied")), pending)?.reason,
+    "denied_once",
+  );
+});
+
+test("a repeat after a policy change says the policy changed", () => {
   assert.equal(
     diagnoseRepeatedPermission(
       task(record("allowed_always", { policyGeneration: "6" })),
@@ -78,39 +75,26 @@ test("one-time approval and policy changes remain explicit explanations", () => 
   );
 });
 
+test("AgentCore's Session rules no longer explain a repeat: MetaWork remembers choices itself", () => {
+  // A remembered choice is MetaWork's own Task grant, which the Host applies
+  // before asking; the old Session-rule explanations would be wrong.
+  for (const candidate of [
+    pending.candidate,
+    { ruleId: "rule-b", scope: "exact_arguments" },
+    null,
+  ])
+    assert.equal(
+      diagnoseRepeatedPermission(task(), { ...pending, candidate }),
+      null,
+    );
+});
+
 test("exact_arguments changes are not mislabeled as a repeated request", () => {
   assert.equal(
-    diagnoseRepeatedPermission(task(), {
+    diagnoseRepeatedPermission(task(record("allowed_once")), {
       ...pending,
       canonicalArgumentsDigest: "digest-b",
     }),
     null,
   );
-});
-
-test("candidate changes and missing Session choices remain specific diagnostics", () => {
-  assert.equal(
-    diagnoseRepeatedPermission(task(), {
-      ...pending,
-      candidate: { ruleId: "rule-b", scope: "exact_arguments" },
-    })?.reason,
-    "candidate_changed",
-  );
-  assert.equal(
-    diagnoseRepeatedPermission(task(), { ...pending, candidate: null })?.reason,
-    "session_choice_unavailable",
-  );
-});
-
-test("aggregate restore counts never replace a particular rule diagnostic", () => {
-  const previous = record("allowed_always", {
-    requestId: "new-grant-after-restore",
-  });
-  const withRestore = diagnoseRepeatedPermission(task(previous, "1"), pending);
-  const withoutRestore = diagnoseRepeatedPermission(task(previous), pending);
-  assert.equal(withRestore.reason, "session_grant_missed");
-  assert.equal(withRestore.reason, withoutRestore.reason);
-  assert.equal(withRestore.restoreRulesInvalidated, true);
-  assert.equal(withoutRestore.restoreRulesInvalidated, false);
-  assert.equal(withRestore.previous, previous);
 });
