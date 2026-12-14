@@ -235,7 +235,6 @@ import {
   selectActiveTask,
   orderedProjects,
   pendingInputContinuation,
-  taskDisplayState,
 } from "../stores/selectors.ts";
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
@@ -2881,22 +2880,6 @@ function AppContent() {
         onRetry={() => void retryViewSynchronization()}
       />
     );
-  const currentTaskState = activeTask ? taskDisplayState(activeTask) : null;
-  const currentTaskStatus = !currentTaskState
-    ? t(newTaskDraftActive ? "task.new" : "task.open")
-    : currentTaskState.kind === "phase"
-      ? t(`task.phase.${currentTaskState.value}`)
-      : currentTaskState.kind === "compact_phase"
-        ? t(`compact.phase.${currentTaskState.value}`)
-        : currentTaskState.kind === "recovery"
-          ? t("run.preparing")
-          : currentTaskState.kind === "lifecycle"
-            ? t(`task.lifecycle.${currentTaskState.value}`)
-            : currentTaskState.kind === "archived"
-              ? t("task.archived")
-              : currentTaskState.kind === "outcome"
-                ? t(`outcome.${currentTaskState.value}`)
-                : t("task.ready");
   const connectorName = (namespace: string) =>
     snapshot.mcp?.servers.find((server) => server.namespace === namespace)
       ?.displayName ?? null;
