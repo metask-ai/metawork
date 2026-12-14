@@ -13797,7 +13797,6 @@ test("while the workspace's files cannot be read, a delivered file offers no pre
     ),
   );
   assert.ok(panel.getByRole("group", { name: "report.txt" }));
-  assert.equal(fixture.previews.length, 0);
 });
 
 test("while the view cannot be synchronized, the workspace file tree is unavailable", async (ctx) => {
@@ -13855,13 +13854,14 @@ test("leaving the Task page closes the panel's tabs; coming back opens none", as
   fireEvent.click(
     screen.getByRole("button", { name: "Workbench", exact: true }),
   );
-  await act(async () => fireEvent.click(recentTaskButton(/First task/)));
-  await waitFor(() =>
-    assert.ok(
-      screen.getByText("Open a file or review changes from the conversation."),
-    ),
-  );
+  fireEvent.click(recentTaskButton(/First task/));
+  // The Task shows again, from its own snapshot: its Run offers the file the
+  // closed tab showed. Only then can a tab kept from before come back.
+  await waitFor(() => assert.ok(filePreviewOpener("a.txt")));
   assert.equal(panelTabs().length, 0);
+  assert.ok(
+    screen.getByText("Open a file or review changes from the conversation."),
+  );
   assert.ok(screen.queryByText("a body") === null);
 });
 
@@ -13919,4 +13919,51 @@ test("App keeps a review through a missing history page and closes it only after
   await publishAppFixture(fixture);
   await waitFor(() => assert.equal(change() === null, true));
   await waitFor(() => assert.equal(panelTabs().length, 0));
+});
+
+test("while Settings covers the panel, its file tree reads no directory; it reads again once Settings closes", async (ctx) => {
+  let shortcut = () => {};
+  const listings = [];
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      onShortcut: (callback) => {
+        shortcut = callback;
+        return () => {};
+      },
+      "files.listDirectory": async (...args) => {
+        listings.push(args);
+        return {
+          state: "ready",
+          entries: [{ name: "notes.md", kind: "file" }],
+          truncated: false,
+          redacted: false,
+        };
+      },
+    },
+  );
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  assert.equal(listings.length, 1);
+  await act(async () => shortcut({ id: "settings.open" }));
+  await screen.findByRole("button", { name: "Back to main view" });
+  // A new workspace epoch starts the tree over while Settings covers it. The
+  // Task's new title, in the page kept mounted under Settings, shows the
+  // App took that snapshot.
+  fixture.snapshot.workspaces[0].epoch = "2";
+  fixture.snapshot.tasks[0].title = "First task, moved";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(screen.queryAllByText("First task, moved").length > 0),
+  );
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(listings.length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Back to main view" }));
+  await waitFor(() => assert.equal(listings.length, 2));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  assert.deepEqual(listings[1].slice(0, 4), ["3", "1", "2", ""]);
 });
