@@ -65,6 +65,19 @@ pub const Protocol = enum {
     gemini_native,
 };
 
+/// The route a binding was made on: the source identity and the wire
+/// dialect. Models answers whether a model still serves it.
+pub const Route = struct {
+    source_generation: u64,
+    protocol: Protocol,
+};
+
+/// A model as a binding names it, for Models to answer about.
+pub const BoundModel = struct {
+    target: ModelRef,
+    route: Route,
+};
+
 /// Stable identity for a MetaWork-maintained official Provider recipe. This
 /// selects configuration policy only; Agent execution still consumes the
 /// explicit Protocol and endpoint stored on the resulting Provider.

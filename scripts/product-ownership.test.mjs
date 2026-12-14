@@ -35,8 +35,10 @@ const RATCHET = {
   // G1, G8: distinct Task methods Control production code calls.
   taskMethodsCalledByControl: 188,
   // G5: lines where Control production code reads an aggregate's own field
-  // or a record nested in what a Task query returned.
-  controlInternalReads: 61,
+  // or a record nested in what a Task query returned. PR 3: Task's model
+  // facts are Models' own terms and Models answers the route, so the
+  // binding's fields and the four protocol comparisons are gone (61 -> 43).
+  controlInternalReads: 43,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication).
@@ -539,9 +541,11 @@ test("Control keeps to its counted Task methods, fields and reads (G1, G5, G8)",
   );
   assertRatchet("controlInternalReads", reads.length, describe(reads));
   // The bypass the old name-based guard missed (CR:8853 at 9ec33f29): Control
-  // compares an installed binding's protocol. It must be one of the reads.
+  // compared an installed binding's protocol. PR 3 took the binding's fields
+  // out of Task's model facts; the G5 fixture above still proves such a read
+  // is caught however it is written.
   assert.ok(
-    reads.some(
+    !reads.some(
       (read) =>
         read.file === runtime &&
         read.detail.startsWith("reads .protocol nested"),

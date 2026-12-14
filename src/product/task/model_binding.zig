@@ -185,28 +185,45 @@ pub const BindingPlan = union(enum) {
     blocked: enum { unknown_task, intent_unconfirmed, authorization, model_unavailable },
 };
 
+/// What Control asks Models and Account about a Task's model, in their own
+/// terms: never the installed binding itself, so nothing outside Task
+/// compares it (G5).
 pub const ModelFacts = struct {
-    intent: ?struct { target: models_contract.ModelRef, revision: u64 },
+    /// The intent's model, as Models names it.
+    intent: ?models_contract.ModelRef,
+    /// The intent's revision; zero without one.
+    intent_revision: u64 = 0,
     intent_pending: bool,
-    installed: ?struct {
-        target: ?models_contract.ModelRef,
-        is_metask: bool,
-        source_generation: u64,
-        protocol: models_contract.Protocol,
-    },
+    /// The model the Task's next Run uses: the intent's, else the installed
+    /// binding's.
+    next_model: ?models_contract.ModelRef,
+    /// The Task's model use is Metask's: its intent's source, else the
+    /// installed binding's.
+    uses_metask: bool,
+    /// The installed binding runs on Metask.
+    runs_on_metask: bool,
+    /// The installed binding as Models is asked about it. Null without one,
+    /// or for one Models never named.
+    installed: ?models_contract.BoundModel,
 };
 
 pub fn modelFacts(self: *const Runtime, task_id: u64) ?ModelFacts {
     const task = findConst(self, task_id) orelse return null;
+    const intent: ?models_contract.ModelRef = if (task.durable.model_intent) |value| value.modelRef() else null;
+    const execution = task.runtime.executionConst();
+    const installed_model: ?models_contract.ModelRef = if (execution) |value| value.modelRef() else null;
+    const runs_on_metask = if (execution) |value| value.isMetask() else false;
     return .{
-        .intent = if (task.durable.model_intent) |intent| .{ .target = intent.modelRef(), .revision = intent.revision } else null,
+        .intent = intent,
+        .intent_revision = if (task.durable.model_intent) |value| value.revision else 0,
         .intent_pending = task.model_intent_prepared,
-        .installed = if (task.runtime.executionConst()) |execution| .{
-            .target = execution.modelRef(),
-            .is_metask = execution.isMetask(),
-            .source_generation = execution.source_generation,
-            .protocol = execution.protocol,
-        } else null,
+        .next_model = intent orelse installed_model,
+        .uses_metask = if (intent) |value| std.mem.eql(u8, value.source_id, models_contract.metask_source_id) else runs_on_metask,
+        .runs_on_metask = runs_on_metask,
+        .installed = if (execution) |value| if (installed_model) |target| .{
+            .target = target,
+            .route = .{ .source_generation = value.source_generation, .protocol = value.protocol },
+        } else null else null,
     };
 }
 

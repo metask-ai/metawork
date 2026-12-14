@@ -409,7 +409,7 @@ test "Product ownership: Metask admissions by Account and Models are pinned (S6 
             try control.validateNewTaskModelAdmission(selection);
         try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view(), models_contract.metask_source_id));
         const select = control.selectTaskModel(3, .{
-            .expected_selection_revision = if (control.task_runtime.modelFacts(3).?.intent) |intent| intent.revision else 0,
+            .expected_selection_revision = control.task_runtime.modelFacts(3).?.intent_revision,
             .target = metask_model,
             .expected_source_generation = selection.expected_source_generation,
             .expected_catalog_generation = selection.expected_catalog_generation,
@@ -3659,19 +3659,13 @@ pub const Runtime = struct {
         while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
             const task_id = active.task_id;
             const facts = self.task_runtime.modelFacts(task_id) orelse continue;
-            if (!runsOnMetask(facts)) continue;
+            if (!facts.runs_on_metask) continue;
             switch (active.operation) {
                 .run => |run_id| self.stopRun(task_id, run_id, .account_logout) catch {},
                 .compact => |operation_id| self.stopCompact(task_id, operation_id, .account_logout) catch {},
                 .none, .restore => {},
             }
         }
-    }
-
-    /// What the Task is running on now. A model chosen for its next turn
-    /// does not move the Run or the compaction underway.
-    fn runsOnMetask(facts: task_runtime.Runtime.ModelFacts) bool {
-        return if (facts.installed) |installed| installed.is_metask else false;
     }
 
     pub fn runningTaskCount(self: *const Runtime) usize {
@@ -3689,7 +3683,7 @@ pub const Runtime = struct {
         var cursor: task_runtime.Runtime.OperationCursor = .{};
         while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
             const facts = self.task_runtime.modelFacts(active.task_id) orelse continue;
-            if (!runsOnMetask(facts)) continue;
+            if (!facts.runs_on_metask) continue;
             switch (active.operation) {
                 .run, .compact => count += 1,
                 .none, .restore => {},
@@ -5147,10 +5141,7 @@ pub const Runtime = struct {
                 self.allocator,
                 skill.skill_id,
             );
-        var source = (self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var source = (try resolveError(self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation))) orelse return error.ExecutionUnavailable;
         defer source.deinit();
         const credential_generation = source.input().credential_generation;
         const generation = self.nextExecutionGeneration(self.executionGeneration()) catch return error.ExecutionUnavailable;
@@ -5437,12 +5428,11 @@ pub const Runtime = struct {
         const target_current: ?bool = if (scope.target) |target| current: {
             const facts = self.task_runtime.modelFacts(task_id) orelse break :current false;
             const intent = facts.intent orelse break :current false;
-            // Metask use requires a current Account authorization; `exact`
-            // answers for the generations.
-            if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id))
+            // Metask use requires a current Account authorization; Models
+            // answers for the generations and the wire dialect.
+            if (facts.uses_metask)
                 self.validateTaskMetaskAuthorization(task_id) catch break :current false;
-            const found = self.custom_providers.exact(intent.target, target.source_generation, target.catalog_generation) orelse break :current false;
-            break :current found.target.protocol == target.protocol;
+            break :current self.custom_providers.exactRoute(intent, .{ .source_generation = target.source_generation, .protocol = target.protocol }, target.catalog_generation) != null;
         } else null;
         return .{
             .shutting_down = self.shutting_down,
@@ -5980,13 +5970,7 @@ pub const Runtime = struct {
     /// The effort Models remembers for the model a Task's next Run uses.
     fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        const target = if (facts.intent) |intent|
-            intent.target
-        else if (facts.installed) |installed|
-            installed.target orelse return null
-        else
-            return null;
-        return self.custom_providers.reasoningEffortToApply(target);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -8068,9 +8052,9 @@ pub const Runtime = struct {
     /// unknown Task.
     pub fn taskBindingFacts(self: *Runtime, task_id: u64, use: ?account_contract.Authorization.Use) ?task_runtime.Runtime.BindingFacts {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        const credential_generation = if (usesMetask(facts)) self.admittedMetaskGeneration(use) orelse
+        const credential_generation = if (facts.uses_metask) self.admittedMetaskGeneration(use) orelse
             return .{ .authorized = false } else 0;
-        const target = if (facts.intent) |intent| switch (self.custom_providers.lookup(intent.target, .current)) {
+        const target = if (facts.intent) |intent| switch (self.custom_providers.lookup(intent, .current)) {
             .present => |found| found.target,
             .source_changed, .not_ready, .missing => null,
         } else null;
@@ -8088,26 +8072,25 @@ pub const Runtime = struct {
         const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
         const intent = facts.intent orelse return error.ExecutionUnavailable;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (self.custom_providers.resolveModel(intent.target, authority.source_generation, authority.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         try self.registerTaskCredential(candidate.input().projectedKey());
         return candidate;
     }
 
-    fn usesMetask(facts: task_runtime.Runtime.ModelFacts) bool {
-        if (facts.intent) |intent| return std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id);
-        return if (facts.installed) |installed| installed.is_metask else false;
-    }
-
+    /// Whether a Task's installed binding may go on: Models still serves
+    /// its model on the route it was bound to.
     fn installedModelAvailable(self: *Runtime, facts: task_runtime.Runtime.ModelFacts) bool {
         const installed = facts.installed orelse return false;
-        const target = installed.target orelse return false;
-        return switch (self.custom_providers.lookup(target, .{ .bound = installed.source_generation })) {
-            .present => |found| found.target.protocol == installed.protocol,
-            .source_changed, .not_ready, .missing => false,
+        return self.custom_providers.lookupBound(installed) == .present;
+    }
+
+    /// What resolving a model reports: an allocation failure, or the model
+    /// is not available now. Every Models error is named.
+    fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
+        return result catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.ExecutionUnavailable,
         };
     }
 
@@ -8116,16 +8099,16 @@ pub const Runtime = struct {
         const intent = facts.intent orelse return null;
         // Metask use requires a current Account authorization.
         // Independent Custom Providers do not inherit that Account gate.
-        if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id)) {
+        if (facts.uses_metask) {
             self.validateTaskMetaskAuthorization(task_id) catch return null;
         }
-        const found = switch (self.custom_providers.lookup(intent.target, .current)) {
+        const found = switch (self.custom_providers.lookup(intent, .current)) {
             .present => |value| value,
             .source_changed, .not_ready, .missing => return null,
         };
         return .{
-            .source_id = intent.target.source_id,
-            .selection_revision = intent.revision,
+            .source_id = found.target.source_id,
+            .selection_revision = facts.intent_revision,
             .source_generation = found.target.source_generation,
             .catalog_generation = found.catalog_generation,
         };
@@ -8161,10 +8144,7 @@ pub const Runtime = struct {
         };
         const intent = self.task_runtime.modelFacts(task_id).?.intent.?;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (self.custom_providers.resolveModel(intent.target, authority.source_generation, authority.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         const input = candidate.input();
         try self.prepareTaskCredential(input.projectedKey());
@@ -8307,28 +8287,26 @@ pub const Runtime = struct {
             // yet; a renewal leaves the catalog as it is.
             _ = self.admittedMetaskGeneration(use) orelse return .catalog_loading;
         }
-        return switch (self.custom_providers.lookup(binding.model_ref, .{ .bound = binding.source_generation })) {
+        return switch (self.custom_providers.lookup(binding.model_ref, .{ .route = .{ .source_generation = binding.source_generation, .protocol = binding.protocol } })) {
             .not_ready => .catalog_loading,
-            // A Metask source is one account: another account's catalog is
-            // current. A Custom Provider's new key or endpoint never returns.
-            .source_changed => if (metask) .{ .hold = .other_account } else .stop,
+            // Models says whether the source's new identity lasts: then the
+            // plan stops; otherwise it holds for the bound one to return.
+            .source_changed => if (models_aggregate.Runtime.sourceChangeLasts(binding.model_ref)) .stop else .{ .hold = .other_account },
+            // Gone, or now on another wire dialect.
             .missing => .skip,
-            .present => |found| if (found.target.protocol != binding.protocol)
-                .skip
-            else
-                .{ .run = found.catalog_generation },
+            .present => |found| .{ .run = found.catalog_generation },
         };
     }
 
     /// The launch resolves what the due-time judgment admitted, without
     /// judging again.
     fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) Error!void {
-        var candidate = (self.custom_providers.resolveModel(input.model_ref, input.source_generation, input.catalog_generation) catch |err| switch (err) {
+        var candidate = (self.custom_providers.resolveRoute(input.model_ref, .{ .source_generation = input.source_generation, .protocol = input.protocol }, input.catalog_generation) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
+            error.ProtocolChanged => return error.ExecutionGenerationMismatch,
+            error.InvalidProvider, error.CredentialStoreUnavailable => return error.ExecutionUnavailable,
         }) orelse return error.ExecutionUnavailable;
         defer candidate.deinit();
-        if (candidate.input().target.protocol != input.protocol) return error.ExecutionGenerationMismatch;
     }
 
     pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
@@ -10453,7 +10431,7 @@ pub const Runtime = struct {
     /// A Task is not bound to a login: any current login admits it.
     fn validateTaskMetaskAuthorization(self: *Runtime, task_id: u64) Error!void {
         const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
-        if (usesMetask(facts)) try self.checkMetaskAuthorization(models_contract.metask_source_id);
+        if (facts.uses_metask) try self.checkMetaskAuthorization(models_contract.metask_source_id);
     }
 
     pub fn setImageRunPreparation(self: *Runtime, preparation: ?control_ports.ImageRunPreparation) void {
@@ -10462,7 +10440,7 @@ pub const Runtime = struct {
 
     /// Where Models reads the Metask credential of the moment when it resolves.
     pub fn setMetaskCredentials(self: *Runtime, credentials: ?models_ports.MetaskCredentials) void {
-        self.custom_providers.metask_credentials = credentials;
+        self.custom_providers.setMetaskCredentials(credentials);
     }
 
     pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.VideoRunPreparation) void {
