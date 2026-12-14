@@ -1,8 +1,10 @@
 //! The Office requests Runs raised, carried from LoadOfficeDependencies'
 //! callback thread to the main thread, where Control hands each to its Task.
-//! A callback never waits for the main thread: when the lock is taken or
-//! the box is full, the request is dropped. The model still has its status;
-//! only the card is missing, until the user asks again.
+//! A callback never waits for the main thread's work: the main thread holds
+//! the lock only to copy what is queued, so a callback that finds it taken
+//! waits that long and no longer. Only a full box drops a request; the model
+//! still has its status, and only the card is missing, until the user asks
+//! again.
 const std = @import("std");
 
 /// The Run that found the component not ready while someone could answer.
@@ -18,7 +20,7 @@ pub const Mailbox = struct {
 
     /// Any thread. False when the request was not kept.
     pub fn tryPut(self: *Mailbox, io: std.Io, request: Request) bool {
-        if (!self.mutex.tryLock()) return false;
+        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closed) return false;
         // A Run that asks again raises the same request.
@@ -67,11 +69,27 @@ test "the Office handoff keeps each Run's request once, in order, until it is fu
     try std.testing.expect(!box.tryPut(io, .{ .task_id = 1, .run_id = 2 }));
 }
 
-test "the Office handoff never waits for a holder of its lock" {
+test "the Office handoff keeps every request callbacks put while the main thread takes" {
     const io = std.testing.io;
     var box: Mailbox = .{};
-    box.mutex.lockUncancelable(io);
-    try std.testing.expect(!box.tryPut(io, .{ .task_id = 1, .run_id = 2 }));
-    box.mutex.unlock(io);
-    try std.testing.expect(box.tryPut(io, .{ .task_id = 1, .run_id = 2 }));
+    const Callback = struct {
+        fn run(target: *Mailbox, task_id: u64) void {
+            for (0..2) |run_id| std.debug.assert(target.tryPut(std.testing.io, .{ .task_id = task_id, .run_id = run_id + 1 }));
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Callback.run, .{ &box, index + 1 });
+    var seen: [8][2]bool = @splat(@splat(false));
+    var out: [capacity]Request = undefined;
+    var total: usize = 0;
+    while (total < 16) {
+        for (box.take(io, &out)) |request| {
+            seen[request.task_id - 1][request.run_id - 1] = true;
+            total += 1;
+        }
+        try std.Thread.yield();
+    }
+    for (threads) |thread| thread.join();
+    for (seen) |runs| for (runs) |kept| try std.testing.expect(kept);
+    try std.testing.expectEqual(@as(usize, 0), box.take(io, &out).len);
 }

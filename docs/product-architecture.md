@@ -310,7 +310,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 ##### 首次创作的下载确认
 
-`LoadOfficeDependencies` 的答案在 Product 准备一轮的 Office 效果时冻结（`src/product/control/file_readers.zig`）：组件就绪时为解释器绝对路径与组件版本，否则为阶段与原因，并按这一轮的 `permission_interaction` 记下是否有人回答。回调线程只读这份冻结值，不碰 Product 状态，不等主线程。冻结值可能过时（本轮期间组件在别处装好）：模型拿到的是未就绪，卡片显示的是实时状态，多一次点击，不出错。有人回答且未就绪时，回调把 `(task, run)` 非阻塞地放进 Control 持有的交接信箱（`control/office_handoff.zig`）并唤醒主线程；拿不到锁或信箱已满就丢弃，模型仍得到状态。
+`LoadOfficeDependencies` 的答案在 Product 准备一轮的 Office 效果时冻结（`src/product/control/file_readers.zig`）：组件就绪时为解释器绝对路径与组件版本，否则为阶段与原因，并按这一轮的 `permission_interaction` 记下是否有人回答。回调线程只读这份冻结值，不碰 Product 状态，不等主线程。冻结值可能过时（本轮期间组件在别处装好）：模型拿到的是未就绪，卡片显示的是实时状态，多一次点击，不出错。有人回答且未就绪时，回调把 `(task, run)` 放进 Control 持有的交接信箱（`control/office_handoff.zig`）并唤醒主线程；主线程持锁只为复制已排队的请求，所以回调不等主线程的工作，信箱已满才丢弃，模型仍得到状态。
 
 请求属于 Task（`src/product/task/office_request.zig`），只在内存：哪一轮发起，状态为未答复、已拒绝或已继续。Control 在每次生命周期 pass 排空信箱，把请求交给 Task；Task 只为最新一轮保留请求，同一轮再次发起不改变已有答复。请求有效的条件由 Task 判断：是最新一轮的、未答复，Task 打开、未归档、未在删除，且没有等待中的输入；新消息、归档、删除使它立即失效。拒绝要求组件不在忙。继续要求组件就绪、发起的那一轮正常完成、Task 空闲；Task 在同一步里把 Renderer 给出的句子当作普通输入接收（与发送消息相同的检查，操作以该轮命名）并标为已继续，接收失败时状态不变，所以第二次继续看到的是已继续。组件的事实（是否就绪、是否在忙）由 Control 按值交给 Task。
 

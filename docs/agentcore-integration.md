@@ -187,7 +187,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 工具结果 JSON 最多 32 KiB，按整个结果的字节分页。单位不跨页，只有空页也放不下的单位才按单元格或片段续读，长文本按 UTF-8 边界切开。`nextCursor` 绑定路径、文件身份以及 sheet、range、find、limit，参数不同或应用重启后返回 `invalid_cursor`，源文件变化返回 `source_changed`，两者都不带游标重读。Core 不按 schema 校验参数，Host 严格解析并限定各参数长度。未通过权限检查、找不到工作表、损坏、加密或超过资源上限均返回分类失败，失败 JSON 带一句固定的下一步说明。文档文字只出现在 JSON 字符串值里。
 
-`LoadOfficeDependencies` 不接收参数，回答本轮开始时 Product 冻结的 Office Python 组件状态：就绪时为解释器绝对路径与组件版本，否则为阶段（未安装且有人回答时为 `awaiting_confirmation`）及失败原因；这一轮无人回答（定时任务的一轮）且未就绪时为 `unattended`。它与 `ReadOffice` 共用本轮的 Office 效果：执行进程经回调 `office_dependencies` 交回 UI 进程作答，Run id 只由 Session 给出。回调只读冻结值，不等主线程；有人回答且未就绪时，非阻塞地把请求交给 Product Control 的信箱并唤醒主线程，拿不到锁或信箱已满就丢弃请求，模型仍得到状态。本轮没有 Office 效果或正在结束时返回 Host 失败，不带正文。
+`LoadOfficeDependencies` 不接收参数，回答本轮开始时 Product 冻结的 Office Python 组件状态：就绪时为解释器绝对路径与组件版本，否则为阶段（未安装且有人回答时为 `awaiting_confirmation`）及失败原因；这一轮无人回答（定时任务的一轮）且未就绪时为 `unattended`。它与 `ReadOffice` 共用本轮的 Office 效果：执行进程经回调 `office_dependencies` 交回 UI 进程作答，Run id 只由 Session 给出。回调只读冻结值，不等主线程；有人回答且未就绪时，把请求交给 Product Control 的信箱并唤醒主线程；主线程持锁只为复制已排队的请求，回调最多等这么久，信箱已满才丢弃请求，模型仍得到状态。本轮没有 Office 效果或正在结束时返回 Host 失败，不带正文。
 
 新建和恢复 Session 均显式传入同一 Host 固定规则：读取、搜索、抓取与 Host 读取送进判断，数据目录的写入拒绝，另单独放行 `LoadOfficeDependencies`。首次恢复旧策略的 checkpoint 时，Core 可能报告 `degraded / policy_changed`。Product 通过 `restorePermission` 保留 Core 报告的恢复和失效计数。
 
