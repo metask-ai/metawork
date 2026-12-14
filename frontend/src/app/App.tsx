@@ -145,6 +145,7 @@ import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
 import { findRunFileReference } from "../stores/run-file-references.ts";
+import { KnowledgePage } from "../features/knowledge/KnowledgePage.tsx";
 import { TaskPanel } from "../features/task-panel/TaskPanel.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
@@ -1374,7 +1375,7 @@ function AppContent() {
     panelTask?.id ?? null,
     panelWorkspace?.id ?? null,
     panelWorkspace?.epoch ?? null,
-    rightPanelOpen && fileTreeOpen && !settingsOpen,
+    rightPanelOpen && fileTreeOpen && !settingsOpen && route !== "knowledge",
     useCallback(
       (
         taskId: string,
@@ -4898,13 +4899,15 @@ function AppContent() {
       taskTitle={
         settingsOpen
           ? t("settings.title")
-          : route === "skills"
-            ? t("plugins.title")
-            : route === "mcp"
+          : route === "knowledge"
+            ? t("knowledge.title")
+            : route === "skills"
               ? t("plugins.title")
-              : route === "scheduled-tasks"
-                ? t("scheduled.title")
-                : activeTaskTitle
+              : route === "mcp"
+                ? t("plugins.title")
+                : route === "scheduled-tasks"
+                  ? t("scheduled.title")
+                  : activeTaskTitle
       }
       contextVisible={
         !settingsOpen && route === "workbench" && activeTask !== null
@@ -5122,6 +5125,7 @@ function AppContent() {
             )}
             {(
               [
+                ["knowledge", "knowledge.title", "book"],
                 ["skills", "plugins.title", "skills"],
                 ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
               ] as const
@@ -5189,7 +5193,10 @@ function AppContent() {
       )}
       leftPanelKind={inboxOpen ? "conversations" : "tasks"}
       left={
-        route === "skills" || route === "mcp" || route === "scheduled-tasks"
+        route === "knowledge" ||
+        route === "skills" ||
+        route === "mcp" ||
+        route === "scheduled-tasks"
           ? null
           : (dismissDrawer) => (
               <div className="sidebar-primary">
@@ -5305,13 +5312,15 @@ function AppContent() {
               </div>
             )
       }
-      rightPanelOpen={rightPanelOpen && !settingsOpen && !inboxOpen}
+      rightPanelOpen={
+        rightPanelOpen && !settingsOpen && !inboxOpen && route !== "knowledge"
+      }
       rightPanelToggleRef={taskPanelToggle}
       onTaskStageExposureChange={setTaskStageExposed}
-      onToggleRightPanel={toggleRightPanel}
+      onToggleRightPanel={route === "knowledge" ? undefined : toggleRightPanel}
       onDismissRightPanel={dismissTaskPanel}
       rightPanel={
-        !settingsOpen && !inboxOpen ? (
+        !settingsOpen && !inboxOpen && route !== "knowledge" ? (
           <TaskPanel
             title={panelTitle}
             fileTreeOpen={fileTreeOpen}
@@ -5489,7 +5498,9 @@ function AppContent() {
         ) : null
       }
     >
-      {inboxOpen ? (
+      {route === "knowledge" ? (
+        <KnowledgePage />
+      ) : inboxOpen ? (
         <InboxHandoffProvider
           client={client}
           account={snapshot.inbox.accountScope}
