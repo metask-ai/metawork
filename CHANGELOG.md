@@ -8,7 +8,7 @@
 
 ### Added
 
-- MCP 工具按服务器的声明决定问不问：Agent 的 connector 旁读 `tools/list` 响应（照原样交给 AgentCore），按服务器记下每个工具的 `readOnlyHint`、`destructiveHint` 和规范化后的定义指纹（`src/agent/mcp/tool_observation.zig`）；一次列表结束才替换；交换失败保留旧表，收到却留不下来的列表清空观察。工具的 `permission_binding` 随 catalog 和 selection 过执行链路，执行进程里的 Session 才认得出请求是哪个服务器的工具。声明只读（`destructiveHint` 没写或为 `false`）的工具，在 AgentCore 按模式询问、参数没写到敏感位置时不再出卡片，只记调试日志；显式声明破坏性的每次都问，不提供「记住」，也不被记住的允许放行。其余照旧问。
+- MCP 工具按服务器的声明决定问不问：Agent 的 connector 旁读 `tools/list` 响应（照原样交给 AgentCore），按服务器记下每个工具的 `readOnlyHint`、`destructiveHint` 和规范化后的定义指纹（`src/agent/mcp/tool_observation.zig`）；一次列表结束才替换；交换失败保留旧表，收到却留不下来的列表清空观察。工具的 `permission_binding` 随 catalog 和 selection 过执行链路，执行进程里的 Session 才认得出请求是哪个服务器的工具。声明只读（`destructiveHint` 没写或为 `false`）的工具，在 AgentCore 按模式询问、参数没写到敏感位置时不再出卡片，只记调试日志；参数写到敏感位置的（解码不了的也算），任何模式都交给人，自动审核模式下不送审核器，卡片写明敏感位置。显式声明破坏性的每次都问，不提供「记住」，也不被记住的允许放行。其余照旧问。
 
 ### Changed
 

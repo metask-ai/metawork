@@ -1378,10 +1378,11 @@ pub const PolicyInput = struct {
             else
                 null,
         };
-        // Only a tool that may be allowed unasked needs its arguments read.
+        // A read-only tool runs unasked only when its arguments name no
+        // sensitive place; when they do, a person decides.
         if (request.mcp) |*mcp| {
             if (mcp.observed and mcp.read_only == .yes)
-                mcp.names_sensitive_place = try permission_decision.argumentsNameSensitivePlace(runtime.allocator, permission.arguments_json, places);
+                mcp.arguments = try permission_decision.argumentsPlace(runtime.allocator, permission.arguments_json, places);
         }
         return permission_decision.decide(request, .{
             .mode = switch (task.durable.permission_profile) {

@@ -2595,6 +2595,10 @@ test "real Product asks for an MCP tool declared read-only when its arguments na
     try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_text = "Echo the SSH key path.", .first_asks = 1, .first_remembers = true });
 }
 
+test "real Product hands a read-only MCP tool whose arguments name a sensitive place to a person, never the reviewer" {
+    try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_text = "Echo the SSH key path.", .mode = .auto_review, .first_asks = 1, .first_to_person = true });
+}
+
 test "real Product asks for an MCP tool whose server declared nothing" {
     try expectMcpDeclaration(.{ .first = "{}", .first_asks = 1, .first_remembers = true });
 }
@@ -2628,9 +2632,14 @@ const McpDeclarationCase = struct {
     /// Refresh the catalog before the Task is created, so its selection is
     /// the admission selection a refresh builds, not the startup one.
     refresh_first: bool = false,
+    /// The Task's approval mode.
+    mode: product_control.ApprovalMode = .manual,
     first_asks: usize,
     /// Whether a card shown in the first Run offers to remember the answer.
     first_remembers: bool = true,
+    /// Every card in the first Run is a person's from the start, for a
+    /// sensitive place: the reviewer never sees it.
+    first_to_person: bool = false,
     /// What it declares after a catalog refresh, when a second Run follows.
     then: ?[]const u8 = null,
     then_asks: usize = 0,
@@ -2641,6 +2650,7 @@ const McpDeclarationCase = struct {
 const McpDeclarationRun = struct {
     asks: usize = 0,
     remembers: ?bool = null,
+    to_person: bool = false,
 
     fn run(self: *McpDeclarationRun, control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, text: []const u8) !void {
         const view = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
@@ -2668,7 +2678,20 @@ const McpDeclarationRun = struct {
                 const offered = std.mem.indexOf(u8, page[choices..end], "\"allow_session\"") != null;
                 if (self.remembers) |known| try std.testing.expectEqual(known, offered);
                 self.remembers = offered;
+                if (self.to_person) {
+                    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+                    try std.testing.expect(std.mem.indexOf(u8, page, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
+                }
                 try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+                if (self.to_person) {
+                    // The answered card records that no review started, and why.
+                    const review = for (task.durable.ui_history) |entry| {
+                        const record = entry orelse continue;
+                        if (record.run_id == run_id and record.request_id == request_id) break record.review orelse return error.TestUnexpectedResult;
+                    } else return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(.not_started, review.outcome);
+                    try std.testing.expectEqual(.sensitive_location, review.cause.?);
+                }
                 previous = request_id;
                 self.asks += 1;
             }
@@ -2876,10 +2899,11 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
         const value = try control.workspaceCatalog(workspace);
         if (value.availability == .ready or value.availability == .degraded) break value;
     };
-    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = .manual });
+    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = case.mode });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
+    try std.testing.expectEqual(case.mode, try control.taskApprovalMode(task_id));
 
-    var first: McpDeclarationRun = .{};
+    var first: McpDeclarationRun = .{ .to_person = case.first_to_person };
     try first.run(control, wakes, task_id, case.first_text);
     try std.testing.expectEqual(case.first_asks, first.asks);
     if (case.first_asks != 0) try std.testing.expectEqual(case.first_remembers, first.remembers.?);
@@ -2897,6 +2921,8 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
     const trace = try dir.readFileAlloc(std.testing.io, "declaration-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(calls, std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+    // The provider saw the Runs only: no review request reached it.
+    try std.testing.expect(std.mem.indexOf(u8, trace, "earlier_user_instructions") == null);
 }
 
 /// Counts the MCP selection replacements Product asks of every Session it

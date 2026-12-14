@@ -107,9 +107,19 @@ pub const Mcp = struct {
     /// its safety ceiling or an explicit rule, which a declaration must not
     /// answer.
     asked_by_mode: bool = false,
-    /// A string the arguments decode to names a sensitive place
-    /// (`argumentsNameSensitivePlace`). A person decides those reads.
-    names_sensitive_place: bool = false,
+    /// What the arguments name (`argumentsPlace`). A person decides a call
+    /// whose arguments name a sensitive place, or cannot be read; the
+    /// reviewer is not asked.
+    arguments: ArgumentsPlace = .none,
+};
+
+/// What MCP arguments name, as `argumentsPlace` reads them.
+pub const ArgumentsPlace = union(enum) {
+    /// No sensitive place, or the arguments were not read.
+    none,
+    place: sensitive.Id,
+    /// The arguments do not decode, or nest deeper than MetaWork reads.
+    unreadable,
 };
 
 /// What MetaWork reads of an MCP request: the Agent's facts, and whether
@@ -143,46 +153,48 @@ fn definitionDigest(digest: []const u8) bool {
     return true;
 }
 
-/// Deepest nesting of arguments this module reads; deeper counts as naming.
+/// Deepest nesting of arguments this module reads; deeper is unreadable.
 const max_argument_depth: usize = 64;
 
-/// Whether any key or string MCP arguments decode to names a sensitive
-/// place: by the words a command naming one contains, or as an absolute path
-/// in a place or above one. Arguments that do not decode count as naming one.
-/// Like the command words, it reads text only: a path built another way is
-/// not seen.
-pub fn argumentsNameSensitivePlace(allocator: std.mem.Allocator, arguments_json: []const u8, roots: sensitive.Roots) std.mem.Allocator.Error!bool {
+/// The first sensitive place a key or string MCP arguments decode to names:
+/// by the words a command naming one contains, or as an absolute path in a
+/// place or above one. Like the command words, it reads text only: a path
+/// built another way is not seen.
+pub fn argumentsPlace(allocator: std.mem.Allocator, arguments_json: []const u8, roots: sensitive.Roots) std.mem.Allocator.Error!ArgumentsPlace {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else true;
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unreadable;
     defer parsed.deinit();
-    return valueNamesPlace(parsed.value, roots, sensitive.currentPlatform(), 0);
+    return valuePlace(parsed.value, roots, sensitive.currentPlatform(), 0);
 }
 
-fn valueNamesPlace(value: std.json.Value, roots: sensitive.Roots, platform: ?sensitive.Platform, depth: usize) bool {
-    if (depth > max_argument_depth) return true;
+fn valuePlace(value: std.json.Value, roots: sensitive.Roots, platform: ?sensitive.Platform, depth: usize) ArgumentsPlace {
+    if (depth > max_argument_depth) return .unreadable;
     switch (value) {
-        .string => |text| return textNamesPlace(text, roots, platform),
+        .string => |text| if (textPlace(text, roots, platform)) |place| return .{ .place = place },
         .array => |array| for (array.items) |item| {
-            if (valueNamesPlace(item, roots, platform, depth + 1)) return true;
+            const found = valuePlace(item, roots, platform, depth + 1);
+            if (found != .none) return found;
         },
         .object => |object| {
             var entries = object.iterator();
             while (entries.next()) |entry| {
-                if (textNamesPlace(entry.key_ptr.*, roots, platform) or valueNamesPlace(entry.value_ptr.*, roots, platform, depth + 1)) return true;
+                if (textPlace(entry.key_ptr.*, roots, platform)) |place| return .{ .place = place };
+                const found = valuePlace(entry.value_ptr.*, roots, platform, depth + 1);
+                if (found != .none) return found;
             }
         },
         else => {},
     }
-    return false;
+    return .none;
 }
 
-fn textNamesPlace(text: []const u8, roots: sensitive.Roots, platform: ?sensitive.Platform) bool {
-    if (platform) |value| if (sensitive.commandPlace(value, text) != null) return true;
+fn textPlace(text: []const u8, roots: sensitive.Roots, platform: ?sensitive.Platform) ?sensitive.Id {
+    if (platform) |value| if (sensitive.commandPlace(value, text)) |place| return place;
     var buffer: [4096]u8 = undefined;
-    const key = pathKey(&buffer, text, null, .{}) orelse return false;
-    return sensitive.reachedBySearch(roots, key) != null;
+    const key = pathKey(&buffer, text, null, .{}) orelse return null;
+    return sensitive.reachedBySearch(roots, key);
 }
 
 pub const Request = struct {
@@ -277,17 +289,26 @@ pub fn decide(request: Request, facts: Facts) Outcome {
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
     if (request.read) |read| return decideRead(read, facts);
     if (request.fetch) |fetch| return decideFetch(fetch, facts);
+    // A person decides, in every mode, what a command or an MCP tool's
+    // arguments name.
     const command: Ask = if (request.command_place) |place|
         .{ .reason = .{ .sensitive_command = place }, .reviewable = false }
-    else
-        .{};
+    else if (request.mcp) |mcp| switch (mcp.arguments) {
+        .none => .{},
+        .place => |place| .{ .reason = .{ .sensitive_location = place }, .reviewable = false },
+        .unreadable => .{ .reviewable = false },
+    } else .{};
     if (facts.mode == .full_access) return .{ .ask = command };
     if (request.mcp) |mcp| if (mcp.observed) {
         // A tool declared both read-only and destructive says nothing
         // MetaWork can rely on, and is asked about as declared destructive.
-        if (mcp.destructive == .yes) return .{ .ask = .{ .rememberable = false } };
+        if (mcp.destructive == .yes) {
+            var ask = command;
+            ask.rememberable = false;
+            return .{ .ask = ask };
+        }
         const not_destructive = mcp.destructive == .absent or mcp.destructive == .no;
-        if (mcp.read_only == .yes and not_destructive and mcp.asked_by_mode and !mcp.names_sensitive_place)
+        if (mcp.read_only == .yes and not_destructive and mcp.asked_by_mode and mcp.arguments == .none)
             return .{ .allow = .read_only_tool };
     };
     if (request.hard_to_undo) return .{ .ask = command };
@@ -763,10 +784,27 @@ test "an MCP tool its server declared read-only is allowed; anything else declar
         .{ .observed = false, .read_only = .yes, .asked_by_mode = true },
         // AgentCore's safety ceiling or an explicit rule asked, not its mode.
         .{ .observed = true, .read_only = .yes, .asked_by_mode = false },
-        // The arguments name a sensitive place.
-        .{ .observed = true, .read_only = .yes, .asked_by_mode = true, .names_sensitive_place = true },
     }) |mcp| try testing.expectEqual(asked, decide(testMcp(mcp), facts));
     try testing.expectEqual(asked, decide(testMcp(null), facts));
+}
+
+test "a read-only MCP tool whose arguments name a sensitive place goes to a person, in every mode" {
+    const grants = [_]Grant{.{ .id = 1, .effect = .allow, .kind = .exact_call, .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .key = "dd" }};
+    for ([_]Mode{ .approval_required, .full_access }) |mode| {
+        const named = decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = mode });
+        try testing.expectEqual(sensitive.Id.ssh, named.ask.reason.?.sensitive_location);
+        try testing.expect(!named.ask.reviewable);
+        try testing.expect(named.ask.rememberable);
+        const unreadable = decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .unreadable }), .{ .mode = mode });
+        try testing.expect(unreadable.ask.reason == null);
+        try testing.expect(!unreadable.ask.reviewable);
+    }
+    // Declared destructive too: still a person's, and never remembered.
+    const destructive = decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = .approval_required });
+    try testing.expect(!destructive.ask.reviewable);
+    try testing.expect(!destructive.ask.rememberable);
+    // The same call remembered for the Task still answers outside full access.
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = .approval_required, .grants = &grants }));
 }
 
 test "an MCP request is observed only with a definition digest MetaWork can key by" {
@@ -800,26 +838,28 @@ test "MCP arguments name a sensitive place by its words, or by an absolute path 
     } };
     const home = if (windows_paths) "C:/Users/Me" else "/users/me";
     const data = if (windows_paths) "C:/Data/Workbench/x.sqlite" else "/data/workbench/x.sqlite";
-    const named = [_][]const u8{
+    const Named = struct { []const u8, sensitive.Id };
+    const named = [_]Named{
         // Words a command naming the place would contain.
-        "{\"path\":\"~/.ssh/id_rsa\"}",
-        "{\"options\":{\"paths\":[\"notes.txt\",\"~/.aws/credentials\"]}}",
-        "{\"~/.ssh/config\":true}",
+        .{ "{\"path\":\"~/.ssh/id_rsa\"}", .ssh },
+        .{ "{\"options\":{\"paths\":[\"notes.txt\",\"~/.aws/credentials\"]}}", .aws },
+        .{ "{\"~/.ssh/config\":true}", .ssh },
         // A path in a place that has no words of its own.
-        "{\"path\":\"" ++ data ++ "\"}",
+        .{ "{\"path\":\"" ++ data ++ "\"}", .metawork_data },
         // A path above a place reaches it.
-        "{\"root\":\"" ++ home ++ "\"}",
-        // Arguments that do not decode.
-        "{\"path\":",
+        .{ "{\"root\":\"" ++ home ++ "\"}", .ssh },
     };
-    for (named) |arguments| try testing.expect(try argumentsNameSensitivePlace(a, arguments, roots));
+    for (named) |case| try testing.expectEqual(ArgumentsPlace{ .place = case[1] }, try argumentsPlace(a, case[0], roots));
+    // Arguments that do not decode, or nest deeper than MetaWork reads.
+    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(a, "{\"path\":", roots));
+    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(a, "[" ** 66 ++ "]" ** 66, roots));
     const plain = [_][]const u8{
         "{}",
         "{\"query\":\"weather in Paris\",\"limit\":3}",
         "{\"path\":\"" ++ home ++ "/project/readme.md\"}",
         "{\"path\":\"docs/ssh-setup.md\"}",
     };
-    for (plain) |arguments| try testing.expect(!try argumentsNameSensitivePlace(a, arguments, roots));
+    for (plain) |arguments| try testing.expectEqual(ArgumentsPlace.none, try argumentsPlace(a, arguments, roots));
 }
 
 test "an MCP tool its server declared destructive is asked every time and never remembered" {
