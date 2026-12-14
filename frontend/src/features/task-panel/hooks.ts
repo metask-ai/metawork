@@ -123,7 +123,7 @@ export function useTaskPanel({
   retainHistory,
 }: TaskPanelInput) {
   const client: TaskPanelHost = useHostClient();
-  const { generation, ready, viewSyncFailed } = useHostSession();
+  const { generation, ready, viewSyncFailed, unavailable } = useHostSession();
   const {
     place: { route, settingsOpen },
   } = useStore(navigationStore);
@@ -699,6 +699,12 @@ export function useTaskPanel({
           : current,
       );
     },
+    /**
+     * Whether a change can be registered as an output now: only while the
+     * session can take commands. The review's button is unavailable
+     * otherwise, and available again as soon as the session is.
+     */
+    outputRegistrationAvailable: !unavailable,
     /**
      * Records one applied change of the reviewed Run as an output. An
      * answer of an older generation rejects with StaleHostCommandError,

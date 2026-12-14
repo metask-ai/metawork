@@ -173,6 +173,7 @@ export function TaskSidePanel({
               views.setScrollTop(target.activeTab.tabId, scrollTop);
           }}
           onLoad={panel.loadFileChangeDiff}
+          registerDisabled={!panel.outputRegistrationAvailable}
           onRegister={(changeId, signal) =>
             panel.registerOutput(
               fileChanges.taskId,

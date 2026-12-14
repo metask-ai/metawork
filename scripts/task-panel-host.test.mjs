@@ -356,21 +356,37 @@ test("a registration the Host fails says so and can be tried again", async (ctx)
   );
 });
 
-// Generation semantics (plan D9): registering an output runs through
-// useHostCommand.
+// While the session cannot take a command, registering would do nothing:
+// the button shows that it cannot be used (12-14 user rule, an intended
+// change from main, where the button stayed enabled and the command was
+// sent).
 
-test("a registration asked for while the session is unavailable is not sent and says it failed", async (ctx) => {
+test("Add to outputs is unavailable while the session is, and available again as soon as it recovers", async (ctx) => {
   const app = await renderApp(ctx);
   const section = await openReview();
+  const button = () =>
+    section.getByRole("button", { name: t("outputs.register") });
+  assert.equal(button().disabled, false);
   await app.raise("onViewSyncFailed", true);
-  fireEvent.click(section.getByRole("button", { name: t("outputs.register") }));
-  await waitFor(() => assert.ok(section.getByText(t("outputs.state.failed"))));
+  // The native attribute, which assistive technology reads as unavailable.
+  await waitFor(() => assert.equal(button().hasAttribute("disabled"), true));
+  fireEvent.click(button());
+  await act(async () => settled());
   assert.equal(app.named(command.registerOutput).length, 0);
-  assert.equal(
-    section.getByRole("button", { name: t("outputs.register") }).disabled,
-    false,
+  assert.ok(
+    section.queryByText(t("outputs.state.failed")) === null,
+    "a failure is shown",
+  );
+  await app.raise("onViewSyncFailed", false);
+  await waitFor(() => assert.equal(button().disabled, false));
+  fireEvent.click(button());
+  await waitFor(() =>
+    assert.equal(app.named(command.registerOutput).length, 1),
   );
 });
+
+// Generation semantics (plan D9): registering an output runs through
+// useHostCommand.
 
 // The review, without the App: in it, a new generation closes the review,
 // and the button's own cleanup drops the answer. Here the review stays
