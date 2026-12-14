@@ -936,6 +936,11 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
 
 test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
+  // The Composer's admission moved to features/composer (migration 14).
+  const composer = await readFile(
+    resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
+    "utf8",
+  );
   const newTask = await readFile(
     resolve(sourceRoot, "features", "tasks", "NewTaskView.tsx"),
     "utf8",
@@ -954,14 +959,14 @@ test("Account states never replace or reinterpret the App", async () => {
   // New object admission still uses its actual model/Workspace authority.
   // Once identity acquisition began, continuous delivery uses that same Task.
   assert.match(
-    app,
+    composer,
     /const canCreateTask =\s*snapshot\.newTaskAdmission\.available &&\s*newTaskWorkspaceReady &&\s*newTaskModelState\.valid &&\s*!metaskAdmission\(/,
   );
   assert.match(
-    app,
+    composer,
     /!newTaskDraftActive \|\| taskIdentityPending \|\| canCreateTask/,
   );
-  assert.match(app, /activeTask\?\.inputAcceptance\.available/);
+  assert.match(composer, /activeTask\?\.inputAcceptance\.available/);
   assert.doesNotMatch(app, /setStatus\(\s*\{/);
   assert.doesNotMatch(app, /AccountPrerequisite|prerequisite=\{/);
   assert.doesNotMatch(
@@ -1012,25 +1017,37 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
 // history offers recovery … a degraded one offers nothing".
 
 test("draft Workspace selection stays local until Task creation", async () => {
-  const [app, search] = await Promise.all([
+  const [app, composer, search] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
+      "utf8",
+    ),
     readFile(
       resolve(sourceRoot, "features", "search", "useGlobalSearch.ts"),
       "utf8",
     ),
   ]);
   assert.match(
-    app,
+    composer,
     /function setDraftWorkspaceById\(workspaceId: string\) \{[\s\S]*?newTaskDrafts\.setDirectory\(\{[\s\S]*?kind: "explicit"/,
   );
-  assert.doesNotMatch(app, /client\.selectWorkspace|WorkspaceSelectionIntents/);
+  for (const source of [app, composer])
+    assert.doesNotMatch(
+      source,
+      /client\.selectWorkspace|WorkspaceSelectionIntents/,
+    );
   assert.match(app, /onSelectTask=\{\(id\) => \{\s*navigation\.openTask\(id\)/);
   assert.match(search, /openTask\(result\.taskId\)/);
 });
 
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
-  const [app, store, selectors] = await Promise.all([
+  const [app, drafts, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "composer", "hooks", "drafts.ts"),
+      "utf8",
+    ),
     readFile(resolve(sourceRoot, "stores", "store.ts"), "utf8"),
     readFile(resolve(sourceRoot, "stores", "selectors.ts"), "utf8"),
   ]);
@@ -1038,8 +1055,9 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   assert.doesNotMatch(store, /activeWorkspaceId/);
   assert.doesNotMatch(selectors, /selectCurrentWorkspace/);
   assert.doesNotMatch(app, /snapshot\.selectedWorkspaceId/);
+  assert.doesNotMatch(drafts, /navigationWorkspaceId|activeWorkspaceId/);
   assert.match(
-    app,
+    drafts,
     /const composerWorkspaceId = newTaskDraftActive\s*\? draftDirectoryId\s*: (activeTask\?\.workspaceId \?\? selectedTaskSummary\?\.workspaceId|\(activeTask\?\.workspaceId \?\? selectedTaskSummary\?\.workspaceId\))/,
   );
   assert.match(

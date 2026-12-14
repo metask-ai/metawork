@@ -5,10 +5,6 @@ import {
   type LocalReadingInput,
 } from "../features/tasks/assistant-output.ts";
 import {
-  workspaceConversationFile,
-  type ConversationFile,
-} from "../features/composer/conversation-files.ts";
-import {
   conversationFileReferable,
   conversationFiles,
 } from "./conversation-files.ts";
@@ -17,10 +13,7 @@ import {
   FileMenuProvider,
   type FileMenuHandler,
 } from "../components/FileMenu.tsx";
-import {
-  performFileMenuAction,
-  type FileReferenceResult,
-} from "../features/tasks/reply-files.ts";
+import { performFileMenuAction } from "../features/tasks/reply-files.ts";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import {
@@ -42,12 +35,10 @@ import { newComposerOperationId } from "../features/composer/drafts.ts";
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
   useState,
-  type SetStateAction,
 } from "react";
 import { AppShell } from "./AppShell.tsx";
 import {
@@ -69,15 +60,12 @@ import { TaskHistoryRecovery } from "../features/tasks/TaskHistoryRecovery.tsx";
 import { TaskProjectFeedback } from "../features/tasks/TaskProjectFeedback.tsx";
 import { TaskRenameDialog } from "../features/tasks/TaskRenameDialog.tsx";
 import {
-  attentionStatus,
   clearSecurityFeedback,
   dismissFeedback,
   observeFeedback,
-  quietStatus,
   resetFeedback,
   selectCommandBarFeedback,
   type ShellStatus,
-  type StatusAudience,
 } from "../stores/feedback-state.ts";
 import { feedbackStore } from "../stores/feedback.ts";
 import { feedbackWriter } from "../stores/feedback-writer.ts";
@@ -111,7 +99,6 @@ import {
 } from "../features/approvals/ApprovalModeMenu.tsx";
 import { ComposerFooter } from "../features/composer/ComposerFooter.tsx";
 import { automaticWorkspaceOptionId } from "../features/composer/WorkspaceContextSelector.tsx";
-import { createTaskInputHistoryReader } from "../features/composer/input-history.ts";
 import { ApprovalPanel } from "../features/approvals/ApprovalPanel.tsx";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
 import { useGlobalSearch } from "../features/search/useGlobalSearch.ts";
@@ -150,15 +137,11 @@ import { taskProblemRequest } from "../features/tasks/TaskContent.tsx";
 import { TaskConversation } from "../features/tasks/TaskConversation.tsx";
 import { LocalSubmissionMessage } from "../features/tasks/LocalSubmissionMessage.tsx";
 import { useTaskRun } from "../features/tasks/hooks/task-run.ts";
-import {
-  useNewTaskDrafts,
-  useTaskDrafts,
-} from "../features/composer/useTaskDrafts.ts";
+import { useComposerDrafts } from "../features/composer/hooks/drafts.ts";
+import { useComposer } from "../features/composer/hooks/composer.ts";
 import {
   newTaskDraftStorageId,
-  prepareRetryDraft,
   appendHandoffQuote,
-  remainingAttachmentFiles,
   unscopedNewTaskDraftId,
 } from "../features/composer/drafts.ts";
 import {
@@ -167,29 +150,17 @@ import {
   taskHasSubmission,
 } from "../features/composer/submitTaskInstruction.ts";
 import {
-  modelDisplayLabel,
-  newTaskModelSelectionState,
-} from "../stores/new-task-model-selection.ts";
-import {
   composerDraftHasContent,
   composerDraftText,
   draftWithSkillCandidate,
   resolveSlashCandidates,
   composerDraftToRunInput,
   composerDraftWithinLimits,
-  draftSkillSelection,
-  draftWithAttachments,
   draftWithoutAttachments,
   emptyComposerDraft,
-  isSkillDraftCurrent,
-  maxSkillArguments,
-  resolveSlashCommandStates,
   reconcileSkillDraft,
   runInputSkill,
   type ComposerDraft,
-  type ComposerSkillSelection,
-  type SlashCommandName,
-  type SlashCommandState,
 } from "../features/composer/slash.ts";
 import {
   BridgeCommandTimeoutError,
@@ -201,52 +172,31 @@ import {
   useHostSession,
 } from "../services/react/host.tsx";
 import {
-  useHostCommand,
   useHostCommandPending,
   useHostCommandsPending,
 } from "../services/react/host-command.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
-import {
-  AttachmentCleanupError,
-  type AttachmentAddOperation,
-  type AddSource,
-  type AddView,
-} from "../services/attachment-receive.ts";
 import type {
   TaskCreateReason,
   TaskCompactReason,
   TaskRestoreReason,
-  RunInputView,
-  RunInputSkillView,
   TaskRunReason,
   SendInputReason,
   TaskModelSelectionReason,
   TaskModelSelectionAvailability,
-  ModelRef,
   WorkspaceView,
-  FileTarget,
-  ApprovalMode,
   AppSnapshot,
 } from "../contracts/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
-import {
-  selectActiveTask,
-  orderedProjects,
-  pendingInputContinuation,
-} from "../stores/selectors.ts";
+import { selectActiveTask, orderedProjects } from "../stores/selectors.ts";
 import { initialAppState, appReducer } from "../stores/store.ts";
 import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { useNavigation } from "./navigation.ts";
-import { taskModelSelectionState } from "../features/composer/task-model-selection.ts";
-import { AttachmentRemovalCoordinator } from "../features/composer/attachment-removal.ts";
-import {
-  metaskAdmission,
-  type ModelSetupAction,
-} from "../stores/model-setup.ts";
+import { type ModelSetupAction } from "../stores/model-setup.ts";
 import { QuickModelDialog } from "../features/models/QuickModelDialog.tsx";
 import {
   ModelSetupDialog,
@@ -357,56 +307,19 @@ function AppContent() {
   // refresh, the reset. The models feature runs them under the shared key
   // `models.configuration`, which the Settings page observes.
   const modelConfiguration = useModelConfiguration(feedbackWriter);
-  const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
-    useState<ApprovalMode | null>(null);
-  const [newTaskRequestedModel, setNewTaskRequestedModel] =
-    useState<ModelRef | null>(null);
   const [handoffId, setHandoffId] = useState<string | null>(null);
   const [handoffNotice, setHandoffNotice] = useState<MessageId | null>(null);
   const handoffRequest = useRef<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
-  const composerCatalogRefreshPending = useRef(new Set<string>());
-  const [attachmentView, setAttachmentView] = useState<AddView | null>(null);
-  const [attachmentRemoving, setAttachmentRemoving] = useState(false);
-  const attachmentRemoval = useRef(
-    new AttachmentRemovalCoordinator(setAttachmentRemoving),
-  );
-  const attachmentBusy = attachmentView !== null || attachmentRemoving;
-  const referenceCheck = useRef<AbortController | null>(null);
-  const [checkingReferences, setCheckingReferences] = useState(false);
-  const [attachmentError, setAttachmentErrorState] = useState<string | null>(
-    null,
-  );
-  /// Counts each reason the Composer was given to show, so an action that
-  /// added through it can tell whether its failure was already explained.
-  const attachmentErrorReports = useRef(0);
-  const setAttachmentError = useCallback(
-    (value: SetStateAction<string | null>) => {
-      if (typeof value === "string") attachmentErrorReports.current += 1;
-      setAttachmentErrorState(value);
-    },
-    [],
-  );
   const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
     import("../contracts/contracts.ts").MediaTarget
   > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
-  const attachmentBusyRef = useRef(false);
-  const attachmentOperation = useRef<{
-    cancelled: boolean;
-    add: AttachmentAddOperation;
-    scope: string;
-    pendingFiles: { name: string; size?: number }[];
-  } | null>(null);
-  const droppedAttachmentHandlerRef = useRef<(paths: string[]) => void>(
-    () => undefined,
-  );
   const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
   // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
   // whichever feature starts them: the Task list's rename, archive and
-  // delete, the Task's model choice and its compaction. Each holds it
-  // through the committed view it waits for.
-  const taskOperation = useHostCommand({ exclusive: true });
+  // delete, the Task's model choice (the Composer's) and its compaction (the
+  // Run's). Each holds it through the committed view it waits for.
   const taskOperationPending = useHostCommandsPending();
   const reasoningEffort = useReasoningEffort();
   const {
@@ -443,8 +356,6 @@ function AppContent() {
   const pendingTaskDraftRetention = useRef(new Set<string>());
   // The Tasks with a stop in flight, one at a time each (the Run's own).
   const cancelPendingTasks = useRef(new Set<string>());
-  const composer = useRef<HTMLTextAreaElement>(null);
-  const composerModelTrigger = useRef<HTMLButtonElement>(null);
   const submissionSessions = useRef(new Map<string, TaskSubmissionSession>());
   const newTaskSubmissionInstances = useRef(new Map<string, number>());
   function releaseNewTaskSubmission(key: string) {
@@ -699,12 +610,7 @@ function AppContent() {
   }
   // The feedback store's writes, under the names the call sites here use
   // until their features take them over.
-  const {
-    update: updateFeedbackState,
-    begin: beginOperationFeedback,
-    settle: settleOperationFeedback,
-    observeLocal: observeLocalFeedback,
-  } = feedbackWriter;
+  const { update: updateFeedbackState } = feedbackWriter;
   function resetFeedbackContext() {
     stopFeedbackController.current.reset();
     taskList.startGeneration();
@@ -780,8 +686,6 @@ function AppContent() {
     // Navigation's own, below; called only once this render is done.
     openTask: (taskId) => navigation.openTask(taskId),
   });
-  const newTaskApprovalMode =
-    newTaskApprovalOverride ?? snapshot.permissions.defaultMode;
   const activeTask = useMemo(() => selectActiveTask(appState), [appState]);
   // The shown Task's Run (features/tasks): its history pages and reading
   // positions, the reads of its process and files, and its commands.
@@ -791,9 +695,10 @@ function AppContent() {
     activeTaskId: appState.activeTaskId,
     snapshotLoaded,
     feedback: feedbackWriter,
-    onQueuedInputsReturned: restoreQueuedDraftText,
+    // The Composer's own, below; called only once this render is done.
+    onQueuedInputsReturned: (taskId, texts) =>
+      restoreQueuedDraftText(taskId, texts),
   });
-  const [inputHistoryReader] = useState(createTaskInputHistoryReader);
   const selectedTaskSummary = snapshot.taskIndex.find(
     (task) => task.id === appState.activeTaskId,
   );
@@ -808,20 +713,6 @@ function AppContent() {
     activeTaskId: appState.activeTaskId,
     retainHistory: run.retainHistory,
   });
-  const loadAttachmentThumbnail = useCallback(
-    (
-      target: import("../contracts/contracts.ts").MediaTarget,
-      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.media.thumbnail(target, options),
-    [client],
-  );
-  const loadAttachmentPreview = useCallback(
-    (
-      target: import("../contracts/contracts.ts").MediaTarget,
-      options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.media.preview(target, options),
-    [client],
-  );
   const runFileAction = useCallback<
     import("../contracts/contracts.ts").FileActionHandler
   >(
@@ -842,7 +733,6 @@ function AppContent() {
     () => navigableTasks(snapshot),
     [snapshot],
   );
-  const taskDrafts = useTaskDrafts(draftStore, appState.activeTaskId);
   const handoffDrafts = useMemo(
     () =>
       draftStore
@@ -872,20 +762,34 @@ function AppContent() {
   const newTaskDraftId = handoff
     ? handoffDraftKey(handoff.operationId)
     : newTaskDraftStorageId(newTaskDraftActive, appState.draftProjectId);
-  const newTaskDrafts = useNewTaskDrafts(draftStore, newTaskDraftId);
-  const composerDraft = newTaskDraftActive
-    ? newTaskDrafts.draft
-    : taskDrafts.draft;
-  const updateComposerDraft = newTaskDraftActive
-    ? newTaskDrafts.updateDraft
-    : taskDrafts.updateDraft;
-  const composerDraftRef = useRef(composerDraft);
-  composerDraftRef.current = composerDraft;
-  const composerDraftScope = newTaskDraftActive
-    ? `new-task:${newTaskDraftId ?? unscopedNewTaskDraftId}:${newTaskSubmissionInstances.current.get(newTaskDraftId ?? unscopedNewTaskDraftId) ?? 0}`
-    : `task:${appState.activeTaskId ?? "missing"}`;
-  const composerDraftScopeRef = useRef(composerDraftScope);
-  composerDraftScopeRef.current = composerDraftScope;
+  // The Composer's drafts (features/composer): which one shows, the scope
+  // its actions belong to, and its directory.
+  const composerDrafts = useComposerDrafts({
+    draftStore,
+    snapshot,
+    activeTask,
+    activeTaskId: appState.activeTaskId,
+    selectedTaskSummary,
+    newTaskDraftActive,
+    draftProjectId: appState.draftProjectId,
+    newTaskDraftId,
+    pendingWorkspace: handoff?.pendingWorkspace ?? null,
+    submissionInstance: (draftId) =>
+      newTaskSubmissionInstances.current.get(draftId) ?? 0,
+  });
+  const {
+    taskDrafts,
+    newTaskDrafts,
+    composerDraft,
+    updateComposerDraft,
+    composerDraftRef,
+    composerDraftScope,
+    composerDraftScopeRef,
+    draftDirectoryId,
+    composerWorkspace,
+    composerWorkspaceTitle,
+    personalComposerCatalog,
+  } = composerDrafts;
   useEffect(() => {
     updateFeedbackState((current) => {
       const entries = { ...current.entries };
@@ -915,59 +819,6 @@ function AppContent() {
     route,
     settingsOpen,
   });
-  const attachmentAudience = useRef({
-    scope: composerDraftScope,
-    generation: bridgeGeneration,
-    route,
-    settingsOpen,
-    searchOpen,
-  });
-  const audience = attachmentAudience.current;
-  if (
-    audience.scope !== composerDraftScope ||
-    audience.generation !== bridgeGeneration ||
-    audience.route !== route ||
-    audience.settingsOpen !== settingsOpen ||
-    audience.searchOpen !== searchOpen
-  )
-    attachmentAudience.current = {
-      scope: composerDraftScope,
-      generation: bridgeGeneration,
-      route,
-      settingsOpen,
-      searchOpen,
-    };
-  useLayoutEffect(() => {
-    attachmentRemoval.current.resetGeneration(bridgeGeneration);
-  }, [bridgeGeneration]);
-  useLayoutEffect(() => {
-    const removal = attachmentRemoval.current;
-    return () => removal.dispose();
-  }, []);
-  useEffect(() => setAttachmentError(null), [composerDraftScope]);
-  useLayoutEffect(
-    () => () => {
-      referenceCheck.current?.abort();
-      const operation = attachmentOperation.current;
-      if (!operation) return;
-      operation.cancelled = true;
-      void operation.add.cancel().catch(() => undefined);
-    },
-    [composerDraftScope, bridgeGeneration, route, settingsOpen, searchOpen],
-  );
-  const previousBridgeGeneration = useRef(bridgeGeneration);
-  useEffect(() => {
-    const previous = previousBridgeGeneration.current;
-    previousBridgeGeneration.current = bridgeGeneration;
-    if (previous === "0" || previous === bridgeGeneration) return;
-    taskDrafts.invalidateAttachments();
-    newTaskDrafts.invalidateAttachments();
-    setAttachmentError(null);
-  }, [
-    bridgeGeneration,
-    newTaskDrafts.invalidateAttachments,
-    taskDrafts.invalidateAttachments,
-  ]);
   const inboxPage = useInbox(
     client,
     snapshot.inbox,
@@ -1011,41 +862,6 @@ function AppContent() {
     (activeTask !== null && taskOperationPending(`task:${activeTask.id}`)) ||
     approvals.taskMutationPending(activeTask);
   const taskMutationDisabled = appMutationDisabled || taskMutationPending;
-  const inputContinuation = pendingInputContinuation(activeTask);
-  const taskCanCompose =
-    newTaskDraftActive || Boolean(activeTask?.inputAcceptance.available);
-  const taskOperationInFlight = Boolean(
-    activeTask?.activeOperation ||
-    inputContinuation ||
-    activeTask?.inputSubmissions.some((input) => input.state === "waiting"),
-  );
-  const taskDraftAction = {
-    task: activeTask,
-    allowed: taskCanCompose && !newTaskDraftActive && !bridgeUnavailable,
-    prepareRunInput: !taskOperationInFlight,
-    audience: attachmentAudience.current,
-    workspaces: snapshot.workspaces,
-  };
-  const taskDraftActionContext = useRef(taskDraftAction);
-  taskDraftActionContext.current = taskDraftAction;
-  const draftDirectoryId =
-    handoff?.pendingWorkspace ??
-    (newTaskDrafts.directory.kind === "explicit"
-      ? newTaskDrafts.directory.workspaceId
-      : appState.draftProjectId);
-  const composerWorkspaceId = newTaskDraftActive
-    ? draftDirectoryId
-    : (activeTask?.workspaceId ?? selectedTaskSummary?.workspaceId);
-  const composerWorkspace = snapshot.workspaces.find(
-    (workspace) => workspace.id === composerWorkspaceId,
-  );
-  const composerWorkspaceTitle =
-    composerWorkspace?.canonicalRoot || t("workspace.select");
-  const newTaskWorkspaceReady = draftDirectoryId
-    ? composerWorkspace?.authorization === "available"
-    : snapshot.capabilities.automaticWorkspaces;
-  const personalComposerCatalog =
-    newTaskDraftActive && draftDirectoryId === null;
   const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
   const composerSkills = useSkillScope(
     "composer",
@@ -1060,46 +876,6 @@ function AppContent() {
   // page: it still shows running, or its failure, after the person leaves
   // the page and comes back.
   const skillCatalogRefresh = useSkillCatalogRefresh();
-  const skillCatalog = composerSkills.catalog;
-  const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
-  useEffect(() => {
-    inputHistoryReader.clear();
-  }, [
-    inputHistoryReader,
-    bridgeGeneration,
-    snapshot.securityEpoch,
-    snapshot.historyEpoch,
-    appState.activeTaskId,
-    newTaskDraftActive,
-  ]);
-  useEffect(() => () => inputHistoryReader.clear(), [inputHistoryReader]);
-  useEffect(() => {
-    if (currentComposerDraft !== composerDraft) {
-      composerDraftRef.current = currentComposerDraft;
-      updateComposerDraft(currentComposerDraft);
-    }
-  }, [composerDraft, currentComposerDraft, updateComposerDraft]);
-  const skillDraftCurrent =
-    draftSkillSelection(composerDraft) === null ||
-    isSkillDraftCurrent(composerDraft, skillCatalog);
-  const outgoingDraft = handoffInput(
-    currentComposerDraft,
-    handoff
-      ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
-      : undefined,
-  );
-  const composerRunInput =
-    outgoingDraft && composerDraftToRunInput(outgoingDraft);
-  const newTaskModelState = newTaskModelSelectionState(
-    snapshot.models,
-    handoff?.model ?? newTaskRequestedModel,
-  );
-  const composerContentReady =
-    outgoingDraft !== null &&
-    composerDraftHasContent(outgoingDraft) &&
-    composerRunInput !== null &&
-    composerDraftWithinLimits(composerDraft) &&
-    skillDraftCurrent;
   // Unknown results still own their local record, including in other Tasks.
   const localSubmissionCount = localSubmissions.filter(
     (entry) =>
@@ -1143,57 +919,122 @@ function AppContent() {
     route,
     refreshSnapshot,
   ]);
-  const canCreateTask =
-    snapshot.newTaskAdmission.available &&
-    newTaskWorkspaceReady &&
-    newTaskModelState.valid &&
-    !metaskAdmission(
-      snapshot.newTaskAdmission,
-      newTaskModelState.intent?.targetModelRef,
-    );
   const handoffBlocksSubmission =
     newTaskDraftActive &&
     handoffId !== null &&
     !taskIdentityPending &&
     (!handoff || !composerWorkspace || handoffLocked);
-  const canSubmit =
-    taskCanCompose &&
-    !handoffBlocksSubmission &&
-    !checkingReferences &&
-    composerContentReady &&
-    !attachmentBusy &&
-    !bridgeUnavailable &&
-    !workspaceChoosing &&
-    localSubmissionCount < maxLocalTaskSubmissions &&
-    (!newTaskDraftActive || taskIdentityPending || canCreateTask);
-  const inputDisabledReason: MessageId | undefined =
-    localSubmissionCount >= maxLocalTaskSubmissions
-      ? "input.local_capacity"
-      : undefined;
-  const metaskProvider = snapshot.models.providers.find(
-    (provider) => provider.id === "metask",
-  );
-  const taskIntent = activeTask?.modelIntent;
-  const taskModelState = taskModelSelectionState(
+  // The Composer (features/composer): the next message, its model and
+  // approval mode, its files and commands. The submission, the stop and the
+  // handoff are still here and meet it through these inputs (PR 15).
+  const composerState = useComposer({
+    snapshot,
     activeTask,
-    newTaskModelState.options,
-  );
-  const { options: modelOptions, selectedModelId } = newTaskDraftActive
-    ? newTaskModelState
-    : taskModelState;
-  const composerModelOption = modelOptions.find(
-    (option) => option.selectionId === selectedModelId,
-  );
-  const composerModelMetadata = composerModelOption?.metadata;
-  const imageDeclaredUnsupported =
-    composerDraft.kind === "multimodal" &&
-    composerModelMetadata?.capabilities.imageInput === false &&
-    composerDraft.attachments.some((attachment) => attachment.kind === "image");
-  const attachmentModelWarning = imageDeclaredUnsupported
-    ? ("image" as const)
-    : null;
-  const selectedModelLabel =
-    newTaskModelState.selectedModelLabel || t("account.choose_model");
+    activeTaskId: appState.activeTaskId,
+    selectedTaskSummary,
+    newTaskDraftActive,
+    drafts: composerDrafts,
+    skillCatalog: composerSkills.catalog,
+    taskMutationDisabled,
+    generationNow: hostConnection.generation,
+    feedback: feedbackWriter,
+    workspaceChoices,
+    conversationFileReferable,
+    // Navigation's and the Run's own, below; called only once this render
+    // is done.
+    slash: {
+      newTask: () => navigation.beginNewTask(),
+      compact: () => void run.compact(),
+    },
+    submission: {
+      localSubmissionCount,
+      taskIdentityPending,
+      session: (key) => submissionSessions.current.get(key),
+      release: releaseNewTaskSubmission,
+      instance: (draftId) =>
+        newTaskSubmissionInstances.current.get(draftId) ?? 0,
+      records: {
+        current: () => localSubmissionsRef.current,
+        // Ready grants from rejected sends yield when the user adds files.
+        stripAttachments: (ids) =>
+          setLocalSubmissions((entries) =>
+            entries.map((entry) =>
+              ids.has(entry.operationId) && entry.draft.kind === "multimodal"
+                ? {
+                    ...entry,
+                    draft: draftWithoutAttachments(entry.draft, true),
+                  }
+                : entry,
+            ),
+          ),
+      },
+    },
+    handoff: {
+      draftId: handoff ? handoffDraftKey(handoff.operationId) : null,
+      model: handoff?.model ?? null,
+      locked: handoffLocked,
+      blocksSubmission: handoffBlocksSubmission,
+    },
+  });
+  const {
+    setNewTaskApprovalOverride,
+    newTaskRequestedModel,
+    setNewTaskRequestedModel,
+    newTaskApprovalMode,
+    composer,
+    composerModelTrigger,
+    inputHistoryReader,
+    attachmentAudience,
+    taskCanCompose,
+    taskOperationInFlight,
+    taskDraftAction,
+    taskDraftActionContext,
+    attachmentView,
+    attachmentRemoving,
+    attachmentRemoval,
+    attachmentBusy,
+    referenceCheck,
+    setCheckingReferences,
+    attachmentError,
+    setAttachmentError,
+    attachmentBusyRef,
+    attachmentOperation,
+    loadAttachmentThumbnail,
+    loadAttachmentPreview,
+    releaseRejectedDraftAttachments,
+    addAttachments,
+    removeAttachment,
+    pruneDrafts,
+    skillCatalog,
+    currentComposerDraft,
+    outgoingDraft,
+    newTaskModelState,
+    canSubmit,
+    inputDisabledReason,
+    taskModelState,
+    modelOptions,
+    selectedModelId,
+    composerModelOption,
+    attachmentModelWarning,
+    selectedModelLabel,
+    taskModelLabel,
+    selectModelForTask,
+    beginDraftContextChange,
+    reportDraftPreserved,
+    retireUnknownDraftSubmission,
+    chooseWorkspaceForDraft,
+    setDraftWorkspaceById,
+    restoreQueuedDraftText,
+    refreshComposerSkillCatalog,
+    runSlashCommand,
+    fileReferenceAllowed,
+    chooseConversationFile,
+    prepareFileReferenceRef,
+    prepareRetry,
+    slashCommands,
+    composerInputHistory,
+    composerLocked,
+  } = composerState;
   const modelSetup = useModelSetup({
     snapshot,
     newTaskModel: newTaskModelState,
@@ -1343,16 +1184,6 @@ function AppContent() {
         break;
     }
   }
-  const taskModelLabel = taskIntent
-    ? modelDisplayLabel(snapshot.models, taskIntent.modelRef)
-    : activeTask
-      ? activeTask.binding.model
-      : selectedModelLabel;
-  // The Host result is already committed. A failed follow-up refresh is
-  // published by the connection owner, never reported as a failed operation.
-  async function refreshCommittedView() {
-    await refreshSnapshot().catch(() => undefined);
-  }
   // Subscribe before connection bootstrap, including a queued native click.
   useEffect(() => {
     if (!client.available()) return;
@@ -1422,14 +1253,10 @@ function AppContent() {
         reconcileSubmissionProjection(next, generation);
         run.acceptSnapshot(next);
         const projectedTaskIds = next.taskIndex.map((task) => task.id);
-        const discardedAttachments = taskDrafts.pruneDrafts([
+        pruneDrafts([
           ...projectedTaskIds,
           ...pendingTaskDraftRetention.current,
         ]);
-        for (const attachment of discardedAttachments)
-          void client.attachments
-            .release(attachment.token)
-            .catch(() => undefined);
         for (const taskId of projectedTaskIds)
           pendingTaskDraftRetention.current.delete(taskId);
         for (const [key, session] of submissionSessions.current) {
@@ -1506,7 +1333,7 @@ function AppContent() {
       removeHub();
       setRootRenderBlockReason(null);
     };
-  }, [hostConnection, approvals.startGeneration, taskDrafts.pruneDrafts]);
+  }, [hostConnection, approvals.startGeneration, pruneDrafts]);
   useEffect(() => {
     const management =
       route === "skills"
@@ -1604,146 +1431,6 @@ function AppContent() {
       else delete next[taskId];
       return next;
     });
-  }
-  async function selectModelForTask(selectionId: string) {
-    const task = activeTask;
-    const option = taskModelState.options.find(
-      (option) => option.selectionId === selectionId,
-    );
-    if (!task || !option || bridgeUnavailable) return;
-    // Held under the Task's key; what the choice does after its answer is
-    // as it was, until the Composer's model props move (PR 15).
-    await taskOperation.run(() => sendTaskModelChoice(task, option), {
-      key: `task:${task.id}`,
-    });
-  }
-  async function sendTaskModelChoice(
-    task: NonNullable<typeof activeTask>,
-    option: (typeof taskModelState.options)[number],
-  ) {
-    const feedbackToken = beginOperationFeedback(`task-model:${task.id}`, {
-      scope: "task",
-      taskId: task.id,
-    });
-    try {
-      const result = await client.tasks.selectModel(
-        task.id,
-        task.modelIntent?.selectionRevision ?? "0",
-        option.modelRef,
-        option.sourceGeneration,
-        option.catalogGeneration,
-      );
-      if (!result.accepted) {
-        await refreshSnapshot().catch(() => undefined);
-        settleOperationFeedback(
-          feedbackToken,
-          attentionStatus(mutationReasonMessageId(result.reason), {
-            scope: "task",
-            taskId: task.id,
-          }),
-        );
-        return;
-      }
-      settleOperationFeedback(feedbackToken, null);
-      await refreshCommittedView();
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      settleOperationFeedback(
-        feedbackToken,
-        attentionStatus(
-          "feedback.unconfirmed",
-          {
-            scope: "task",
-            taskId: task.id,
-          },
-          {
-            diagnostic: errorText(error),
-            values: { operation: t("operation.execution") },
-          },
-        ),
-        snapshot.securityEpoch,
-      );
-    }
-  }
-  function beginDraftContextChange() {
-    const session = submissionSessions.current.get(
-      `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
-    );
-    return (
-      !appMutationDisabled &&
-      !handoffLocked &&
-      !(session && !session.creationUnknown) &&
-      !workspaceChoosing
-    );
-  }
-  function reportDraftPreserved(targetId: string) {
-    const targetScope = `new-task:${targetId}:${newTaskSubmissionInstances.current.get(targetId) ?? 0}`;
-    const audience = { scope: "workspace" as const, workspaceId: null };
-    const token = beginOperationFeedback(
-      `workspace:selection:${targetScope}`,
-      audience,
-    );
-    settleOperationFeedback(
-      token,
-      attentionStatus("task.draft_preserved", audience),
-    );
-  }
-  function retireUnknownDraftSubmission() {
-    const key = `${bridgeGenerationRef.current}:${composerDraftScope}`;
-    const session = submissionSessions.current.get(key);
-    if (session?.creationUnknown && newTaskDraftId) {
-      releaseNewTaskSubmission(key);
-    }
-  }
-  async function chooseWorkspaceForDraft() {
-    if (!beginDraftContextChange()) return null;
-    const requestedAudience = attachmentAudience.current;
-    const current = () => attachmentAudience.current === requestedAudience;
-    const result = await workspaceChoices.choose({
-      source: `workspace:selection:${composerDraftScope}`,
-      audience: {
-        scope: "workspace",
-        workspaceId: composerWorkspaceId ?? null,
-      },
-      // A failure shows only while the draft that asked is still in view.
-      settle: (outcome) => {
-        if (outcome.kind === "settled" || !current()) return null;
-        const diagnostic = errorText(outcome.error);
-        return attentionStatus(
-          diagnostic === "WorkspaceDirectoryCapacity"
-            ? "workspace.directory_capacity"
-            : "workspace.selection_failed",
-          { scope: "workspace", workspaceId: null },
-          { diagnostic },
-        );
-      },
-    });
-    if (!result?.selected || !current()) return null;
-    retireUnknownDraftSubmission();
-    newTaskDrafts.setDirectory({
-      kind: "explicit",
-      workspaceId: result.workspaceId,
-    });
-    return result;
-  }
-  function setDraftWorkspaceById(workspaceId: string) {
-    if (!beginDraftContextChange()) return;
-    if (
-      workspaceId !== automaticWorkspaceOptionId &&
-      !projects.some(
-        (workspace) =>
-          workspace.id === workspaceId &&
-          workspace.authorization === "available",
-      )
-    )
-      return;
-    retireUnknownDraftSubmission();
-    newTaskDrafts.setDirectory({
-      kind: "explicit",
-      workspaceId:
-        workspaceId === automaticWorkspaceOptionId ? null : workspaceId,
-    });
-    window.requestAnimationFrame(() => composer.current?.focus());
   }
   function rememberHandoff(draft: HandoffDraft) {
     draftStore.set(
@@ -2219,303 +1906,6 @@ function AppContent() {
     await refreshSnapshot().catch(() => undefined);
   }
 
-  // The messages an accepted edit dropped from the queue come back to the
-  // Task's draft (the Run reads them before its edit, features/tasks).
-  function restoreQueuedDraftText(taskId: string, queued: readonly string[]) {
-    if (queued.length === 0) return;
-    const draft = taskDrafts.getDraft(taskId);
-    // An attachment or Skill draft is the user's own composition, so recovered
-    // text never replaces it.
-    if (draft.kind !== "text") return;
-    const parts = [...queued, draft.text].filter(
-      (part) => part.trim().length !== 0,
-    );
-    // The composer holds a bounded draft, so the oldest recovered messages
-    // give way to the newest instead of the draft refusing to hold anything.
-    for (let start = 0; start < parts.length; start++) {
-      const candidate: ComposerDraft = {
-        kind: "text",
-        text: parts.slice(start).join("\n\n"),
-      };
-      if (!composerDraftWithinLimits(candidate)) continue;
-      if (candidate.text !== draft.text) taskDrafts.setDraft(taskId, candidate);
-      return;
-    }
-  }
-
-  async function releaseRejectedDraftAttachments(
-    entries: readonly LocalTaskSubmission[],
-    generation: string,
-  ) {
-    const attachments = entries.flatMap((entry) =>
-      entry.generation === generation && entry.draft.kind === "multimodal"
-        ? entry.draft.attachments
-        : [],
-    );
-    await Promise.all(
-      attachments.map((attachment) =>
-        client.attachments.release(attachment.token).catch(() => undefined),
-      ),
-    );
-  }
-
-  async function addAttachments(
-    source: AddSource = { kind: "picker" },
-    reference?: { file: ConversationFile; detail: string },
-    signal?: AbortSignal,
-  ) {
-    if (signal?.aborted) return;
-    const requestedAudience = attachmentAudience.current;
-    if (attachmentBusyRef.current || attachmentRemoval.current.busy) {
-      setAttachmentError("input_busy");
-      return;
-    }
-    if (
-      bridgeUnavailable ||
-      !snapshot.capabilities.attachments.enabled ||
-      !taskCanCompose
-    ) {
-      setAttachmentError("input_unavailable");
-      return;
-    }
-    const requestedScope = composerDraftScopeRef.current;
-    const requestedGeneration = bridgeGenerationRef.current;
-    const target = newTaskDraftActive ? newTaskDrafts : taskDrafts;
-    const targetId = newTaskDraftActive
-      ? newTaskDraftId
-      : (activeTask?.id ?? null);
-    const requestedDraft = target.currentDraft(targetId);
-    if (!requestedDraft) return;
-    if (
-      reference &&
-      requestedDraft.kind === "multimodal" &&
-      requestedDraft.attachments.some(
-        (item) => item.reference?.key === reference.file.key,
-      )
-    )
-      return true;
-    const maxFiles = snapshot.capabilities.attachments.maxFiles;
-    const remainingFiles = remainingAttachmentFiles(requestedDraft, maxFiles);
-    const selectedCount =
-      source.kind === "file_bytes"
-        ? source.files.length
-        : source.kind === "native_paths"
-          ? source.paths.length
-          : null;
-    if (
-      remainingFiles === 0 ||
-      (selectedCount !== null && selectedCount > remainingFiles)
-    ) {
-      setAttachmentError("too_many_files");
-      return;
-    }
-    let add: AttachmentAddOperation;
-    try {
-      add = client.attachments.add(async () => {
-        if (requestedGeneration !== bridgeGenerationRef.current) return;
-        taskDrafts.invalidateAttachments();
-        newTaskDrafts.invalidateAttachments();
-        await retryViewSynchronization({
-          replaceConnection: true,
-          expectedGeneration: requestedGeneration,
-        });
-      }, remainingFiles);
-    } catch (error) {
-      setAttachmentError(errorText(error));
-      return;
-    }
-    const pendingFiles =
-      source.kind === "file_bytes"
-        ? source.files.map(({ name, size }) => ({ name, size }))
-        : source.kind === "native_paths"
-          ? source.paths.map((path) => ({
-              name: path.split(/[\\/]/).pop() ?? "",
-            }))
-          : [];
-    const operation = {
-      cancelled: false,
-      add,
-      scope: requestedScope,
-      pendingFiles,
-    };
-    const abort = () => {
-      operation.cancelled = true;
-      void add.cancel().catch(() => {});
-    };
-    signal?.addEventListener("abort", abort, { once: true });
-    attachmentOperation.current = operation;
-    attachmentBusyRef.current = true;
-    setAttachmentView("adding");
-    setAttachmentError(null);
-    const currentOperation = () =>
-      attachmentOperation.current === operation &&
-      composerDraftScopeRef.current === requestedScope &&
-      bridgeGenerationRef.current === requestedGeneration &&
-      !operation.cancelled &&
-      requestedAudience === attachmentAudience.current;
-    try {
-      // Ready grants from rejected sends yield when the user adds new files.
-      const rejectedDrafts = localSubmissionsRef.current.filter(
-        (entry) =>
-          entry.reusableDraft &&
-          entry.generation === requestedGeneration &&
-          entry.draft.kind === "multimodal",
-      );
-      if (rejectedDrafts.length > 0) {
-        const ids = new Set(rejectedDrafts.map((entry) => entry.operationId));
-        setLocalSubmissions((entries) =>
-          entries.map((entry) =>
-            ids.has(entry.operationId) && entry.draft.kind === "multimodal"
-              ? {
-                  ...entry,
-                  draft: draftWithoutAttachments(entry.draft, true),
-                }
-              : entry,
-          ),
-        );
-        await releaseRejectedDraftAttachments(
-          rejectedDrafts,
-          requestedGeneration,
-        );
-        if (!currentOperation()) return;
-      }
-      const result = await add.run(source, (view) => {
-        if (attachmentOperation.current === operation) setAttachmentView(view);
-      });
-      if (result.status === "cancelled") return;
-      if (result.status === "rejected") {
-        if (
-          attachmentOperation.current === operation &&
-          composerDraftScopeRef.current === requestedScope &&
-          (result.reason === "cleanup_failed" || !operation.cancelled)
-        )
-          setAttachmentError(result.reason);
-        return;
-      }
-      const current = target.currentDraft(targetId);
-      if (!currentOperation() || !current) {
-        const cleanup = await add.cancel();
-        if (
-          cleanup.status === "cleanup_failed" &&
-          composerDraftScopeRef.current === requestedScope
-        )
-          setAttachmentError("cleanup_failed");
-        return;
-      }
-      if (
-        result.attachments.length > remainingAttachmentFiles(current, maxFiles)
-      ) {
-        const cleanup = await add.cancel();
-        if (currentOperation())
-          setAttachmentError(
-            cleanup.status === "cleanup_failed"
-              ? "cleanup_failed"
-              : "too_many_files",
-          );
-        return;
-      }
-      const next: ComposerDraft = draftWithAttachments(
-        current,
-        reference
-          ? result.attachments.map((item) => ({
-              ...item,
-              reference: {
-                key: reference.file.key,
-                detail: reference.detail,
-                target:
-                  source.kind === "workspace_file" ? source.target : undefined,
-              },
-            }))
-          : result.attachments,
-      );
-      const handedOff = add.handoff(() => {
-        if (!currentOperation() || !target.commitDraft(targetId, next))
-          return false;
-        composerDraftRef.current = next;
-        return true;
-      });
-      if (!handedOff) {
-        const cleanup = await add.cancel();
-        if (
-          cleanup.status === "cleanup_failed" &&
-          composerDraftScopeRef.current === requestedScope
-        )
-          setAttachmentError("cleanup_failed");
-      }
-      return handedOff;
-    } catch (error) {
-      if (!(error instanceof AttachmentCleanupError) && currentOperation())
-        setAttachmentError(errorText(error));
-    } finally {
-      signal?.removeEventListener("abort", abort);
-      if (attachmentOperation.current === operation) {
-        attachmentOperation.current = null;
-        attachmentBusyRef.current = false;
-        setAttachmentView(null);
-        setAttachmentError((reason) =>
-          reason === "input_busy" ? null : reason,
-        );
-      }
-    }
-  }
-  droppedAttachmentHandlerRef.current = (paths) => {
-    if (
-      paths.length === 0 ||
-      route !== "workbench" ||
-      settingsOpen ||
-      searchOpen
-    )
-      return;
-    void addAttachments({ kind: "native_paths", paths });
-  };
-  useEffect(() => {
-    if (!client.available()) return;
-    return client.onFileDrop((paths) => {
-      droppedAttachmentHandlerRef.current(paths);
-    });
-  }, [bridgeGeneration]);
-  async function removeAttachment(token: string) {
-    if (
-      attachmentBusyRef.current ||
-      bridgeUnavailable ||
-      !taskCanCompose ||
-      taskMutationDisabled
-    )
-      return;
-    const target = newTaskDraftActive ? newTaskDrafts : taskDrafts;
-    const targetId = newTaskDraftActive
-      ? newTaskDraftId
-      : (activeTask?.id ?? null);
-    const requestedAudience = attachmentAudience.current;
-    await attachmentRemoval.current.remove({
-      generation: bridgeGenerationRef.current,
-      targetId,
-      token,
-      target: {
-        currentDraft: target.currentDraft,
-        commitDraft: (id, next) => {
-          if (!target.commitDraft(id, next)) return false;
-          composerDraftRef.current = next;
-          setAttachmentError(null);
-          return true;
-        },
-      },
-      release: (value) => client.attachments.release(value),
-      unconfirmed: () => {
-        if (attachmentAudience.current === requestedAudience)
-          setAttachmentError("release_unconfirmed");
-      },
-      recover: async (generation) => {
-        if (generation !== bridgeGenerationRef.current) return;
-        taskDrafts.invalidateAttachments();
-        newTaskDrafts.invalidateAttachments();
-        await retryViewSynchronization({
-          replaceConnection: true,
-          expectedGeneration: generation,
-        });
-      },
-    });
-  }
   async function cancelRun() {
     if (bridgeUnavailable) return;
     const taskId = !newTaskDraftActive ? activeTask?.id : undefined;
@@ -2574,112 +1964,6 @@ function AppContent() {
       if (current() && taskId) setCancelPendingForTask(taskId, false);
     }
   }
-  function composerDraftFromRunInput(
-    input: RunInputView,
-  ): ComposerDraft | null {
-    if (input.redacted) return null;
-    if (input.kind === "text") return { kind: "text", text: input.text };
-    // The attachments were consumed by the Run: their files are chosen again,
-    // and a selected Skill comes back as a Skill draft holding the text.
-    if (input.kind === "multimodal")
-      return input.skill
-        ? {
-            kind: "skill",
-            ...skillSelectionFromRunInput(input.skill),
-            argumentValues: input.text ? [input.text] : [],
-            attachmentsReloadRequired: true,
-          }
-        : {
-            kind: "text",
-            text: input.text ?? "",
-            attachmentsReloadRequired: true,
-          };
-    return {
-      kind: "skill",
-      ...skillSelectionFromRunInput(input),
-      argumentValues: input.argumentValues,
-    };
-  }
-  function skillSelectionFromRunInput(
-    input: RunInputSkillView,
-  ): ComposerSkillSelection {
-    const descriptor = skillCatalog.skills.find(
-      (skill) => skill.skillId === input.skillId,
-    );
-    const confirmed =
-      descriptor && skillCatalog.revision === input.catalogRevision;
-    return {
-      skillId: input.skillId,
-      ...(confirmed ? { skillPolicyKey: descriptor.skillPolicyKey } : {}),
-      invocationName: input.invocationName,
-      displayName: input.displayName,
-      catalogRevision: input.catalogRevision,
-      selectionRevision: skillCatalog.selectionRevision ?? "0",
-      argumentNames: confirmed ? descriptor.argumentNames : [],
-      maxValues: confirmed
-        ? Math.min(descriptor.maxValues, maxSkillArguments)
-        : maxSkillArguments,
-    };
-  }
-  async function refreshComposerSkillCatalog() {
-    if (bridgeUnavailable) return;
-    const workspace = personalComposerCatalog ? null : composerWorkspace;
-    if (!personalComposerCatalog && !workspace) return;
-    const key = `${bridgeGenerationRef.current}:${workspace ? `${workspace.id}:${workspace.epoch}` : "personal"}`;
-    if (composerCatalogRefreshPending.current.has(key)) return;
-    composerCatalogRefreshPending.current.add(key);
-    const audience: StatusAudience = {
-      scope: "workspace",
-      workspaceId: workspace?.id ?? null,
-    };
-    const feedbackToken = beginOperationFeedback(
-      `composer-catalog:${composerDraftScope}`,
-      audience,
-    );
-    try {
-      const result = workspace
-        ? await client.workspaces.refreshSkillCatalog(
-            workspace.id,
-            workspace.epoch,
-          )
-        : await client.skills.refreshCatalog();
-      if (!result.accepted && result.reason !== "catalog_loading") {
-        settleOperationFeedback(
-          feedbackToken,
-          attentionStatus(mutationReasonMessageId(result.reason!), audience),
-        );
-        return;
-      }
-      settleOperationFeedback(feedbackToken, null);
-      await refreshCommittedView();
-    } catch (error) {
-      await refreshSnapshot().catch(() => undefined);
-      settleOperationFeedback(
-        feedbackToken,
-        attentionStatus("slash.catalog_refresh_failed", audience, {
-          diagnostic: errorText(error),
-        }),
-        snapshot.securityEpoch,
-      );
-    } finally {
-      composerCatalogRefreshPending.current.delete(key);
-    }
-  }
-  function runSlashCommand(command: SlashCommandName) {
-    switch (command) {
-      case "new":
-        navigation.beginNewTask();
-        return;
-      case "compact":
-        void run.compact();
-        return;
-    }
-  }
-  const fileReferenceAudience = attachmentAudience.current;
-  const fileReferenceAllowed =
-    taskCanCompose &&
-    !newTaskDraftActive &&
-    snapshot.capabilities.attachments.enabled;
   const filesInConversation = useCallback(
     () =>
       activeTask
@@ -2691,54 +1975,6 @@ function AppContent() {
     [activeTask, taskPanel.workspaceFilesAvailable, taskPanel.workspace],
   );
 
-  async function chooseConversationFile(
-    file: ConversationFile,
-    detail: string,
-    signal?: AbortSignal,
-  ): Promise<FileReferenceResult> {
-    const current = taskDraftActionContext.current;
-    if (
-      signal?.aborted ||
-      !conversationFileReferable(file, {
-        allowed: current.allowed,
-        task: current.task,
-        workspaces: current.workspaces,
-        current: current.audience === fileReferenceAudience,
-        scope: composerDraftScopeRef.current,
-      })
-    )
-      return "edit_unavailable";
-    const reports = attachmentErrorReports.current;
-    if (!(await addAttachments(file.source, { file, detail }, signal)))
-      // One place says why: the Composer, when it has already shown the
-      // reason the attachment could not be added.
-      return signal?.aborted
-        ? "cancelled"
-        : attachmentErrorReports.current !== reports
-          ? "edit_reported"
-          : "edit_unavailable";
-    window.requestAnimationFrame(() => {
-      if (
-        taskDraftActionContext.current.audience === fileReferenceAudience &&
-        taskDraftActionContext.current.allowed
-      )
-        composer.current?.focus();
-    });
-    return "edit_prepared";
-  }
-  function prepareFileReference(
-    target: FileTarget,
-    path: string,
-    signal?: AbortSignal,
-  ) {
-    return chooseConversationFile(
-      workspaceConversationFile(target, path),
-      path,
-      signal,
-    );
-  }
-  const prepareFileReferenceRef = useRef(prepareFileReference);
-  prepareFileReferenceRef.current = prepareFileReference;
   const fileMenuHandler = useMemo<FileMenuHandler>(
     () => ({
       connected: !bridgeUnavailable,
@@ -2754,116 +1990,6 @@ function AppContent() {
     }),
     [bridgeUnavailable, fileReferenceAllowed, runFileAction],
   );
-  function prepareRetry(input: RunInputView, taskId: string, runId: string) {
-    const current = taskDraftActionContext.current;
-    const task = current.task;
-    const run = task?.runs.at(-1);
-    if (
-      !current.allowed ||
-      !current.prepareRunInput ||
-      task?.id !== taskId ||
-      composerDraftScopeRef.current !== `task:${taskId}` ||
-      run?.id !== runId ||
-      run.input !== input ||
-      !run.terminal?.feedback.offerInputPreparation ||
-      input.redacted
-    )
-      return;
-    const draft = composerDraftRef.current;
-    const audience = current.audience;
-    const focusPreparedInput = () =>
-      window.requestAnimationFrame(() => {
-        if (attachmentAudience.current === audience) composer.current?.focus();
-      });
-    if (input.kind === "skill") {
-      if (composerDraftHasContent(draft)) {
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.draft_preserved", {
-            scope: "task",
-            taskId,
-          }),
-        );
-      } else {
-        const reusable = composerDraftFromRunInput(input);
-        if (reusable) {
-          updateComposerDraft(reusable);
-          observeLocalFeedback(
-            `prepare-retry:${taskId}`,
-            quietStatus("run.retry_prepared", {
-              scope: "task",
-              taskId,
-            }),
-          );
-        } else {
-          observeLocalFeedback(
-            `prepare-retry:${taskId}`,
-            attentionStatus("mutation.reason.stale_catalog", {
-              scope: "task",
-              taskId,
-            }),
-          );
-        }
-      }
-      focusPreparedInput();
-      return;
-    }
-    if (input.kind === "multimodal") {
-      if (composerDraftHasContent(draft)) {
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.draft_preserved", {
-            scope: "task",
-            taskId,
-          }),
-        );
-      } else {
-        const reusable = composerDraftFromRunInput(input);
-        if (reusable) updateComposerDraft(reusable);
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.retry_prepared", {
-            scope: "task",
-            taskId,
-          }),
-        );
-      }
-      focusPreparedInput();
-      return;
-    }
-    const prepared = prepareRetryDraft(draft, input.text);
-    switch (prepared.kind) {
-      case "prepared":
-        updateComposerDraft(prepared.draft);
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.retry_prepared", {
-            scope: "task",
-            taskId,
-          }),
-        );
-        break;
-      case "preserved":
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.draft_preserved", {
-            scope: "task",
-            taskId,
-          }),
-        );
-        break;
-      case "too_long":
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          attentionStatus("run.retry_too_long", {
-            scope: "task",
-            taskId,
-          }),
-        );
-        break;
-    }
-    focusPreparedInput();
-  }
   const connectionShellStatus = statuses.entries.connection;
   const connectionFailure = connectionFailurePresentation(
     connectionShellStatus,
@@ -2887,12 +2013,6 @@ function AppContent() {
     ? activeTask.title || t("task.item", { id: activeTask.id })
     : selectedTaskSummary?.title ||
       t(newTaskDraftActive ? "task.new" : "task.open");
-  const slashCommands: SlashCommandState[] = resolveSlashCommandStates({
-    newTaskDraftActive,
-    bridgeUnavailable,
-    taskMutationDisabled,
-    task: activeTask,
-  });
   const commandBarFeedback = selectCommandBarFeedback(statuses);
   if (
     connectionBusy &&
@@ -2960,50 +2080,6 @@ function AppContent() {
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
   const modelsCatalogFeedback = statuses.entries["models:catalog"];
-  const historyTaskId = newTaskDraftActive ? null : activeTask?.id;
-  function composerHistoryIsCurrent() {
-    const latest = snapshotStore.get();
-    return Boolean(
-      historyTaskId &&
-      composerDraftScopeRef.current === composerDraftScope &&
-      bridgeGenerationRef.current === bridgeGeneration &&
-      latest?.securityEpoch === snapshot.securityEpoch &&
-      latest?.historyEpoch === snapshot.historyEpoch &&
-      latest?.taskIndex.some(
-        (task) =>
-          task.id === historyTaskId &&
-          !task.archived &&
-          task.lifecycle === "open" &&
-          task.deletionStatus !== "deleting",
-      ),
-    );
-  }
-  const composerInputHistory =
-    historyTaskId && !bridgeUnavailable
-      ? {
-          currentDraft: () =>
-            composerHistoryIsCurrent()
-              ? taskDrafts.currentDraft(historyTaskId)
-              : null,
-          commitDraft: (draft: ComposerDraft) =>
-            composerHistoryIsCurrent() &&
-            taskDrafts.commitDraft(historyTaskId, draft),
-          load: () => {
-            const initial = snapshotStore.get();
-            const draft = taskDrafts.currentDraft(historyTaskId);
-            if (!initial || !draft)
-              return Promise.reject(new Error("Input history unavailable"));
-            return inputHistoryReader.load(
-              initial,
-              historyTaskId,
-              (scope) => client.fetchSnapshot(scope),
-              () =>
-                composerHistoryIsCurrent() &&
-                taskDrafts.currentDraft(historyTaskId) === draft,
-            );
-          },
-        }
-      : undefined;
   const handoffStatus =
     handoffNotice ??
     (handoff?.pendingWorkspace
@@ -3016,15 +2092,6 @@ function AppContent() {
   const originalMessage = handoff
     ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
     : undefined;
-  const composerLocked = Boolean(
-    handoffLocked ||
-    // The stored draft is still on its way: editing now would replace it.
-    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
-    (selectedTaskSummary &&
-      (selectedTaskSummary.archived ||
-        selectedTaskSummary.deletionStatus === "deleting" ||
-        selectedTaskSummary.lifecycle === "closing")),
-  );
   const composerFooter = (
     <>
       {activeTask?.sessionCloseRetryAvailable && (
