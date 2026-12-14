@@ -8,6 +8,7 @@
 
 ### Changed
 
+- 两条创建来源命令（`metawork.models.customProviders.create`、`metawork.models.builtinProviders.create`）的回执增加 `provider` 和 `securityEpoch`：accepted 时 `provider` 是刚提交的新来源（`id`、`providerRevision`、`sourceGeneration`、`catalogGeneration`），其他结果为 null；`securityEpoch` 是命令发布后投影所在的安全代次，拒绝时也带。对话里的快捷添加按回执测试新模型，不再比对前后两份视图找新来源，也不再把恰好加 1 的安全代次当作自己引起的。
 - `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
 - `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。

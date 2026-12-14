@@ -44,8 +44,12 @@ export function ModelSettings({
       disabled={unavailable}
       executionDisabled={busy}
       onResetModels={() => configuration.resetStore(revision)}
-      onCreateCustomProvider={configuration.createCustomProvider}
-      onCreateBuiltinProvider={configuration.createBuiltinProvider}
+      onCreateCustomProvider={async (input) =>
+        (await configuration.createCustomProvider(input)).accepted
+      }
+      onCreateBuiltinProvider={async (input) =>
+        (await configuration.createBuiltinProvider(input)).accepted
+      }
       onSaveCustomModel={(input) =>
         configuration.saveCustomModel(models, input)
       }
