@@ -13813,3 +13813,197 @@ test("an empty, completely observed change set leaves the reply footer with the 
     view.container.querySelector('[data-role="assistant"].message-info-bar'),
   );
 });
+
+// Task panel rules the whole App keeps that no test above reached (feature
+// migration 11's mutation check). Each passes on main's App as well.
+
+function panelTabs() {
+  return document.querySelectorAll('#task-panel [role="tab"]');
+}
+
+test("with nothing open, the side panel toggle shows the Task's outputs, and says when there are none", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  const panel = within(document.querySelector("#task-panel"));
+  await waitFor(() =>
+    assert.equal(
+      panel
+        .getByRole("tab", { name: "Delivered files" })
+        .getAttribute("aria-selected"),
+      "true",
+    ),
+  );
+  assert.ok(
+    panel.getByText("No outputs yet. Generated files will appear here."),
+  );
+  assert.ok(
+    panel.queryByText(
+      "Open a file or review changes from the conversation.",
+    ) === null,
+  );
+});
+
+test("while the workspace's files cannot be read, a delivered file offers no preview from it", async (ctx) => {
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      describeFile: async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "12", previewable: true },
+      }),
+    },
+  );
+  const output = {
+    id: "0a".repeat(16),
+    displayPath: "report.txt",
+    sizeBytes: "12",
+    redacted: false,
+  };
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [
+    { ...output, runId: fixture.snapshot.tasks[0].runs[0].id },
+  ];
+  fixture.snapshot.tasks[0].runs[0].outputs = [output];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
+  const panel = within(document.querySelector("#task-panel"));
+  await panel.findByRole("button", { name: "report.txt" });
+  fixture.snapshot.workspaces[0].authorization = "reauthorization_required";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(
+      panel.queryByRole("button", { name: "report.txt" }) === null,
+      "the delivered file is still a preview button",
+    ),
+  );
+  assert.ok(panel.getByRole("group", { name: "report.txt" }));
+  assert.equal(fixture.previews.length, 0);
+});
+
+test("while the view cannot be synchronized, the workspace file tree is unavailable", async (ctx) => {
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      listWorkspaceDirectory: async () => ({
+        state: "ready",
+        entries: [{ name: "notes.md", kind: "file" }],
+        truncated: false,
+        redacted: false,
+      }),
+    },
+  );
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  fixture.setSnapshotFailure(true);
+  await publishAppFixture(fixture);
+  await waitFor(() => assert.ok(screen.queryByRole("treeitem") === null));
+  assert.ok(
+    within(document.querySelector("#task-panel")).getByText(
+      translate("en-US", "task_panel.directory_unavailable"),
+    ),
+  );
+});
+
+test("leaving the Task page closes the panel's tabs; coming back opens none", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(filePreviewOpener("a.txt"));
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "a body",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  await screen.findByText("a body");
+  assert.equal(panelTabs().length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
+  // In the very render that leaves the Task page, before the Host answers
+  // the new view's scope.
+  assert.equal(panelTabs().length, 0);
+  await waitFor(() =>
+    assert.ok(
+      screen.getByText("Open a file or review changes from the conversation."),
+    ),
+  );
+  assert.equal(panelTabs().length, 0);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
+  await act(async () => fireEvent.click(recentTaskButton(/First task/)));
+  await waitFor(() =>
+    assert.ok(
+      screen.getByText("Open a file or review changes from the conversation."),
+    ),
+  );
+  assert.equal(panelTabs().length, 0);
+  assert.ok(screen.queryByText("a body") === null);
+});
+
+test("App keeps a review through a missing history page and closes it only after its Run is removed", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(fileChangesOpener());
+  await act(async () =>
+    fixture.diffs[0].resolve({
+      status: "ready",
+      complete: true,
+      redacted: false,
+      content: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n",
+    }),
+  );
+  const change = () =>
+    document.querySelector('#task-panel [data-change-id="change-a"]');
+  await waitFor(() => assert.ok(change() !== null));
+  const source = fixture.snapshot.tasks[0];
+  const older = source.runs[0];
+  older.phase = "completed";
+  older.activity = null;
+  older.terminal = terminal();
+  older.contentVersion = "2";
+  source.runs = [
+    older,
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...structuredClone(older),
+      id: String(Number(older.id) + index + 1),
+      tools: [],
+      fileChanges: { observation: "complete", changes: [] },
+    })),
+  ];
+  source.currentRunId = source.runs.at(-1).id;
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  source.pendingUi = null;
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.equal(
+      Boolean(
+        document.querySelector('[data-run-id="11"]') &&
+        document.querySelector('[data-run-id="7"]'),
+      ),
+      true,
+    ),
+  );
+  assert.ok(change() !== null);
+  assert.ok(
+    within(document.querySelector("#task-panel")).queryByRole("status", {
+      busy: true,
+    }) === null,
+  );
+  source.runs = source.runs.filter((entry) => entry !== older);
+  await publishAppFixture(fixture);
+  await waitFor(() => assert.equal(change() === null, true));
+  await waitFor(() => assert.equal(panelTabs().length, 0));
+});
