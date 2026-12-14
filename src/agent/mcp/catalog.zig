@@ -210,6 +210,10 @@ const ProjectionStorage = struct {
     published_tools: []const Tool,
     published_issues: []const Issue,
     arena: std.heap.ArenaAllocator,
+    /// AgentCore's permission binding of each of `tools`, in order: how its
+    /// permission requests name the tool. Empty for a projection that did not
+    /// come from AgentCore's own catalog in this process.
+    permission_bindings: []const []const u8 = &.{},
 };
 
 const SelectionStorage = struct {
@@ -219,7 +223,21 @@ const SelectionStorage = struct {
     arena: std.heap.ArenaAllocator,
     raw_selectors: []wire.McpSelectorV1,
     published_tools: []const ActivationTool,
+    permission_tools: []const PermissionTool = &.{},
 };
+
+/// One selected tool as AgentCore's permission requests name it. Stays in
+/// the Agent: it lets a Session tell which server a request's tool is on.
+pub const PermissionTool = struct {
+    binding_identity: [32]u8,
+    name: []const u8,
+    permission_binding: []const u8,
+};
+
+/// The selected tools whose permission binding this process knows.
+pub fn selectionPermissionTools(selection: *const Selection) []const PermissionTool {
+    return selectionStorageConst(selection).permission_tools;
+}
 
 const ActivationStorage = struct {
     allocator: std.mem.Allocator,
@@ -326,6 +344,7 @@ pub fn createSelection(
     const arena = storage.arena.allocator();
     const raw_selectors = try arena.alloc(wire.McpSelectorV1, requested.len);
     storage.raw_selectors = raw_selectors;
+    var permission_tools: std.ArrayList(PermissionTool) = .empty;
     for (requested, raw_selectors, 0..) |source, *raw, index| {
         const server = projectionServer(
             projection_storage.servers,
@@ -352,8 +371,19 @@ pub fn createSelection(
             .tool_name = sdk.bytesView(name),
             .reserved = [_]u64{0} ** 3,
         };
+        if (projectionPermissionBinding(projection_storage, source.binding_identity, source.tool_name)) |binding|
+            try permission_tools.append(arena, .{ .binding_identity = source.binding_identity, .name = name, .permission_binding = binding });
     }
+    storage.permission_tools = permission_tools.items;
     return @ptrCast(storage);
+}
+
+fn projectionPermissionBinding(storage: *const ProjectionStorage, identity: [32]u8, name: []const u8) ?[]const u8 {
+    if (storage.permission_bindings.len != storage.tools.len) return null;
+    for (storage.tools, storage.permission_bindings) |tool, binding| {
+        if (std.mem.eql(u8, &tool.binding_identity, &identity) and std.mem.eql(u8, tool.name, name)) return binding;
+    }
+    return null;
 }
 
 /// Builds a complete selection candidate for the current Desired Registry
@@ -923,7 +953,8 @@ fn copyProjection(
     }
 
     const tools = try arena.alloc(Tool, catalog.tools.len);
-    for (catalog.tools, tools, 0..) |source, *target, index| {
+    const permission_bindings = try arena.alloc([]const u8, catalog.tools.len);
+    for (catalog.tools, tools, permission_bindings, 0..) |source, *target, *binding, index| {
         const identity = decodeIdentity(source.server_binding_identity) orelse
             return error.InvalidCatalogDescriptor;
         if (expectedServer(expected_servers, identity) == null)
@@ -938,6 +969,7 @@ fn copyProjection(
             .binding_identity = identity,
             .name = try arena.dupe(u8, source.canonical_name),
         };
+        binding.* = try arena.dupe(u8, source.permission_binding);
     }
 
     const issues = try arena.alloc(Issue, catalog.issues.len);
@@ -956,6 +988,7 @@ fn copyProjection(
     }
     storage.servers = servers;
     storage.tools = tools;
+    storage.permission_bindings = permission_bindings;
     storage.issues = issues;
 
     // The public projection is deliberately a second copy. Callers may

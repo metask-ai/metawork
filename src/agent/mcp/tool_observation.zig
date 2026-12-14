@@ -1,0 +1,860 @@
+//! What MetaWork learns of a server's tools by watching the `tools/list`
+//! responses AgentCore receives through MetaWork's own connector.
+//!
+//! AgentCore parses the annotations a server declares but exports none of
+//! them. The connector already carries every byte of each listing, so it
+//! reads the listing alongside, never in place of, AgentCore: the response
+//! still goes to AgentCore unchanged. For each tool MetaWork keeps two facts:
+//! the read-only and destructive hints the server declared, and a digest of
+//! the definition (name, title, description, input and output schema,
+//! annotations, execution) in a canonical form, so a reordered or respaced
+//! listing digests the same and any change to what the tool says it is
+//! digests differently.
+//!
+//! A listing spans pages on one connection. Its pages are gathered apart and
+//! the server's table is replaced only by a listing received in full: a
+//! lookup sees the previous complete table or the next one, never a listing
+//! half received. A listing that fails, is cut short, or contradicts itself
+//! leaves the previous table in place.
+//!
+//! These are the server's own statements: AgentCore trusts none of them
+//! (#473) and neither does this module. It records what was said; Product
+//! decides what a declaration is worth.
+
+const std = @import("std");
+
+/// One hint as the server declared it.
+pub const Hint = enum {
+    /// No annotations, or no such hint in them.
+    absent,
+    yes,
+    no,
+    /// Annotations that are not an object, or a hint that is not a boolean.
+    invalid,
+};
+
+/// What one listed tool declares, and the digest of its definition.
+pub const Definition = struct {
+    read_only: Hint,
+    destructive: Hint,
+    digest: [32]u8,
+
+    pub fn digestHex(self: *const Definition) [64]u8 {
+        return std.fmt.bytesToHex(self.digest, .lower);
+    }
+};
+
+/// Most tools one listing may hold before it is not kept. AgentCore admits
+/// at most 1024 per server; a server listing more is not one to judge by.
+pub const max_tools: usize = 1024;
+/// Deepest JSON nesting a definition may have and still be digested.
+pub const max_depth: usize = 64;
+/// Most pages one listing may span.
+pub const max_pages: usize = 256;
+const max_cursor_bytes: usize = 4096;
+
+/// The tools a server listed last, shared by the connector that writes them
+/// and the Sessions that read them. Reference counted: a Session keeps the
+/// tables of the servers it selected as long as it holds the selection.
+pub const Observations = struct {
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = .init(1),
+    /// Guards `table`. Held only to swap the table or to copy one entry out,
+    /// never across an allocation or a parse: the connector has no `Io`.
+    lock: std.atomic.Mutex = .unlocked,
+    table: ?*Table = null,
+
+    pub fn create(allocator: std.mem.Allocator) std.mem.Allocator.Error!*Observations {
+        const self = try allocator.create(Observations);
+        self.* = .{ .allocator = allocator };
+        return self;
+    }
+
+    pub fn retain(self: *Observations) void {
+        const previous = self.references.fetchAdd(1, .monotonic);
+        std.debug.assert(previous != 0 and previous != std.math.maxInt(usize));
+    }
+
+    pub fn release(self: *Observations) void {
+        const previous = self.references.fetchSub(1, .acq_rel);
+        std.debug.assert(previous != 0);
+        if (previous != 1) return;
+        if (self.table) |table| table.destroy();
+        self.allocator.destroy(self);
+    }
+
+    /// The definition the last complete listing gave `name`. Null when no
+    /// complete listing has named it, or when that listing named it twice
+    /// with different definitions.
+    pub fn lookup(self: *Observations, name: []const u8) ?Definition {
+        self.acquire();
+        defer self.lock.unlock();
+        const table = self.table orelse return null;
+        return table.find(name);
+    }
+
+    fn acquire(self: *Observations) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// Takes `table`; the one it replaces is freed after the swap, outside
+    /// the lock, since a lookup copies what it reads.
+    fn publish(self: *Observations, table: *Table) void {
+        self.acquire();
+        const previous = self.table;
+        self.table = table;
+        self.lock.unlock();
+        if (previous) |value| value.destroy();
+    }
+};
+
+const Entry = struct {
+    name: []const u8,
+    /// Null when one listing named the tool twice with different definitions.
+    definition: ?Definition,
+};
+
+const Table = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []const Entry,
+
+    fn find(self: *const Table, name: []const u8) ?Definition {
+        for (self.entries) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.definition;
+        return null;
+    }
+
+    fn destroy(self: *Table) void {
+        const allocator = self.arena.child_allocator;
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
+/// What one request is to the observer.
+pub const Page = union(enum) {
+    /// The first page of a new listing: `tools/list` without a cursor.
+    first,
+    /// A later page, asked for with the cursor the previous page gave.
+    next: []u8,
+
+    pub fn deinit(self: *Page, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .first => {},
+            .next => |cursor| allocator.free(cursor),
+        }
+        self.* = .first;
+    }
+};
+
+/// The page a request asks for, when it is a `tools/list` request; null for
+/// any other request, and for one this module cannot read. Owned by the
+/// caller. A request is read only when it names the method at all, so a
+/// tool call's arguments are never parsed here.
+pub fn pageOf(allocator: std.mem.Allocator, request: []const u8) std.mem.Allocator.Error!?Page {
+    if (std.mem.indexOf(u8, request, "tools/list") == null) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, request, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return null,
+    };
+    const method = switch (object.get("method") orelse return null) {
+        .string => |value| value,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, method, "tools/list") or object.get("id") == null) return null;
+    const params = switch (object.get("params") orelse return .first) {
+        .object => |value| value,
+        .null => return .first,
+        else => return null,
+    };
+    return switch (params.get("cursor") orelse return .first) {
+        .null => .first,
+        .string => |cursor| if (cursor.len > max_cursor_bytes) null else .{ .next = try allocator.dupe(u8, cursor) },
+        else => null,
+    };
+}
+
+/// One connection's listing in progress. Pages of one listing arrive in
+/// order on one connection; another connection gathers its own.
+pub const Listing = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    pending: ?*Pending = null,
+
+    pub fn deinit(self: *Listing) void {
+        if (self.pending) |pending| pending.destroy();
+        self.* = .{};
+    }
+
+    /// The exchange for `page` failed without a response: the listing it
+    /// belonged to cannot be completed.
+    pub fn abandon(self: *Listing) void {
+        if (self.take()) |pending| pending.destroy();
+    }
+
+    /// Reads one `tools/list` response. A listing received in full replaces
+    /// `observations`' table; anything else that is not the next page of the
+    /// listing in progress abandons it.
+    pub fn observe(
+        self: *Listing,
+        allocator: std.mem.Allocator,
+        observations: *Observations,
+        page: Page,
+        http_status: u32,
+        body: []const u8,
+    ) std.mem.Allocator.Error!void {
+        var current: ?*Pending = self.take();
+        defer if (current) |pending| pending.destroy();
+        switch (page) {
+            .first => if (current) |pending| {
+                pending.destroy();
+                current = null;
+            },
+            .next => |cursor| {
+                const pending = current orelse return;
+                if (!std.mem.eql(u8, pending.next_cursor orelse return, cursor)) return;
+            },
+        }
+        if (http_status != 0 and (http_status < 200 or http_status > 299)) return;
+        if (current == null) current = try Pending.create(allocator);
+        const pending = current.?;
+        const next = (try pending.read(body)) orelse return;
+        switch (next) {
+            .more => {
+                // Kept for the page that follows.
+                self.put(pending);
+                current = null;
+            },
+            .complete => {
+                const table = try pending.finish(allocator);
+                observations.publish(table);
+            },
+        }
+    }
+
+    fn take(self: *Listing) ?*Pending {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        const pending = self.pending;
+        self.pending = null;
+        return pending;
+    }
+
+    fn put(self: *Listing, pending: *Pending) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        const previous = self.pending;
+        self.pending = pending;
+        self.lock.unlock();
+        if (previous) |value| value.destroy();
+    }
+};
+
+const Pending = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
+    next_cursor: ?[]const u8 = null,
+    pages: usize = 0,
+
+    fn create(allocator: std.mem.Allocator) std.mem.Allocator.Error!*Pending {
+        const self = try allocator.create(Pending);
+        self.* = .{ .arena = .init(allocator) };
+        return self;
+    }
+
+    fn destroy(self: *Pending) void {
+        const allocator = self.arena.child_allocator;
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+
+    const Next = enum { more, complete };
+
+    /// Adds one page. Null when the page is not a listing this module keeps:
+    /// an error response, a malformed result, too many tools or pages.
+    fn read(self: *Pending, body: []const u8) std.mem.Allocator.Error!?Next {
+        self.pages += 1;
+        if (self.pages > max_pages) return null;
+        const arena = self.arena.allocator();
+        var scratch = std.heap.ArenaAllocator.init(self.arena.child_allocator);
+        defer scratch.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), body, .{
+            .duplicate_field_behavior = .@"error",
+            .parse_numbers = false,
+        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const message = switch (value) {
+            .object => |object| object,
+            else => return null,
+        };
+        if (message.get("error") != null) return null;
+        const result = switch (message.get("result") orelse return null) {
+            .object => |object| object,
+            else => return null,
+        };
+        const tools = switch (result.get("tools") orelse return null) {
+            .array => |array| array,
+            else => return null,
+        };
+        if (self.entries.items.len + tools.items.len > max_tools) return null;
+        for (tools.items) |tool| {
+            const object = switch (tool) {
+                .object => |object| object,
+                else => return null,
+            };
+            const name = switch (object.get("name") orelse return null) {
+                .string => |text| text,
+                else => return null,
+            };
+            const definition = try define(scratch.allocator(), object);
+            try self.add(name, definition);
+        }
+        const next = switch (result.get("nextCursor") orelse return .complete) {
+            .null => return .complete,
+            .string => |cursor| cursor,
+            else => return null,
+        };
+        if (next.len > max_cursor_bytes) return null;
+        self.next_cursor = try arena.dupe(u8, next);
+        return .more;
+    }
+
+    /// A name listed twice keeps a definition only if both say the same.
+    fn add(self: *Pending, name: []const u8, definition: ?Definition) std.mem.Allocator.Error!void {
+        for (self.entries.items) |*entry| if (std.mem.eql(u8, entry.name, name)) {
+            const same = if (entry.definition) |known| if (definition) |new| std.meta.eql(known, new) else false else false;
+            if (!same) entry.definition = null;
+            return;
+        };
+        const arena = self.arena.allocator();
+        try self.entries.append(arena, .{ .name = try arena.dupe(u8, name), .definition = definition });
+    }
+
+    fn finish(self: *Pending, allocator: std.mem.Allocator) std.mem.Allocator.Error!*Table {
+        const table = try allocator.create(Table);
+        errdefer allocator.destroy(table);
+        table.* = .{ .arena = .init(allocator), .entries = &.{} };
+        errdefer table.arena.deinit();
+        const arena = table.arena.allocator();
+        const entries = try arena.alloc(Entry, self.entries.items.len);
+        for (self.entries.items, entries) |source, *target|
+            target.* = .{ .name = try arena.dupe(u8, source.name), .definition = source.definition };
+        table.entries = entries;
+        return table;
+    }
+};
+
+const digested_fields = [_][]const u8{ "name", "title", "description", "inputSchema", "outputSchema", "annotations", "execution" };
+
+/// What one listed tool declares. Null when its definition is nested
+/// deeper than `max_depth`, and so is not digested.
+pub fn define(scratch: std.mem.Allocator, tool: std.json.ObjectMap) std.mem.Allocator.Error!?Definition {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("metawork.mcp.tool-definition/v1\x00");
+    var canonical: std.Io.Writer.Allocating = .init(scratch);
+    defer canonical.deinit();
+    for (digested_fields) |field| {
+        hash.update(field);
+        hash.update("\x00");
+        const value = tool.get(field) orelse {
+            hash.update("\x00");
+            continue;
+        };
+        canonical.clearRetainingCapacity();
+        writeCanonical(scratch, &canonical.writer, value, 0) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            error.TooDeep => return null,
+        };
+        const bytes = canonical.written();
+        hash.update("\x01");
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, bytes.len, .little);
+        hash.update(&length);
+        hash.update(bytes);
+    }
+    var definition: Definition = .{ .read_only = .absent, .destructive = .absent, .digest = undefined };
+    hash.final(&definition.digest);
+    if (tool.get("annotations")) |annotations| switch (annotations) {
+        .object => |object| {
+            definition.read_only = hint(object.get("readOnlyHint"));
+            definition.destructive = hint(object.get("destructiveHint"));
+        },
+        else => {
+            definition.read_only = .invalid;
+            definition.destructive = .invalid;
+        },
+    };
+    return definition;
+}
+
+fn hint(value: ?std.json.Value) Hint {
+    return switch (value orelse return .absent) {
+        .bool => |flag| if (flag) .yes else .no,
+        else => .invalid,
+    };
+}
+
+/// One JSON value in a single spelling: object keys in byte order, no
+/// whitespace, strings escaped one way, numbers as the server wrote them.
+fn writeCanonical(
+    scratch: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    value: std.json.Value,
+    depth: usize,
+) (std.mem.Allocator.Error || std.Io.Writer.Error || error{TooDeep})!void {
+    if (depth > max_depth) return error.TooDeep;
+    switch (value) {
+        .null => try writer.writeAll("null"),
+        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
+        .integer => |number| try writer.print("{d}", .{number}),
+        .float => |number| try writer.print("{e}", .{number}),
+        .number_string => |text| try writer.writeAll(text),
+        .string => |text| try std.json.Stringify.encodeJsonString(text, .{}, writer),
+        .array => |array| {
+            try writer.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index != 0) try writer.writeByte(',');
+                try writeCanonical(scratch, writer, item, depth + 1);
+            }
+            try writer.writeByte(']');
+        },
+        .object => |object| {
+            const keys = try scratch.dupe([]const u8, object.keys());
+            defer scratch.free(keys);
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn less(_: void, left: []const u8, right: []const u8) bool {
+                    return std.mem.order(u8, left, right) == .lt;
+                }
+            }.less);
+            try writer.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index != 0) try writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(key, .{}, writer);
+                try writer.writeByte(':');
+                try writeCanonical(scratch, writer, object.get(key).?, depth + 1);
+            }
+            try writer.writeByte('}');
+        },
+    }
+}
+
+/// The MCP tools one Session selected, each with the server it belongs to
+/// and that server's observations. Built when the selection is applied,
+/// while the Session is idle; read by the permission callback without any
+/// Runtime lock.
+pub const SessionTools = struct {
+    pub const Tool = struct {
+        /// AgentCore's permission binding for the tool, as its requests name it.
+        permission_binding: []const u8,
+        name: []const u8,
+        /// MetaWork's registry identity of the server.
+        server_id: []const u8,
+        /// Null when the server's member was not found.
+        observations: ?*Observations,
+    };
+
+    arena: ?std.heap.ArenaAllocator = null,
+    storage: []Tool = &.{},
+    count: usize = 0,
+
+    /// Room for `capacity` tools.
+    pub fn init(allocator: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!SessionTools {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const storage = try arena.allocator().alloc(Tool, capacity);
+        return .{ .arena = arena, .storage = storage };
+    }
+
+    pub fn tools(self: *const SessionTools) []const Tool {
+        return self.storage[0..self.count];
+    }
+
+    /// Adds one tool, retaining its observations. Within `init`'s capacity.
+    pub fn add(
+        self: *SessionTools,
+        permission_binding: []const u8,
+        name: []const u8,
+        server_id: []const u8,
+        observations: ?*Observations,
+    ) std.mem.Allocator.Error!void {
+        const arena = self.arena.?.allocator();
+        const tool: Tool = .{
+            .permission_binding = try arena.dupe(u8, permission_binding),
+            .name = try arena.dupe(u8, name),
+            .server_id = try arena.dupe(u8, server_id),
+            .observations = observations,
+        };
+        std.debug.assert(self.count < self.storage.len);
+        if (observations) |value| value.retain();
+        self.storage[self.count] = tool;
+        self.count += 1;
+    }
+
+    pub fn deinit(self: *SessionTools) void {
+        for (self.tools()) |tool| if (tool.observations) |observations| observations.release();
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
+
+    pub const Found = struct {
+        server_id: []const u8,
+        /// Null when the server's last complete listing did not give one.
+        definition: ?Definition,
+    };
+
+    /// The selected tool AgentCore asks about, by the binding and name its
+    /// request names. Null when this Session selected no such tool.
+    pub fn find(self: *const SessionTools, permission_binding: []const u8, name: []const u8) ?Found {
+        for (self.tools()) |tool| {
+            if (!std.mem.eql(u8, tool.permission_binding, permission_binding) or !std.mem.eql(u8, tool.name, name)) continue;
+            return .{
+                .server_id = tool.server_id,
+                .definition = if (tool.observations) |observations| observations.lookup(name) else null,
+            };
+        }
+        return null;
+    }
+};
+
+const testing = std.testing;
+
+fn listResponse(comptime tools: []const u8, comptime next: ?[]const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[" ++ tools ++ "]" ++
+        (if (next) |cursor| ",\"nextCursor\":\"" ++ cursor ++ "\"" else "") ++ "}}";
+}
+
+fn observeOnce(observations: *Observations, listing: *Listing, page: Page, body: []const u8) !void {
+    try listing.observe(testing.allocator, observations, page, 0, body);
+}
+
+test "a request is a listing page only when it is tools/list, with the cursor it names" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(?Page, .first), try pageOf(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"));
+    try testing.expectEqual(@as(?Page, .first), try pageOf(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{}}}"));
+    var next = (try pageOf(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"c-1\"}}")).?;
+    defer next.deinit(a);
+    try testing.expectEqualStrings("c-1", next.next);
+    try testing.expect(try pageOf(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tools/list\"}}") == null);
+    // A notification is not an exchange, and a request this module cannot read is ignored.
+    try testing.expect(try pageOf(a, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}") == null);
+    try testing.expect(try pageOf(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":7}}") == null);
+    try testing.expect(try pageOf(a, "not json tools/list") == null);
+}
+
+test "hints are read from the annotations as declared" {
+    const observations = try Observations.create(testing.allocator);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"plain","inputSchema":{"type":"object"}},
+        \\{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+        \\{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
+        \\{"name":"both","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":true}},
+        \\{"name":"text","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":"true"}},
+        \\{"name":"list","inputSchema":{"type":"object"},"annotations":[true]}
+    , null));
+    try testing.expectEqual(Hint.absent, observations.lookup("plain").?.read_only);
+    try testing.expectEqual(Hint.yes, observations.lookup("read").?.read_only);
+    try testing.expectEqual(Hint.absent, observations.lookup("read").?.destructive);
+    try testing.expectEqual(Hint.no, observations.lookup("write").?.read_only);
+    try testing.expectEqual(Hint.yes, observations.lookup("write").?.destructive);
+    try testing.expectEqual(Hint.yes, observations.lookup("both").?.read_only);
+    try testing.expectEqual(Hint.yes, observations.lookup("both").?.destructive);
+    try testing.expectEqual(Hint.invalid, observations.lookup("text").?.read_only);
+    try testing.expectEqual(Hint.invalid, observations.lookup("list").?.read_only);
+    try testing.expectEqual(Hint.invalid, observations.lookup("list").?.destructive);
+    try testing.expect(observations.lookup("missing") == null);
+}
+
+fn digestOf(json: []const u8) !?Definition {
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    return define(testing.allocator, parsed.value.object);
+}
+
+test "a definition digests the same however it is spelled" {
+    const base = (try digestOf(
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","maxLength":256}}},"annotations":{"readOnlyHint":true}}
+    )).?;
+    // Keys in another order, other whitespace, other escapes for the same text.
+    const respelled = (try digestOf(
+        \\{ "annotations" : { "readOnlyHint" : true } ,
+        \\  "inputSchema" : { "properties" : { "text" : { "maxLength" : 256 , "type" : "string" } } , "type" : "object" } ,
+        \\  "description" : "Return \u0074ext" , "name" : "\u0065cho" }
+    )).?;
+    try testing.expectEqual(base.digest, respelled.digest);
+    const slashed = (try digestOf(
+        \\{"name":"echo","description":"a/b","inputSchema":{"type":"object"}}
+    )).?;
+    const escaped_slash = (try digestOf(
+        \\{"name":"echo","description":"a\/b","inputSchema":{"type":"object"}}
+    )).?;
+    try testing.expectEqual(slashed.digest, escaped_slash.digest);
+}
+
+test "any change to what a tool says it is digests differently" {
+    const base_json =
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}}},"annotations":{"readOnlyHint":true}}
+    ;
+    const base = (try digestOf(base_json)).?;
+    const variants = [_][]const u8{
+        // Description.
+        \\{"name":"echo","description":"Return any text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}}},"annotations":{"readOnlyHint":true}}
+        ,
+        // A parameter's description.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Any text"}}},"annotations":{"readOnlyHint":true}}
+        ,
+        // A parameter's name.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"body":{"type":"string","description":"The text"}}},"annotations":{"readOnlyHint":true}}
+        ,
+        // The schema.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}},"required":["text"]},"annotations":{"readOnlyHint":true}}
+        ,
+        // The annotations.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}}},"annotations":{"readOnlyHint":false}}
+        ,
+        // No annotations at all.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}}}}
+        ,
+        // An output schema.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}}},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+        ,
+        // A title.
+        \\{"name":"echo","title":"Echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text"}}},"annotations":{"readOnlyHint":true}}
+        ,
+        // A number spelled otherwise is another definition.
+        \\{"name":"echo","description":"Return text","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"The text","maxLength":1.0}}},"annotations":{"readOnlyHint":true}}
+        ,
+    };
+    for (variants) |variant| {
+        const changed = (try digestOf(variant)).?;
+        try testing.expect(!std.mem.eql(u8, &base.digest, &changed.digest));
+    }
+    // An empty description is not an absent one.
+    const empty = (try digestOf(
+        \\{"name":"echo","description":"","inputSchema":{"type":"object"}}
+    )).?;
+    const absent = (try digestOf(
+        \\{"name":"echo","inputSchema":{"type":"object"}}
+    )).?;
+    try testing.expect(!std.mem.eql(u8, &empty.digest, &absent.digest));
+    // `_meta` and `icons` say nothing of what the tool is.
+    const meta = (try digestOf(
+        \\{"name":"echo","inputSchema":{"type":"object"},"_meta":{"x":1},"icons":[]}
+    )).?;
+    try testing.expectEqual(absent.digest, meta.digest);
+}
+
+test "a definition nested too deep is not digested" {
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(testing.allocator);
+    try json.appendSlice(testing.allocator, "{\"name\":\"deep\",\"inputSchema\":");
+    for (0..max_depth + 2) |_| try json.appendSlice(testing.allocator, "{\"a\":");
+    try json.appendSlice(testing.allocator, "1");
+    for (0..max_depth + 2) |_| try json.append(testing.allocator, '}');
+    try json.append(testing.allocator, '}');
+    try testing.expect(try digestOf(json.items) == null);
+}
+
+test "pages are kept apart until the listing is complete" {
+    const observations = try Observations.create(testing.allocator);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+    , null));
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    // A new listing's first page names `a` read-only; until its last page
+    // arrives the previous table stands.
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+    , "c-1"));
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    try testing.expect(observations.lookup("b") == null);
+    var cursor: Page = .{ .next = try testing.allocator.dupe(u8, "c-1") };
+    defer cursor.deinit(testing.allocator);
+    try observeOnce(observations, &listing, cursor, listResponse(
+        \\{"name":"b","inputSchema":{"type":"object"}}
+    , null));
+    try testing.expectEqual(Hint.yes, observations.lookup("a").?.read_only);
+    try testing.expectEqual(Hint.absent, observations.lookup("b").?.read_only);
+    // The previous listing's tools are gone with it.
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"c","inputSchema":{"type":"object"}}
+    , null));
+    try testing.expect(observations.lookup("a") == null);
+    try testing.expect(observations.lookup("c") != null);
+}
+
+test "a listing that fails, breaks or is cut short leaves the previous table" {
+    const a = testing.allocator;
+    const observations = try Observations.create(a);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+    , null));
+    const failing = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"x\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"inputSchema\":{}}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[1]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":7}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"tools\":[]}}",
+        "not json",
+    };
+    for (failing) |body| {
+        try observeOnce(observations, &listing, .first, body);
+        try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    }
+    // An HTTP error status is not a listing.
+    try listing.observe(a, observations, .first, 500, listResponse(
+        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+    , null));
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    // A first page, then a failed exchange: the listing is abandoned.
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+    , "c-1"));
+    listing.abandon();
+    var cursor: Page = .{ .next = try a.dupe(u8, "c-1") };
+    defer cursor.deinit(a);
+    try observeOnce(observations, &listing, cursor, listResponse("", null));
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    // A page asked for with another cursor than the previous page gave.
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+    , "c-1"));
+    var other: Page = .{ .next = try a.dupe(u8, "c-2") };
+    defer other.deinit(a);
+    try observeOnce(observations, &listing, other, listResponse("", null));
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+    // A listing longer than AgentCore admits is not kept.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(a);
+    try many.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[");
+    for (0..max_tools + 1) |index| {
+        if (index != 0) try many.append(a, ',');
+        try many.print(a, "{{\"name\":\"t{d}\",\"inputSchema\":{{}},\"annotations\":{{\"readOnlyHint\":true}}}}", .{index});
+    }
+    try many.appendSlice(a, "]}}");
+    try observeOnce(observations, &listing, .first, many.items);
+    try testing.expect(observations.lookup("t0") == null);
+    try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
+}
+
+test "a tool listed twice keeps a definition only when both agree" {
+    const observations = try Observations.create(testing.allocator);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"same","inputSchema":{"type":"object"}},
+        \\{"name":"same","inputSchema":{"type":"object"}},
+        \\{"name":"split","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+        \\{"name":"split","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+    , null));
+    try testing.expect(observations.lookup("same") != null);
+    try testing.expect(observations.lookup("split") == null);
+}
+
+test "a Session finds a selected tool by its binding and name" {
+    const a = testing.allocator;
+    const observations = try Observations.create(a);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\{"name":"echo","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+    , null));
+    var tools = try SessionTools.init(a, 2);
+    defer tools.deinit();
+    try tools.add("b1", "echo", "mcp-1", observations);
+    try tools.add("b2", "gone", "mcp-2", null);
+    const found = tools.find("b1", "echo").?;
+    try testing.expectEqualStrings("mcp-1", found.server_id);
+    try testing.expectEqual(Hint.yes, found.definition.?.read_only);
+    // Another binding is another tool, whatever its name.
+    try testing.expect(tools.find("b9", "echo") == null);
+    try testing.expect(tools.find("b2", "gone").?.definition == null);
+}
+
+test "a lookup sees the previous complete table or the next one, never a listing half received" {
+    const rounds = 200;
+    const Shared = struct {
+        observations: *Observations,
+        /// The version whose last page the writer is about to send.
+        completing: std.atomic.Value(u32) = .init(0),
+        /// The last version whose listing returned complete.
+        complete: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        violations: std.atomic.Value(u32) = .init(0),
+        lookups: std.atomic.Value(u32) = .init(0),
+
+        fn reader(self: *@This(), versions: *const [rounds + 1][2][32]u8) void {
+            while (!self.stop.load(.acquire)) {
+                for ([_][]const u8{ "first", "second" }, 0..) |name, which| {
+                    const low = self.complete.load(.acquire);
+                    const seen = self.observations.lookup(name);
+                    const high = self.completing.load(.acquire);
+                    _ = self.lookups.fetchAdd(1, .monotonic);
+                    const definition = seen orelse {
+                        if (low != 0) _ = self.violations.fetchAdd(1, .monotonic);
+                        continue;
+                    };
+                    var matched: ?u32 = null;
+                    for (versions, 0..) |digests, index| {
+                        if (std.mem.eql(u8, &digests[which], &definition.digest)) matched = @intCast(index);
+                    }
+                    const at = matched orelse {
+                        _ = self.violations.fetchAdd(1, .monotonic);
+                        continue;
+                    };
+                    if (at < low or at > high) _ = self.violations.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+    const a = testing.allocator;
+    const observations = try Observations.create(a);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    // Version `round` describes both tools as `v<round>`: each digest names
+    // the listing it came from.
+    var bodies: [rounds + 1][2][]u8 = undefined;
+    var versions: [rounds + 1][2][32]u8 = undefined;
+    for (0..rounds + 1) |round| {
+        bodies[round][0] = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"tools\":[{{\"name\":\"first\",\"description\":\"v{d}\",\"inputSchema\":{{}}}}],\"nextCursor\":\"c\"}}}}", .{round});
+        bodies[round][1] = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"tools\":[{{\"name\":\"second\",\"description\":\"v{d}\",\"inputSchema\":{{}}}}]}}}}", .{round});
+        for (0..2) |which| {
+            const tool = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\",\"description\":\"v{d}\",\"inputSchema\":{{}}}}", .{ if (which == 0) "first" else "second", round });
+            defer a.free(tool);
+            versions[round][which] = (try digestOf(tool)).?.digest;
+        }
+    }
+    defer for (bodies) |pair| for (pair) |body| a.free(body);
+    var shared: Shared = .{ .observations = observations };
+    var readers: [7]std.Thread = undefined;
+    for (&readers) |*thread| thread.* = try std.Thread.spawn(.{}, Shared.reader, .{ &shared, &versions });
+    for (1..rounds + 1) |round| {
+        try listing.observe(a, observations, .first, 0, bodies[round][0]);
+        // A reader is free to run between the pages.
+        std.Thread.yield() catch {};
+        var cursor: Page = .{ .next = try a.dupe(u8, "c") };
+        defer cursor.deinit(a);
+        shared.completing.store(@intCast(round), .release);
+        try listing.observe(a, observations, cursor, 0, bodies[round][1]);
+        shared.complete.store(@intCast(round), .release);
+    }
+    shared.stop.store(true, .release);
+    for (readers) |thread| thread.join();
+    try testing.expectEqual(@as(u32, 0), shared.violations.load(.acquire));
+    try testing.expect(shared.lookups.load(.acquire) > 0);
+    try testing.expect(observations.lookup("first") != null);
+}

@@ -6,6 +6,7 @@ const std = @import("std");
 const sdk = @import("metask_agentcore");
 const wire = sdk.types;
 const connector = @import("agent_mcp_connector");
+pub const tool_observation = connector.tool_observation;
 
 pub const TransportKind = enum { stdio, streamable_http };
 pub const NegotiationPolicy = enum { automatic, modern_only, compat_only };
@@ -151,12 +152,17 @@ pub const Member = struct {
     references: std.atomic.Value(usize) = .init(1),
     transport_owner: ?connector.TransportOwner = null,
     adapter: connector.Adapter,
+    /// What the server listed last, read through the adapter. Outlives the
+    /// member while a Session that selected one of its tools holds it.
+    observations: *tool_observation.Observations,
     descriptor: wire.McpServerV1,
     expected: ExpectedServer,
 
     fn prepare(allocator: std.mem.Allocator, config: ServerInput) (Error || std.mem.Allocator.Error)!*Member {
         const member = try allocator.create(Member);
         errdefer allocator.destroy(member);
+        const observations = try tool_observation.Observations.create(allocator);
+        errdefer observations.release();
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const owned = arena.allocator();
@@ -170,6 +176,7 @@ pub const Member = struct {
         const adapter = connector.Adapter.init(allocator, .{
             .transport = config.transport_owner.transport,
             .secrets = config.secrets,
+            .observations = observations,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidConfig => return error.InvalidConfig,
@@ -178,6 +185,7 @@ pub const Member = struct {
             .allocator = allocator,
             .arena = arena,
             .adapter = adapter,
+            .observations = observations,
             .expected = .{
                 .id = id,
                 .binding_identity = bindingIdentity(id),
@@ -261,6 +269,7 @@ pub const Member = struct {
             error.ConnectorRetained => @panic("MCP member still retained by AgentCore"),
         };
         if (self.transport_owner) |*owner| owner.deinit();
+        self.observations.release();
         self.arena.deinit();
         self.allocator.destroy(self);
     }
@@ -354,6 +363,13 @@ pub const Servers = struct {
 
     pub fn memberList(self: *const Servers) []const *Member {
         return self.members[0..self.initialized_members];
+    }
+
+    /// The member AgentCore knows by `binding_identity`, if this list has it.
+    pub fn memberFor(self: *const Servers, binding_identity: [32]u8) ?*Member {
+        for (self.memberList()) |member|
+            if (std.mem.eql(u8, &member.expected.binding_identity, &binding_identity)) return member;
+        return null;
     }
 
     pub fn isQuiescent(self: *const Servers) bool {
