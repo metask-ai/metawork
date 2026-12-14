@@ -30,13 +30,19 @@ const fixtures = "build_support/product_ownership";
 const RATCHET = {
   // G3: function types in Task code outside registered capabilities. PR 2a
   // removed the input queue's seven callback fields and its four parameter
-  // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
-  taskCallbacks: 30,
+  // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30); PR 4
+  // the deletion effects' seven, the Session release effect, the retirement's
+  // review callback, and the release effects' four now that none of them
+  // comes back to Task (30 -> 17).
+  taskCallbacks: 17,
   // G1, G8: distinct Task methods Control production code calls.
   // PR 4 (S7): the new-Task default approval mode is Task's, so Control asks
   // it (`defaultApprovalMode`) and restores it (`restoreApprovalDefault`);
-  // Task answers Session pressure in its own create (`releaseIdleSession`).
-  taskMethodsCalledByControl: 188,
+  // Task answers Session pressure in its own create (`releaseIdleSession`)
+  // (187 -> 188). S8: deletion, Session release, credential retirement and
+  // the preserved-history scrub are no Control calls of Task any more
+  // (188 -> 184).
+  taskMethodsCalledByControl: 184,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -55,7 +61,7 @@ const RATCHET = {
   portCommands: 26,
   portQueries: 89,
   portProtocol: 9,
-  portOther: 64,
+  portOther: 60,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval
@@ -65,8 +71,9 @@ const RATCHET = {
   // under `schedule_launch`, until PR 5. PR 4 (S7): Task answers Session
   // pressure inside its own create and drops a refused MCP selection there,
   // so the launch's release of an idle Session and its second open are gone
-  // (13 -> 11).
-  g4ExceptionPaths: 11,
+  // (13 -> 11). PR 4 (S8) removed the release, credential and history-scrub
+  // callbacks' six paths (11 -> 5): only the scheduled launch is left.
+  g4ExceptionPaths: 5,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -77,22 +84,6 @@ const G4_EXCEPTIONS = {
   // moves occurrence creation into the protocol; PR 5 makes the launch two
   // steps.
   scheduleTaskLaunch: "schedule_launch",
-  // Callbacks Task's own effects lend to Control and Control runs into Task
-  // again (the Task -> Control -> Task chains, §2.4): release effects, and
-  // Workspace removal releasing a Task's Session. PR 4 (S8).
-  releaseTaskRuntimeSession: "release_callbacks",
-  redactTaskRuntimeProducts: "release_callbacks",
-  prepareTaskRuntimeCredentialRelease: "release_callbacks",
-  // Another owner's credential walk that Control answers by scrubbing every
-  // Task: Models' resident provider keys, Account's tokens. PR 4 (S8).
-  admitProviderKey: "credential_callbacks",
-  scrubAccountToken: "credential_callbacks",
-  // The history store's credential sync before a write scrubs Task's
-  // preserved history through Control's callback. Every Task already scrubbed
-  // what the execution table learned when the driver handed it on, before
-  // `settle`; the store repeats it, idempotently. Moving that maintenance
-  // behind Task is open (PR 4 proposed).
-  scrubPreservedHistory: "history_scrub",
 };
 
 // G1: the protocol is the driver's. A method registered as `protocol` is
@@ -154,7 +145,10 @@ const TASK_INTERNAL_MODULES = [
 // a leaf capability that never enters a Control transaction and never comes
 // back to Task: executors, notifiers, clocks and traces; projection,
 // redaction and credential-scrub buffers; the history store port; the release
-// function of an owned lease; path and file-open checks; the Account 401 sink.
+// function of an owned lease; path and file-open checks; the Account 401 sink;
+// what Task is lent to let go of what it holds (Schedule's release
+// preparation and the scrub outside Task: Task scrubs every Task itself
+// first, PR 4); another owner's read-only walk over its credentials.
 const TASK_CAPABILITIES = [
   "task/runtime.zig:ExecutorPort",
   "task/runtime.zig:ExecutorCancellation",
@@ -168,6 +162,8 @@ const TASK_CAPABILITIES = [
   "task/runtime.zig:TextProjection",
   "task/runtime.zig:RedactionEffects",
   "task/runtime.zig:MetaskUnauthorizedSink",
+  "task/runtime.zig:ReleaseEffects",
+  "task/protocol.zig:CredentialSource",
   "task/execution.zig:Notifier",
   "task/execution.zig:RunTrace",
   "task/execution.zig:CompletionFactory",
@@ -207,6 +203,7 @@ const TASK_EXPORTS = [
   "ApprovalRequest",
   "CreateEntry",
   "CreateReport",
+  "scrubPreservedHistory",
   "HandoffLink",
   "PreparedModelIntent",
   "ModelIntentError",
@@ -264,8 +261,6 @@ const TASK_EXPORTS = [
   "TextProjection",
   "DurableCommit",
   "CheckpointEffects",
-  "SessionReleaseOutcome",
-  "DeletionEffects",
   "OperationEffects",
   "WorkspaceOrderEffect",
   "RunClock",
@@ -723,6 +718,7 @@ test("G4 reports every path from the execution table to a Task method that chang
     "executeMutation -> task.scrub",
     "executeThroughAlias -> task.scrub",
     "executeThroughHelper -> prepare -> registerCredential -> task.scrub",
+    "retire -> task.renew",
     "scheduleObservation -> task.renew",
   ]);
 });

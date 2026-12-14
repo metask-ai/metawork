@@ -46,6 +46,17 @@ pub const Runtime = struct {
         self.task_runtime.renew(id);
     }
 
+    /// Another owner's walk hands its callback the context it was given.
+    const Batch = struct {
+        control: *Runtime,
+
+        // guard: owner-callback
+        fn retire(context: *anyopaque, id: u64) void { // G4 violation: Control reached through a cast of the context
+            const control = @as(*@This(), @ptrCast(@alignCast(context))).control;
+            control.task_runtime.renew(id);
+        }
+    };
+
     // guard: exec-table
     fn executePrivate(self: *Runtime, id: u64) u64 {
         // allowed: a query and Control's own field

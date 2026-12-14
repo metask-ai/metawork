@@ -5027,10 +5027,7 @@ pub const Runtime = struct {
         self.updateBoundSkillWorkspace(workspace);
         self.bumpRevision();
         defer self.reapTaskInputResources();
-        if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, .{
-            .context = self,
-            .release_fn = releaseTaskRuntimeSession,
-        })) {
+        if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, self.taskRuntimeOperationEffects())) {
             self.workspace.failRemovalStart(workspace_id);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
             self.updateBoundSkillWorkspace(restored);
@@ -6668,16 +6665,13 @@ pub const Runtime = struct {
             }
         }
 
-        const deletion = self.task_runtime.syncDeletions(
-            self.checkpoint_store_health.load(.acquire) != .unavailable,
-            self.taskRuntimeDeletionEffects(),
-        );
+        const deletion = task_driver.driveDeletions(self);
         if (requested or deletion.changed) self.bumpRevision();
-        if (deletion.failed_task_id == task_id) {
-            if (deletion.failed_commit == .outcome_unknown)
+        if (deletion.failed) |failure| if (failure.task_id == task_id) {
+            if (failure.write == .outcome_unknown)
                 return error.TaskPersistenceOutcomeUnknown;
             return error.TaskPersistenceFailed;
-        }
+        };
     }
 
     pub fn currentRevision(self: *const Runtime) u64 {
@@ -9066,29 +9060,16 @@ pub const Runtime = struct {
         };
     }
 
-    fn releaseTaskRuntimeSession(
-        context: *anyopaque,
-        task_id: u64,
-    ) task_runtime.SessionReleaseOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const started = self.task_runtime.beginDetach(
-            task_id,
-            self.taskRuntimeOperationEffects(),
-        ) catch return .failed;
-        return if (started) .started else .unchanged;
-    }
-
-    fn commitTaskRuntimeWithoutTask(
-        context: *anyopaque,
-        workspace_id: u64,
-    ) error{TaskBusy}!task_runtime.DurableCommit {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// `commit_removal`, for the execution table: the required history
+    /// write without a deleting Task's record, with its Automatic Workspace
+    /// and that Workspace's Skill registration when the write committed.
+    pub fn commitTaskRemoval(self: *Runtime, workspace_id: u64) task_runtime.protocol.RemovalResult {
         var removed_workspace = self.workspace.takeAutomatic(workspace_id);
-        const outcome: task_runtime.DurableCommit = outcome: {
+        const outcome: task_runtime.protocol.RemovalResult = outcome: {
             self.history_writer.commitIfConfigured(.required) catch |err| break :outcome switch (err) {
                 error.TaskBusy => {
                     if (removed_workspace) |*removed| self.workspace.rollbackAutomatic(removed);
-                    return error.TaskBusy;
+                    return .writer_busy;
                 },
                 error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
                 else => .failed,
@@ -9110,51 +9091,31 @@ pub const Runtime = struct {
                 if (removed_workspace) |*removed|
                     self.workspace.rollbackAutomatic(removed);
             },
+            .writer_busy => unreachable,
         }
         return outcome;
     }
 
-    fn deleteTaskRuntimeCheckpointTask(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.checkpoint_store) |store| store.deleteTask(task_id);
-    }
-
-    fn deleteTaskRuntimeFileChanges(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.file_change_store) |store| store.deleteTask(task_id);
-    }
-
-    fn deleteTaskRuntimeAttachments(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.attachments.deleteTaskFiles(task_id);
-    }
-
-    fn taskResourcesQuiescent(context: *anyopaque, task_id: u64, workspace_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const workspace = self.workspace.facts(workspace_id) orelse return false;
-        return (workspace.kind != .automatic or !self.skill.hasWorkspaceJob(workspace_id)) and
-            (if (self.file_change_lane) |lane| !lane.hasTaskJob(task_id) else true);
-    }
-
-    fn taskRecordDeleted(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// Leaf effect `task_removed`: what other owners held for a deleted Task.
+    pub fn releaseRemovedTask(self: *Runtime, task_id: u64) void {
         if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
         // The history no longer has the Task, so nothing reaches its draft.
         if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
     }
 
-    pub fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
-        return .{
-            .context = self,
-            .release_session_fn = releaseTaskRuntimeSession,
-            .commit_without_task_fn = commitTaskRuntimeWithoutTask,
-            .resources_quiescent_fn = taskResourcesQuiescent,
-            .task_deleted_fn = taskRecordDeleted,
-            .delete_checkpoint_task_fn = deleteTaskRuntimeCheckpointTask,
-            .delete_file_change_task_fn = deleteTaskRuntimeFileChanges,
-            .delete_attachment_task_fn = deleteTaskRuntimeAttachments,
-            .release = self.taskRuntimeReleaseEffects(),
-        };
+    /// Leaf effect `delete_task_storage`: the deleted Task's blobs.
+    pub fn deleteRemovedTaskStorage(self: *Runtime, task_id: u64) void {
+        if (self.checkpoint_store) |store| store.deleteTask(task_id);
+        if (self.file_change_store) |store| store.deleteTask(task_id);
+        self.attachments.deleteTaskFiles(task_id);
+    }
+
+    /// What a deletion waits on outside Task: the catalog job of its
+    /// Automatic Workspace and the file change lane's jobs for it.
+    pub fn taskRemovalQuiescent(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
+        const workspace = self.workspace.facts(workspace_id) orelse return false;
+        return (workspace.kind != .automatic or !self.skill.hasWorkspaceJob(workspace_id)) and
+            (if (self.file_change_lane) |lane| !lane.hasTaskJob(task_id) else true);
     }
 
     fn cancelTaskRuntimeExecutor(context: *anyopaque, identity: *anyopaque) bool {
@@ -9352,9 +9313,10 @@ pub const Runtime = struct {
         };
     }
 
-    fn redactTaskRuntimeProducts(context: *anyopaque, credential: []const u8) void {
+    // guard: owner-callback
+    fn retireTaskRuntimeCredentialOutside(context: *anyopaque, credential: []const u8, scrubbed: task_runtime.protocol.CredentialsScrubbed) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.retireProjectionCredential(credential);
+        self.retireCredentialOutsideTask(credential, scrubbed);
     }
 
     // guard: owner-callback
@@ -9368,15 +9330,17 @@ pub const Runtime = struct {
         return .{
             .context = self,
             .prepare_credential_release_fn = prepareTaskRuntimeCredentialRelease,
-            .redact_all_fn = redactTaskRuntimeProducts,
+            .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .redaction = self.taskRedactionEffects(),
         };
     }
 
+    // guard: owner-callback
     fn prepareTaskRuntimeCredentialRelease(context: *anyopaque, credential: []const u8) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        defer self.publishScheduleChangesNoFail();
+        defer self.publishScheduleChangesOutsideTask();
         return self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
     }
 
@@ -9569,18 +9533,23 @@ pub const Runtime = struct {
         self.syncHistoryCredentials(&.{}, null);
     }
 
+    /// Every projection is scrubbed of Account's tokens: outside Task as
+    /// Account's walk visits each one, then every Task scrubs itself on its
+    /// own walk over the same tokens.
     fn scrubAccountTokens(self: *Runtime, source: account_contract.AccessTokenProjection) bool {
         const Scrub = struct {
             control: *Runtime,
             rewrote: bool = false,
-            fn scrubAccountToken(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
+            fn scrubOutsideTask(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
                 const scrub: *@This() = @ptrCast(@alignCast(context));
-                scrub.rewrote = scrub.control.redactAllProductProjectionsNoFail(token) or scrub.rewrote;
+                scrub.rewrote = scrub.control.redactProductProjectionsOutsideTaskNoFail(token) or scrub.rewrote;
             }
         };
         var scrub: Scrub = .{ .control = self };
-        source.visit(&scrub, Scrub.scrubAccountToken) catch unreachable;
-        return scrub.rewrote;
+        source.visit(&scrub, Scrub.scrubOutsideTask) catch unreachable;
+        const tasks = self.task_runtime.noteCredentialsLearned(.{ .source = .{ .context = source.context, .visit_fn = source.visit_fn } }, self.taskRedactionEffects());
+        if (tasks.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        return scrub.rewrote or tasks.rewrote;
     }
 
     /// The credentials Host owners hold, which the projection masks and
@@ -9605,33 +9574,85 @@ pub const Runtime = struct {
             control: *Runtime,
             admitted: bool = false,
             unknown: bool = false,
+            /// Whether retiring a key rewrote a projection outside Task.
+            retired_rewrote: bool = false,
+            /// Copies of the keys the walk admitted and retired: Models lends
+            /// each only for its callback, and every Task scrubs itself of
+            /// them once the walk is over, on Control's own stack.
+            learned: std.ArrayList([]u8) = .empty,
+            retired: std.ArrayList([]u8) = .empty,
+
+            /// False when no copy can be made: the key is refused or held
+            /// for now, as when Schedule cannot scrub it.
+            fn keep(batch: *@This(), list: *std.ArrayList([]u8), value: []const u8) bool {
+                const allocator = batch.control.allocator;
+                const copy = allocator.dupe(u8, value) catch return false;
+                list.append(allocator, copy) catch {
+                    std.crypto.secureZero(u8, copy);
+                    allocator.free(copy);
+                    return false;
+                };
+                return true;
+            }
+
+            fn forgetLast(batch: *@This(), list: *std.ArrayList([]u8)) void {
+                const copy = list.pop().?;
+                std.crypto.secureZero(u8, copy);
+                batch.control.allocator.free(copy);
+            }
+
+            fn deinit(batch: *@This()) void {
+                for ([_]*std.ArrayList([]u8){ &batch.learned, &batch.retired }) |list| {
+                    for (list.items) |copy| {
+                        std.crypto.secureZero(u8, copy);
+                        batch.control.allocator.free(copy);
+                    }
+                    list.deinit(batch.control.allocator);
+                }
+            }
 
             // The same steps as any credential learned
-            // (`registerProjectionCredential`), with what was shown revoked
-            // and the history store told once for the batch.
+            // (`registerProjectionCredential`); every Task scrubs itself
+            // after the walk, what was shown is revoked and the history
+            // store told once for the batch.
             fn admitProviderKey(context: *anyopaque, value: []const u8) bool {
                 const batch: *@This() = @ptrCast(@alignCast(context));
                 const control = batch.control;
-                _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch return false;
+                if (!batch.keep(&batch.learned, value)) return false;
+                _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch {
+                    batch.forgetLast(&batch.learned);
+                    return false;
+                };
                 if (control.registerProjectionCredential(value)) batch.unknown = true;
-                _ = control.scrubTasksOfCredentials(&.{value});
                 batch.admitted = true;
                 return true;
             }
 
-            fn retire(context: *anyopaque, value: []const u8) bool {
-                const control = @as(*@This(), @ptrCast(@alignCast(context))).control;
+            fn retireProviderKey(context: *anyopaque, value: []const u8) bool {
+                const batch: *@This() = @ptrCast(@alignCast(context));
+                const control = batch.control;
                 // Nothing is shown after shutdown; a Task's copy is released
                 // with the Task.
                 if (control.shutting_down or control.task_runtime.retainsCredential(value)) return true;
-                if (!control.schedule.prepareCredentialRelease(value, control.scheduleRedaction())) return false;
-                control.retireProjectionCredential(value);
+                if (!batch.keep(&batch.retired, value)) return false;
+                if (!control.schedule.prepareCredentialRelease(value, control.scheduleRedaction())) {
+                    batch.forgetLast(&batch.retired);
+                    return false;
+                }
+                if (value.len != 0) batch.retired_rewrote = control.redactProductProjectionsOutsideTaskNoFail(value) or batch.retired_rewrote;
                 return true;
             }
         };
         var batch: Batch = .{ .control = self };
-        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retire });
+        defer batch.deinit();
+        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retireProviderKey });
+        if (batch.retired.items.len != 0) {
+            const tasks = self.scrubTasksOfCredentials(batch.retired.items);
+            if (tasks or batch.retired_rewrote) self.invalidateProjectionSecurity();
+            self.syncHistoryCredentials(&.{}, null);
+        }
         if (!batch.admitted) return;
+        _ = self.scrubTasksOfCredentials(batch.learned.items);
         if (batch.unknown) self.invalidateProjectionSecurity();
         self.syncHistoryCredentials(&.{}, null);
     }
@@ -9709,7 +9730,7 @@ pub const Runtime = struct {
 
     /// Step 2: every Task. True when a projection was rewritten.
     fn scrubTasksOfCredentials(self: *Runtime, credentials: []const []const u8) bool {
-        const scrubbed = self.task_runtime.noteCredentialsLearned(credentials, self.taskRedactionEffects());
+        const scrubbed = self.task_runtime.noteCredentialsLearned(.{ .values = credentials }, self.taskRedactionEffects());
         if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
         return scrubbed.rewrote;
     }
@@ -9741,6 +9762,32 @@ pub const Runtime = struct {
         if (credentials.len == 0) return;
         self.task_driver.schedule_changed = true;
         if (self.finishLearningCredentials(credentials)) self.bumpRevision();
+    }
+
+    /// A credential Task let go, scrubbed from every Task by Task itself:
+    /// the rest of the retirement, outside Task.
+    fn retireCredentialOutsideTask(self: *Runtime, credential: []const u8, scrubbed: task_runtime.protocol.CredentialsScrubbed) void {
+        if (credential.len == 0) return;
+        if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        if (self.redactProductProjectionsOutsideTaskNoFail(credential) or scrubbed.rewrote) self.invalidateProjectionSecurity();
+        self.syncHistoryCredentials(&.{}, credential.ptr);
+    }
+
+    /// `retire_credential`, for the execution table: Schedule prepares to
+    /// let the credential go, then every projection outside Task is
+    /// scrubbed. A Schedule change is published when the driver's pass ends.
+    pub fn retireTaskCredentialOutside(self: *Runtime, credential: []const u8) task_runtime.protocol.RetirementResult {
+        const prepared = self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
+        self.task_driver.schedule_changed = true;
+        if (!prepared) return .deferred;
+        return .{ .scrubbed_outside_task = .{ .rewrote = credential.len != 0 and self.redactProductProjectionsOutsideTaskNoFail(credential) } };
+    }
+
+    /// Leaf effect `credential_retired`: Task scrubbed and released it.
+    pub fn finishCredentialRetirement(self: *Runtime, retired: task_runtime.protocol.CredentialRetired) void {
+        if (retired.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        if (retired.rewrote) self.invalidateProjectionSecurity();
+        self.syncHistoryCredentials(&.{}, null);
     }
 
     /// What was shown was masked by more than will be known from here on, so
@@ -9776,7 +9823,7 @@ pub const Runtime = struct {
         self.task_runtime.visitExecutionCredentials(&collected, Collection.visit) catch {
             complete = false;
         };
-        const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = self, .apply_fn = scrubPreservedHistory });
+        const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = &self.task_runtime, .apply_fn = task_runtime.scrubPreservedHistory });
         self.task_persistence.security_epoch = status.epoch;
         // A write or readback holds the store: it runs this maintenance
         // before it releases, and the next sync reads what it found.
@@ -10221,12 +10268,6 @@ pub const Runtime = struct {
         return self.task_runtime.containsExecutionCredential(value);
     }
 
-    fn scrubPreservedHistory(context: ?*anyopaque, credential: []const u8) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context.?));
-        self.task_runtime.redactPreservedHistory(credential) catch return false;
-        return true;
-    }
-
     pub fn containsKnownHistoryCredential(self: *Runtime, state: task_persistence.StateWire, preserved: task_persistence.PreservedFrames) bool {
         var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
         defer credentials.deinit();
@@ -10517,11 +10558,12 @@ pub const Runtime = struct {
     }
 
     pub fn retireQuiescentCredentials(self: *Runtime) void {
-        self.task_runtime.retireQuiescentCredentials(self.taskRuntimeReleaseEffects(), taskHasPendingReview);
+        task_driver.driveRetirements(self);
     }
 
-    fn taskHasPendingReview(context: *anyopaque, task_id: u64) bool {
-        const self: *const Runtime = @ptrCast(@alignCast(context));
+    /// A permission review of the Task is in the job pool: what it borrows
+    /// stays held.
+    pub fn taskPermissionReviewPending(self: *const Runtime, task_id: u64) bool {
         for (self.permission_jobs) |entry| if (entry) |job| {
             if (job.prepared.identity.task_id == task_id) return true;
         };
@@ -10694,6 +10736,20 @@ pub const Runtime = struct {
             .context = self,
             .set_background_available_fn = controlSetScheduleBackgroundAvailable,
         };
+    }
+
+    /// A Schedule change from inside another owner's transition (a release
+    /// leaf Task is lent): published now, and Task's plan dues refreshed
+    /// when the driver's pass ends.
+    fn publishScheduleChangesOutsideTask(self: *Runtime) void {
+        if (!self.schedule.takeChanged()) return;
+        self.task_driver.plan_dues_stale = true;
+        self.bumpRevision();
+    }
+
+    /// Task's waiting cards take the plan due times Schedule answers now.
+    pub fn refreshTaskPlanDues(self: *Runtime) void {
+        _ = self.task_runtime.notePlanDues(self.collectPlanDues(self.scheduleAuthority().binding()));
     }
 
     pub fn publishScheduleChangesNoFail(self: *Runtime) void {

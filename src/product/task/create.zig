@@ -485,7 +485,7 @@ fn deinitCreateCandidate(
         .released, .relinquished, .moved, .fixture, .abandoned => {},
     }
     const credential = candidate.execution.projectedSecret();
-    effects.redactAll(credential);
+    self.retireCredential(effects, credential);
     candidate.execution.deinit();
     if (candidate.model_intent) |*intent| intent.deinit(self.allocator);
     if (candidate.pinned_catalog) |*catalog| {

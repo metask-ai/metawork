@@ -13,7 +13,9 @@ const Runtime = runtime.Runtime;
 const find = runtime.findTask;
 const findConst = runtime.findTaskConst;
 const OperationEffects = runtime.OperationEffects;
-const DeletionEffects = runtime.DeletionEffects;
+const Leaves = runtime.Leaves;
+const protocol = @import("protocol.zig");
+const beginDetach = @import("session.zig").beginDetach;
 const DurableCommit = runtime.DurableCommit;
 const ControlError = runtime.ControlError;
 const sessionState = runtime.sessionState;
@@ -60,86 +62,91 @@ pub fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
     return true;
 }
 
-/// Advances accepted Task deletion intents. The Runtime owns the state
-/// machine and removes the Task candidate before the shared history commit;
-/// composition may remove an automatic Workspace in that same callback.
-pub fn syncDeletions(
-    self: *Runtime,
-    checkpoint_store_available: bool,
-    effects: DeletionEffects,
-) DeletionSync {
-    var result: DeletionSync = .{};
-    for (self.tasks) |*entry| {
-        const task = entry.* orelse continue;
-        if (task.deletion != .deleting) continue;
-        const session: task_deletion.Session = if (task.runtime.hasAttachedSession())
-            .attached
-        else if (task.runtime.hasClosingSession())
-            if (task.runtime.close_failed) .retryable_close_failure else .closing
-        else
-            .detached;
-        const decision = task_deletion.decide(task.deletion, .{
-            .checkpoint_pending = checkpoint_store_available and
-                task.runtime.worker_leases.hasLive(),
-            // A requested close may still be waiting for worker leases;
-            // deletion must not issue a second detach in that interval.
-            .close_operation_running = sessionState(task) == .closing,
-            .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
-            .session = session,
-            .has_live_workers = task.runtime.worker_leases.hasLive(),
-        });
-        switch (decision) {
-            .wait => {},
-            .cancel_checkpoint => cancelTaskCheckpoints(task),
-            .release_session => switch (effects.releaseSession(task.durable.id)) {
-                .unchanged, .started => result.changed = true,
-                .failed => {
-                    task.deletion = .failed;
-                    result.changed = true;
-                    result.failed_task_id = task.durable.id;
-                },
-            },
-            .commit_record_deletion => {
-                if (effects.resources_quiescent_fn) |quiescent|
-                    if (!quiescent(effects.context, task.durable.id, task.durable.workspace_id)) continue;
-                const task_id = task.durable.id;
-                const workspace_id = task.durable.workspace_id;
-                const removed = task;
-                entry.* = null;
-                const commit = effects.commitWithoutTask(workspace_id) catch {
-                    entry.* = removed;
-                    continue;
-                };
-                switch (commit) {
-                    .committed => {
-                        if (effects.task_deleted_fn) |deleted| deleted(effects.context, task_id);
-                        if (self.ownsTaskStorage(task_id)) {
-                            effects.deleteCheckpointTask(task_id);
-                            effects.deleteFileChangeTask(task_id);
-                            effects.deleteAttachmentTask(task_id);
-                        }
-                        deinitTask(self, removed, effects.release);
-                        self.allocator.destroy(removed);
-                        self.noteSearchChange();
-                        result.changed = true;
-                    },
-                    .failed => {
-                        entry.* = removed;
-                        entry.*.?.deletion = .failed;
-                        result.changed = true;
-                        result.failed_task_id = task_id;
-                        result.failed_commit = .failed;
-                    },
-                    .outcome_unknown => {
-                        entry.* = removed;
-                        entry.*.?.deletion = .failed;
-                        result.changed = true;
-                        result.failed_task_id = task_id;
-                        result.failed_commit = .outcome_unknown;
-                    },
-                }
-            },
-        }
+/// One step of a Task's deletion in the deletion pass: the next effect
+/// task/deletion.zig decides. Releasing the Session is Task's own detach; the
+/// record leaves the collection before history is written without it, and
+/// `settle` destroys it once the write committed or puts it back.
+pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
+    const slot = self.findIndex(task_id) orelse return .idle;
+    const task = self.tasks[slot].?;
+    if (task.deletion != .deleting) return .idle;
+    const session: task_deletion.Session = if (task.runtime.hasAttachedSession())
+        .attached
+    else if (task.runtime.hasClosingSession())
+        if (task.runtime.close_failed) .retryable_close_failure else .closing
+    else
+        .detached;
+    const decision = task_deletion.decide(task.deletion, .{
+        .checkpoint_pending = facts.removal.checkpoint_store_available and
+            task.runtime.worker_leases.hasLive(),
+        // A requested close may still be waiting for worker leases;
+        // deletion must not issue a second detach in that interval.
+        .close_operation_running = sessionState(task) == .closing,
+        .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
+        .session = session,
+        .has_live_workers = task.runtime.worker_leases.hasLive(),
+    });
+    switch (decision) {
+        .wait => return .idle,
+        .cancel_checkpoint => {
+            cancelTaskCheckpoints(task);
+            return .{ .progressed = .{ .pass_done = true } };
+        },
+        .release_session => {
+            _ = beginDetach(self, task_id, leaves.operation) catch {
+                task.deletion = .failed;
+                return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true, .failed = .{ .task_id = task_id } } } };
+            };
+            return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true } } };
+        },
+        .commit_record_deletion => {
+            if (!facts.removal.quiescent) return .idle;
+            std.debug.assert(self.held_removal == null);
+            self.removal_serial += 1;
+            self.held_removal = .{ .slot = slot, .task = task, .serial = self.removal_serial };
+            self.tasks[slot] = null;
+            return .{ .need = .{
+                .ticket = .{ .task_id = task_id, .unit = .deletion, .binding_epoch = task.durable.binding_epoch, .serial = self.removal_serial },
+                .work = .{ .commit_removal = .{ .workspace_id = task.durable.workspace_id } },
+            } };
+        },
     }
-    return result;
+}
+
+/// What the history write without a deleting Task's record came to. Only a
+/// committed write removes the record; the blobs and references it owned go
+/// as leaf effects after.
+pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: Leaves) protocol.Settled {
+    const held = self.held_removal.?;
+    std.debug.assert(held.serial == ticket.serial and held.task.durable.id == ticket.task_id);
+    self.held_removal = null;
+    switch (outcome.removal) {
+        // Nothing was written; the record waits for a later pass.
+        .writer_busy => {
+            self.tasks[held.slot] = held.task;
+            return .{ .pass_done = true };
+        },
+        .committed => {
+            const owns_storage = self.ownsTaskStorage(ticket.task_id);
+            deinitTask(self, held.task, leaves.operation.release);
+            self.allocator.destroy(held.task);
+            self.noteSearchChange();
+            var count: usize = 0;
+            self.settled_effects[count] = .task_removed;
+            count += 1;
+            if (owns_storage) {
+                self.settled_effects[count] = .delete_task_storage;
+                count += 1;
+            }
+            return .{ .pass_done = true, .removal = .{ .changed = true }, .effects = self.settled_effects[0..count] };
+        },
+        .failed, .outcome_unknown => |failure| {
+            self.tasks[held.slot] = held.task;
+            held.task.deletion = .failed;
+            return .{ .pass_done = true, .removal = .{ .changed = true, .failed = .{
+                .task_id = ticket.task_id,
+                .write = if (failure == .failed) .failed else .outcome_unknown,
+            } } };
+        },
+    }
 }

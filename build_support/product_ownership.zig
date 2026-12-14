@@ -938,6 +938,8 @@ const CallSite = struct {
     fields: *const ContainerFields,
     /// Task methods that change Task's state, comma-separated.
     task_mutations: []const u8,
+    /// The container the function is declared in, for `@This()`.
+    this: ?[]const u8 = null,
 };
 
 /// A Task mutation Control calls here, through its Task field or an alias.
@@ -992,6 +994,14 @@ fn exprContainer(site: CallSite, node: Node.Index) ?[]const u8 {
             const fields = site.fields.get(owner) orelse return null;
             const type_text = fields.get(tree.tokenSlice(name_token)) orelse return null;
             return typeContainer(type_text);
+        },
+        // `@as(*T, @ptrCast(context))`: a context cast back to what it is.
+        .builtin_call_two, .builtin_call_two_comma => {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@as")) return null;
+            const type_node = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse return null;
+            const text = tree.getNodeSource(type_node);
+            if (std.mem.indexOf(u8, text, "@This()") != null) return site.this;
+            return typeContainer(text);
         },
         else => return null,
     }
@@ -1173,7 +1183,7 @@ fn reachability(gpa: Allocator, io: std.Io, files: []File, scope: ?*const Contro
             const context: ?Context = if (scope) |s| .{ .tree = &file.tree, .scope = s, .returns = &returns.? } else null;
             if (context) |c| try bindFunction(gpa, file, &names.?, c, f, &bindings, group.items);
             var types = try declaredTypes(gpa, &file.tree, f, group.items, if (outline.innermostContainer(f.span.first)) |c| c.name else null);
-            const site: CallSite = .{ .file = file, .context = context, .bindings = &bindings, .top_level = &top_level, .types = &types, .control_fields = control_fields, .fields = &fields, .task_mutations = task_mutations };
+            const site: CallSite = .{ .file = file, .context = context, .bindings = &bindings, .top_level = &top_level, .types = &types, .control_fields = control_fields, .fields = &fields, .task_mutations = task_mutations, .this = if (outline.innermostContainer(f.span.first)) |c| c.name else null };
             // A local taken from a field (`const control = batch.control;`)
             // has the field's declared type.
             for (group.items) |node| switch (file.tree.nodeTag(node)) {

@@ -24,7 +24,6 @@ const find = runtime.findTask;
 const findConst = runtime.findTaskConst;
 const OperationEffects = runtime.OperationEffects;
 const CloseError = runtime.CloseError;
-const SessionReleaseEffect = runtime.SessionReleaseEffect;
 
 /// Pressure release uses the ordinary close owner, but never cancels work.
 /// The caller retries admission after completion; no operation is replayed.
@@ -152,7 +151,7 @@ pub fn beginDetach(
 pub fn releaseWorkspaceSessions(
     self: *Runtime,
     workspace_id: u64,
-    effect: SessionReleaseEffect,
+    effects: OperationEffects,
 ) bool {
     for (self.tasks) |*entry| {
         const task = entry.* orelse continue;
@@ -160,7 +159,7 @@ pub fn releaseWorkspaceSessions(
         _ = self.cancelWaitingInputs(task.durable.id, .workspace_removing, .all);
         _ = self.cancelInputContinuation(task.durable.id, null, .workspace_removing);
         if (!task.runtime.hasAttachedSession()) continue;
-        if (effect.release(task.durable.id) == .failed) return false;
+        _ = beginDetach(self, task.durable.id, effects) catch return false;
     }
     return true;
 }
