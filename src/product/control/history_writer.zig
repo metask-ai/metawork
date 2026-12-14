@@ -19,11 +19,11 @@
 //! the lane is joined, reads an ordinary write back once on the main thread
 //! before its last commit.
 //!
-//! The writer has two halves until S5 of the plan: the writes it makes on
-//! the main thread, and the jobs on the approval lane, whose slots are still
-//! Task's. Task reaches the writer through three approval callbacks
-//! (`capture_history_fn`, `projection_finished_fn`, `history_health_fn`) and
-//! asks it through `history_blocked_fn`; all four land here.
+//! The writer's background work runs on the approval lane, whose slots are
+//! Task's. Control's approval pass reaps the lane and hands the writer what is
+//! its own (`finishProjection`, `noteLaneHealth`); a confirmed write Task asks
+//! for is captured here (`captureApproval`, `captureRecoveryBinding`) and
+//! queued by Task. Nothing of Task's reaches the writer through a callback.
 
 const std = @import("std");
 const product_log = @import("metawork_log_contract");
@@ -116,8 +116,6 @@ pub const Writer = struct {
     background_unknown: ?task_persistence.CommitToken = null,
     /// An Inbox handoff whose confirmed commit is `ordinary_unknown`.
     pending_handoff: ?HandoffTransaction = null,
-    /// Re-entry guard of the approval half; S5 of the plan removes it.
-    syncing: bool = false,
     slow_commits: SlowHistoryCommits = .{},
     timer: ReadbackTimer = .{},
     /// Whether `timer` is armed.
@@ -314,7 +312,7 @@ pub const Writer = struct {
     /// history job may start, so an idle lane means this readback is over.
     /// While Task's write is unknown no other confirmed write can start, so a
     /// Task that still waits waits on the same write.
-    fn noteAdoptionReadback(self: *Writer) void {
+    pub fn noteAdoptionReadback(self: *Writer) void {
         const c = self.control();
         if (self.readback != .adoption or c.task_runtime.approvalHistoryWorkerActive()) return;
         self.readback = null;
@@ -388,7 +386,7 @@ pub const Writer = struct {
 
     /// The approval lane finished the writer's own job: a projection or the
     /// readback of `background_unknown`.
-    fn finishProjection(self: *Writer, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
+    pub fn finishProjection(self: *Writer, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
         const c = self.control();
         if (completion.readback) {
             const target = self.readback orelse .background;
@@ -434,7 +432,7 @@ pub const Writer = struct {
     }
 
     /// What a confirmed write on the approval lane did to the store's health.
-    fn noteLaneHealth(self: *Writer, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
+    pub fn noteLaneHealth(self: *Writer, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
         switch (health) {
             .ready => self.setHealth(.ready, .unknown),
             .write_failed => self.markWriteFailed(origin),
@@ -442,25 +440,23 @@ pub const Writer = struct {
         }
     }
 
-    /// Reaps the approval lane and advances approval changes.
-    pub fn syncApproval(self: *Writer) bool {
+    /// During shutdown a restore's binding write whose outcome no readback
+    /// decided becomes the writer's to witness on the next launch.
+    pub fn takeShutdownWitness(self: *Writer) void {
         const c = self.control();
-        if (self.syncing) return false;
-        self.syncing = true;
-        defer self.syncing = false;
-        const effects = c.approvalEffects();
-        var changed = c.task_runtime.reapApprovalJobs(effects);
-        self.noteAdoptionReadback();
-        if (c.shutting_down) if (c.task_runtime.takeShutdownRestoreWitness()) |token| {
+        if (c.task_runtime.takeShutdownRestoreWitness()) |token| {
             std.debug.assert(self.background_unknown == null);
             self.background_unknown = token;
-        };
-        if (!c.shutting_down) if (c.checkpoint_store) |store| {
-            c.task_runtime.flushCheckpointRetirements(store, effects.executor, effects.notifier);
-        };
-        changed = c.task_runtime.advanceApprovalChanges(effects) or changed;
-        if (changed) c.bumpRevision();
-        return changed;
+        }
+    }
+
+    /// An approval change's confirmed write (`persist.approval_confirmation`):
+    /// what Task's record now says, with the change's candidate checkpoint, for
+    /// Task to queue on its approval lane. Task asked only once the writer let
+    /// it.
+    pub fn captureApproval(self: *Writer) product_task.protocol.PersistResult {
+        const candidate = self.captureCandidate(null) catch |err| return .{ .failed = err };
+        return .{ .capture = candidate };
     }
 
     /// Starts a due readback, else hands a pending projection to the approval
@@ -764,26 +760,3 @@ pub const Writer = struct {
         }
     }
 };
-
-fn writerOf(context: *anyopaque) *Writer {
-    const c: *Runtime = @ptrCast(@alignCast(context));
-    return &c.history_writer;
-}
-
-/// Task's approval callbacks and history queries, adapted to the writer. The
-/// context is Control's Runtime, as for every Task effect.
-pub fn blockedFor(context: *anyopaque) bool {
-    return writerOf(context).blocked();
-}
-
-pub fn captureFor(context: *anyopaque, checkpoint: ?CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
-    return writerOf(context).captureCandidate(checkpoint);
-}
-
-pub fn projectionFinishedFor(context: *anyopaque, completion: task_runtime.Runtime.ApprovalProjectionCompletion) void {
-    writerOf(context).finishProjection(completion);
-}
-
-pub fn laneHealthFor(context: *anyopaque, health: task_runtime.Runtime.ApprovalHistoryHealth, origin: product_log.Origin) void {
-    writerOf(context).noteLaneHealth(health, origin);
-}

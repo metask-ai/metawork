@@ -15876,10 +15876,11 @@ const PoisonedFrees = struct {
     }
 };
 
-test "a credential an approval change's restore learns reaches Schedule before the restore's entry returns" {
-    // The approval sync asks the driver for its restore. Resolving the
-    // binding learns a credential nothing in Product knew; the Schedule
-    // change that scrubbing it made is published before the sync goes on.
+test "a credential an approval change's restore learns reaches Schedule before the approval pass returns" {
+    // A detached Task's approval change admits its restore in Control's
+    // approval pass. Resolving the binding learns a credential nothing in
+    // Product knew; the Schedule change that scrubbing it made is published
+    // before the pass returns.
     const secret = "approval-restore-secret";
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
@@ -15894,9 +15895,14 @@ test "a credential an approval change's restore learns reaches Schedule before t
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, root);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = root;
     configuration.directories.testing_automatic_workspace_root = &automatic_root;
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.task_persistence = history.capability();
     configuration.schedule_timer = schedule_support.timer();
     configuration.schedule_persistence = schedule_support.persistence();
     configuration.schedule_notifier = schedule_support.notifier();
@@ -15920,16 +15926,24 @@ test "a credential an approval change's restore learns reaches Schedule before t
     });
     control.syncLifecycle();
     try std.testing.expect(!control.schedule.takeChanged());
-    const schedule_commits = schedule_support.commits;
-    // Models now resolves the Task's model with that credential, and the
-    // Task's binding is asked for again.
-    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    // The Task's Session is gone; Models now resolves the Task's model with
+    // that credential.
     const task = control.testTask(task_id).?;
     try std.testing.expect(task.durable.model_intent != null);
-    task.runtime.execution().?.model_intent_revision = 0;
-    _ = product_control.TestSupport.admitApprovalRestore(&control, task_id, task.durable.binding_epoch, 1);
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    var detached = beginControlWait(&control);
+    while (true) : (try detached.next()) {
+        control.syncLifecycle();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    const schedule_commits = schedule_support.commits;
+    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    const target: product_task.ApprovalMode = if (try control.taskApprovalMode(task_id) == .auto_review) .manual else .auto_review;
+    _ = try control.setApprovalMode(task_id, target, task.durable.binding_epoch, 1);
+    // The change admitted its restore: its binding was resolved.
+    try std.testing.expect(task.approval_change.?.recovery_attempt_id != null);
     // The plan's durable instructions were scrubbed, and that change was
-    // published before the entry returned.
+    // published before the pass returned.
     try std.testing.expect(schedule_support.commits > schedule_commits);
     try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
     try std.testing.expect(!control.schedule.takeChanged());

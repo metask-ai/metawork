@@ -517,15 +517,24 @@ pub const Leaves = struct {
     /// What settling a restore attempt takes: lent only in Control's
     /// lifecycle pass, where Task settles its attempts and nothing else.
     settle_restores: ?RestoreSettleLeaves = null,
+    /// What moving approval changes on takes: lent only in Control's
+    /// approval pass, where Task steps its approval changes and the
+    /// restores they admit.
+    approval_lane: ?ApprovalLane = null,
 };
 
-/// The approval lane a restore's confirmed write and its checkpoint
-/// retirements run on, and the history store the write goes to.
-pub const RestoreSettleLeaves = struct {
+/// The approval lane: where an approval change's checkpoint exports, a
+/// confirmed write and its checkpoint retirements run, and the history store
+/// the write goes to.
+pub const ApprovalLane = struct {
     approval_executor: ExecutorPort,
     approval_notifier: task_execution.Notifier,
     persistence: task_persistence.Capability,
 };
+
+/// The approval lane a restore's confirmed write and its checkpoint
+/// retirements run on.
+pub const RestoreSettleLeaves = ApprovalLane;
 
 /// The Agent a restore's bounded job runs against, and the durable budget
 /// its Session opens with.
@@ -1410,6 +1419,10 @@ pub const Runtime = struct {
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
+    /// The approval pass's progress on the Task it steps.
+    approval_pass: ?approval.Pass = null,
+    /// An approval change's confirmed write the writer is capturing.
+    approval_write: ?approval.Write = null,
     /// Told of a Metask model call that ended with 401, which only Account
     /// may judge.
     metask_unauthorized: ?MetaskUnauthorizedSink = null,
@@ -1526,12 +1539,6 @@ pub const Runtime = struct {
 
     pub const ApprovalRecoveryOutcome = approval.ApprovalRecoveryOutcome;
 
-    pub const ApprovalRecoveryEffects = approval.ApprovalRecoveryEffects;
-
-    pub fn advanceDetachedApprovalRecovery(self: *Runtime, task_id: u64, effects: ApprovalRecoveryEffects) @typeInfo(@TypeOf(approval.advanceDetachedApprovalRecovery)).@"fn".return_type.? {
-        return approval.advanceDetachedApprovalRecovery(self, task_id, effects);
-    }
-
     /// The Task collection's answer: the first Session whose close is
     /// asked for or under way, and the first whose close failed. Session
     /// pressure waits on the one and fails on the other; an approval
@@ -1561,7 +1568,9 @@ pub const Runtime = struct {
 
     pub const ApprovalHistoryHealth = approval.ApprovalHistoryHealth;
 
-    pub const ApprovalEffects = approval.ApprovalEffects;
+    pub const ApprovalRetirement = approval.Retirement;
+
+    pub const ApprovalLaneReport = approval.LaneReport;
 
     pub fn queueTaskHistoryReadback(self: *Runtime, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) @typeInfo(@TypeOf(approval.queueTaskHistoryReadback)).@"fn".return_type.? {
         return approval.queueTaskHistoryReadback(self, capability, executor, notifier);
@@ -1571,15 +1580,11 @@ pub const Runtime = struct {
         return approval.takeShutdownRestoreWitness(self);
     }
 
-    pub fn reapApprovalJobs(self: *Runtime, effects: ApprovalEffects) @typeInfo(@TypeOf(approval.reapApprovalJobs)).@"fn".return_type.? {
-        return approval.reapApprovalJobs(self, effects);
+    pub fn reapApprovalJobs(self: *Runtime, retirement: ApprovalRetirement) ApprovalLaneReport {
+        return approval.reapApprovalJobs(self, retirement);
     }
 
     pub const approval_steps_limit = approval.approval_steps_limit;
-
-    pub fn advanceApprovalChanges(self: *Runtime, effects: ApprovalEffects) @typeInfo(@TypeOf(approval.advanceApprovalChanges)).@"fn".return_type.? {
-        return approval.advanceApprovalChanges(self, effects);
-    }
 
     const ApprovalStep = approval.ApprovalStep;
 
@@ -2015,9 +2020,16 @@ pub const Runtime = struct {
         /// The Tasks with a restore under way instead, for the lifecycle
         /// pass that settles their attempts.
         restores: bool = false,
+        /// The Tasks with an approval change or a permission observation
+        /// to consume instead, for the approval pass.
+        approvals: bool = false,
 
         pub fn restoring(self: TaskIdIterator) TaskIdIterator {
             return .{ .runtime = self.runtime, .restores = true };
+        }
+
+        pub fn approving(self: TaskIdIterator) TaskIdIterator {
+            return .{ .runtime = self.runtime, .approvals = true };
         }
 
         pub fn next(self: *TaskIdIterator) ?u64 {
@@ -2027,6 +2039,8 @@ pub const Runtime = struct {
                 const task = entry orelse continue;
                 if (self.restores) {
                     if (task.runtime.restore_job != null) return task.durable.id;
+                } else if (self.approvals) {
+                    if (approval.hasApprovalWork(task)) return task.durable.id;
                 } else if (input_queue.hasInputWork(self.runtime, task)) return task.durable.id;
             }
             return null;
@@ -2051,6 +2065,8 @@ pub const Runtime = struct {
         if (leaves.settle_restores != null) return recovery_runtime.attemptStep(self, task_id, facts);
         if (self.restore_command) |*command| if (command.admission.task_id == task_id)
             return recovery_runtime.commandStep(self, command, facts, leaves);
+        // Approval changes move on only in the approval pass.
+        if (leaves.approval_lane != null) return approval.step(self, task_id, facts, leaves);
         var out: run_admission.Out = .{};
         const result = input_queue.queueStep(self, task_id, facts, leaves, &out);
         std.debug.assert(out.effect_count == 0);
@@ -2071,6 +2087,7 @@ pub const Runtime = struct {
             if (recovery_runtime.commandSettle(self, ticket, outcome, leaves)) |settled| return settled;
             if (recovery_runtime.attemptSettle(self, ticket, outcome, leaves)) |settled| return settled;
         }
+        if (ticket.unit == .approval) return approval.settle(self, ticket, outcome, leaves);
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
@@ -2106,11 +2123,6 @@ pub const Runtime = struct {
     /// What refuses the user's restore before any lifecycle pass.
     pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?recovery_runtime.UserRestoreBlock {
         return recovery_runtime.userRestoreBlocker(self, task_id, shutting_down);
-    }
-
-    /// What an approval change's restore came to, for the change.
-    pub fn approvalRecoveryOutcome(self: *const Runtime, end: CommandResult) ApprovalRecoveryOutcome {
-        return recovery_runtime.approvalRecoveryOutcome(self, end);
     }
 
     /// Test seam: only the MCP step of a Run's admission, which ends there.
@@ -4315,12 +4327,15 @@ pub const Runtime = struct {
         errdefer self.allocator.free(tasks);
         var task_index: usize = 0;
         errdefer task_persistence.deinitTaskWires(self.allocator, tasks[0..task_index]);
+        // An approval change's confirmed write is captured with its
+        // candidate checkpoint in place of the committed one.
+        const override = checkpoint_override orelse approval.writeOverride(self);
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             tasks[task_index] = try task_persistence.projectTask(
                 self.allocator,
                 task,
-                checkpoint_override,
+                override,
             );
             task_index += 1;
         }
@@ -8970,18 +8985,19 @@ test "approval recovery waits for the observed blocker before admitting one atte
         calls: usize = 0,
         applying: bool = false,
 
-        fn start(context: *anyopaque, id: u64, epoch: u64, revision: u64) Runtime.ApprovalRecoveryOutcome {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            std.debug.assert(id == self.task.durable.id and epoch == self.task.durable.binding_epoch);
-            std.debug.assert(revision == self.task.approval_change.?.revision);
-            self.calls += 1;
-            if (self.outcome == .started) self.task.approval_change.?.recovery_attempt_id = 8;
-            return self.outcome;
-        }
-
-        fn applyingNow(context: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            return self.applying;
+        /// The detached change's step, with the restore it asks for coming
+        /// to `outcome` as the restore's admission reports it to the change.
+        fn advance(self: *@This(), runtime: *Runtime) bool {
+            switch (approval.detachedRecovery(runtime, self.task.durable.id, self.applying)) {
+                .unchanged => return false,
+                .changed => return true,
+                .start => {
+                    self.calls += 1;
+                    if (self.outcome == .started) self.task.approval_change.?.recovery_attempt_id = 8;
+                    approval.settleRestore(runtime, self.task.durable.id, self.outcome);
+                    return true;
+                },
+            }
         }
 
         fn finishClose() void {}
@@ -8998,20 +9014,15 @@ test "approval recovery waits for the observed blocker before admitting one atte
     task.approval_change = .{ .revision = 2, .target = .auto_review };
     blocker.runtime.close_requested = true;
     var harness = Harness{ .task = &task, .outcome = .{ .waiting = .{ .session_close = 2 } } };
-    const effects = Runtime.ApprovalRecoveryEffects{
-        .context = &harness,
-        .start_fn = Harness.start,
-        .mcp_apply_pending_fn = Harness.applyingNow,
-    };
     try std.testing.expectEqual(@as(?u64, 2), runtime.sessionCloseBlockers().closing);
-    try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(harness.advance(&runtime));
     try std.testing.expect(task.approval_result == null and task.approval_change.?.recovery_attempt_id == null);
-    try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(!harness.advance(&runtime));
     try std.testing.expectEqual(@as(usize, 1), harness.calls);
     blocker.runtime.close_thread = try std.Thread.spawn(.{}, Harness.finishClose, .{});
     defer if (blocker.runtime.close_thread) |thread| thread.join();
     blocker.runtime.close_requested = false;
-    try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(!harness.advance(&runtime));
     try std.testing.expectEqual(@as(usize, 1), harness.calls);
     blocker.runtime.close_thread.?.join();
     blocker.runtime.close_thread = null;
@@ -9020,31 +9031,31 @@ test "approval recovery waits for the observed blocker before admitting one atte
     // separate blocker without assigning an attempt to either wait.
     harness.outcome = .{ .waiting = .mcp_apply };
     harness.applying = true;
-    try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
-    try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(harness.advance(&runtime));
+    try std.testing.expect(!harness.advance(&runtime));
     try std.testing.expectEqual(@as(usize, 2), harness.calls);
     harness.outcome = .started;
     harness.applying = false;
-    try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(harness.advance(&runtime));
     try std.testing.expectEqual(@as(?u64, 8), task.approval_change.?.recovery_attempt_id);
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
-    try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(!harness.advance(&runtime));
     try std.testing.expectEqual(@as(usize, 3), harness.calls);
 
     task.runtime.active_operation = .none;
     task.approval_change = .{ .revision = 3, .target = .auto_review, .phase = .recovering };
     harness.outcome = .failed;
-    try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(harness.advance(&runtime));
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(.recovery_failed, task.approval_result.?.reason.?);
-    try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(!harness.advance(&runtime));
 
     task.approval_change = .{ .revision = 3, .target = .auto_review };
     harness.outcome = .{ .waiting = .mcp_apply };
-    try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(harness.advance(&runtime));
     const waiting_calls = harness.calls;
     task.durable.binding_epoch += 1;
-    try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
+    try std.testing.expect(harness.advance(&runtime));
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(waiting_calls, harness.calls);
 }
@@ -10429,82 +10440,18 @@ test "archive abandons failed direct deletion only after admission" {
     try std.testing.expect(task.durable.archived);
 }
 
-/// Approval effects whose history capture always fails.
-const ApprovalStepProbe = struct {
-    captures: usize = 0,
-    starts: usize = 0,
-
-    /// Past this many captures the history reads as blocked, so a call whose
-    /// steps go round still returns and the counts fail the test.
-    const escape = 64;
-
-    fn effects(self: *ApprovalStepProbe) Runtime.ApprovalEffects {
-        return .{
-            .context = self,
-            // No step here queues a job: a capture that fails comes first.
-            .executor = undefined,
-            .notifier = .{ .notify_fn = notify },
-            .persistence = .{},
-            .recovery = .{ .context = self, .start_fn = start, .mcp_apply_pending_fn = applyPending },
-            .shutting_down = false,
-            .operation_fn = operation,
-            .history_blocked_fn = blocked,
-            .capture_history_fn = capture,
-            .projection_finished_fn = projectionFinished,
-            .history_health_fn = health,
-            .publish_fn = publish,
-            .retire_fn = retire,
-        };
-    }
-
-    fn of(context: *anyopaque) *ApprovalStepProbe {
-        return @ptrCast(@alignCast(context));
-    }
-
-    fn notify(_: ?*anyopaque) bool {
-        return true;
-    }
-
-    fn start(context: *anyopaque, _: u64, _: u64, _: u64) Runtime.ApprovalRecoveryOutcome {
-        of(context).starts += 1;
-        return .{ .waiting = .mcp_apply };
-    }
-
-    fn applyPending(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn operation(_: *anyopaque) OperationEffects {
-        unreachable;
-    }
-
-    fn blocked(context: *anyopaque) bool {
-        return of(context).captures >= escape;
-    }
-
-    fn capture(context: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
-        of(context).captures += 1;
-        return error.TaskStoreEncodeFailed;
-    }
-
-    fn projectionFinished(_: *anyopaque, _: Runtime.ApprovalProjectionCompletion) void {
-        unreachable;
-    }
-
-    fn health(_: *anyopaque, _: Runtime.ApprovalHistoryHealth, _: task_persistence.FailureOrigin) void {}
-
-    fn publish(_: *anyopaque) void {
-        unreachable;
-    }
-
-    fn retire(_: *anyopaque, _: checkpoint_store.Identity) void {
-        unreachable;
-    }
-};
-
-test "an approval change whose history capture keeps failing ends or waits after one capture" {
-    // Without a live Run the change fails; with one it must restore the
-    // committed mode, so it goes on to a recovery, which waits here.
+test "an approval change whose history capture keeps failing ends or asks for its restore after one capture" {
+    // Control's approval pass, with the writer's capture of the change's
+    // confirmed write failing every time. Without a live Run the change
+    // fails; with one it must restore the committed mode, so it goes on to
+    // its restore in the same pass, which this Task's missing intent refuses.
+    const Leaf = struct {
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+    };
     for ([_]?u64{ null, 7 }) |live_run_id| {
         var runtime = try Runtime.init(std.testing.allocator, 1);
         defer runtime.deinitStorage();
@@ -10515,20 +10462,56 @@ test "an approval change whose history capture keeps failing ends or waits after
         runtime.log_sink = records.sink();
         const task = runtime.find(1).?;
         task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit, .live_run_id = live_run_id };
-        var probe: ApprovalStepProbe = .{};
-        try std.testing.expect(runtime.advanceApprovalChanges(probe.effects()));
-        try std.testing.expectEqual(@as(usize, 1), probe.captures);
-        try std.testing.expectEqual(@as(usize, 0), records.count);
-        if (live_run_id == null) {
-            try std.testing.expect(task.approval_change == null);
-            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
-            try std.testing.expectEqual(.persistence_failed, task.approval_result.?.reason.?);
-            try std.testing.expectEqual(@as(usize, 0), probe.starts);
-        } else {
-            try std.testing.expectEqual(.recovering, task.approval_change.?.phase);
-            try std.testing.expect(task.approval_change.?.recovery_wait != null);
-            try std.testing.expectEqual(@as(usize, 1), probe.starts);
+        var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+        var unused: u8 = 0;
+        // No step queues a job: a capture that fails comes first.
+        const lane: ApprovalLane = .{ .approval_executor = undefined, .approval_notifier = undefined, .persistence = .{} };
+        const leaves: Leaves = .{
+            .operation = projection.effects(),
+            .redaction = .{ .context = &unused, .redact_fn = Leaf.ignoreRedaction, .release_projection_bytes_fn = Leaf.ignoreBytes },
+            .workspace_order = .{ .context = &unused, .manual = false, .recent_order = 0, .apply_fn = Leaf.ignoreOrder, .rollback_fn = Leaf.ignoreOrder },
+            .recovery = .{ .agent_runtime = agent.RuntimePort.testUnreachableBorrow(), .durable_budget = null },
+            .approval_lane = lane,
+        };
+        const facts: protocol.TaskFacts = .{
+            .shutting_down = false,
+            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+            .binding = null,
+            .workspace = .available,
+            .history_blocked = false,
+            .checkpoint_detach_open = true,
+            .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+        };
+        _ = runtime.reapApprovalJobs(.{ .lane = lane, .store = null, .shutting_down = false });
+        var captures: usize = 0;
+        var changed = false;
+        // Past this many captures the pass is cut off, so a change whose
+        // steps go round still ends the test and the counts fail it.
+        while (captures < 64) {
+            switch (runtime.step(1, &facts, leaves)) {
+                .idle => break,
+                .progressed => |progress| {
+                    changed = true;
+                    if (progress.pass_done) break;
+                },
+                .need => |need| {
+                    try std.testing.expectEqual(protocol.Work{ .persist = .approval_confirmation }, need.work);
+                    captures += 1;
+                    const settled = runtime.settle(need.ticket, .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } }, leaves);
+                    changed = changed or settled.published;
+                    if (settled.pass_done) break;
+                },
+            }
         }
+        try std.testing.expect(changed);
+        try std.testing.expectEqual(@as(usize, 1), captures);
+        try std.testing.expectEqual(@as(usize, 0), records.count);
+        try std.testing.expect(task.approval_change == null);
+        try std.testing.expect(runtime.restore_command == null);
+        try std.testing.expect(runtime.approval_write == null);
+        try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+        // A failed restore is the only way the change ends recovery_failed.
+        try std.testing.expectEqual(@as(task_state.ApprovalFailureReason, if (live_run_id == null) .persistence_failed else .recovery_failed), task.approval_result.?.reason.?);
     }
 }
 

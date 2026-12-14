@@ -281,7 +281,7 @@ const task_recovery_testing = product_task.testing.recovery_runtime_module;
 const userRestoreRefusal = task_recovery_testing.userRestoreRefusal;
 const approvalRestoreOutcome = task_recovery_testing.approvalRestoreOutcome;
 const restore_dispositions = struct {
-    const Outcome = task_runtime.ApprovalRecoveryOutcome;
+    const Outcome = @typeInfo(@TypeOf(approvalRestoreOutcome)).@"fn".return_type.?;
     const Row = struct {
         err: Error,
         /// What a queued message fails with.
@@ -5476,7 +5476,7 @@ pub const Runtime = struct {
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
         self.bumpRevision();
-        _ = self.history_writer.syncApproval();
+        _ = task_driver.driveApproval(self);
         self.history_writer.flushProjection();
         return revision;
     }
@@ -5499,45 +5499,11 @@ pub const Runtime = struct {
         return .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
     }
 
-    /// Transitional (PR 3 removes it with the approval callbacks): an
-    /// approval change's restore goes through Task's one admission.
-    fn startApprovalRecovery(context: *anyopaque, task_id: u64, binding_epoch: u64, revision: u64) task_runtime.ApprovalRecoveryOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.approvalRecoveryOutcome(task_driver.admitApprovalRestore(self, task_id, binding_epoch, revision));
-    }
-
-    fn approvalMcpApplyPending(context: *anyopaque) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// MCP is applying its configuration, or the Agent holds restores back
+    /// for it: a fact for Task's approval changes.
+    pub fn mcpApplying(self: *Runtime) bool {
         if (self.mcp) |*mcp| if (mcp.configurationApplyInProgress()) return true;
         return self.agent_runtime.restoreAdmission(null) == .mcp_busy;
-    }
-
-    pub fn approvalEffects(self: *Runtime) task_runtime.Runtime.ApprovalEffects {
-        return .{
-            .context = self,
-            .executor = self.approvalExecutor(),
-            .notifier = self.approvalNotifier(),
-            .persistence = self.task_persistence,
-            .recovery = .{ .context = self, .start_fn = startApprovalRecovery, .mcp_apply_pending_fn = approvalMcpApplyPending },
-            .shutting_down = self.shutting_down,
-            .operation_fn = approvalOperationEffects,
-            .history_blocked_fn = history_writer.blockedFor,
-            .capture_history_fn = history_writer.captureFor,
-            .projection_finished_fn = history_writer.projectionFinishedFor,
-            .history_health_fn = history_writer.laneHealthFor,
-            .publish_fn = publishApprovalChange,
-            .retire_fn = retireRecoveryCheckpoint,
-        };
-    }
-
-    fn approvalOperationEffects(context: *anyopaque) task_runtime.OperationEffects {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.taskRuntimeOperationEffects();
-    }
-
-    fn publishApprovalChange(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.bumpRevision();
     }
 
     // guard: command
@@ -8284,7 +8250,7 @@ pub const Runtime = struct {
         self.executor_shutdown = true;
         // Adopt confirmed history and release approval leases after join,
         // before the final event/checkpoint barrier. No new work is admitted.
-        _ = self.history_writer.syncApproval();
+        _ = task_driver.driveApproval(self);
         self.skill.finishShutdownAfterExecutorJoin(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -9624,13 +9590,6 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         defer self.publishScheduleChangesNoFail();
         return self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
-    }
-
-    fn retireRecoveryCheckpoint(context: *anyopaque, identity: checkpoint_store.Identity) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        if (self.checkpoint_store) |store|
-            self.task_runtime.retireCheckpoint(store, identity, self.approvalExecutor(), self.approvalNotifier());
     }
 
     const HistoryWritePurpose = history_writer.HistoryWritePurpose;
@@ -11234,12 +11193,6 @@ pub const TestSupport = if (builtin.is_test) struct {
     /// One need through the Task driver's execution table, outside a pass.
     pub fn executeTaskNeed(control: *Runtime, need: product_task.protocol.Need) product_task.protocol.Outcome {
         return task_driver.testExecute(control, need);
-    }
-
-    /// An approval change's restore through the driver, as its callback asks
-    /// for it.
-    pub fn admitApprovalRestore(control: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
-        return task_driver.admitApprovalRestore(control, task_id, binding_epoch, revision);
     }
 
     pub const RunLog = TestRunLog;
@@ -26386,18 +26339,18 @@ test "full approval lane keeps confirmation pending and retires confirmed blob a
 
     const task = control.testTask(3).?;
     task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit };
-    Runtime.retireRecoveryCheckpoint(&control, retired);
+    control.task_runtime.retireCheckpoint(&store, retired, control.approvalExecutor(), control.approvalNotifier());
     try store.verify(retired);
     try std.testing.expectEqual(retired, task.pending_checkpoint_retirements[0].?);
     try std.testing.expectError(error.QueueFull, control.history_writer.queueProjection());
-    _ = control.history_writer.syncApproval();
+    _ = task_driver.driveApproval(&control);
     try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
     try std.testing.expect(task.approval_result == null);
     try std.testing.expectEqual(@as(usize, 0), history.commits);
 
     for (&held) |*job| job.finish();
     for (0..2000) |_| {
-        _ = control.history_writer.syncApproval();
+        _ = task_driver.driveApproval(&control);
         if (task.approval_result != null) break;
         std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }

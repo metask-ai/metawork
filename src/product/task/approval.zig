@@ -15,6 +15,7 @@ const checkpoint_store = @import("product_task_checkpoint_store");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const recovery_runtime = @import("recovery_runtime.zig");
 const runtime = @import("runtime.zig");
+const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
 const find = runtime.findTask;
 const findConst = runtime.findTaskConst;
@@ -492,49 +493,63 @@ pub const ApprovalRecoveryOutcome = union(enum) {
     failed,
 };
 
-pub const ApprovalRecoveryEffects = struct {
-    context: *anyopaque,
-    start_fn: *const fn (*anyopaque, u64, u64, u64) ApprovalRecoveryOutcome,
-    mcp_apply_pending_fn: *const fn (*anyopaque) bool,
+/// What a detached Task's approval change does about its restore now.
+pub const DetachedRecovery = enum {
+    /// It waits on the blocker it observed, or there is nothing to do.
+    unchanged,
+    /// It ended.
+    changed,
+    /// It asks for its restore, through the restore's one admission.
+    start,
 };
 
-pub fn advanceDetachedApprovalRecovery(self: *Runtime, task_id: u64, effects: ApprovalRecoveryEffects) bool {
-    const task = find(self, task_id) orelse return false;
-    const change = if (task.approval_change) |*value| value else return false;
-    if (change.phase != .waiting and change.phase != .recovering) return false;
+/// Whether a detached Task's approval change waits on what held its restore
+/// back, ends, or asks for its restore now. `mcp_applying`: MCP is applying
+/// its configuration.
+pub fn detachedRecovery(self: *Runtime, task_id: u64, mcp_applying: bool) DetachedRecovery {
+    const task = find(self, task_id) orelse return .unchanged;
+    const change = if (task.approval_change) |*value| value else return .unchanged;
+    if (change.phase != .waiting and change.phase != .recovering) return .unchanged;
     std.debug.assert(change.candidate == null);
     if (task.runtime.active_operation != .none or task.runtime.hasAttachedSession() or
-        task.runtime.hasClosingSession() or task.runtime.close_thread != null) return false;
+        task.runtime.hasClosingSession() or task.runtime.close_thread != null) return .unchanged;
     if (change.recovery_attempt_id != null or task.durable.archived or task.deletion != .idle or
         task.runtime.close_requested)
     {
         failApprovalChange(self, task_id, .recovery_failed, false);
-        return true;
+        return .changed;
     }
     if (change.recovery_wait) |wait| {
         if (wait.binding_epoch != task.durable.binding_epoch) {
             failApprovalChange(self, task_id, .recovery_failed, false);
-            return true;
+            return .changed;
         }
         switch (wait.reason) {
             .session_close => |blocking_id| if (findConst(self, blocking_id)) |blocking| switch (sessionState(blocking)) {
-                .closing => return false,
+                .closing => return .unchanged,
                 .close_failed => {
                     failApprovalChange(self, task_id, .recovery_failed, false);
-                    return true;
+                    return .changed;
                 },
                 .none, .live => {},
             },
-            .mcp_apply => if (effects.mcp_apply_pending_fn(effects.context)) return false,
+            .mcp_apply => if (mcp_applying) return .unchanged,
         }
     }
     change.recovery_wait = null;
-    switch (effects.start_fn(effects.context, task_id, task.durable.binding_epoch, change.revision)) {
+    return .start;
+}
+
+/// What the change's restore came to: it started, it waits on what refused
+/// it, or the change fails.
+pub fn settleRestore(self: *Runtime, task_id: u64, outcome: ApprovalRecoveryOutcome) void {
+    const task = find(self, task_id) orelse return;
+    const change = if (task.approval_change) |*value| value else return;
+    switch (outcome) {
         .started => {},
         .waiting => |wait| change.recovery_wait = .{ .binding_epoch = task.durable.binding_epoch, .reason = wait },
         .failed => failApprovalChange(self, task_id, .recovery_failed, false),
     }
-    return true;
 }
 
 pub fn markApprovalUnknown(self: *Runtime, task_id: u64, token: ?task_persistence.CommitToken) void {
@@ -598,23 +613,21 @@ pub const ApprovalProjectionCompletion = struct {
 
 pub const ApprovalHistoryHealth = enum { ready, write_failed, outcome_unknown };
 
-pub const ApprovalEffects = struct {
-    context: *anyopaque,
-    executor: ExecutorPort,
-    notifier: task_execution.Notifier,
-    persistence: task_persistence.Capability,
-    recovery: ApprovalRecoveryEffects,
+/// Where a checkpoint the change no longer needs goes: the approval lane's
+/// retirement, Task's own work, with the checkpoint store it is lent. Nothing
+/// retires while Product shuts down.
+pub const Retirement = struct {
+    lane: runtime.ApprovalLane,
+    store: ?*checkpoint_store.FileStore,
     shutting_down: bool,
-    operation_fn: *const fn (*anyopaque) OperationEffects,
-    history_blocked_fn: *const fn (*anyopaque) bool,
-    capture_history_fn: *const fn (*anyopaque, ?task_persistence.CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate,
-    projection_finished_fn: *const fn (*anyopaque, ApprovalProjectionCompletion) void,
-    history_health_fn: *const fn (*anyopaque, ApprovalHistoryHealth, task_persistence.FailureOrigin) void,
-    publish_fn: *const fn (*anyopaque) void,
-    retire_fn: *const fn (*anyopaque, checkpoint_store.Identity) void,
+
+    fn retire(self: Retirement, owner: *Runtime, identity: checkpoint_store.Identity) void {
+        if (self.shutting_down) return;
+        if (self.store) |store| retireCheckpoint(owner, store, identity, self.lane.approval_executor, self.lane.approval_notifier);
+    }
 };
 
-pub fn rejectApprovalChange(self: *Runtime, effects: ApprovalEffects, task_id: u64, reason: task_state.ApprovalFailureReason, restore_required: bool) void {
+pub fn rejectApprovalChange(self: *Runtime, retirement: Retirement, task_id: u64, reason: task_state.ApprovalFailureReason, restore_required: bool) void {
     const task = find(self, task_id) orelse return;
     const change = task.approval_change orelse return;
     const rejected = if (change.candidate) |record| record.blob else null;
@@ -623,17 +636,26 @@ pub fn rejectApprovalChange(self: *Runtime, effects: ApprovalEffects, task_id: u
     // Only a confirmed rejection allows retirement of a noncanonical candidate.
     if (rejected) |identity| {
         if (canonical) |old| if (std.meta.eql(old, identity)) return;
-        effects.retire_fn(effects.context, identity);
+        retirement.retire(self, identity);
     }
 }
 
-pub fn captureApprovalCandidate(self: *Runtime, effects: ApprovalEffects, task_id: u64) !task_persistence.OwnedCandidate {
-    const prepared = try prepareApprovalCommit(self, task_id);
-    defer prepared.rollback();
-    return effects.capture_history_fn(effects.context, if (prepared.checkpoint) |record|
-        .{ .task_id = task_id, .record = record, .anchor = .available }
-    else
-        null);
+/// A confirmed write the history writer is capturing (`persist.approval_confirmation`):
+/// what the change would commit is laid over the Task's durable record from the
+/// step that asks for the write to the settle that takes the capture, one step
+/// and one settle of the same pass, and nothing else reads it in between.
+pub const Write = struct {
+    task_id: u64,
+    ticket: protocol.Ticket = undefined,
+    prepared: PreparedApprovalCommit,
+};
+
+/// The change's checkpoint candidate, which the capture writes in place of
+/// the Task's committed one while its confirmed write is captured.
+pub fn writeOverride(self: *const Runtime) ?task_persistence.CheckpointPersistenceOverride {
+    const write = self.approval_write orelse return null;
+    const record = write.prepared.checkpoint orelse return null;
+    return .{ .task_id = write.task_id, .record = record, .anchor = .available };
 }
 
 pub fn queueTaskHistoryReadback(self: *Runtime, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
@@ -662,8 +684,39 @@ pub fn takeShutdownRestoreWitness(self: *Runtime) ?task_persistence.CommitToken 
     return witness;
 }
 
-pub fn reapApprovalJobs(self: *Runtime, effects: ApprovalEffects) bool {
-    var changed = false;
+/// What reaping the approval lane found that is the history writer's: its own
+/// jobs' completions and what Task's confirmed writes learned of the store's
+/// health, in the order they ended, and each confirmed mode's publication.
+pub const LaneEvent = union(enum) {
+    /// The writer's own job ended: a best-effort projection or a readback.
+    writer: ApprovalProjectionCompletion,
+    /// A confirmed write on the lane learned the store's health.
+    health: struct { health: ApprovalHistoryHealth, origin: task_persistence.FailureOrigin },
+    /// A confirmed mode is installed and admission reopened.
+    published,
+};
+
+pub const LaneReport = struct {
+    changed: bool = false,
+    events: [approval_job.max_operations * 2 + 1]LaneEvent = undefined,
+    count: usize = 0,
+
+    fn add(self: *LaneReport, event: LaneEvent) void {
+        self.events[self.count] = event;
+        self.count += 1;
+    }
+
+    pub fn items(self: *const LaneReport) []const LaneEvent {
+        return self.events[0..self.count];
+    }
+};
+
+/// Reaps every completed job on the approval lane before another store write
+/// is admitted. Task takes its own jobs' results; what is the history
+/// writer's comes back in the report. The approval pass begins here.
+pub fn reapApprovalJobs(self: *Runtime, retirement: Retirement) LaneReport {
+    self.approval_pass = null;
+    var report: LaneReport = .{};
     var history_confirmed = false;
     // Reap every completed worker before admitting another store write.
     for (&self.approval_jobs) |*entry| {
@@ -676,13 +729,13 @@ pub fn reapApprovalJobs(self: *Runtime, effects: ApprovalEffects) bool {
                 continue;
             },
             .history_projection => {
-                effects.projection_finished_fn(effects.context, .{
+                report.add(.{ .writer = .{
                     .readback = slot.job.work.history.input == .resolution,
                     .commit = if (slot.job.outcome == .history) slot.job.outcome.history else null,
                     .token = slot.job.historyToken(),
                     .failure_origin = slot.job.historyFailureOrigin(),
-                });
-                changed = true;
+                } });
+                report.changed = true;
                 slot.job.deinit();
                 entry.* = null;
                 continue;
@@ -690,14 +743,14 @@ pub fn reapApprovalJobs(self: *Runtime, effects: ApprovalEffects) bool {
             .recovery => |identity| {
                 switch (self.finishRecoveryHistory(identity.task_id, identity.attempt_id, slot.job)) {
                     .unchanged => {},
-                    .ready => effects.history_health_fn(effects.context, .ready, .unknown),
-                    .write_failed => if (!effects.shutting_down or slot.job.outcome == .history)
-                        effects.history_health_fn(effects.context, .write_failed, slot.job.historyFailureOrigin()),
-                    .outcome_unknown => effects.history_health_fn(effects.context, .outcome_unknown, .unknown),
+                    .ready => report.add(.{ .health = .{ .health = .ready, .origin = .unknown } }),
+                    .write_failed => if (!retirement.shutting_down or slot.job.outcome == .history)
+                        report.add(.{ .health = .{ .health = .write_failed, .origin = slot.job.historyFailureOrigin() } }),
+                    .outcome_unknown => report.add(.{ .health = .{ .health = .outcome_unknown, .origin = .unknown } }),
                 }
                 slot.job.deinit();
                 entry.* = null;
-                changed = true;
+                report.changed = true;
                 continue;
             },
             .approval => |id| id,
@@ -714,7 +767,7 @@ pub fn reapApprovalJobs(self: *Runtime, effects: ApprovalEffects) bool {
         const record = slot.job.takeCheckpoint();
         slot.job.deinit();
         entry.* = null;
-        changed = true;
+        report.changed = true;
         switch (outcome) {
             .checkpoint => recordApprovalCheckpoint(self, task_id, record.?),
             .history => |result| switch (result) {
@@ -730,30 +783,32 @@ pub fn reapApprovalJobs(self: *Runtime, effects: ApprovalEffects) bool {
                     history_confirmed = true;
                     // Canonical mode is installed and admission is reopened
                     // before a separate worker retires the superseded blob.
-                    effects.publish_fn(effects.context);
-                    if (retired) |identity| effects.retire_fn(effects.context, identity);
+                    report.add(.published);
+                    if (retired) |identity| retirement.retire(self, identity);
                 },
                 .failed => {
                     if (phase == .outcome_unknown) history_confirmed = true;
-                    rejectApprovalChange(self, effects, task_id, .persistence_failed, mode_commit and task.approval_change.?.candidate != null);
+                    rejectApprovalChange(self, retirement, task_id, .persistence_failed, mode_commit and task.approval_change.?.candidate != null);
                 },
                 .outcome_unknown => {
-                    effects.history_health_fn(effects.context, .outcome_unknown, .unknown);
+                    report.add(.{ .health = .{ .health = .outcome_unknown, .origin = .unknown } });
                     markApprovalUnknown(self, task_id, unknown_bytes);
                 },
             },
             .failure => |failure| if (phase == .outcome_unknown)
                 markApprovalUnknown(self, task_id, null)
             else
-                rejectApprovalChange(self, effects, task_id, failure.reason, failure.restore_required or (phase == .mode_commit and task.approval_change.?.candidate != null)),
+                rejectApprovalChange(self, retirement, task_id, failure.reason, failure.restore_required or (phase == .mode_commit and task.approval_change.?.candidate != null)),
             .none, .retired => if (phase == .outcome_unknown)
                 markApprovalUnknown(self, task_id, null)
             else
-                rejectApprovalChange(self, effects, task_id, .dependency_contract, phase == .mutation_export),
+                rejectApprovalChange(self, retirement, task_id, .dependency_contract, phase == .mutation_export),
         }
     }
-    if (history_confirmed) effects.history_health_fn(effects.context, .ready, .unknown);
-    return changed;
+    if (history_confirmed) report.add(.{ .health = .{ .health = .ready, .origin = .unknown } });
+    if (!retirement.shutting_down) if (retirement.store) |store|
+        flushCheckpointRetirements(self, store, retirement.lane.approval_executor, retirement.lane.approval_notifier);
+    return report;
 }
 
 /// The Run worker publishes its observation before its terminal receipt
@@ -798,34 +853,133 @@ pub fn finishPermissionVerification(task: *task_state.Task) bool {
 /// leaves room without letting a broken step spin the main thread.
 pub const approval_steps_limit = @typeInfo(@FieldType(task_state.ApprovalChange, "phase")).@"enum".fields.len;
 
-pub fn advanceApprovalChanges(self: *Runtime, effects: ApprovalEffects) bool {
-    var changed = false;
-    for (self.tasks) |*entry| {
-        const task = entry.* orelse continue;
-        changed = finishPermissionVerification(task) or changed;
-        // A step that leaves the change in a phase this call can act on
-        // takes the next step now. Nothing in flight would wake Control
-        // for it, so a later pass might not come.
-        var steps: usize = 0;
-        while (true) : (steps += 1) {
-            if (steps == approval_steps_limit) {
-                // Only a step that goes back can get here. Leave the
-                // change to a later pass, as before steps went on, and
-                // say so: the app no longer moves it on its own.
-                recordApprovalStepsExhausted(self, task, steps);
-                break;
-            }
-            switch (advanceApprovalChange(self, task, effects)) {
-                .unchanged => break,
-                .waits => {
-                    changed = true;
-                    break;
-                },
-                .continues => changed = true,
-            }
-        }
+// ---------------------------------------------------------------- protocol
+// The approval unit (docs/plans/product-owner-architecture.md §1.2, S5).
+// Control's approval pass reaps the lane (`reapApprovalJobs`), then lends
+// Task the lane and steps each Task with a change or a permission observation
+// to consume. Task moves the change on with its own leaves, asks the history
+// writer for the capture of its confirmed write (`persist.approval_confirmation`)
+// and queues it on the lane, and admits a detached Task's restore through the
+// restore's one admission, whose end is the change's (`settleRestore`).
+
+/// One Task's progress in the current approval pass. The lane's reap at the
+/// pass's start clears it.
+pub const Pass = struct {
+    task_id: u64,
+    /// The change's steps in this pass; at most `approval_steps_limit`.
+    steps: usize = 0,
+    /// The Run's permission observation was looked at.
+    verified: bool = false,
+    shutting_down: bool = false,
+};
+
+fn passFor(self: *Runtime, task_id: u64, shutting_down: bool) *Pass {
+    if (self.approval_pass == null or self.approval_pass.?.task_id != task_id) self.approval_pass = .{ .task_id = task_id };
+    self.approval_pass.?.shutting_down = shutting_down;
+    return &self.approval_pass.?;
+}
+
+/// The Tasks the approval pass steps: a change under way, or a Run's
+/// permission observation to consume.
+pub fn hasApprovalWork(task: *const task_state.Task) bool {
+    return task.approval_change != null or task.verifying_run_id != null;
+}
+
+/// One step of the Task's approval unit: at the pass's first, the Run's
+/// permission observation, then the change, one step at a time. A step that
+/// leaves the change in a phase this pass can act on takes the next step now:
+/// nothing in flight would wake Control for it, so a later pass might not come.
+pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: runtime.Leaves) protocol.Step {
+    const task = find(self, task_id) orelse return .idle;
+    const current = passFor(self, task_id, facts.shutting_down);
+    if (!current.verified) {
+        current.verified = true;
+        if (finishPermissionVerification(task)) return .{ .progressed = .{} };
     }
-    return changed;
+    if (current.steps == approval_steps_limit) {
+        // Only a step that goes back can get here. Leave the change to a
+        // later pass, as before steps went on, and say so: the app no longer
+        // moves it on its own.
+        recordApprovalStepsExhausted(self, task, current.steps);
+        return .idle;
+    }
+    current.steps += 1;
+    return switch (advanceApprovalChange(self, task, facts, leaves)) {
+        .unchanged => .idle,
+        .waits => .{ .progressed = .{ .pass_done = true } },
+        .continues => .{ .progressed = .{} },
+        .persist => need: {
+            self.protocol_serial +%= 1;
+            const ticket: protocol.Ticket = .{ .task_id = task_id, .unit = .approval, .binding_epoch = task.durable.binding_epoch, .serial = self.protocol_serial };
+            self.approval_write.?.ticket = ticket;
+            break :need .{ .need = .{ .ticket = ticket, .work = .{ .persist = .approval_confirmation } } };
+        },
+        .restore => admitRestore(self, task, facts, leaves),
+    };
+}
+
+/// A detached Task's change asks for its restore: the one admission the
+/// user's restore goes through, at the change's revision. How it ends is the
+/// change's (`settleRestore`), not a command's.
+fn admitRestore(self: *Runtime, task: *task_state.Task, facts: *const protocol.TaskFacts, leaves: runtime.Leaves) protocol.Step {
+    recovery_runtime.requestRestore(self, task.durable.id, task.durable.binding_epoch, .{ .approval = task.approval_change.?.revision });
+    return recovery_runtime.commandStep(self, &self.restore_command.?, facts, leaves);
+}
+
+/// Takes the writer's capture of the change's confirmed write: the overlay
+/// comes off, and the capture is queued on the approval lane. A ticket that no
+/// longer names the write only releases the capture.
+pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: runtime.Leaves) protocol.Settled {
+    const write = self.approval_write orelse return releaseOutcome(outcome);
+    if (write.ticket.serial != ticket.serial) return releaseOutcome(outcome);
+    self.approval_write = null;
+    write.prepared.rollback();
+    const task = find(self, ticket.task_id).?;
+    const change = task.approval_change.?;
+    const restore_required = change.phase == .mode_commit and change.candidate != null;
+    const lane = leaves.approval_lane.?;
+    const retirement: Retirement = .{
+        .lane = lane,
+        .store = leaves.operation.worker.checkpoint.store,
+        .shutting_down = if (self.approval_pass) |current| current.shutting_down else false,
+    };
+    const result: ApprovalStep = switch (outcome.persist) {
+        .capture => |candidate| queued: {
+            queueApprovalHistory(self, ticket.task_id, candidate, lane.persistence, lane.approval_executor, lane.approval_notifier) catch |err| {
+                var owned = candidate;
+                owned.deinit();
+                if (err == error.QueueFull) break :queued .unchanged;
+                rejectApprovalChange(self, retirement, ticket.task_id, .persistence_failed, restore_required);
+                break :queued approvalStepAfterChange(task);
+            };
+            break :queued .waits;
+        },
+        .failed => failed: {
+            rejectApprovalChange(self, retirement, ticket.task_id, .persistence_failed, restore_required);
+            break :failed approvalStepAfterChange(task);
+        },
+        .committed, .writer_busy => unreachable,
+    };
+    return switch (result) {
+        .unchanged => .{ .pass_done = true },
+        .waits => .{ .published = true, .pass_done = true },
+        .continues => .{ .published = true },
+        .persist, .restore => unreachable,
+    };
+}
+
+fn releaseOutcome(outcome: protocol.Outcome) protocol.Settled {
+    switch (outcome) {
+        .persist => |result| switch (result) {
+            .capture => |candidate| {
+                var owned = candidate;
+                owned.deinit();
+            },
+            .committed, .failed, .writer_busy => {},
+        },
+        .skills, .mcp, .binding, .run_resources, .restore_inputs => unreachable,
+    }
+    return .{};
 }
 
 pub fn recordApprovalStepsExhausted(self: *Runtime, task: *const task_state.Task, steps: usize) void {
@@ -848,6 +1002,10 @@ pub const ApprovalStep = enum {
     waits,
     /// Changed into a phase the next step can act on at once.
     continues,
+    /// The change's confirmed write: the writer captures it next.
+    persist,
+    /// A detached Task's change asks for its restore.
+    restore,
 };
 
 /// One step of a Task's approval change. It goes on (`.continues`)
@@ -856,7 +1014,7 @@ pub const ApprovalStep = enum {
 /// attachment; `waiting` (its checkpoint) or a commit phase to
 /// `recovering` when queueing or capture failed and a restore is
 /// required. From `recovering` it detaches, restores, waits or ends.
-pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, effects: ApprovalEffects) ApprovalStep {
+pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, facts: *const protocol.TaskFacts, leaves: runtime.Leaves) ApprovalStep {
     const change = task.approval_change orelse return .unchanged;
     // A lost execution RPC has no history token to read. The link
     // owner settles that Run before recovering the committed profile.
@@ -865,44 +1023,45 @@ pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, effects: Ap
         return approvalStepAfterChange(task);
     }
     if (approvalJobFor(self, task.durable.id) or checkpointRetirementWaiting(task)) return .unchanged;
-    if (effects.shutting_down) return .unchanged;
+    if (facts.shutting_down) return .unchanged;
+    const lane = leaves.approval_lane.?;
+    const retirement: Retirement = .{ .lane = lane, .store = leaves.operation.worker.checkpoint.store, .shutting_down = facts.shutting_down };
     switch (change.phase) {
         .waiting, .recovering => switch (advanceApprovalAttachment(self, task.durable.id)) {
             .wait => return .unchanged,
             // A mode to commit or a recovery to take is the next step's.
             .changed => return approvalStepAfterChange(task),
-            .detached => return if (advanceDetachedApprovalRecovery(self, task.durable.id, effects.recovery)) .waits else .unchanged,
+            .detached => return switch (detachedRecovery(self, task.durable.id, facts.mcp_applying)) {
+                .unchanged => .unchanged,
+                .changed => .waits,
+                .start => .restore,
+            },
             .detach => {
-                _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
+                _ = self.beginDetach(task.durable.id, leaves.operation) catch |err| switch (err) {
                     error.CloseInProgress => {},
                     else => failApprovalRecovery(self, task.durable.id),
                 };
                 return .waits;
             },
             .checkpoint => |baseline_confirmed| {
-                const resources = effects.operation_fn(effects.context).worker.checkpoint;
-                queueApprovalCheckpoint(self, task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
+                const resources = leaves.operation.worker.checkpoint;
+                queueApprovalCheckpoint(self, task.durable.id, baseline_confirmed, resources, lane.approval_executor, lane.approval_notifier) catch |err| {
                     if (err == error.QueueFull) return .unchanged;
-                    rejectApprovalChange(self, effects, task.durable.id, .checkpoint_failed, false);
+                    rejectApprovalChange(self, retirement, task.durable.id, .checkpoint_failed, false);
                     return approvalStepAfterChange(task);
                 };
                 return .waits;
             },
         },
         .baseline_commit, .mode_commit => {
-            if (effects.history_blocked_fn(effects.context) or !approvalJobCapacityAvailable(self) or
+            if (facts.history_blocked or !approvalJobCapacityAvailable(self) or
                 closeStarted(task)) return .unchanged;
-            var candidate = captureApprovalCandidate(self, effects, task.durable.id) catch {
-                rejectApprovalChange(self, effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+            const prepared = prepareApprovalCommit(self, task.durable.id) catch {
+                rejectApprovalChange(self, retirement, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
                 return approvalStepAfterChange(task);
             };
-            queueApprovalHistory(self, task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
-                candidate.deinit();
-                if (err == error.QueueFull) return .unchanged;
-                rejectApprovalChange(self, effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                return approvalStepAfterChange(task);
-            };
-            return .waits;
+            self.approval_write = .{ .task_id = task.durable.id, .prepared = prepared };
+            return .persist;
         },
         .baseline_export, .mutation_export, .outcome_unknown => return .unchanged,
     }

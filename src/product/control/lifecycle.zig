@@ -50,7 +50,7 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     // A completed history writer can confirm a restore candidate. Consume
     // it before Task reconciliation so this wake also installs/rejects the
     // candidate; snapshot reads never supply another lifecycle turn.
-    changed = self.history_writer.syncApproval() or changed;
+    changed = task_driver.driveApproval(self) or changed;
     // Restore attempts whose jobs finished settle first, so this wake
     // also installs or rejects their candidates.
     var recovery = task_driver.driveRecovery(self);
@@ -81,7 +81,7 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     changed = self.syncMcpTaskRunsNoFail() or changed;
     changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
     // Reconciled Task facts can in turn unblock an approval transition.
-    changed = self.history_writer.syncApproval() or changed;
+    changed = task_driver.driveApproval(self) or changed;
     var durable_changed = task_sync.durable_changed or recovery.durable_changed;
     if (self.finalizeWorkspaceRemovalsNoFail()) {
         changed = true;

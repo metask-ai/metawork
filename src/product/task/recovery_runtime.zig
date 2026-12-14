@@ -20,6 +20,7 @@ const owned_task_execution = @import("product_task_execution_binding");
 const product_skill = @import("metawork_product_skill");
 const recovery_job = @import("product_task_recovery_job");
 const input_queue = @import("input_queue.zig");
+const approval = @import("approval.zig");
 const runtime = @import("runtime.zig");
 const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
@@ -1510,8 +1511,8 @@ pub const RestoreOrigin = union(enum) {
     user,
     /// A queued message whose Session has to come back first.
     queued,
-    /// An approval change's restore, at its revision. Its adapter is
-    /// transitional (PR 3 removes it).
+    /// An approval change's restore, at its revision. The change takes
+    /// how it ends (`approval.settleRestore`).
     approval: u64,
     /// A Run's rebind to the Task's intent, with the candidate its binding
     /// need resolved: a message's or an explicit Run's (no source), a
@@ -1861,7 +1862,8 @@ pub const CommandRestore = struct {
 
 pub fn requestRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, origin: RestoreOrigin) void {
     std.debug.assert(self.restore_command == null);
-    self.command_result = null;
+    // An approval change's restore leaves the commands' result alone.
+    if (origin != .approval) self.command_result = null;
     self.restore_command = .{ .admission = RestoreAdmission.init(task_id, expected_binding_epoch, origin) };
 }
 
@@ -1877,9 +1879,12 @@ pub fn commandStep(self: *Runtime, command: *CommandRestore, facts: *const proto
             return .{ .need = .{ .ticket = ticket, .work = work } };
         },
         .ended => |end| {
+            // An approval change's restore ends the change's step whatever
+            // came of it.
+            const for_approval = command.admission.origin == .approval;
             endCommand(self, end);
             // A refusal publishes nothing unless a yielded Session did.
-            return if (published) .{ .progressed = .{ .pass_done = true } } else .idle;
+            return if (published or for_approval) .{ .progressed = .{ .pass_done = true } } else .idle;
         },
     }
 }
@@ -1891,18 +1896,24 @@ pub fn commandSettle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.
     command.awaiting = null;
     var published = false;
     const end = restoreSettle(self, &command.admission, outcome, leaves, &published) orelse return .{ .published = published };
+    const for_approval = command.admission.origin == .approval;
     endCommand(self, end);
-    return .{ .published = published, .pass_done = true };
+    return .{ .published = published or for_approval, .pass_done = true };
 }
 
 fn endCommand(self: *Runtime, end: RestoreEnd) void {
     var command = self.restore_command.?;
     command.admission.deinit();
     self.restore_command = null;
-    self.command_result = switch (end) {
+    const result: runtime.CommandResult = switch (end) {
         .started => |attempt| .{ .started = attempt },
         .refused => |err| .{ .failed = err },
     };
+    // An approval change's restore is the change's, not a command's.
+    switch (command.admission.origin) {
+        .approval => approval.settleRestore(self, command.admission.task_id, approvalRecoveryOutcome(self, result)),
+        .user, .queued, .rebind => self.command_result = result,
+    }
 }
 
 /// What an approval change's restore came to, for the change.
