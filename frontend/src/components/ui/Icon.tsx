@@ -48,6 +48,8 @@ import {
   Download,
   ExternalLink,
   Ellipsis,
+  Eye,
+  EyeOff,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -123,6 +125,8 @@ type IconName =
   | "trash"
   | "test"
   | "edit"
+  | "eye"
+  | "eye-off"
   | "pin"
   | "pin-off"
   | "scheduled-tasks"
@@ -193,6 +197,8 @@ const icons: Record<IconName, LucideIcon> = {
   trash: Trash2,
   test: Plug,
   edit: Pencil,
+  eye: Eye,
+  "eye-off": EyeOff,
   pin: Pin,
   "pin-off": PinOff,
   "scheduled-tasks": Clock3,

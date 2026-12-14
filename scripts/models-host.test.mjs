@@ -70,6 +70,10 @@ const { snapshotWriter } = await vite.ssrLoadModule(
 const { isStaleHostCommand } = await vite.ssrLoadModule(
   "/src/services/react/settled-value.ts",
 );
+const { QuickModelDialog } = await vite.ssrLoadModule(
+  "/src/features/models/QuickModelDialog.tsx",
+);
+
 const SettingsPage = await loadSettingsPage(vite);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -874,4 +878,185 @@ test("without the generation key, an edit that ends in an older generation leave
   assert.equal(save().disabled, false);
   assert.ok(screen.queryByRole("dialog", { name: "Edit model" }) !== null);
   assert.equal(shown(text("settings.model_edit_review")), false);
+});
+
+async function quickModel(ctx) {
+  const app = hostHarness(ctx);
+  let closed = 0;
+  const snapshot = {
+    ...fixture,
+    securityEpoch: "1",
+    capabilities: {
+      ...fixture.capabilities,
+      customProviderManagement: true,
+      customProviderSecretCapture: true,
+      customModelTest: true,
+    },
+    models: {
+      ...fixture.models,
+      persistenceHealth: "ready",
+      customProviders: [team],
+    },
+  };
+  const ui = (models) => createElement(QuickHarness, { models });
+  function QuickHarness({ models }) {
+    return createElement(QuickModelDialog, {
+      models,
+      configuration: useModelConfiguration(feedbackWriter),
+      returnFocus: { current: null },
+      onClose: () => {
+        closed++;
+      },
+      onManage: () => {},
+    });
+  }
+  snapshotWriter.accept(snapshot);
+  const view = await app.start((wrapper) =>
+    render(ui(snapshot.models), { wrapper }),
+  );
+  async function publish(...sources) {
+    const models = { ...snapshot.models, customProviders: [team, ...sources] };
+    await act(async () => {
+      snapshotWriter.accept({ ...snapshot, models });
+      view.rerender(ui(models));
+    });
+  }
+  async function answerLast(accepted = true) {
+    await act(async () =>
+      app.sent.at(-1).reply.resolve({
+        accepted,
+        errorCode: accepted ? "none" : "invalid_provider",
+      }),
+    );
+    await act(async () => app.refreshes.at(-1).resolve());
+  }
+  return { ...app, publish, answerLast, closed: () => closed };
+}
+
+function savedSource(testStatus) {
+  return {
+    ...team,
+    id: "fresh",
+    builtinProviderId: "glm",
+    protocol: "openai_chat_completions",
+    normalizedBaseUrl: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    state: testStatus === "connected" ? "ready" : "configuring",
+    models: [
+      {
+        ...team.models[0],
+        id: "typed-id",
+        testStatus,
+        ready: testStatus === "connected",
+      },
+    ],
+  };
+}
+
+test("quick add tests the committed source and retries its test only, closing on verified readiness", async (ctx) => {
+  const app = await quickModel(ctx);
+  const user = userEvent.setup({ document });
+  assert.equal(screen.queryByLabelText("Image input"), null);
+  assert.equal(screen.queryByLabelText("API URL"), null);
+  const submit = () =>
+    user.click(screen.getByRole("button", { name: "Test and save" }));
+  await submit();
+  assert.equal(app.sent.length, 0);
+  const key = screen.getByLabelText("API key");
+  assert.ok(document.activeElement === key);
+  assert.equal(key.type, "password");
+  await user.type(key, "fixture-key");
+  await user.click(screen.getByRole("button", { name: "Show API key" }));
+  assert.equal(key.type, "text");
+  await user.type(screen.getByLabelText("Model ID"), "typed-id");
+  await submit();
+  assert.equal(app.sent.length, 1);
+  assert.equal(app.sent[0].name, "createBuiltinProvider");
+  assert.equal(
+    app.sent[0].values[0].model.metadata.capabilities.imageInput,
+    null,
+  );
+  assert.equal(key.value, "");
+  await app.publish(savedSource("untested"));
+  await app.answerLast();
+  assert.equal(app.sent[1].name, "testCustomModel");
+  assert.deepEqual(app.sent[1].values, ["fresh", "7", "typed-id", "11", "13"]);
+  await app.publish(savedSource("testing"));
+  await app.answerLast();
+  assert.equal(app.closed(), 0);
+  await app.publish(savedSource("failed"));
+  await user.click(screen.getByRole("button", { name: "Test again" }));
+  assert.equal(app.sent[2].name, "testCustomModel");
+  assert.deepEqual(app.sent[2].values, app.sent[1].values);
+  await app.publish(savedSource("testing"));
+  await app.answerLast();
+  assert.equal(app.closed(), 0);
+  await app.publish(savedSource("connected"));
+  assert.equal(app.closed(), 1);
+  assert.equal(app.sent.length, 3);
+});
+
+test("quick add validates custom endpoints, requires Gemini confirmation and never guesses the source", async (ctx) => {
+  const app = await quickModel(ctx);
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Provider" }));
+  await user.click(
+    await screen.findByRole("option", { name: "Custom / other service" }),
+  );
+  const address = screen.getByLabelText("API URL");
+  const key = screen.getByLabelText("API key");
+  const model = screen.getByLabelText("Model ID");
+  const submit = () =>
+    user.click(screen.getByRole("button", { name: "Test and save" }));
+  await user.type(address, "https://example.test");
+  await user.type(key, "test-fixture");
+  await user.type(model, "model-a");
+  await submit();
+  assert.equal(app.sent.length, 0);
+  assert.equal(model.value, "model-a");
+  assert.ok(document.activeElement === address);
+  await user.click(screen.getByRole("checkbox"));
+  await submit();
+  assert.equal(app.sent[0].name, "createCustomProvider");
+  assert.equal(app.sent[0].values[0].protocol, "gemini_native");
+  assert.equal(key.value, "");
+  await app.answerLast(false);
+  assert.equal(screen.getByLabelText("Model ID").value, "model-a");
+  assert.equal(screen.getByLabelText("API key").value, "");
+  await user.type(screen.getByLabelText("API key"), "second-fixture");
+  await submit();
+  const fresh = {
+    ...team,
+    protocol: "gemini_native",
+    normalizedBaseUrl: "https://example.test",
+    models: [{ ...team.models[0], testStatus: "untested", ready: false }],
+  };
+  await app.publish({ ...fresh, id: "source-a" }, { ...fresh, id: "source-b" });
+  await app.answerLast();
+  assert.equal(app.sent.length, 2);
+  assert.ok(screen.getByRole("button", { name: "Manage" }));
+  assert.equal(screen.queryByRole("button", { name: "Test and save" }), null);
+  assert.equal(app.closed(), 0);
+});
+
+test("quick add avoids testing an unconfirmed creation or reusing its submitted credential", async (ctx) => {
+  const app = await quickModel(ctx);
+  const user = userEvent.setup({ document });
+  const key = screen.getByLabelText("API key");
+  const submit = () =>
+    user.click(screen.getByRole("button", { name: "Test and save" }));
+  fireEvent.change(key, { target: { value: "x".repeat(4097) } });
+  await submit();
+  assert.equal(app.sent.length, 0);
+  assert.equal(key.value, "");
+  await user.type(key, "fixture-key");
+  await user.type(screen.getByLabelText("Model ID"), "typed-id");
+  await submit();
+  await act(async () => app.sent[0].reply.reject(new Error("no response")));
+  await app.publish(savedSource("untested"));
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(app.sent.length, 1);
+  assert.equal(screen.queryByLabelText("API key"), null);
+  assert.equal(screen.queryByRole("button", { name: "Test and save" }), null);
+  assert.ok(screen.getByRole("button", { name: "Manage" }));
+  assert.equal(app.closed(), 0);
 });

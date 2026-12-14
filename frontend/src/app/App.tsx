@@ -286,6 +286,7 @@ import {
   metaskAdmission,
   type ModelSetupAction,
 } from "../stores/model-setup.ts";
+import { QuickModelDialog } from "../features/models/QuickModelDialog.tsx";
 import {
   ModelSetupDialog,
   ModelSetupNotices,
@@ -1933,6 +1934,23 @@ function AppContent() {
     searchButton,
     taskStage,
   });
+  const [quickModelOwner, setQuickModelOwner] = useState<string | null>(null);
+  const modelOwner =
+    route === "workbench" &&
+    !settingsOpen &&
+    !searchOpen &&
+    !bridgeUnavailable &&
+    modelSetup.customProvidersAvailable &&
+    snapshot.models.persistenceHealth === "ready"
+      ? [bridgeGeneration, snapshot.securityEpoch, composerDraftScope].join(":")
+      : null;
+  useEffect(() => {
+    if (quickModelOwner !== modelOwner) setQuickModelOwner(null);
+  }, [quickModelOwner, modelOwner]);
+  function manageModels() {
+    setQuickModelOwner(null);
+    navigation.openSettings("models", composerModelTrigger.current);
+  }
   // What global search shows (features/search).
   const search = useGlobalSearch({
     open: searchOpen,
@@ -4555,6 +4573,14 @@ function AppContent() {
           )
         }
         modelTriggerRef={composerModelTrigger}
+        modelMenuActions={
+          modelOwner
+            ? {
+                add: () => setQuickModelOwner(modelOwner),
+                manage: manageModels,
+              }
+            : undefined
+        }
         textareaRef={composer}
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={
@@ -5750,6 +5776,15 @@ function AppContent() {
         {...search.dialog}
         onClose={() => navigation.closeSearch("opener")}
       />
+      {modelOwner && quickModelOwner === modelOwner && (
+        <QuickModelDialog
+          models={snapshot.models}
+          configuration={modelConfiguration}
+          returnFocus={composerModelTrigger}
+          onClose={() => setQuickModelOwner(null)}
+          onManage={manageModels}
+        />
+      )}
       <ModelSetupDialog
         open={modelSetup.dialogOpen}
         customProvidersAvailable={modelSetup.customProvidersAvailable}

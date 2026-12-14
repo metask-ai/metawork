@@ -1,0 +1,189 @@
+/* Keep the shortcuts reachable when only the options list scrolls. */
+.model-picker-catalog:has(.model-picker-actions) {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--available-height);
+}
+.model-picker-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--ui-border);
+}
+.model-picker-actions button {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  text-align: start;
+}
+.model-picker-actions button:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.model-picker-actions button:last-child {
+  gap: 3px;
+  font-size: 12px;
+  color: var(--ui-content-muted);
+}
+.model-picker-actions svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.model-picker-actions button:last-child svg {
+  transform: rotate(-45deg);
+}
+.model-picker-actions button:is(:hover, :focus-visible),
+.quick-model header button:is(:hover, :focus-visible),
+.quick-model-key button:is(:hover, :focus-visible) {
+  color: var(--ui-content-primary);
+  background: var(--ui-action-hover-surface);
+}
+@media (pointer: coarse) {
+  .model-picker-actions button {
+    min-height: 44px;
+  }
+}
+.settings-model-dialog.quick-model {
+  width: min(456px, calc(100vw - 28px));
+  max-height: calc(100dvh - 28px);
+  gap: 0;
+  padding: 22px 24px 20px;
+  border-radius: 16px;
+  font-size: 13px;
+}
+.quick-model header,
+.quick-model footer,
+.quick-model-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.quick-model header {
+  justify-content: space-between;
+}
+.quick-model header h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 500;
+}
+.quick-model header button,
+.quick-model-key button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  font-size: 16px;
+  color: var(--ui-content-muted);
+}
+.quick-model header button {
+  margin: -4px -6px -4px 0;
+}
+.quick-model form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.quick-model-fields {
+  display: grid;
+  gap: 15px;
+  margin-inline: -5px;
+  padding: 20px 5px 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.quick-model-fields .settings-model-form-field {
+  gap: 7px;
+}
+.quick-model-fields .settings-model-form-field > span,
+.quick-model-fields label[for] {
+  font-size: 13px;
+  font-weight: 500;
+}
+.quick-model-fields input,
+.quick-model-fields .selection-trigger.settings-control {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: var(--ui-surface-panel);
+  font-size: 13px;
+}
+.quick-model-fields input[aria-invalid="true"] {
+  border-color: var(--ui-content-error);
+}
+.quick-model-key {
+  position: relative;
+  min-width: 0;
+}
+.quick-model-key input {
+  padding-inline-end: 42px;
+}
+.quick-model-key button {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+}
+.quick-model-error,
+.quick-model-fields small,
+.quick-model-confirm,
+.quick-model-suggestion {
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--ui-content-muted);
+}
+.quick-model-error {
+  margin: 0;
+  color: var(--ui-content-error);
+}
+.quick-model-suggestion {
+  text-align: start;
+  color: var(--ui-action-primary);
+}
+.quick-model footer {
+  flex: none;
+  margin-top: 19px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.quick-model footer button {
+  padding: 0 14px;
+  height: 34px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.quick-model footer button[type="submit"] {
+  min-width: 98px;
+  background: var(--ui-content-primary);
+  color: var(--ui-surface-panel);
+  font-weight: 500;
+}
+.quick-model footer button[type="submit"]:hover {
+  opacity: 0.9;
+}
+.quick-model footer button:disabled {
+  opacity: 0.5;
+}
+@media (max-width: 440px) {
+  .settings-model-dialog.quick-model {
+    padding: 18px 16px;
+  }
+  .quick-model footer {
+    gap: 4px;
+  }
+  .quick-model footer button {
+    padding-inline: 8px;
+  }
+}

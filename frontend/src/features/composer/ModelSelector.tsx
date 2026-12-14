@@ -21,6 +21,11 @@ export type ModelSelectorOption = {
   metadata?: ModelMetadata | null;
 };
 
+export type ModelMenuActions = {
+  add: () => void;
+  manage: () => void;
+};
+
 export function ModelSelector({
   label,
   triggerRef,
@@ -31,6 +36,7 @@ export function ModelSelector({
   pending,
   contextTitle,
   onSelect,
+  modelMenuActions,
   reasoningEffort = null,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
@@ -44,6 +50,7 @@ export function ModelSelector({
   pending: boolean;
   contextTitle?: string;
   onSelect: (id: string) => void;
+  modelMenuActions?: ModelMenuActions;
   /** The selected model's efforts as Host offers them; null offers none. */
   reasoningEffort?: ReasoningEffortChoice | null;
   reasoningEffortPending?: boolean;
@@ -218,6 +225,31 @@ export function ModelSelector({
                 >
                   {t("model_picker.details")}
                 </button>
+                {modelMenuActions && (
+                  <div className="model-picker-actions">
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={() => {
+                        setOpen(false);
+                        modelMenuActions.add();
+                      }}
+                    >
+                      <Icon name="edit" />
+                      {t("quick_model.configure")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        modelMenuActions.manage();
+                      }}
+                    >
+                      {t("quick_model.manage")}
+                      <Icon name="arrow-right" />
+                    </button>
+                  </div>
+                )}
               </div>
               {preview && showDetails && (
                 <aside
