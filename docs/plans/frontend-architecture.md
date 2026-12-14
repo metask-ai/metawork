@@ -2215,6 +2215,11 @@ App.tsx 6,321 → 5,978（−343，方案估 −350 ~ −450）：提交 2 +15�
 7. `test(renderer): pin what the mutation check found untested in the Task list`：变异核对发现的 6 处没有用例（见「变异核对」），补了 6 个用例，都在 main 的 App 上通过。
 8. 本节、§10.1 第 10 行、§10.3、§10.7、§10.12、§10.15 和 §10.16 的「留给后面 PR 的」、§13。
 
+审查后补的（12-14，独立审查没有 P1/P2，5 条 P3，见「审查后的修改」）：
+9. `fix(renderer): end a Task's pin or project feedback when the command is not sent`
+10. `test(renderer): hold the Task list's generation tests to what they can show`
+11. 本节的更新。
+
 App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0（调用名），提交 4 +21，提交 5 −654，提交 6 −2。差的部分见「和方案的差异」第一行。
 
 **清点**（核对 main `e86642a3`）：
@@ -2278,7 +2283,7 @@ App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0�
 | 改名 | 守卫 → 占 key → Host；成功：关对话框，再等视图（吞错）；超时：等视图，看视图里标题对不对，关掉或说未确认；失败：等视图（吞错），再说失败；最后撤 key | 对话框在 Host 答复后、读视图前关；失败在读视图后才说；key 一直到读完视图 | 外层持 key（`exclusive`），内层发 Host 请求，后面照原样写在调用里 |
 | 归档、恢复 | 占 key → begin 反馈 → 清这一行的错误 → Host；每次 await 后比较代次；成功：等视图 → 发提示 → settle；超时：等视图 → 发提示或说未确认 → settle；失败：归档的先发失败提示 → 等视图 → 记这一行的错误 → settle | 同左 | 同上；内层的 `stale` 就是原来答复后的第一处代次比较，等视图之后的比较照旧读 `GenerationNow` |
 | 删除 | 占 key → begin → 清错误 → Host；成功：关确认 → settle → 等视图；超时：等视图 → 说未确认 → settle；失败：等视图 → 说失败 → settle | 成功时确认在读视图前关；错误只在原代次、原对话框里显示 | 同上 |
-| 置顶、移到项目 | begin → Host；结果：settle → 等视图（吞错）；抛错：等视图 → 按超时和最新快照判断已确认、未确认或失败 → settle | 结果先显示后等视图；失败先等视图再解释 | 一个不带选项的实例发 Host 请求，其余照原样 |
+| 置顶、移到项目 | begin → Host；结果：settle → 等视图（吞错）；抛错：等视图 → 按超时和最新快照判断已确认、未确认或失败 → settle | 结果先显示后等视图；失败先等视图再解释 | 一个不带选项的实例发 Host 请求，其余照原样；请求没发出（会话已不可用）时把已 begin 的反馈 settle 为空（提交 9） |
 | 历史恢复 | 直接调 client，不等视图 | 同左 | `settledValue` 交回结果；过期用 `StaleHostCommandError` 拒绝，`recoverHistory` 认出它返回 `undefined`（`ConfirmationNotice` 的约定，§10.10） |
 | 模型选择、压缩 | 占 key → 原来的流程 → 撤 key | — | 外层 `taskOperation.run` 持 key，`call` 里是原来的流程，一字未改；续体归输入框（PR 15）和 Run（PR 13–15） |
 
@@ -2290,9 +2295,9 @@ App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0�
 - 没照账号的做法改成「快照 store 清空时重置」：store 在安全代次失效时也会清空，main 在安全代次失效时不清任务列表（用例「security refresh preserves … intent through an unloaded snapshot」）。和审批同理（§10.14）。
 
 **代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/task-list-host.test.mjs`）：
-1. 换代后才回来的改名答复（成功或失败）不再在新代次里等已提交视图，也不显示。原来在新代次里等一次视图；对话框已被换代关掉，看不到别的。测试：「a rename answered in a newer generation reads no view and shows nothing」。
-2. 换代后才回来的删除答复同上。测试：「a deletion answered in a newer generation reads no view and shows nothing」。
-3. 换代后才回来的置顶、移到项目的答复同上。原来的 settle 因反馈已被换代重置而无效，所以只差在等视图。测试：「a pin answered in a newer generation…」「a project change answered in a newer generation…」。
+1. 换代后才回来的改名答复（成功或失败）不再在新代次里等已提交视图。原来在新代次里等一次视图。显示上没有差别：换代时对话框已经关掉，main 上迟到的答复也改不了它。测试：「a rename answered in a newer generation reads no view」。
+2. 换代后才回来的删除答复同上（确认框已关，main 上迟到的答复只在原代次、原对话框里写错误）。测试：「a deletion answered in a newer generation reads no view」。
+3. 换代后才回来的置顶、移到项目的答复（成功或失败）同上。原来的 settle 因反馈已被换代重置而无效，所以只差在等视图。测试：「a pin answered in a newer generation reads no view」「a project change answered in a newer generation reads no view」。
 4. 会话不可用时确认历史恢复，不再发出，提示说恢复失败。原来照样发出（`ConfirmationNotice` 的确认按钮不看 `disabled`，同迁移 1 的差异 3）。测试：「a history recovery confirmed after the session became unavailable is not sent」。
 5. 换代后才回来的历史恢复答复不再显示，等待照常结束。整页 App 里看不出来：换代时快照被清空，提示随之卸载，新代次里是一个新的提示；只有换代和新快照挤进同一批、提示没卸载时才不同。测试直接渲染组装组件：「without a remount, a history recovery answered in a newer generation shows nothing and ends its wait」。
 - 归档原来就在答复后比较代次，没有差异。模型选择和压缩的续体没改（见刷新规则表），没有差异。
@@ -2327,15 +2332,15 @@ App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0�
 - 源码断言（§10.3 标给 PR 10 的，提交 5）：
   - `frontend-boundaries`「Task persistence failure remains diagnostic without blocking mutations」（原 `:216`，现 `:959`）：`<ConfirmationNotice…task-persistence-error…actionAvailable=` 改读 `features/tasks/TaskHistoryRecovery.tsx`，另加一条断言 App 在 `<TaskList` 之前挂 `<TaskHistoryRecovery`。其余几条（`appMutationDisabled`、`taskMutationDisabled`、`<TaskList…tasks=`）读的还是 App，照旧。
   - `frontend-boundaries`「degraded Task history does not create a permanent sidebar alert」（原 `:248`，现 `:987`）：删掉，换成 `task-list-host` 的行为测试「a damaged Task history offers recovery … a degraded one offers nothing」（在 main 的 App 上也通过）。
-  - `frontend-boundaries`「timed-out mutations resync from Host state without automatic replay」：读 App 的那条正则删掉（§13 第九条建议的），换成行为测试：`task-list-host` 的删除、恢复超时两条，加上 `task-archive-visibility` 已有的改名、归档、移到项目、置顶超时用例。读 `services/client.ts` 的三条照旧。
+  - `frontend-boundaries`「timed-out mutations resync from Host state without automatic replay」：读 App 的那条正则删掉（§13 第九条建议的），换成行为测试：`task-list-host` 的删除、恢复超时两条，加上 `task-archive-visibility` 已有的改名、归档、移到项目、置顶超时用例；那条正则在 App 里实际也盖着压缩和模型选择，审查后补了这两条（提交 10：「a compaction whose answer is lost holds its Task until the view is read, and is not sent again」「a model choice that fails holds its Task until the view is read, and is not sent again」）。读 `services/client.ts` 的三条照旧。
   - §10.3 `:256`（现 `:995`）的 `onSelectTask={(id) => { navigation.openTask(id)`：`<TaskList>` 的 JSX 留在 App，没动，断言照样成立。
 - 接线：
   - `settings-host` 的 `AppSettings` 不再给设置页传 `archive`，改为调 `useTaskList`、用 `TaskListProvider` 包住设置页（App 的做法）；多加载 `features/tasks/hooks/task-list.ts`。归档节的用例内容没动。
   - `task-completion-receipt` 一行注释里的路径随 `hooks.ts` 改成 `hooks/completion-receipt.ts`。
   - `navigation-host` 多从测试库取 `within`（提交 7 的新用例用）。
 - 边界测试：R10 的 `App.tsx` 上限 38 → 33（提交 3）→ 32（提交 5）。
-- 新测试 29 个：`task-list-host` 27 个（提交 1 的 13 个钉住 main；提交 4 的 8 个：停止锁存 1、两个跨功能占 key 的 2、D9 5；提交 5 的 1 个；提交 7 的 5 个），`navigation-host` 1 个（提交 7），`host-command` 1 个（提交 2）。删掉 3 个：两个 `PendingScopes` 的单元测试、一个源码断言用例。
-- `task-list-host` 里钉住 main 的用例（提交 1 的 13 个、提交 4 的停止锁存和两个占 key、提交 7 的 5 个，加上 `navigation-host` 新加的 1 个）都在 main 的前端上跑过（`git archive e86642a3` 取出前端，换上本分支的测试文件），全部通过。
+- 新测试 33 个：`task-list-host` 30 个（提交 1 的 13 个钉住 main；提交 4 的 8 个：停止锁存 1、两个跨功能占 key 的 2、D9 5；提交 5 的 1 个；提交 7 的 5 个；提交 9 的 1 个；提交 10 的 2 个），`navigation-host` 1 个（提交 7），`host-command` 2 个（提交 2、提交 10）。删掉 3 个：两个 `PendingScopes` 的单元测试、一个源码断言用例。
+- `task-list-host` 里钉住 main 的用例（提交 1 的 13 个、提交 4 的停止锁存和两个占 key、提交 7 的 5 个、提交 10 的 2 个，加上 `navigation-host` 新加的 1 个）都在 main 的前端上跑过（`git archive e86642a3` 取出前端，换上本分支的测试文件），全部通过。
 
 **变异核对**，最终代码上 26 处，加上提交 2 的 3 处，共 29 处，27 处被拦住。都在看门狗下一次只跑一个测试进程（每个测试限时 30 秒，每个进程堆上限 2 GB，峰值都不到 1.4 GB）。
 - 共享原语（提交 2，`host-command`）3 处：判断函数不看代次、不看安全代次、登记变了不换函数。都拦住。
@@ -2346,6 +2351,15 @@ App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0�
   - 拦不住、用户看不出差别的 2 处：
     - 撤销后焦点永远去 Task 那一行（`focusComposer` 的判断恒为真）：撤销只在已归档的 Task 上出现，归档后 reducer 已经不再选它，`activeTaskIdRef` 等不到它，去输入框那一支到不了。是 main 的代码原样搬来的。
     - 模型设置不看删除确认（`confirmDelete` 恒为假）：同一个 effect 还检查 DOM 里有没有 `[role="alertdialog"]`，删除确认打开时它就在。
+
+**审查后的修改**（12-14，主会话找的独立审查：没有 P1/P2；除了上面 5 条 D9，对照 `e86642a3` 没有别的用户可见变化。5 条 P3 都补成新提交，没改写历史）：
+1. 置顶、移到项目在发请求之前就 begin 了反馈，原来只在有结果或失败时 settle，`useHostCommand` 没发出（会话已不可用）时反馈一直挂着「进行中」。能走到这里的是会话变得不可用之前那次渲染的处理函数：它自己的守卫看的是那次渲染的 `unavailable`。改为除了旧代次的答复，其余结果都 settle 为空（提交 9）。测试「a pin or project change the session cannot take leaves no feedback pending」直接渲染 `useTaskList`，拿会话不可用之前那次渲染的函数去调；两处 settle 各去掉一处，都让它失败。
+2. D9 用例里几条「什么都不显示」的断言拦不住任何东西（改名、删除的对话框换代时已关；置顶、移到项目的反馈换代时已重置；归档那条里 Task 3 从没被标成已归档）。归档那条改成真的：新代次的视图里 Task 3 已归档，要等的视图都立即读完，迟到的答复如果被采纳就会弹出撤销提示（变异「过期答复直接发提示」只被这条断言拦住）。其余四条改名为「reads no view」，只留等视图次数的断言（提交 10）。
+3. 移到项目的 D9 用例原来只有迟到的失败，补了迟到的成功（提交 10）。
+4. App 里那条超时正则删掉后，压缩超时（`BridgeCommandTimeoutError` → 等视图）和模型选择失败后等视图都没有行为测试。补了两条，都在 main 的 App 上通过。第一版只断言「请求过一次视图」，变异核对发现拦不住（打开 Task、输入框自己也会请求视图），改成看 Task 是否一直占着 key 到读完那次视图（期间它的归档不发）；去掉各自的等视图，各自失败（提交 10）。
+5. `useHostCommandsPending` 只测了「变了就换函数」，补了反方向：没有相关变化的重渲染，函数身份不变；去掉 `useCallback` 就失败（提交 10）。
+- 第 6 条不改：D9 第 4 条是「会话不可用时」的说法，不是代次，照迁移 1 的先例列在这里。
+- 「添加项目」按钮仍等用户定。
 
 **和方案的差异**：
 
@@ -2378,6 +2392,7 @@ App.tsx 5,978 → 5,343（−635，方案估 −700 ~ −780）：提交 3 ±0�
 - `task-list-host` 提交 1 在 main 的 App 上 13/13（峰值 0.83 GB）。
 - 定向批次（提交 5 的代码）：8 个整页套件，加 `task-list-host`、`settings-host`、`navigation-host`、`approvals-host`、`workspaces-host`、`account-menu`、`account-panel`、`composer-controls`、`models-host`、`bridge-client`、两个边界套件、`host-command`、`store-bindings`、`app-store`、`task-stop-feedback`、`task-completion-receipt`、`app-navigation`、`i18n`：1,045/1,045，峰值 6.92 GB，用时 89 秒。
 - 完整 `npm run test:node`（经 `node scripts/run-tests.mjs --node` 跑，就是这个脚本的命令；先跑 `tsc`）：2,160 个，2,148 通过、10 跳过、2 失败，峰值 8.29 GB，用时 102 秒。2 个失败都是 `dev.test.mjs` 起 Vite 开发服务器时「Port 5173 is already in use」：这台机器上另有一个 `scripts/dev.mjs`（09:38 起，不是本会话起的）占着 5173；本分支没有改 `scripts/dev.mjs` 和 Vite 配置。按改动的测试文件算，比 main 多 26 个（新增 29、删掉 3）；main 的总数没有单独再跑。
+- 审查后（提交 9、10）：`task-list-host` 30 个、`host-command` 17 个，全过；`npm run format:check` 通过。新加和改过的断言做了 7 处变异，全部拦住：pin、project 的 settle 各去掉一处，过期的归档答复直接发提示，`useHostCommandsPending` 去掉 `useCallback`，压缩超时、模型选择失败各去掉等视图。
 - `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。它们在 worktree 下生成的 `.zig-cache`、`zig-pkg/` 用完已删（删前确认里面没有 junction）。
 - `git diff --stat e86642a3..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件的改动。DOM 结构不变：五个新组件渲染的是原来 App 里那几段 JSX，位置和顺序不变；`TaskListProvider` 不渲染元素；`TaskProjectFeedback` 没有条目时返回 null。
 
