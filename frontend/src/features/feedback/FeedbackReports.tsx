@@ -245,11 +245,7 @@ function FeedbackDialog({
   const sessions = request.sessions ?? [];
   const [description, setDescription] = useState("");
   const [session, setSession] = useState<string | null>(
-    request.kind === "error" &&
-      request.taskId &&
-      sessions.includes(request.taskId)
-      ? request.taskId
-      : null,
+    request.taskId && sessions.includes(request.taskId) ? request.taskId : null,
   );
   const [detailLogs, setDetailLogs] = useState(false);
   const [step, setStep] = useState<Step>({ kind: "compose" });
@@ -424,7 +420,7 @@ function FeedbackDialog({
               <div className="flex flex-wrap justify-end gap-2">
                 {!connectionError && (
                   <Button
-                    variant="ghost"
+                    variant="secondary"
                     className="mr-auto"
                     disabled={busy}
                     onClick={() => void prepare("preview")}

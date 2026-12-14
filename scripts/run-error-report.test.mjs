@@ -356,7 +356,7 @@ test("the report can still be previewed and sent after removing the conversation
     screen.getByRole("button", { name: "Report a problem" }),
   );
   const dialog = within(await screen.findByRole("dialog"));
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await app.user.click(await dialog.findByRole("button", { name: "Back" }));
   assert.equal(app.sent.length, 0);
   const attach = dialog.getByRole("checkbox");
@@ -375,7 +375,7 @@ test("the report can still be previewed and sent after removing the conversation
       translate("en-US", "run.model_error.category.invalid_request"),
     ),
   );
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await dialog.findByText("logs.zip");
   assert.equal(dialog.queryByText("transcript.jsonl"), null);
   assert.equal(dialog.queryByText("Show conversation"), null);
@@ -456,7 +456,7 @@ test("an error report sends the preselected conversation once without a preview 
     name: /full conversation for “Failed task”.*tool inputs and outputs/,
   });
   assert.equal(attach.getAttribute("aria-checked"), "true");
-  assert.ok(dialog.getByRole("button", { name: "Preview report" }));
+  assert.ok(dialog.getByRole("button", { name: "Preview" }));
   assert.equal(
     dialog.queryByRole("button", { name: "Preview conversation" }),
     null,
@@ -480,7 +480,7 @@ test("the error report preview shows the reason, model, description and attachme
   const popup = await screen.findByRole("dialog");
   const dialog = within(popup);
   await app.user.type(dialog.getByRole("textbox"), "Failed twice");
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await dialog.findByText("Report preview");
   assert.ok(
     dialog.getByText(
@@ -528,7 +528,7 @@ test("the last five turns expand to a hundred without changing the report", asyn
   );
   const popup = await screen.findByRole("dialog");
   const dialog = within(popup);
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await dialog.findByText(/Showing the last 5 of 100 turns/);
   await app.user.click(dialog.getByText("Show conversation"));
   const visible = () =>
@@ -601,7 +601,7 @@ test("a historical error preview starts at the selected Run and can show later t
     await screen.findByRole("menuitem", { name: "Report this error" }),
   );
   const dialog = within(await screen.findByRole("dialog"));
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await dialog.findByText(/Showing turns 1–2 of 3/);
   await app.user.click(dialog.getByText("Show conversation"));
   assert.ok(dialog.getByText(/prompt 2/));
@@ -615,7 +615,7 @@ test("a historical error preview starts at the selected Run and can show later t
   assert.match(app.sent[0].transcript, /prompt 1.*prompt 2.*prompt 3/s);
 });
 
-test("an ordinary problem can send its conversation without preview or confirmation", async (ctx) => {
+test("an ordinary problem sends the preselected conversation without preview or confirmation", async (ctx) => {
   hostSettings.automaticErrorReports = false;
   const app = await renderApp(ctx);
   await app.open("Other task");
@@ -623,9 +623,12 @@ test("an ordinary problem can send its conversation without preview or confirmat
     screen.getByRole("button", { name: "Report a problem" }),
   );
   const dialog = within(await screen.findByRole("dialog"));
+  assert.equal(
+    dialog.getByRole("checkbox").getAttribute("aria-checked"),
+    "true",
+  );
   await app.user.type(dialog.getByRole("textbox"), "Wrong result");
-  await app.user.click(dialog.getByRole("checkbox"));
-  assert.ok(dialog.getByRole("button", { name: "Preview report" }));
+  assert.ok(dialog.getByRole("button", { name: "Preview" }));
   await app.user.click(dialog.getByRole("button", { name: "Send report" }));
   await waitFor(() => assert.equal(app.sent.length, 1));
   assert.equal(screen.queryByRole("alertdialog"), null);
@@ -642,15 +645,14 @@ test("an ordinary problem needs a description to send from either step", async (
   );
   const dialog = within(await screen.findByRole("dialog"));
   assert.equal(dialog.queryAllByRole("radio").length, 0);
-  assert.equal(
-    dialog.getByRole("checkbox").getAttribute("aria-checked"),
-    "false",
-  );
+  const attach = dialog.getByRole("checkbox");
+  await app.user.click(attach);
+  assert.equal(attach.getAttribute("aria-checked"), "false");
   const send = () => dialog.getByRole("button", { name: "Send report" });
   assert.equal(dialog.getByRole("textbox").required, true);
   await app.user.type(dialog.getByRole("textbox"), "  ");
   assert.equal(send().disabled, true);
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await dialog.findByText("logs.zip");
   assert.equal(dialog.queryByText("transcript.jsonl"), null);
   assert.equal(send().disabled, true);
@@ -685,7 +687,7 @@ test("a suggestion can preview a selected conversation and send it without confi
   assert.equal(send.disabled, true);
   await app.user.type(field, "Improve the layout");
   assert.equal(send.disabled, false);
-  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await app.user.click(dialog.getByRole("button", { name: "Preview" }));
   await dialog.findByText("Report preview");
   assert.ok(dialog.getByText("Improve the layout"));
   assert.ok(dialog.getByText("logs.zip"));

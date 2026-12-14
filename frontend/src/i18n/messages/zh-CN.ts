@@ -358,7 +358,7 @@ export const zhCN: Record<MessageId, string> = {
   "report.description_optional": "补充说明（可选）",
   "report.attach_session": "附上「{title}」的完整会话（含工具输入和输出）",
   "report.preparing": "正在准备…",
-  "report.preview_report": "预览报告",
+  "report.preview_report": "预览",
   "report.preview_title": "报告预览",
   "report.preview_model": "运行模型：{model}",
   "report.send": "发送",

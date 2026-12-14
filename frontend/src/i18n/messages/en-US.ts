@@ -409,7 +409,7 @@ export const enUS = {
   "report.attach_session":
     "Attach the full conversation for “{title}”, including tool inputs and outputs",
   "report.preparing": "Preparing…",
-  "report.preview_report": "Preview report",
+  "report.preview_report": "Preview",
   "report.preview_title": "Report preview",
   "report.preview_model": "Model used: {model}",
   "report.send": "Send",
