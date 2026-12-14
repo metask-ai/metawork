@@ -43,6 +43,7 @@ import {
   type HandoffDraft,
 } from "../features/inbox/handoff-drafts.ts";
 import type { WireOriginalMessage } from "../contracts/drafts.ts";
+import { BalanceRechargePrompt } from "./BalanceRechargePrompt.tsx";
 import { useHostDrafts } from "./host-drafts.ts";
 import type {
   HandoffSource,
@@ -5803,6 +5804,26 @@ function AppContent() {
           }}
         />
       )}
+      {route === "workbench" &&
+        activeTask &&
+        !newTaskDraftActive &&
+        taskStageExposed &&
+        !settingsOpen &&
+        !searchOpen &&
+        !confirmDelete &&
+        !renameEditor &&
+        !feedbackDialog &&
+        !modelSetup.dialogOpen &&
+        !bridgeUnavailable &&
+        snapshot.account.state === "authenticated" && (
+          <BalanceRechargePrompt
+            key={`balance-recharge:${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.account.accountId}:${activeTask.id}`}
+            task={activeTask}
+            busy={accountBusy}
+            returnFocus={composer}
+            onOpenRecharge={account.openRecharge}
+          />
+        )}
       <Dialog.Root
         open={renameEditor !== null}
         onOpenChange={(open) => !open && closeRenameDialog()}
