@@ -14,6 +14,7 @@ import { performFileMenuAction } from "../features/tasks/reply-files.ts";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import type { HandoffDraft } from "../stores/handoff-drafts.ts";
+import { BalanceRechargePrompt } from "./BalanceRechargePrompt.tsx";
 import { useHostDrafts } from "./host-drafts.ts";
 import {
   useCallback,
@@ -1580,6 +1581,26 @@ function AppContent() {
           return true;
         }}
       />
+      {route === "workbench" &&
+        activeTask &&
+        !newTaskDraftActive &&
+        taskStageExposed &&
+        !settingsOpen &&
+        !searchOpen &&
+        !taskList.deletion.open &&
+        !taskList.rename.editor &&
+        !feedbackDialog &&
+        !modelSetup.dialogOpen &&
+        !bridgeUnavailable &&
+        snapshot.account.state === "authenticated" && (
+          <BalanceRechargePrompt
+            key={`balance-recharge:${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.account.accountId}:${activeTask.id}`}
+            task={activeTask}
+            busy={accountBusy}
+            returnFocus={composer}
+            onOpenRecharge={account.openRecharge}
+          />
+        )}
       <TaskRenameDialog />
       <TaskDeleteDialog />
       <MediaLightbox
