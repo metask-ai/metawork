@@ -78,6 +78,7 @@ export function TaskList({
   onSetTaskPinned,
   renderProjectFeedback,
   onAddProject,
+  addProjectDisabled = false,
   addProjectNotice,
   renderWorkspaceHeading,
   taskMutationDisabled,
@@ -94,6 +95,11 @@ export function TaskList({
   onSetTaskPinned?: (task: TaskSummary, pinned: boolean) => void;
   renderProjectFeedback?: (task: TaskSummary) => ReactNode;
   onAddProject?: () => void;
+  /**
+   * Add project would do nothing now: a directory choice, the draft's or
+   * another Add project, is in flight.
+   */
+  addProjectDisabled?: boolean;
   addProjectNotice?: ReactNode;
   renderWorkspaceHeading?: (
     workspace: WorkspaceView,
@@ -429,7 +435,7 @@ export function TaskList({
                 className="icon-button focus-ring"
                 aria-label={t("task.add_project")}
                 title={t("task.add_project")}
-                disabled={taskMutationDisabled}
+                disabled={taskMutationDisabled || addProjectDisabled}
                 onClick={onAddProject}
               >
                 <Icon name="plus" />

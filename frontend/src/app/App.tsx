@@ -4825,6 +4825,10 @@ function AppContent() {
                           <TaskProjectFeedback task={task} />
                         )}
                         onAddProject={() => void workspaceChoices.addProject()}
+                        // Add project and the draft's directory choice take
+                        // turns under `workspace.choose`: while one is in
+                        // flight, the button would do nothing.
+                        addProjectDisabled={workspaceChoosing}
                         addProjectNotice={<AddProjectNotice />}
                         renderWorkspaceHeading={(workspace, heading) => (
                           <ProjectHeading
