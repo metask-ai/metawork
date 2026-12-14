@@ -993,14 +993,20 @@ test("degraded Task history does not create a permanent sidebar alert", async ()
 });
 
 test("draft Workspace selection stays local until Task creation", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
+  const [app, search] = await Promise.all([
+    readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "search", "useGlobalSearch.ts"),
+      "utf8",
+    ),
+  ]);
   assert.match(
     app,
     /function setDraftWorkspaceById\(workspaceId: string\) \{[\s\S]*?newTaskDrafts\.setDirectory\(\{[\s\S]*?kind: "explicit"/,
   );
   assert.doesNotMatch(app, /client\.selectWorkspace|WorkspaceSelectionIntents/);
-  assert.match(app, /onSelectTask=\{\(id\) => \{\s*openTask\(id\)/);
-  assert.match(app, /openTask\(result\.taskId\)/);
+  assert.match(app, /onSelectTask=\{\(id\) => \{\s*navigation\.openTask\(id\)/);
+  assert.match(search, /openTask\(result\.taskId\)/);
 });
 
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
@@ -1030,19 +1036,13 @@ test("Settings is a full content overlay that preserves the App mount", async ()
     readFile(resolve(sourceRoot, "stores", "navigation.ts"), "utf8"),
     readFile(resolve(sourceRoot, "index.css"), "utf8"),
   ]);
-  assert.match(
-    app,
-    /const \[settingsOpen, setSettingsOpen\] = useState\(false\)/,
-  );
-  assert.match(
-    app,
-    /settingsRestoreFocus = useRef<HTMLElement \| null>\(null\)/,
-  );
-  assert.match(
-    app,
-    /settingsRestoreFocus\.current\?\.focus\(\);[\s\S]*settingsRestoreFocus\.current = null/,
-  );
-  assert.match(app, /overlay=\{\s*settingsOpen \?/);
+  // Whether Settings is open is navigation state (stores/navigation.ts),
+  // and where focus returns as it closes is navigation's
+  // (app/navigation.ts). That Settings opens over the page, in the overlay
+  // layer with the page inert and still mounted, and that closing it by
+  // Escape or Back returns focus where it was opened from, are
+  // navigation-host's behaviour tests "Settings opens over the page and
+  // keeps it mounted…" and "Back closes Settings and returns focus…".
   assert.doesNotMatch(app, /route === "settings" \?\s*\(/);
   assert.doesNotMatch(app, /settingsOpen \? "settings" : route/);
   assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);

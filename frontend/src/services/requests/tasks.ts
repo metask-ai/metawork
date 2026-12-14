@@ -8,6 +8,7 @@ import type {
 import {
   assertUiResponseAccepted,
   decodeTaskApprovalModeResult,
+  decodeTaskCompletionSeenResult,
 } from "../../contracts/decode-contracts.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
@@ -20,8 +21,9 @@ type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
  * `{ tasks: Pick<TaskRequests, …> }`.
  *
  * The namespace moves here in parts, with the features that send its
- * commands: the approvals' two first. The Task list, the Run and the
- * Composer bring theirs from client.ts as they move (plan §10.1).
+ * commands: the approvals' two first, then the completion receipt's. The
+ * Task list, the Run and the Composer bring theirs from client.ts as they
+ * move (plan §10.1).
  */
 export class TaskRequests {
   readonly #invoke: HostInvoke;
@@ -42,6 +44,13 @@ export class TaskRequests {
         expectedApprovalRevision,
       }),
       taskId,
+    );
+  }
+  async markCompletionSeen(taskId: string, runId: string) {
+    return decodeTaskCompletionSeenResult(
+      await this.#invoke(commands.markTaskCompletionSeen, { taskId, runId }),
+      taskId,
+      runId,
     );
   }
   async respondUi(
