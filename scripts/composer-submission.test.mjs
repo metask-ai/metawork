@@ -104,6 +104,12 @@ const { FileRequests } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -518,7 +524,7 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   const second = new Promise((resolve) => {
     finishSecond = resolve;
   });
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () => {
+  ctx.mock.method(AttachmentRequests.prototype, "add", () => {
     const index = operations.length;
     const op = new AttachmentAddOperation(
       {
@@ -606,7 +612,7 @@ async function renderPendingPasteApp(ctx, options) {
   const finished = new Promise((resolve) => {
     resolveFinish = resolve;
   });
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () => {
+  ctx.mock.method(AttachmentRequests.prototype, "add", () => {
     additions++;
     return new AttachmentAddOperation(
       {
@@ -746,14 +752,14 @@ test("App image paste reports unavailable attachments without starting a writer"
   assert.equal(screen.queryByRole("menuitem", { name: "Add files" }), null);
   await user.keyboard("{Escape}");
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () =>
+  ctx.mock.method(AttachmentRequests.prototype, "add", () =>
     assert.fail("Unavailable attachments must not reserve resources"),
   );
   const file = new File(["png"], "a.png", { type: "image/png" });
   const event = pasteItems(fixture.textarea, [imageItem(file)]);
   assert.equal(event.defaultPrevented, true);
   assert.match(screen.getByRole("alert").textContent, /cannot be added/);
-  assert.equal(BridgeClient.prototype.createAttachmentAdd.mock.callCount(), 0);
+  assert.equal(AttachmentRequests.prototype.add.mock.callCount(), 0);
   assert.equal(fixture.inputs.length, 0);
 });
 
@@ -1532,14 +1538,10 @@ test("App releases rejected draft grants before staging new files", async (ctx) 
   const fixture = await renderPendingPasteApp(ctx);
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const released = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "releaseAttachment",
-    async (token) => {
-      released.push(token);
-      return true;
-    },
-  );
+  ctx.mock.method(AttachmentRequests.prototype, "release", async (token) => {
+    released.push(token);
+    return true;
+  });
   fireEvent.change(fixture.textarea, {
     target: { value: "rejected with a file" },
   });
@@ -2001,8 +2003,8 @@ test("App new Task and existing Tasks list every source while existing Tasks kee
     assert.doesNotMatch(label, /Next run/);
   });
   ctx.mock.method(
-    BridgeClient.prototype,
-    "selectTaskModel",
+    TaskRequests.prototype,
+    "selectModel",
     async (_taskId, _revision, modelRef) => {
       fixture.task.modelIntent = {
         modelRef,
@@ -3318,8 +3320,8 @@ for (const missingSource of [false, true]) {
       "/src/services/client.ts",
     );
     const selection = ctx.mock.method(
-      BridgeClient.prototype,
-      "selectTaskModel",
+      TaskRequests.prototype,
+      "selectModel",
       async (taskId, revision, modelRef) => {
         fixture.task.modelIntent = {
           modelRef,
@@ -4092,8 +4094,8 @@ async function renderReferenceApp(ctx) {
   const sources = [];
   let rejection = null;
   ctx.mock.method(
-    BridgeClient.prototype,
-    "createAttachmentAdd",
+    AttachmentRequests.prototype,
+    "add",
     () =>
       new AttachmentAddOperation(
         {

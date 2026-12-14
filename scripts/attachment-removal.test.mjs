@@ -81,6 +81,9 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 test.afterEach(() => {
@@ -434,12 +437,12 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
-    releaseAttachment: (token) => {
+    "attachments.release": (token) => {
       const gate = deferred();
       releases.push({ token, ...gate });
       return gate.promise;
     },
-    createAttachmentAdd: (_recover, remainingFiles) => {
+    "attachments.add": (_recover, remainingFiles) => {
       const add = { remainingFiles, cancelled: false };
       adds.push(add);
       return {
@@ -461,7 +464,13 @@ async function fixture(ctx, { batches, cancelResult } = {}) {
       throw new Error("unexpected run");
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("attachments."))
+      ctx.mock.method(
+        AttachmentRequests.prototype,
+        name.slice("attachments.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,

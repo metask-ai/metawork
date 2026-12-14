@@ -104,13 +104,14 @@ import {
 import { RendererBridgeContractError } from "../contracts/contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
-import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
 import { AccountRequests } from "./requests/account.ts";
+import { AttachmentRequests } from "./requests/attachments.ts";
 import { FileRequests } from "./requests/files.ts";
 import { OutputRequests } from "./requests/outputs.ts";
 import { InstructionRequests } from "./requests/instructions.ts";
 import { McpRequests } from "./requests/mcp.ts";
+import { MediaRequests } from "./requests/media.ts";
 import { ModelRequests } from "./requests/models.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
@@ -201,6 +202,18 @@ export class BridgeClient {
   readonly outputs = new OutputRequests((command, request, operation, signal) =>
     this.fileOperation(command, request, operation, signal),
   );
+  /**
+   * The `metawork.attachments` requests: adds on this connection's attachment
+   * input and its batch identities, which the client counts.
+   */
+  readonly attachments = new AttachmentRequests({
+    invoke: (command, payload) => this.invoke(command, payload),
+    invokeUntimed: (command, payload) => this.bridge().invoke(command, payload),
+    connection: () => this.attachmentConnection,
+    nextBatchId: () => this.nextAttachmentBatchId(),
+  });
+  /** The `metawork.media` requests, through the same preview resources. */
+  readonly media = new MediaRequests(this.previews);
   /** The `metawork.account` requests. */
   readonly account = new AccountRequests((command, payload) =>
     this.invoke(command, payload),
@@ -242,6 +255,12 @@ export class BridgeClient {
     (command, payload, timeoutMs) => this.invoke(command, payload, timeoutMs),
     () => this.attachmentConnection?.generation,
   );
+  /** The next attachment batch identity on this connection. */
+  private nextAttachmentBatchId() {
+    if (this.nextReceiveBatch > 18446744073709551615n)
+      throw new Error("Attachment batch identity exhausted");
+    return String(this.nextReceiveBatch++);
+  }
   /** The identity of the next Run process page request on this connection. */
   private nextRunProcessIdentity() {
     const connection = this.attachmentConnection;
@@ -289,9 +308,6 @@ export class BridgeClient {
   onFileDrop(consume: (paths: string[]) => void) {
     if (this.attachmentConnection?.mode !== "native_paths") return () => {};
     return this.bridge().on("drop:files", ({ paths }) => consume(paths));
-  }
-  get attachmentInputMode() {
-    return this.attachmentConnection?.mode;
   }
   onAppRevision(
     consume: (revision: string, securityEpoch: string) => void,
@@ -811,20 +827,6 @@ export class BridgeClient {
       signal.removeEventListener("abort", cancel);
     }
   }
-  /// The viewer tier for a registered image, draft or sent.
-  previewAttachment(
-    target: MediaTarget,
-    options?: FilePreviewLoadOptions,
-  ): Promise<FilePreview> {
-    return this.previews.loadAttachment(target, options);
-  }
-  /// The thumbnail tier for a registered image, draft or sent.
-  attachmentThumbnail(
-    target: MediaTarget,
-    options?: FilePreviewLoadOptions,
-  ): Promise<AttachmentThumbnailResult> {
-    return this.previews.loadThumbnail(target, options);
-  }
   async ping() {
     return decodePingResponse(
       await this.invoke(commands.ping, {
@@ -921,79 +923,6 @@ export class BridgeClient {
         "invalid_response",
         "Invalid task stop result",
       );
-  }
-  createAttachmentAdd(recover: () => Promise<void>, remainingFiles?: number) {
-    const connection = this.attachmentConnection;
-    if (!connection) throw new Error("Attachment input is unavailable");
-    if (this.nextReceiveBatch > 18446744073709551615n)
-      throw new Error("Attachment batch identity exhausted");
-    const key = {
-      generation: connection.generation,
-      batchId: String(this.nextReceiveBatch++),
-    };
-    return new AttachmentAddOperation(
-      {
-        begin: async (source) => {
-          if (
-            source.kind === "native_paths" &&
-            connection.mode !== "native_paths"
-          )
-            throw new Error("Attachment source does not match the connection");
-          return decodeAttachmentAddBegin(
-            await this.bridge().invoke(commands.beginAttachmentAdd, {
-              ...key,
-              ...(remainingFiles === undefined ? {} : { remainingFiles }),
-              source,
-            }),
-          );
-        },
-        append: async (fileIndex, offset, dataBase64) =>
-          decodeAttachmentAddAcceptance(
-            await this.invoke(commands.appendAttachmentAdd, {
-              ...key,
-              fileIndex,
-              offset,
-              dataBase64,
-            }),
-          ),
-        finish: async () =>
-          decodeAttachmentAddResult(
-            await this.bridge().invoke(commands.finishAttachmentAdd, key),
-          ),
-        cancel: async () =>
-          decodeAttachmentCancelResult(
-            await this.invoke(commands.cancelAttachmentAdd, key),
-          ),
-        recover,
-      },
-      connection.maxChunkBytes,
-    );
-  }
-  async releaseAttachment(token: string) {
-    return decodeAttachmentReleaseResult(
-      await this.invoke(commands.releaseAttachment, { token }),
-    );
-  }
-  async selectTaskModel(
-    taskId: string,
-    expectedSelectionRevision: string,
-    targetModelRef: {
-      sourceId: string;
-      modelId: string;
-    },
-    expectedSourceGeneration: string,
-    expectedCatalogGeneration: string,
-  ) {
-    return decodeTaskModelSelectionResult(
-      await this.invoke(commands.selectTaskModel, {
-        taskId,
-        expectedSelectionRevision,
-        targetModelRef,
-        expectedSourceGeneration,
-        expectedCatalogGeneration,
-      }),
-      taskId,
-    );
   }
   async restoreTask(taskId: string, expectedBindingEpoch: string) {
     return decodeTaskRestoreResult(

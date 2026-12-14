@@ -18,6 +18,7 @@ import {
   decodeRunProcessPage,
   decodeSendInputResult,
   decodeTaskCompactResult,
+  decodeTaskModelSelectionResult,
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
 } from "../../contracts/decode-contracts.ts";
@@ -41,8 +42,8 @@ type ProcessRequestIdentity = () => { generation: string; requestId: string };
  *
  * The namespace moves here in parts, with the features that send its
  * commands: the approvals' two first, then the completion receipt's, then
- * the Task list's six, then the Run's six. The Composer brings its own from
- * client.ts as it moves (plan §10.19). The Task panel sends none of them:
+ * the Task list's six, then the Run's six, then the Composer's model choice.
+ * The submission brings the rest from client.ts as it moves (plan §10.19). The Task panel sends none of them:
  * its requests are `metawork.files` and `metawork.outputs` (files.ts,
  * outputs.ts).
  */
@@ -234,6 +235,28 @@ export class TaskRequests {
   async compact(taskId: string, expectedBindingEpoch: string) {
     return decodeTaskCompactResult(
       await this.#invoke(commands.compact, { taskId, expectedBindingEpoch }),
+      taskId,
+    );
+  }
+  /** The model the shown Task's next Run uses, chosen in the Composer. */
+  async selectModel(
+    taskId: string,
+    expectedSelectionRevision: string,
+    targetModelRef: {
+      sourceId: string;
+      modelId: string;
+    },
+    expectedSourceGeneration: string,
+    expectedCatalogGeneration: string,
+  ) {
+    return decodeTaskModelSelectionResult(
+      await this.#invoke(commands.selectTaskModel, {
+        taskId,
+        expectedSelectionRevision,
+        targetModelRef,
+        expectedSourceGeneration,
+        expectedCatalogGeneration,
+      }),
       taskId,
     );
   }

@@ -17,6 +17,7 @@ import {
   useHostSession,
 } from "../../../services/react/host.tsx";
 import type { FileRequests } from "../../../services/requests/files.ts";
+import type { MediaRequests } from "../../../services/requests/media.ts";
 import type { TaskRequests } from "../../../services/requests/tasks.ts";
 import { useI18n, type MessageId } from "../../../i18n/context.ts";
 import {
@@ -36,8 +37,8 @@ import { createTaskReadingMemory } from "../TaskContent.tsx";
 /**
  * The Host requests the Run sends (D13): its commands in `metawork.tasks`,
  * the previews and descriptions of its files in `metawork.files`, the
- * thumbnails of the images a message was sent with, and the receipt read of
- * a resend whose answer was lost.
+ * thumbnails of the images a message was sent with in `metawork.media`, and
+ * the receipt read of a resend whose answer was lost.
  */
 type TaskRunHost = {
   tasks: Pick<
@@ -50,7 +51,8 @@ type TaskRunHost = {
     | "compact"
   >;
   files: Pick<FileRequests, "preview" | "describe">;
-} & Pick<BridgeClient, "attachmentThumbnail" | "fetchSnapshot">;
+  media: Pick<MediaRequests, "thumbnail">;
+} & Pick<BridgeClient, "fetchSnapshot">;
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -188,7 +190,7 @@ export function useTaskRun(input: TaskRunInput) {
   );
   const loadAttachmentThumbnail = useCallback(
     (target: MediaTarget, options?: FilePreviewLoadOptions) =>
-      client.attachmentThumbnail(target, options),
+      client.media.thumbnail(target, options),
     [client],
   );
   const loadFilePreview = useCallback(

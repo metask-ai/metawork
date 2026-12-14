@@ -812,14 +812,14 @@ function AppContent() {
     (
       target: import("../contracts/contracts.ts").MediaTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.attachmentThumbnail(target, options),
+    ) => client.media.thumbnail(target, options),
     [client],
   );
   const loadAttachmentPreview = useCallback(
     (
       target: import("../contracts/contracts.ts").MediaTarget,
       options?: import("../contracts/contracts.ts").FilePreviewLoadOptions,
-    ) => client.previewAttachment(target, options),
+    ) => client.media.preview(target, options),
     [client],
   );
   const runFileAction = useCallback<
@@ -1427,8 +1427,8 @@ function AppContent() {
           ...pendingTaskDraftRetention.current,
         ]);
         for (const attachment of discardedAttachments)
-          void client
-            .releaseAttachment(attachment.token)
+          void client.attachments
+            .release(attachment.token)
             .catch(() => undefined);
         for (const taskId of projectedTaskIds)
           pendingTaskDraftRetention.current.delete(taskId);
@@ -1626,7 +1626,7 @@ function AppContent() {
       taskId: task.id,
     });
     try {
-      const result = await client.selectTaskModel(
+      const result = await client.tasks.selectModel(
         task.id,
         task.modelIntent?.selectionRevision ?? "0",
         option.modelRef,
@@ -2254,7 +2254,7 @@ function AppContent() {
     );
     await Promise.all(
       attachments.map((attachment) =>
-        client.releaseAttachment(attachment.token).catch(() => undefined),
+        client.attachments.release(attachment.token).catch(() => undefined),
       ),
     );
   }
@@ -2311,7 +2311,7 @@ function AppContent() {
     }
     let add: AttachmentAddOperation;
     try {
-      add = client.createAttachmentAdd(async () => {
+      add = client.attachments.add(async () => {
         if (requestedGeneration !== bridgeGenerationRef.current) return;
         taskDrafts.invalidateAttachments();
         newTaskDrafts.invalidateAttachments();
@@ -2500,7 +2500,7 @@ function AppContent() {
           return true;
         },
       },
-      release: (value) => client.releaseAttachment(value),
+      release: (value) => client.attachments.release(value),
       unconfirmed: () => {
         if (attachmentAudience.current === requestedAudience)
           setAttachmentError("release_unconfirmed");
@@ -3369,7 +3369,7 @@ function AppContent() {
         onChooseAttachments={() => void addAttachments()}
         onDropFiles={(files) => {
           if (
-            client.attachmentInputMode === "file_bytes" &&
+            client.attachments.inputMode === "file_bytes" &&
             route === "workbench" &&
             !settingsOpen &&
             !searchOpen
