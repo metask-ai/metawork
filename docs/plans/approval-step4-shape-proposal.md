@@ -77,9 +77,11 @@ Product 主线程接住请求 ─▶ PolicyKeys.request ─▶ DZ.decide ─▶ 
 
 - **旁观，不改协议处理**：connector 仍然原样把响应交给 Core。旁观代码放进新模块 `src/agent/mcp/tool_observation.zig`，Adapter 只多一个调用点，`connector.zig:1-3` 的模块说明改一句。
 - **识别 tools/list**：用现成的 `envelope.requestMetadata`（`src/agent/mcp/envelope.zig:47`）取请求的 method 和 `cursor` 参数。不带 cursor 是一次新列表的第一页。
-- **分页**：第一页开一份待定表，每页追加，收到没有 `nextCursor` 的那页才整张替换观察表。中途失败、超时、取消、报错响应、页数超出 Core 的上限，待定表丢掉，旧表保留。
-- **响应体**：stdio 和 HTTP 交给 Core 的都是一条 JSON-RPC 响应（HTTP 的 SSE 已由 `src/agent/mcp/http.zig` 解开）。解析失败的页按「中途失败」处理。
-- **请求对到服务器**：`tool.binding` 在 Session 的 MCP 选择里对出服务器绑定身份，再对出 MetaWork 的服务器 id（`mcp-<hex>`）。对不上就是「没观察到」。
+- **分页**：第一页开一份待定表，每页追加，收到没有 `nextCursor` 的那页才整张替换观察表。
+- **留不下的列表**（PR A 审查后改）：只有交换本身失败（没有响应、HTTP 错误状态、JSON-RPC error）才保留旧表，这时 Core 也保留旧目录。收到了响应却留不下来的（JSON 不合法、某项不是对象或没有 name、`nextCursor` 不是字符串、超过 1024 个工具或 1025 页、cursor 对不上或接不上），整张表换成空表，即「没观察到」：Core 对这些情况会跳过、截断或提前结束后照样发布，旧表可能描述一个已经不在的目录。
+- **响应体**：stdio 和 HTTP 交给 Core 的都是一条 JSON-RPC 响应（HTTP 的 SSE 已由 `src/agent/mcp/http.zig` 解开）。
+- **请求对到服务器**：`tool.binding` 在 Session 的 MCP 选择里对出服务器绑定身份，再对出 MetaWork 的服务器 id（`mcp-<hex>`）。对不上就是「没观察到」。正式 app 里 Core 在执行进程，selection 经执行链路重建，所以 Core 的 `permission_binding` 要随 catalog 投影（执行进程 → 窗口进程）和 selection（窗口进程 → 执行进程）一起过链路（PR A 审查后补，P1）。
+- **换成员不换表**：同一服务器、同一配置指纹的新成员沿用旧成员的观察表：Core 对没变的配置保留原来的服务器实例，列表仍从旧连接来。
 - **代价**：每次完整列表多解析一遍 JSON；每个 MCP 权限请求多一次表查找。都不在 Product 主线程。
 
 ### 2.2 定义指纹
@@ -98,8 +100,13 @@ Product 主线程接住请求 ─▶ PolicyKeys.request ─▶ DZ.decide ─▶ 
 
 | 条件 | 结果 |
 |---|---|
-| 不是完全访问，`observed` 且 `read_only == yes`，且 `destructive != yes` | **allow_once**，来源 `read_only_tool`；不写 ui_history，只记 debug 日志（待决 1） |
+| 不是完全访问，`observed` 且 `read_only == yes`，`destructive` 是 `absent` 或 `no`，Core 按模式询问（`responses` 里有 allow_session），参数没写到敏感位置 | **allow_once**，来源 `read_only_tool`；不写 ui_history，只记 debug 日志（待决 1） |
+| `observed` 且 `destructive == yes` | 每次都问，不给「记住」，不被记住的允许命中 |
 | 其他 | 往下走，和今天一样问（自动审批模式下照旧送审核） |
+
+- **参数写到敏感位置**（PR A 审查后补，P2.3）：参数解码出的每个字符串（键和值）用命令行那套字面词查一遍，再当绝对路径查是否落在已解析的敏感位置里或在它之上；命中就不走只读放行，照旧问。参数解码不了的也算命中。
+- **只回答模式询问**（P3.2）：Core 安全上限或显式规则发起的询问没有会话选项，不由声明回答。
+- **指纹要合法**（P3.3）：请求事实里 `observed = true` 但指纹不是 64 位小写十六进制的，Product 按没观察到处理。
 
 - 排在「记住的拒绝」之后：本任务记住过拒绝这个工具的，照样拒绝。
 - 硬限制、敏感读取、WebFetch、完全访问的规则不动：MCP 请求不是读类也不是 WebFetch；完全访问下 Core 本来就不问 MCP。
@@ -114,9 +121,11 @@ Product 主线程接住请求 ─▶ PolicyKeys.request ─▶ DZ.decide ─▶ 
 | 没有 annotations，或没写 readOnlyHint | 问 | 能（指纹已知） |
 | `readOnlyHint: false` | 问 | 能 |
 | 注解不合法：annotations 不是对象、hint 不是布尔值 | 按 `invalid`，问 | 能（指纹照算，注解原样进指纹） |
-| `readOnlyHint: true` 又 `destructiveHint: true`，自相矛盾 | 按不合法，问 | 能 |
+| `readOnlyHint: true` 加不合法的 `destructiveHint` | 问（P2.2） | 能 |
+| `readOnlyHint: true` 又 `destructiveHint: true`，自相矛盾 | 按显式破坏性：问，不给「记住」 | 不能 |
+| `readOnlyHint: true`，参数写到敏感位置 | 问（P2.3） | 能 |
 | 同一份列表里同名工具出现两次且定义不同 | 这个工具按「没观察到」，问 | 不能，退回本任务的「相同操作」 |
-| 没观察到：connector 没见过这次的列表（例如 Core 从别处拿到目录），或 binding 对不上 | 问 | 不能，退回本任务的「相同操作」 |
+| 没观察到：connector 没见过这次的列表（例如 Core 从别处拿到目录），binding 对不上，或最近一份列表留不下来（表已清空） | 问 | 不能，退回本任务的「相同操作」 |
 | **工具变了**：下一份完整列表替换观察表 | 只读与否按新定义；记住的全局授权因指纹或 binding 不同而不再命中，下次照常问，卡片可以重新记住 | 能（记新的，旧的被替换，§3.3） |
 | Core 拒收了一份 connector 已经观察到的新列表，仍用旧定义 | 观察表比 Core 新。两边说的都是同一个服务器自己的话，信任模型不变；指纹不同只会让全局授权不命中，方向是多问 | — |
 
