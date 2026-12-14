@@ -430,6 +430,203 @@ test "Product ownership: Metask admissions by Account and Models are pinned (S6 
     }
 }
 
+// What a Task's binding plan, and the admission that acts on it
+// (`prepareTaskBinding`, which the scheduled launch and a compaction use), come
+// to as Models' facts about the Task's installed Metask model and the Account's
+// renewal change. Written after PR 3 moved these decisions into Task and
+// Models: it pins the behavior as restructured, which the PR 3 review read
+// row by row against the code before it, for PR 4 and PR 5 to keep.
+//
+// A renewal that the Session takes in place (`updated`) needs a Session the
+// Task owns, which this fixture's binding is not: here the Session refuses
+// the update and the renewal is recorded as failed. The `updated` outcome is
+// pinned end to end on fake-Core Sessions in
+// tests/integration/lifecycle/metask_credential_test.zig ("Metask original
+// configuration restored across a renewal renews at the next admission",
+// "Metask hard expiry with no refresh underway renews on the next message and
+// runs it once").
+const binding_plan_dispositions = struct {
+    const Situation = enum {
+        /// Nothing changed since the intent was installed.
+        unchanged,
+        /// Account holds a newer login and the Session refuses the update:
+        /// the renewal fails and is recorded on the Task.
+        renewal_refused,
+        /// ... while the Task compacts: the renewal waits (`deferred`).
+        renewal_deferred,
+        /// ... while the Task's Session is asked to close: the renewal is
+        /// nothing to it (`unrelated`).
+        renewal_unrelated,
+        /// Models now serves the model over another wire protocol.
+        protocol_changed,
+        /// The catalog no longer lists the model.
+        model_removed,
+    };
+    const Prepared = union(enum) {
+        /// The plan the admission acts on; `keep` after a renewal in place.
+        plan: std.meta.Tag(task_runtime.Runtime.BindingPlan),
+        refused: Error,
+    };
+    const Row = struct {
+        situation: Situation,
+        plan: task_runtime.Runtime.BindingPlan,
+        /// Models still serves the installed model on the route it was bound to.
+        installed_available: bool,
+        prepared: Prepared,
+    };
+    const rows = [_]Row{
+        .{ .situation = .unchanged, .plan = .keep, .installed_available = true, .prepared = .{ .plan = .keep } },
+        .{ .situation = .renewal_refused, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.ExecutionUnavailable } },
+        .{ .situation = .renewal_deferred, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.TaskBusy } },
+        .{ .situation = .renewal_unrelated, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.ExecutionUnavailable } },
+        .{ .situation = .protocol_changed, .plan = .rebind, .installed_available = false, .prepared = .{ .plan = .rebind } },
+        .{ .situation = .model_removed, .plan = .{ .blocked = .model_unavailable }, .installed_available = false, .prepared = .{ .refused = error.ExecutionUnavailable } },
+    };
+    /// The fixture's Metask catalog, with its model now on the Responses API.
+    const responses_catalog =
+        \\{"object":"list","has_more":false,"data":[{"id":"fixture-model","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}}}}]}
+    ;
+};
+
+test "Product ownership: a Task's binding plan by Models and renewal facts is pinned (S6 table)" {
+    for (binding_plan_dispositions.rows) |row| {
+        errdefer std.debug.print("binding plan row {s}\n", .{@tagName(row.situation)});
+        var control = try testRuntime();
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        // The Task's intent is its installed model.
+        _ = try control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model"));
+        task.runtime.execution().?.model_intent_revision = task.durable.model_intent.?.revision;
+        var account: TestAccount = .{ .value = TestAccount.available(17) };
+        switch (row.situation) {
+            .unchanged => {},
+            .renewal_refused, .renewal_deferred, .renewal_unrelated => control.setAccountAuthorization(account.query()),
+            .protocol_changed => {
+                const principal = control.modelsView().providers[0].principal_ref;
+                const owned = try std.testing.allocator.dupe(u8, principal);
+                defer std.testing.allocator.free(owned);
+                try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, owned, binding_plan_dispositions.responses_catalog));
+            },
+            .model_removed => try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model-2", .display_name = "Second" }}, "fixture-model-2"),
+        }
+        switch (row.situation) {
+            .renewal_deferred => task.runtime.active_operation = .{ .compact = 1 },
+            .renewal_unrelated => task.runtime.close_requested = true,
+            else => {},
+        }
+        defer {
+            task.runtime.active_operation = .none;
+            task.runtime.close_requested = false;
+        }
+        try std.testing.expectEqualDeep(row.plan, control.taskBindingPlan(3, control.metaskUse()));
+        try std.testing.expectEqual(row.installed_available, control.installedModelAvailable(control.task_runtime.modelFacts(3).?));
+        if (control.prepareTaskBinding(3)) |prepared| {
+            var binding = prepared;
+            defer binding.deinit();
+            try std.testing.expectEqual(row.prepared, binding_plan_dispositions.Prepared{ .plan = std.meta.activeTag(binding.plan) });
+            // A plan that installs something comes with its candidate.
+            try std.testing.expectEqual(binding.plan != .keep, binding.candidate != null);
+        } else |err| try std.testing.expectEqual(row.prepared, binding_plan_dispositions.Prepared{ .refused = err });
+        // Only a renewal the Session refused is recorded as failed; one that
+        // waits is recorded as deferred.
+        try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
+        try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
+    }
+}
+
+// What a Scheduled Task's binding is admitted to as Models' facts about its
+// source change: whether a change Models reports lasts (a Custom Provider's
+// new endpoint or removal: the plan stops) or may give way again (another
+// Metask account: the plan holds), and which source a Models command says it
+// may have changed. Written after PR 3, like the table above.
+const schedule_source_dispositions = struct {
+    const Situation = enum {
+        metask_unchanged,
+        /// Models follows another account, whose catalog lists the model too.
+        metask_other_account,
+        /// Models now serves the model over another wire protocol.
+        metask_protocol_changed,
+        custom_unchanged,
+        /// The provider's display name changes; its endpoint stays.
+        custom_renamed,
+        /// The provider moves to another endpoint.
+        custom_endpoint_changed,
+        custom_removed,
+    };
+    const Row = struct {
+        situation: Situation,
+        /// Whether the Models command named the binding's source as one it
+        /// may have changed; null where no command ran.
+        authority_changed: ?bool,
+        /// What Models says about a change of the binding's source.
+        change_lasts: bool,
+        schedule: std.meta.Tag(product_schedule.Admission),
+    };
+    const rows = [_]Row{
+        .{ .situation = .metask_unchanged, .authority_changed = null, .change_lasts = false, .schedule = .run },
+        .{ .situation = .metask_other_account, .authority_changed = null, .change_lasts = false, .schedule = .hold },
+        .{ .situation = .metask_protocol_changed, .authority_changed = null, .change_lasts = false, .schedule = .skip },
+        .{ .situation = .custom_unchanged, .authority_changed = null, .change_lasts = true, .schedule = .run },
+        .{ .situation = .custom_renamed, .authority_changed = true, .change_lasts = true, .schedule = .run },
+        .{ .situation = .custom_endpoint_changed, .authority_changed = true, .change_lasts = true, .schedule = .stop },
+        .{ .situation = .custom_removed, .authority_changed = true, .change_lasts = true, .schedule = .stop },
+    };
+};
+
+test "Product ownership: a Scheduled binding by Models' source facts is pinned (S6 table)" {
+    for (schedule_source_dispositions.rows) |row| {
+        errdefer std.debug.print("schedule source row {s}\n", .{@tagName(row.situation)});
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const control = &fixture.control;
+        try fixture.loadCatalog("token-a");
+        const metask = switch (row.situation) {
+            .metask_unchanged, .metask_other_account, .metask_protocol_changed => true,
+            else => false,
+        };
+        // The binding a Scheduled Task holds, taken while its source was as
+        // the person chose it.
+        const binding: product_schedule.ModelBinding = if (metask) metask: {
+            const provider = control.modelsView().providers[0];
+            const model_ref: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+            break :metask .{ .model_ref = model_ref, .source_generation = provider.source_generation, .protocol = control.custom_providers.exact(model_ref, provider.source_generation, provider.catalog_generation).?.target.protocol };
+        } else custom: {
+            const selection = try createReadyTestCustomProvider(control);
+            const provider = control.modelsView().custom_providers[0];
+            break :custom .{ .model_ref = .{ .source_id = selection.source_id, .model_id = "gpt-5" }, .source_generation = provider.source_generation, .protocol = provider.protocol };
+        };
+        var authority_changed: ?bool = null;
+        switch (row.situation) {
+            .metask_unchanged, .custom_unchanged => {},
+            .metask_other_account => try fixture.loadAccountCatalog("account-2", "token-b", "fixture-model"),
+            .metask_protocol_changed => try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, "account-1", binding_plan_dispositions.responses_catalog)),
+            .custom_renamed, .custom_endpoint_changed => {
+                const provider = control.modelsView().custom_providers[0];
+                const result = control.submitCustomProviderCommand(.{ .update = .{
+                    .selection = .{ .source_id = binding.model_ref.source_id, .expected_provider_revision = provider.provider_revision },
+                    .spec = .{
+                        .display_name = if (row.situation == .custom_renamed) "Renamed" else provider.display_name,
+                        .protocol = provider.protocol,
+                        .normalized_base_url = if (row.situation == .custom_renamed) provider.normalized_base_url else "https://example.com/v1/responses",
+                    },
+                } });
+                try std.testing.expect(result.accepted);
+                authority_changed = if (result.authority_changed) |source_id| std.mem.eql(u8, source_id, binding.model_ref.source_id) else false;
+            },
+            .custom_removed => {
+                const provider = control.modelsView().custom_providers[0];
+                const result = control.submitCustomProviderCommand(.{ .remove = .{ .source_id = binding.model_ref.source_id, .expected_provider_revision = provider.provider_revision } });
+                try std.testing.expect(result.accepted);
+                authority_changed = if (result.authority_changed) |source_id| std.mem.eql(u8, source_id, binding.model_ref.source_id) else false;
+            },
+        }
+        try std.testing.expectEqual(row.authority_changed, authority_changed);
+        try std.testing.expectEqual(row.change_lasts, models_aggregate.Runtime.sourceChangeLasts(binding.model_ref));
+        try std.testing.expectEqual(row.schedule, std.meta.activeTag(control.scheduleAdmission(null, binding)));
+    }
+}
+
 pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {
     return .{
         .max_workspaces = @max(workspace_slots, std.math.maxInt(u32)),
