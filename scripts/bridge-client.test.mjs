@@ -303,12 +303,20 @@ test("Task model selection carries source-qualified authority", async () => {
   ]);
 });
 
+/** The receipt the Host answers a provider create with, as Bridge writes it. */
+const providerCreateReceipt = JSON.parse(
+  readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  ),
+);
+
 test("Provider creation can carry its first model without a second command", async () => {
   const calls = [];
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return providerCreateReceipt;
     }),
   });
   const vision = {
@@ -322,12 +330,20 @@ test("Provider creation can carry its first model without a second command", asy
     apiKey: "fixture-secret",
     model: vision,
   });
-  await client.models.createBuiltinProvider({
+  const created = await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "fixture-secret",
     model: { id: "deepseek-flash" },
   });
+  // The receipt names the committed source and the epoch the Host answered in.
+  assert.deepEqual(created.provider, {
+    id: "custom-provider-0123456789abcdef0123456789abcdef",
+    providerRevision: "7",
+    sourceGeneration: "11",
+    catalogGeneration: "13",
+  });
+  assert.equal(created.securityEpoch, "2");
   assert.equal(calls.length, 2);
   // The first model's declaration travels with the create, as Host reads it.
   assert.deepEqual(calls[0].payload.model, structuredClone(vision));
@@ -342,7 +358,9 @@ test("Custom Provider and model commands carry split source-qualified revisions"
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return command.endsWith("Providers.create")
+        ? providerCreateReceipt
+        : { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
 

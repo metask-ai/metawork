@@ -79,6 +79,7 @@ import {
   type AccountCommandResult,
   type BuiltinProviderId,
   type ExecutionCommandResult,
+  type ProviderCreateResult,
   type AccountView,
   type ModelsView,
   type CatalogModelView,
@@ -7676,6 +7677,59 @@ export function decodeExecutionCommandResult(
   if (accepted !== (errorCode === "none"))
     fail("$", "accepted and errorCode must agree");
   return { accepted, errorCode, attemptId: null };
+}
+export function decodeProviderCreateResult(
+  value: unknown,
+): ProviderCreateResult {
+  const item = object(value, "$", [
+    "accepted",
+    "errorCode",
+    "attemptId",
+    "provider",
+    "securityEpoch",
+  ]);
+  const result = decodeExecutionCommandResult({
+    accepted: item.accepted,
+    errorCode: item.errorCode,
+    attemptId: item.attemptId,
+  });
+  const securityEpoch = positiveU64WireId(
+    item.securityEpoch,
+    "$.securityEpoch",
+  );
+  if (!result.accepted) {
+    if (item.provider !== null)
+      fail("$.provider", "a refused create names no source");
+    return { ...result, provider: null, securityEpoch };
+  }
+  const provider = object(item.provider, "$.provider", [
+    "id",
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ]);
+  const id = stringValue(provider.id, "$.provider.id");
+  if (id.length === 0 || new TextEncoder().encode(id).length > 128)
+    fail("$.provider.id", "invalid source identity");
+  return {
+    ...result,
+    provider: {
+      id,
+      providerRevision: positiveU64WireId(
+        provider.providerRevision,
+        "$.provider.providerRevision",
+      ),
+      sourceGeneration: positiveU64WireId(
+        provider.sourceGeneration,
+        "$.provider.sourceGeneration",
+      ),
+      catalogGeneration: positiveU64WireId(
+        provider.catalogGeneration,
+        "$.provider.catalogGeneration",
+      ),
+    },
+    securityEpoch,
+  };
 }
 export function decodeRendererBridgeConnect(value: unknown) {
   const acceptedValue = booleanValue(

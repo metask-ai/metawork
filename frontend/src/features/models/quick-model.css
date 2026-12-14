@@ -21,7 +21,7 @@
   gap: 8px;
   padding: 6px 10px;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: var(--text-control);
   text-align: start;
 }
 .model-picker-actions button:first-child {
@@ -30,7 +30,7 @@
 }
 .model-picker-actions button:last-child {
   gap: 3px;
-  font-size: 12px;
+  font-size: var(--text-label);
   color: var(--ui-content-muted);
 }
 .model-picker-actions svg {
@@ -59,7 +59,7 @@
   gap: 0;
   padding: 22px 24px 20px;
   border-radius: 16px;
-  font-size: 13px;
+  font-size: var(--text-control);
 }
 .quick-model header,
 .quick-model footer,
@@ -73,7 +73,7 @@
 }
 .quick-model header h2 {
   margin: 0;
-  font-size: 17px;
+  font-size: var(--text-title);
   font-weight: 500;
 }
 .quick-model header button,
@@ -108,7 +108,7 @@
 }
 .quick-model-fields .settings-model-form-field > span,
 .quick-model-fields label[for] {
-  font-size: 13px;
+  font-size: var(--text-control);
   font-weight: 500;
 }
 .quick-model-fields input,
@@ -119,7 +119,7 @@
   padding: 0 12px;
   border-radius: 9px;
   background: var(--ui-surface-panel);
-  font-size: 13px;
+  font-size: var(--text-control);
 }
 .quick-model-fields input[aria-invalid="true"] {
   border-color: var(--ui-content-error);
@@ -145,13 +145,13 @@
 }
 .quick-model-list .selection-menu-item {
   min-height: 34px;
-  font-size: 13px;
+  font-size: var(--text-control);
 }
 .quick-model-error,
 .quick-model-fields small,
 .quick-model-confirm,
 .quick-model-suggestion {
-  font-size: 12px;
+  font-size: var(--text-label);
   line-height: 1.5;
   overflow-wrap: anywhere;
   color: var(--ui-content-muted);
@@ -161,6 +161,7 @@
   color: var(--ui-content-error);
 }
 .quick-model-suggestion {
+  font-size: var(--text-control);
   text-align: start;
   color: var(--ui-action-primary);
 }
@@ -174,7 +175,7 @@
   padding: 0 14px;
   height: 34px;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: var(--text-control);
   font-weight: 400;
 }
 .quick-model footer button[type="submit"] {

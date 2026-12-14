@@ -330,6 +330,19 @@ export type ExecutionCommandResult = {
   errorCode: ExecutionCommandErrorCode;
   attemptId: null;
 };
+/** The source an accepted provider create committed, as `customProviders[]` publishes it. */
+export type CreatedProvider = Pick<
+  CustomProviderView,
+  "id" | "providerRevision" | "sourceGeneration" | "catalogGeneration"
+>;
+/**
+ * A provider create's receipt: the source an accepted create committed (null
+ * when refused), and the security epoch the Host answered in.
+ */
+export type ProviderCreateResult = ExecutionCommandResult & {
+  provider: CreatedProvider | null;
+  securityEpoch: string;
+};
 export type PresentationAnchor = {
   afterOutputCount: number;
   presentationOrder: string;

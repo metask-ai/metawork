@@ -3,6 +3,7 @@ import type {
   AppSnapshot,
   ModelRef,
   ModelsView,
+  ProviderCreateResult,
   ReasoningEffort,
   ReasoningEffortResult,
 } from "../../contracts/contracts.ts";
@@ -65,7 +66,9 @@ type ModelsHost = Pick<BridgeClient, "models">;
  * answers once the committed view is read. A command the Host refused
  * answers `false`; one that failed, or that the session could not take,
  * rejects; one whose answer arrives in a newer generation rejects with
- * StaleHostCommandError, which the view shows nothing for.
+ * StaleHostCommandError, which the view shows nothing for. A provider
+ * create answers its receipt: the source an accepted one committed and the
+ * security epoch the Host answered in.
  */
 export type ModelConfiguration = {
   /** Asks for the catalog again, with its command bar feedback. */
@@ -73,10 +76,10 @@ export type ModelConfiguration = {
   resetStore(expectedRevision: string): Promise<boolean>;
   createCustomProvider: (
     input: Parameters<ModelRequests["createCustomProvider"]>[0],
-  ) => Promise<boolean>;
+  ) => Promise<ProviderCreateResult>;
   createBuiltinProvider: (
     input: Parameters<ModelRequests["createBuiltinProvider"]>[0],
-  ) => Promise<boolean>;
+  ) => Promise<ProviderCreateResult>;
   /** Edits a user-added model as `models`, the view shown, has it. */
   saveCustomModel(
     models: ModelsView,
@@ -116,8 +119,8 @@ export function useModelConfiguration(
     refreshOnError: true,
   });
 
-  function run(
-    invoke: () => Promise<{ accepted: boolean; errorCode: string }>,
+  function run<R extends { accepted: boolean; errorCode: string }>(
+    invoke: () => Promise<R>,
   ) {
     return command.run(invoke, { key: "models.configuration" });
   }
@@ -150,9 +153,9 @@ export function useModelConfiguration(
     resetStore: (expectedRevision) =>
       configure(() => client.models.resetStore(expectedRevision)),
     createCustomProvider: (input) =>
-      configure(() => client.models.createCustomProvider(input)),
+      settledValue(run(() => client.models.createCustomProvider(input))),
     createBuiltinProvider: (input) =>
-      configure(() => client.models.createBuiltinProvider(input)),
+      settledValue(run(() => client.models.createBuiltinProvider(input))),
     async saveCustomModel(models, input) {
       let outcome: CustomModelEditResult = {
         accepted: false,

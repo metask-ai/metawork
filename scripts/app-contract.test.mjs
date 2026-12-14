@@ -17,6 +17,7 @@ import {
   assertDisconnected,
   decodeAccountCommandResult,
   decodeExecutionCommandResult,
+  decodeProviderCreateResult,
   assertSignalAcknowledged,
   assertTaskArchived,
   assertTaskFlag,
@@ -2875,6 +2876,75 @@ test("Execution command acknowledgements stay outside the Account error domain",
       }),
     /expected null/,
   );
+});
+
+test("a provider create's receipt names the committed source only when accepted, and always its epoch", () => {
+  const wire = readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  );
+  const accepted = JSON.parse(wire);
+  assert.deepEqual(decodeProviderCreateResult(accepted), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+    provider: {
+      id: "custom-provider-0123456789abcdef0123456789abcdef",
+      providerRevision: "7",
+      sourceGeneration: "11",
+      catalogGeneration: "13",
+    },
+    securityEpoch: "2",
+  });
+  const refused = {
+    accepted: false,
+    errorCode: "credential_store_write_failed",
+    attemptId: null,
+    provider: null,
+    securityEpoch: "3",
+  };
+  assert.deepEqual(decodeProviderCreateResult(refused), refused);
+  const rejects = (value, pattern) =>
+    assert.throws(() => decodeProviderCreateResult(value), pattern);
+  // Accepted names its source; refused names none.
+  rejects({ ...accepted, provider: null }, /expected object/);
+  rejects(
+    { ...refused, provider: accepted.provider },
+    /a refused create names no source/,
+  );
+  // Every key, always: the epoch too, refused or not.
+  const { provider: _provider, ...withoutProvider } = accepted;
+  rejects(withoutProvider, /expected keys mismatch/);
+  const { securityEpoch: _epoch, ...withoutEpoch } = refused;
+  rejects(withoutEpoch, /expected keys mismatch/);
+  rejects({ ...accepted, extra: true }, /expected keys mismatch/);
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, displayName: "x" } },
+    /expected keys mismatch/,
+  );
+  // The epoch and the generations are positive u64 wire integers, as in a snapshot.
+  rejects({ ...accepted, securityEpoch: "0" }, /positive/);
+  rejects({ ...refused, securityEpoch: 3 }, /expected string/);
+  for (const key of [
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ])
+    rejects(
+      { ...accepted, provider: { ...accepted.provider, [key]: "0" } },
+      /positive/,
+    );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "" } },
+    /invalid source identity/,
+  );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "x".repeat(129) } },
+    /invalid source identity/,
+  );
+  // The Execution result's own rules still hold.
+  rejects({ ...accepted, errorCode: "custom_provider_invalid" }, /must agree/);
+  rejects({ ...refused, attemptId: "4" }, /expected null/);
 });
 
 test("Task metadata mutation acknowledgements are identity-checked and exact", () => {
