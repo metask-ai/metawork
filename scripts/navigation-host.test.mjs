@@ -95,7 +95,7 @@ globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 document.hasFocus = () => true;
 window.innerWidth = 1600;
 
-const { act, cleanup, fireEvent, render, screen, waitFor } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -851,6 +851,31 @@ test("a completion is not marked while Settings or search covers it, or the new 
   await app.publish();
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
   assert.equal(app.sent.length, 2);
+});
+
+test("a completion is not marked while a Task's delete confirmation covers it", async (ctx) => {
+  const app = await renderApp(ctx, {
+    tasks: [idleTask("3", "First task"), idleTask("5", "Second task")],
+  });
+  await openTask(app, "3");
+  fireEvent.contextMenu(taskButton("5"));
+  fireEvent.click(
+    await screen.findByRole("menuitem", {
+      name: t("task.delete"),
+      exact: true,
+    }),
+  );
+  const confirmation = await screen.findByRole("alertdialog");
+  app.snapshot.tasks[0] = completedTask("7");
+  await app.publish();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.deepEqual(app.sent, []);
+  fireEvent.click(
+    within(confirmation).getByRole("button", { name: t("common.cancel") }),
+  );
+  await waitFor(() =>
+    assert.deepEqual(app.sent, [{ taskId: "3", runId: "7" }]),
+  );
 });
 
 test("a page reads where the person is in the very render that shows it", async (ctx) => {

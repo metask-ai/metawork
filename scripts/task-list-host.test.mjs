@@ -142,6 +142,7 @@ const command = {
   recoverHistory: "metawork.tasks.recoverHistory",
   stop: "metawork.tasks.stop",
   selectModel: "metawork.tasks.selectModel",
+  compact: "metawork.tasks.compact",
 };
 
 function deferred() {
@@ -874,6 +875,133 @@ test("a damaged Task history offers recovery with the revision it shows and read
       "the Task history notice",
     ),
   );
+});
+
+// Archive's own generation checks (main's rules): an answer that arrives
+// in a newer generation reads no view; a view read after a new generation
+// began shows no notice.
+
+test("an archive answered in a newer generation reads no view and shows nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  await app.connect("2");
+  await app.answer(command.archive, { taskId: "3", archived: true });
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(noticeText(), null);
+});
+
+test("an archive whose view is read after a new generation began shows no notice", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  app.snapshot.tasks.find((task) => task.id === "3").archived = true;
+  await app.answer(command.archive, { taskId: "3", archived: true });
+  await app.refreshed(1);
+  // The new generation's view lists the Task archived.
+  await app.connect("2");
+  await app.viewRead(0);
+  await act(settled);
+  assert.equal(noticeText(), null);
+});
+
+test("an archive notice's undo waits while its Task is held", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  app.snapshot.tasks.find((task) => task.id === "3").archived = true;
+  await app.answer(command.archive, { taskId: "3", archived: true });
+  await app.refreshed(1);
+  await app.publish();
+  await app.viewRead(0);
+  const undo = () => screen.getByRole("button", { name: t("archive.undo") });
+  await waitFor(() => assert.equal(undo().disabled, false));
+  fireEvent.click(undo());
+  await waitFor(() => assert.equal(app.named(command.archive).length, 2));
+  assert.deepEqual(app.named(command.archive)[1][1], {
+    taskId: "3",
+    archived: false,
+  });
+  await waitFor(() => assert.equal(undo().disabled, true));
+  // Restored: the notice goes, and focus goes to the Task's entry.
+  app.snapshot.tasks.find((task) => task.id === "3").archived = false;
+  await app.answer(command.archive, { taskId: "3", archived: false });
+  await app.refreshed(2);
+  await app.publish();
+  await app.viewRead(1);
+  await waitFor(() => assert.equal(noticeText(), null));
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement === document.querySelector('[data-task-id="3"]'),
+      "focus is on the restored Task's entry",
+    ),
+  );
+});
+
+test("a pin in flight shows nothing under its Task", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.pin"));
+  await waitFor(() => assert.equal(app.named(command.setPinned).length, 1));
+  const entry = document
+    .querySelector('.task-list [data-task-recent="true"][data-task-id="3"]')
+    .closest(".task-list-entry");
+  assertNotShown(entry.querySelector("p[role=status]"), "a pin status");
+});
+
+// A compaction holds its Task too.
+
+test("a compaction holds its Task until the view is read: its archive waits", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      const run = structuredClone(fixture.tasks[0].runs[0]);
+      Object.assign(run, {
+        phase: "completed",
+        activity: null,
+        terminal: {
+          outcome: "completed",
+          cause: null,
+          diagnosticDisposition: "absent",
+          recordingIncomplete: false,
+          feedback: {
+            guidance: "none",
+            reason: null,
+            offerInputPreparation: false,
+          },
+          environmentFault: null,
+          modelError: null,
+        },
+      });
+      Object.assign(snapshot.tasks[0], { runs: [run], compactBlocker: null });
+    },
+  });
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+  });
+  const before = app.refreshes.length;
+  const input = document.querySelector(".ai-composer textarea");
+  fireEvent.change(input, { target: { value: "/compact" } });
+  fireEvent.click(
+    await screen.findByRole("option", { name: /Compact context/ }),
+  );
+  await waitFor(() => assert.equal(app.named(command.compact).length, 1));
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+  await app.answer(command.compact, {
+    accepted: true,
+    taskId: "3",
+    operationId: "9",
+    reason: null,
+  });
+  await waitFor(() => assert.ok(app.refreshes.length > before));
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+  await act(async () => {
+    for (const gate of app.refreshes.slice(before)) gate.resolve();
+  });
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
 });
 
 // A stop is the Run's own, one at a time for a Task; a new generation lets
