@@ -37,7 +37,6 @@ import {
   type WireNewDraft,
 } from "../contracts/drafts.ts";
 import {
-  decodeRunProcessPage,
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeSendInputResult,
@@ -53,7 +52,6 @@ import type {
   HostSignal,
   FileAction,
   FileActionState,
-  RunProcessPage,
   ViewScope,
   ApprovalMode,
   NewTaskModelSelectionIntent,
@@ -93,7 +91,6 @@ import {
   decodeRendererBridgeConnect,
   decodeRevisionNotification,
   decodeTaskCreateResult,
-  decodeTaskCompactResult,
   decodeTaskRestoreResult,
   decodeTaskRunResult,
   decodeTaskModelSelectionResult,
@@ -228,9 +225,13 @@ export class BridgeClient {
   readonly instructions = new InstructionRequests((command, payload) =>
     this.invoke(command, payload),
   );
-  /** The `metawork.tasks` requests that have moved out of client.ts. */
-  readonly tasks = new TaskRequests((command, payload) =>
-    this.invoke(command, payload),
+  /**
+   * The `metawork.tasks` requests that have moved out of client.ts. A Run
+   * process page takes this connection's identity and request count.
+   */
+  readonly tasks = new TaskRequests(
+    (command, payload) => this.invoke(command, payload),
+    () => this.nextRunProcessIdentity(),
   );
   /** The `metawork.workspaces` requests. */
   readonly workspaces = new WorkspaceRequests((command, payload, timeoutMs) =>
@@ -241,6 +242,17 @@ export class BridgeClient {
     (command, payload, timeoutMs) => this.invoke(command, payload, timeoutMs),
     () => this.attachmentConnection?.generation,
   );
+  /** The identity of the next Run process page request on this connection. */
+  private nextRunProcessIdentity() {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextRunProcessRequest > 18446744073709551615n)
+      throw new Error("Tool page request identity exhausted");
+    return {
+      generation: connection.generation,
+      requestId: String(this.nextRunProcessRequest++),
+    };
+  }
   constructor(options: BridgeClientOptions = {}) {
     this.bridgeOverride = options.bridge;
     this.commandTimeoutMs = options.commandTimeoutMs ?? defaultCommandTimeoutMs;
@@ -799,42 +811,6 @@ export class BridgeClient {
       signal.removeEventListener("abort", cancel);
     }
   }
-  /**
-   * One page of a Run's Tool records after `afterOrder`, ending at
-   * `throughOrder` when given. The response must answer this connection and
-   * request; the caller compares its security epoch.
-   */
-  async readRunProcess(
-    taskId: string,
-    runId: string,
-    afterOrder: string,
-    throughOrder?: string,
-  ): Promise<RunProcessPage> {
-    const connection = this.attachmentConnection;
-    if (!connection) throw new Error("Host connection is unavailable");
-    if (this.nextRunProcessRequest > 18446744073709551615n)
-      throw new Error("Tool page request identity exhausted");
-    const key = {
-      generation: connection.generation,
-      requestId: String(this.nextRunProcessRequest++),
-    };
-    const page = decodeRunProcessPage(
-      await this.invoke(commands.readRunProcess, {
-        ...key,
-        taskId,
-        runId,
-        afterOrder,
-        ...(throughOrder === undefined ? {} : { throughOrder }),
-      }),
-      afterOrder,
-    );
-    if (page.generation !== key.generation || page.requestId !== key.requestId)
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Tool page identity mismatch",
-      );
-    return page;
-  }
   /// The viewer tier for a registered image, draft or sent.
   previewAttachment(
     target: MediaTarget,
@@ -935,76 +911,6 @@ export class BridgeClient {
       operationId,
     );
   }
-  /**
-   * Replaces one earlier message and reruns the conversation from it. The
-   * text is Product's own record of that input as the user edited it: Core
-   * stores a user message wrapped in the Host context block, so the message
-   * at a conversation position is not what MetaWork sent, and the Renderer
-   * never reads it back.
-   */
-  async editInput(
-    operationId: string,
-    taskId: string,
-    runId: string,
-    input: TaskRunInput,
-  ) {
-    return decodeSendInputResult(
-      await this.invoke(commands.editInput, {
-        operationId,
-        taskId,
-        runId,
-        input,
-      }),
-      taskId,
-      operationId,
-    );
-  }
-  async retryInput(
-    taskId: string,
-    originalOperationId: string,
-    operationId: string,
-  ) {
-    return decodeSendInputResult(
-      await this.invoke(commands.retryInput, {
-        taskId,
-        originalOperationId,
-        operationId,
-      }),
-      taskId,
-    );
-  }
-  async discardInputRetry(taskId: string, originalOperationId: string) {
-    const item = object(
-      await this.invoke(commands.discardInputRetry, {
-        taskId,
-        originalOperationId,
-      }),
-      "$",
-      ["discarded"],
-    );
-    if (typeof item.discarded !== "boolean")
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Invalid input discard result",
-      );
-    return item.discarded;
-  }
-  async retrySessionClose(taskId: string, expectedBindingEpoch: string) {
-    const item = object(
-      await this.invoke(commands.retrySessionClose, {
-        taskId,
-        expectedBindingEpoch,
-      }),
-      "$",
-      ["accepted"],
-    );
-    if (typeof item.accepted !== "boolean")
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Invalid Session close retry result",
-      );
-    return item.accepted;
-  }
   async stopTask(taskId: string) {
     const item = object(await this.invoke(commands.stop, { taskId }), "$", [
       "taskId",
@@ -1086,12 +992,6 @@ export class BridgeClient {
         expectedSourceGeneration,
         expectedCatalogGeneration,
       }),
-      taskId,
-    );
-  }
-  async compact(taskId: string, expectedBindingEpoch: string) {
-    return decodeTaskCompactResult(
-      await this.invoke(commands.compact, { taskId, expectedBindingEpoch }),
       taskId,
     );
   }

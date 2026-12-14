@@ -383,10 +383,6 @@ pub fn preparePermissionReview(
     }
     const previous_approval_order = task.pendingApprovalOrder(run.id);
     defer notePendingApprovalGroupChange(task, previous_approval_order);
-    if (task.runtime.permission_review.sequence_run_id != run.id) {
-        task.runtime.permission_review.sequence_run_id = run.id;
-        task.runtime.permission_review.consecutive_denials = 0;
-    }
     task.runtime.permission_review.invalidate();
     const review = &task.runtime.permission_review;
     // Timed whether or not anything is logged: the record keeps how long
@@ -538,8 +534,7 @@ pub fn settleReview(self: *Runtime, identity: PermissionReviewIdentity, explanat
     notePendingApprovalGroupChange(task, previous_approval_order);
     recordReview(self, identity.task_id, identity.run_id, observation, .{
         .outcome = switch (explanation.cause) {
-            .reviewer_concern => .needs_user,
-            .rejection_limit => .deny,
+            .reviewer_concern => if (explanation.reviewer_denied) .deny else .needs_user,
             .state_changed => .abandoned,
             .input_changed => .skipped,
             else => .failed,
@@ -593,16 +588,18 @@ pub fn acceptPermissionReview(
         .suggestion => |value| value,
     };
     spent = reviewUsage(suggestion.usage);
-    const choice: ?PermissionChoice = switch (suggestion.decision) {
-        .needs_user => null,
+    // The reviewer allows once or hands the request to a person: it never
+    // denies on its own. A step it would refuse goes to the person with its
+    // reason, who may still allow it once; the audit keeps its deny.
+    const allows = switch (suggestion.decision) {
+        .needs_user, .deny => false,
         .allow_once => blk: {
             if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
                 _ = finishPermissionReview(self, identity, .{ .cause = .input_changed, .usage = spent });
                 return false;
             }
-            break :blk .allow_once;
+            break :blk true;
         },
-        .deny => .deny_once,
     };
     // Check the exact current SDK request, not just a saved UI observation.
     var access = task.runtime.acquireAccess() catch {
@@ -632,11 +629,9 @@ pub fn acceptPermissionReview(
     }
     const request = parsed.value();
     if (request.run_id != identity.run_id or request.policy_generation != identity.policy_generation) return false;
-    if (choice) |value| {
-        if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(value)) == null) {
-            sub_reason = .choice_unavailable;
-            return false;
-        }
+    if (allows and std.mem.indexOfScalar(agent.PermissionChoice, request.responses, .allow_once) == null) {
+        sub_reason = .choice_unavailable;
+        return false;
     }
     if (suggestion.reason.len == 0 or suggestion.reason.len > permission_review.max_reason_bytes or !validReviewReason(suggestion.reason.text())) {
         sub_reason = .invalid_reason;
@@ -654,18 +649,14 @@ pub fn acceptPermissionReview(
         sub_reason = .invalid_reason;
         return false;
     }
-    // In an unattended Run the reviewer never denies on its own: a step
-    // it would refuse goes to a person, with its reason, who may still
-    // be there. Nobody answering ends it as unanswered, not as denied.
-    const unattended = run.permission_interaction == .noninteractive;
-    const rejection_limit = !unattended and suggestion.decision == .deny and
-        task.runtime.permission_review.consecutive_denials >= task_attachment.PermissionReviewState.rejection_limit - 1;
-    if (choice == null or rejection_limit or (unattended and suggestion.decision == .deny)) {
-        _ = finishPermissionReview(self, identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value, .usage = spent });
+    // A person decides what the reviewer would not allow. In an unattended
+    // Run nobody answering ends the request as unanswered, not as denied.
+    if (!allows) {
+        _ = finishPermissionReview(self, identity, .{ .cause = .reviewer_concern, .reviewer_denied = suggestion.decision == .deny, .reason = projected.value, .usage = spent });
         return false;
     }
     var audit = task_attachment.PermissionReviewState.Audit{
-        .outcome = if (suggestion.decision == .deny) .deny else .allow_once,
+        .outcome = .allow_once,
         .duration_ms = self.log_clock.elapsed(observation.started_ms),
         .usage = spent,
     };
@@ -673,7 +664,7 @@ pub fn acceptPermissionReview(
     audit.reason_len = projected.value.len;
     task.runtime.permission_review.audit = audit;
     // The reviewer answers once only: nothing is remembered.
-    var prepared = respondUi(self, identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }, null) catch |err| {
+    var prepared = respondUi(self, identity.task_id, identity.run_id, identity.request_id, .{ .permission = .allow_once }, null) catch |err| {
         sub_reason = switch (err) {
             error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
             else => .response_failed,
@@ -708,8 +699,8 @@ pub fn acceptPermissionReview(
         _ = effects.commit_fn(effects.context);
         return err;
     };
-    if (audit.outcome == .allow_once) run.permission_auto_allowed +|= 1;
-    recordReview(self, identity.task_id, run.id, observation, .{ .outcome = if (audit.outcome == .deny) .deny else .allow_once });
+    run.permission_auto_allowed +|= 1;
+    recordReview(self, identity.task_id, run.id, observation, .{ .outcome = .allow_once });
     return true;
 }
 
@@ -969,7 +960,8 @@ pub fn prepareUiRecord(
             // offer to remember is refused, however it arrives.
             if (response.permission == .allow_session) {
                 const text = remember_text orelse return error.InvalidUiResponse;
-                if (!try rememberAllowAvailable(self.allocator, text, request)) return error.InvalidUiResponse;
+                const reviewer_denied = task.runtime.permission_review.reviewerDenied(run_id, request_id);
+                if (!try rememberAllowAvailable(self.allocator, text, request, reviewer_denied)) return error.InvalidUiResponse;
             }
             const input = try self.allocator.create(PolicyInput);
             defer self.allocator.destroy(input);
@@ -1011,17 +1003,21 @@ pub fn rememberAvailable(
 /// Whether a card may offer to remember an allow: only one it can state in
 /// full. The one judgement: the card is drawn with it and an answer is
 /// checked against it, with the projection the card uses (Control's known
-/// credentials). Never for a request any of whose text the card would hide
-/// (its tool name, its arguments as sent or any string they decode to, its
-/// candidate target) or whose arguments do not decode, nor for a command
-/// that runs code from a file or from its own text, whose effect is
-/// whatever that code becomes. A remembered denial only narrows, so this
-/// never withholds one.
+/// credentials). Never for a request the reviewer judged a deny
+/// (`reviewer_denied`, the review state's `reviewerDenied`): the person it
+/// went to may allow it once, not for the Task. Never for a request any of
+/// whose text the card would hide (its tool name, its arguments as sent or
+/// any string they decode to, its candidate target) or whose arguments do
+/// not decode, nor for a command that runs code from a file or from its own
+/// text, whose effect is whatever that code becomes. A remembered denial
+/// only narrows, so this never withholds one.
 pub fn rememberAllowAvailable(
     allocator: std.mem.Allocator,
     text: task_view.TextProjection,
     request: agent.PermissionRequest,
+    reviewer_denied: bool,
 ) std.mem.Allocator.Error!bool {
+    if (reviewer_denied) return false;
     if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return false;
     if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{

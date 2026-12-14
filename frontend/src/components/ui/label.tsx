@@ -9,7 +9,7 @@ export function Label({
   return (
     <label
       className={cn(
-        "text-sm font-medium text-(--ui-content-primary)",
+        "text-[length:var(--text-control)] font-medium text-(--ui-content-primary)",
         className,
       )}
       {...props}

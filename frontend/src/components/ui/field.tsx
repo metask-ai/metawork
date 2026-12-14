@@ -13,7 +13,7 @@ export const Field = {
   Label: ({ className, ...props }: ComponentProps<typeof BaseField.Label>) => (
     <BaseField.Label
       className={cn(
-        "text-sm font-medium text-(--ui-content-primary)",
+        "text-[length:var(--text-control)] font-medium text-(--ui-content-primary)",
         className,
       )}
       {...props}
@@ -25,7 +25,7 @@ export const Field = {
   }: ComponentProps<typeof BaseField.Control>) => (
     <BaseField.Control
       className={cn(
-        "h-9 rounded-[7px] px-3 text-sm",
+        "h-9 rounded-[7px] px-3 text-[length:var(--text-control)]",
         controlBase,
         focusRing,
         className,
@@ -38,13 +38,19 @@ export const Field = {
     ...props
   }: ComponentProps<typeof BaseField.Description>) => (
     <BaseField.Description
-      className={cn("text-xs text-(--ui-content-muted)", className)}
+      className={cn(
+        "text-[length:var(--text-label)] text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),
   Error: ({ className, ...props }: ComponentProps<typeof BaseField.Error>) => (
     <BaseField.Error
-      className={cn("text-xs text-(--ui-content-error)", className)}
+      className={cn(
+        "text-[length:var(--text-label)] text-(--ui-content-error)",
+        className,
+      )}
       {...props}
     />
   ),

@@ -80,6 +80,9 @@ const { WorkspaceRequests } = await vite.ssrLoadModule(
 const { FileRequests } = await vite.ssrLoadModule(
   "/src/services/requests/files.ts",
 );
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -3216,6 +3219,43 @@ test("terminal transition preserves an explicitly expanded failure detail", asyn
   // The finished record arrives with the next page read.
   assert.ok(await screen.findByText("recorded evidence"));
   assert.ok(screen.getByRole("region", { name: "Details for Read" }));
+});
+
+test("reply typography targets only final and partial Markdown and preserves its structure", () => {
+  const response = [
+    "已完成 **Report**。",
+    "## 结果",
+    "**说明**",
+    "| 名称 | 描述 |\n| --- | --- |\n| A | B |",
+    "1. Parent\n   - Child with `code`",
+  ].join("\n\n");
+  for (const responseKind of ["final", "partial"]) {
+    const output = {
+      ...run().output,
+      commentary: ["## Progress"],
+      response,
+      responseKind,
+    };
+    const view = render(taskContentElement(task({ runs: [run({ output })] })));
+    const replies = view.container.querySelectorAll(
+      ".run-assistant-output .ai-markdown.agent-response",
+    );
+    assert.equal(replies.length, 1);
+    const reply = replies[0];
+    assert.equal(reply.dataset.outputDisposition, responseKind);
+    assert.equal(
+      reply.querySelector(":scope > p:first-child").textContent,
+      "已完成 Report。",
+    );
+    assert.equal(reply.querySelector(":scope > h2").textContent, "结果");
+    assert.ok(reply.querySelector(":scope > p + table th"));
+    assert.equal(
+      reply.querySelector(":scope > ol > li > ul > li code").textContent,
+      "code",
+    );
+    assert.equal(reply.querySelector(".message-info-bar"), null);
+    cleanup();
+  }
 });
 
 test("reply metadata stays with its response before a later user interjection", () => {
@@ -8799,7 +8839,7 @@ async function renderAppFixture(
       ),
     "files.diff": (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
-    readRunProcess: (taskId, runId, afterOrder) =>
+    "tasks.process": (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
         snapshot.tasks.find((task) => task.id === taskId)?.runs ?? [],
         snapshot.securityEpoch ?? "1",
@@ -8820,6 +8860,8 @@ async function renderAppFixture(
       );
     else if (name.startsWith("files."))
       ctx.mock.method(FileRequests.prototype, name.slice("files.".length), fn);
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -8964,7 +9006,7 @@ test("App compact errors stay local and their diagnostics survive dismissing the
     1440,
     {},
     {
-      compact: async () => {
+      "tasks.compact": async () => {
         throw new Error("safe-compact-diagnostic");
       },
       "workspaces.refreshSkillCatalog": async () => ({

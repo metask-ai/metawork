@@ -38,7 +38,10 @@ export function TaskRenameDialog() {
             }}
           >
             <div className="grid gap-2">
-              <label htmlFor="task-rename-name" className="text-sm">
+              <label
+                htmlFor="task-rename-name"
+                className="text-[length:var(--text-control)]"
+              >
                 {t("task.rename_name")}
               </label>
               <Input
