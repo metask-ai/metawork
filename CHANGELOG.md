@@ -8,6 +8,9 @@
 
 ### Changed
 
+- 内置 Office Skill 从三个（docx、pptx、xlsx）合为一个 `office`，只有一份 `SKILL.md`，随安装包放在应用资源目录的 `skills/office`（macOS `Contents/Resources`，Windows 安装目录的 `app\resources`），开发构建装到可执行文件旁的同一位置；启动不再把嵌入的归档发布到数据目录。打包验收在 macOS 应用与 DMG、Windows runtime stage 和 NSIS 实装目录逐字节核对这个文件。
+- `skill-enablement.json` 升到 schema 2；schema 1 读入时把 docx、pptx、xlsx 的启用偏好合并到 `office`（见过渡兼容「Office Skill 偏好合并」），并在同次启动写回。
+- `ReadOffice` 说明和附件读取提示改为让整表计算加载 `office` Skill，用 `LoadOfficeDependencies` 返回的 Python 运行脚本。
 - `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
 - `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
 - 执行链路修订号从 11 升到 12；没有新的历史库迁移。
@@ -17,6 +20,11 @@
 - 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的 `office_resource_publish.macos` 和 `mcp_quarantine.macos`：排他改名缺的是 std 的能力，不是 Native SDK 的。两个平台现在走同一条路径，Windows 由 `renamePreserve` 换成不替换、写穿的改名，macOS 改名前后都按 `F_FULLFSYNC` 落盘。MCP 隔离的 Product 端口 `QuarantineMove` 增加 `context`。
 - 打开 HTML 成果改用 Native SDK 的 `Runtime.defaultApp("https")` 和 `Runtime.openPath`，删除兼容能力 `output_browser_handoff`。Windows 不再自己解析可执行文件，而是按 ProgId 交给系统，打包版浏览器也能打开。为此运行时授予 `filesystem` 权限；architecture guard 锁定运行时权限只有这一项、SDK 内置 bridge 和 JavaScript window API 关闭、全仓不使用 SDK Effects。
 - Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
+
+### Removed
+
+- 嵌入的 Office Skill 归档 `office-skills.tar.gz` 及其生成器、三个旧 Skill 的脚本与 OOXML 校验器、经 Shell 准备私有 Python/Node 的 `office_environment`、`build_support/office-environment.json`、对应的检查脚本与 fixture、`zig build build-office-skill-shell` 和 `test-office-resources`。fs 客户端编号 3（`office_resources`）退役。附件 ZIP helper 的回归改名为 `scripts/check-archives.py`。
+- 升级后仍留在用户机器上、不再使用也不自动删除的：数据目录下的 `builtin-office/`（每个旧归档版本一份），以及旧私有环境目录 Windows `%LOCALAPPDATA%\MetaWork\OfficeDependencies`、macOS `~/Library/Application Support/MetaWork/OfficeDependencies`。确认没有进程在用后可以手动删除。
 
 ## [0.3.7] - 2026-12-10
 
