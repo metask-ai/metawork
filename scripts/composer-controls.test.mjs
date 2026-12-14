@@ -3120,12 +3120,16 @@ test("Task model trigger keeps the model name when the selection leaves the cata
 test("the narrow model menu offers the selected model's efforts inside details", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const chosen = [];
+  const model = {
+    selectionId: "kimi",
+    displayName: "kimi-k3.1-pro",
+    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+  };
   const menu = {
     modelEditable: true,
-    modelLabel: "kimi-k3.1-pro",
-    selectedModelId: "kimi",
-    modelOptions: [{ selectionId: "kimi", displayName: "kimi-k3.1-pro" }],
-    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    modelLabel: model.displayName,
+    selectedModelId: model.selectionId,
+    modelOptions: [model],
     onSelectReasoningEffort: (effort) => chosen.push(effort),
   };
   const openDetails = async () => {
@@ -3166,7 +3170,12 @@ test("the narrow model menu offers the selected model's efforts inside details",
   // Nothing preselected without a remembered effort or a default.
   renderComposer({
     ...menu,
-    reasoningEffort: { efforts: ["low", "high"], selected: null },
+    modelOptions: [
+      {
+        ...model,
+        reasoningEffort: { efforts: ["low", "high"], selected: null },
+      },
+    ],
   });
   for (const radio of within(await openDetails()).getAllByRole("radio"))
     assert.equal(radio.getAttribute("aria-checked"), "false");
@@ -3179,11 +3188,14 @@ test("the narrow model menu offers the selected model's efforts inside details",
   cleanup();
 
   // A model with no choice offers none.
-  renderComposer({ ...menu, reasoningEffort: null });
+  renderComposer({
+    ...menu,
+    modelOptions: [{ ...model, reasoningEffort: null }],
+  });
   assert.equal(within(await openDetails()).queryByRole("radiogroup"), null);
 });
 
-test("the wide model menu shows effort only in the selected model's details", async (ctx) => {
+test("the wide model menu previews each model's efforts and only edits the selected model", async (ctx) => {
   // Move the same menu without remounting it. A right-side gap of exactly
   // 260 px + 12 px + 12 px must fit even on a sub-1100 px window.
   let left = 356;
@@ -3215,10 +3227,19 @@ test("the wide model menu shows effort only in the selected model's details", as
     modelLabel: "Alpha",
     selectedModelId: "alpha",
     modelOptions: [
-      { selectionId: "alpha", displayName: "Alpha" },
-      { selectionId: "beta", displayName: "Beta", metadata },
+      {
+        selectionId: "alpha",
+        displayName: "Alpha",
+        reasoningEffort: { efforts: ["low", "high"], selected: "high" },
+      },
+      {
+        selectionId: "beta",
+        displayName: "Beta",
+        metadata,
+        reasoningEffort: { efforts: ["medium", "max"], selected: "max" },
+      },
+      { selectionId: "gamma", displayName: "Gamma", reasoningEffort: null },
     ],
-    reasoningEffort: { efforts: ["low", "high"], selected: "high" },
     onSelectReasoningEffort: (effort) => chosen.push(effort),
   });
   await user.click(screen.getByRole("combobox", { name: "Model" }));
@@ -3226,8 +3247,10 @@ test("the wide model menu shows effort only in the selected model's details", as
     name: "Model details",
   });
   assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
-  assert.ok(
-    within(details).getByRole("radiogroup", { name: "Reasoning effort" }),
+  assert.equal(
+    within(details).getByRole("radio", { name: "High", checked: true })
+      .disabled,
+    false,
   );
 
   const popup = details.closest(".model-picker-popup");
@@ -3241,10 +3264,29 @@ test("the wide model menu shows effort only in the selected model's details", as
   await user.hover(beta);
   assert.ok(within(details).getByRole("heading", { name: "Beta" }));
   assert.ok(within(details).getByText("PDF"));
-  assert.equal(screen.queryByRole("radiogroup"), null);
   assert.equal(beta.getAttribute("aria-selected"), "false");
+  const group = within(details).getByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  assert.equal(group.getAttribute("aria-readonly"), "true");
+  const radios = within(group).getAllByRole("radio");
+  assert.deepEqual(
+    radios.map((radio) => radio.textContent),
+    ["Medium", "Max"],
+  );
+  assert.ok(within(group).getByRole("radio", { name: "Max", checked: true }));
+  for (const radio of radios) {
+    assert.equal(radio.disabled, true);
+    fireEvent.click(radio);
+  }
+  assert.deepEqual(chosen, []);
 
-  await user.unhover(beta);
+  const gamma = screen.getByRole("option", { name: "Gamma" });
+  await user.hover(gamma);
+  assert.ok(within(details).getByRole("heading", { name: "Gamma" }));
+  assert.equal(within(details).queryByRole("radiogroup"), null);
+
+  await user.unhover(gamma);
   assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
   await user.click(within(details).getByRole("radio", { name: "Low" }));
   assert.deepEqual(chosen, ["low"]);

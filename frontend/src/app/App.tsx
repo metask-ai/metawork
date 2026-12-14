@@ -4439,7 +4439,6 @@ function AppContent() {
           }
           void selectModelForTask(id);
         }}
-        reasoningEffort={composerModelOption?.reasoningEffort ?? null}
         reasoningEffortPending={reasoningEffort.pending}
         onSelectReasoningEffort={(effort) =>
           void reasoningEffort.select(composerModelOption, effort)
