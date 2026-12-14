@@ -6207,7 +6207,7 @@ test "permission mode failures preserve authority or close admission without rev
     }
 }
 
-test "canonical AgentCore loads builtin document and ZIP resources and binds their policy to a Session" {
+test "canonical AgentCore loads the built-in office Skill and binds its policy to a Session" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "home");
@@ -6216,8 +6216,8 @@ test "canonical AgentCore loads builtin document and ZIP resources and binds the
     defer std.testing.allocator.free(home);
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    const assets = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, "src/product/skill/assets", std.testing.allocator);
-    defer std.testing.allocator.free(assets);
+    const builtin_root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, "src/product/skill/builtin", std.testing.allocator);
+    defer std.testing.allocator.free(builtin_root);
     const runtime = try lifecycle.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
     defer {
         runtime.shutdown() catch unreachable;
@@ -6226,15 +6226,15 @@ test "canonical AgentCore loads builtin document and ZIP resources and binds the
     var acquired = try runtime.querySkillCatalog(.{
         .canonical_user_home = home,
         .target = .{ .workspace = .{ .canonical_root = root, .epoch = "office" } },
-        .additional_sources = &.{.{ .canonical_root = assets, .scope = .user, .source_instance_id = "office-test" }},
+        .additional_sources = &.{.{ .canonical_root = builtin_root, .scope = .user, .source_instance_id = "office-test" }},
     });
     defer acquired.projection.deinit();
     defer runtime.releaseSkillCatalog(acquired.lease) catch unreachable;
     try std.testing.expectEqual(lifecycle.CatalogHealth.healthy, acquired.projection.health);
-    try std.testing.expectEqual(@as(usize, 3), acquired.projection.skills.len);
-    var ids: [3][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), acquired.projection.skills.len);
+    var ids: [1][]const u8 = undefined;
     for (acquired.projection.skills, 0..) |skill, index| {
-        try std.testing.expect(std.mem.eql(u8, skill.invocation_name, "docx") or std.mem.eql(u8, skill.invocation_name, "xlsx") or std.mem.eql(u8, skill.invocation_name, "pptx"));
+        try std.testing.expectEqualStrings("office", skill.invocation_name);
         try std.testing.expectEqualStrings("office-test", skill.source_instance_id);
         try std.testing.expectEqual(lifecycle.CatalogSourceScope.user, skill.source_scope);
         ids[index] = skill.skill_id;

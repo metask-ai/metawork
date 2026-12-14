@@ -4213,26 +4213,22 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  // Office resource publication and MCP quarantine are exclusive renames
-  // through Application's Foundation fs engine, not compatibility seams.
+  // MCP quarantine is an exclusive rename through Application's Foundation
+  // fs engine, not a compatibility seam. Office resource publication is gone:
+  // the built-in Office Skill ships with the application.
   for (const path of [
     "src/native_sdk_compat/office_resource_publish.zig",
     "src/native_sdk_compat/mcp_quarantine.zig",
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
-  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
-    assert.doesNotMatch(
-      read(file),
-      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
-      file,
-    );
+  assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
+  assert.doesNotMatch(
+    read("src/app/mcp_platform.zig"),
+    /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+  );
   assert.doesNotMatch(
     read("src/product/mcp/configuration.zig"),
     /renameatx_np|renamePreserve\(/,
-  );
-  assert.match(
-    read("src/app/office_skills.zig"),
-    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
   );
   assert.match(
     read("src/app/mcp_platform.zig"),

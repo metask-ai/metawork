@@ -83,6 +83,16 @@ pub fn build(b: *std.Build) void {
     // Reserve space so that the new load command cannot overwrite __text.
     if (app_target.os.tag == .macos and app_target.cpu.arch == .x86_64)
         artifacts.exe.headerpad_size = 0x1000;
+    // An installer places the built-in Skills in the application's resources
+    // (app.zon); a build installs them at the same place relative to its
+    // executable, which is where the application looks for them
+    // (src/app/office_skill_root.zig).
+    const builtin_skills = b.addInstallDirectory(.{
+        .source_dir = b.path("src/product/skill/builtin"),
+        .install_dir = .prefix,
+        .install_subdir = if (app_target.os.tag == .macos) "Resources/skills" else "resources/skills",
+    });
+    b.getInstallStep().dependOn(&builtin_skills.step);
     const target_id = agentCoreTargetId(app_target);
     const bundle = agentcore_bundle.resolve(b, target_id, app_target.os.tag);
     const office_skill_shell_step = b.step("build-office-skill-shell", "Build canonical Core materialized Office Skill qualification");
@@ -223,13 +233,6 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
-    const office_app_tests = b.addTest(.{
-        .name = "metawork-office-resources",
-        .root_module = test_modules.app,
-        .filters = &.{"full Office resources"},
-    });
-    const office_resources_step = b.step("test-office-resources", "Verify Office resource publication and complete Skill entries");
-    office_resources_step.dependOn(&b.addRunArtifact(office_app_tests).step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),

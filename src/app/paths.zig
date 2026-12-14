@@ -184,8 +184,9 @@ pub const automatic_workspace_directory = "workspaces";
 
 /// The directories inside the data directory that hold MetaWork's own state:
 /// history, the user's settings, Composer drafts, credentials, MCP
-/// configuration, AgentCore state, the built-in Office Skill, product
-/// components, downloaded installers and fault records. The Agent denies built-in Write and Edit
+/// configuration, AgentCore state, the Office Skills earlier releases
+/// published (`builtin-office`, left on disk), product components,
+/// downloaded installers and fault records. The Agent denies built-in Write and Edit
 /// into each of them, and into every file directly in the data directory.
 /// The automatic Workspace system root
 /// is not among them: Tasks write there. Product's own check covers the
@@ -194,21 +195,10 @@ pub const automatic_workspace_directory = "workspaces";
 pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
 
 /// The directories inside the data directory a Task may not read without a
-/// person: every protected one but the built-in Office Skill, whose
-/// instructions and scripts the model reads by design. A Task's own
-/// attachments, kept under `workbench`, stay readable to it (Product).
-pub const sensitive_data_directories = blk: {
-    var list: [protected_data_directories.len - 1][]const u8 = undefined;
-    var index: usize = 0;
-    for (protected_data_directories) |directory| {
-        if (std.mem.eql(u8, directory, builtin_office_directory)) continue;
-        list[index] = directory;
-        index += 1;
-    }
-    break :blk list;
-};
-
-pub const builtin_office_directory = "builtin-office";
+/// person: every protected one. A Task's own attachments, kept under
+/// `workbench`, stay readable to it (Product). The built-in Office Skill
+/// ships with the application, outside the data directory.
+pub const sensitive_data_directories = protected_data_directories;
 
 /// The Agent's deny patterns for `data_root`: `<data_root>/*` and
 /// `<data_root>/<directory>/**` for each protected directory. Owned by the

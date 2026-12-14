@@ -32,7 +32,7 @@ const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
-const office_skills = @import("app/office_skills.zig");
+const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const app_single_instance = @import("app/single_instance_coordinator.zig");
@@ -1909,7 +1909,7 @@ pub fn run(init: std.process.Init) !void {
     app.execution = execution_owner;
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
-        office_skills.prepare(std.heap.c_allocator, init.io, fs_engine_state.files(@intFromEnum(fs_clients.Client.office_resources)), paths_state.dataDir()) catch |failure| failed: {
+        office_skill_root.resolve(std.heap.c_allocator, init.io) catch |failure| failed: {
             logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = officeSkillFailureOrigin(failure) });
             break :failed null;
         }
@@ -2560,7 +2560,7 @@ test {
     std.testing.refAllDecls(legacy_preferences_import);
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
-    std.testing.refAllDecls(office_skills);
+    std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
     std.testing.refAllDecls(update_http);
@@ -2957,15 +2957,16 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
 }
 
+/// The built-in Skill ships with the application, so a missing or damaged
+/// copy is the installation's state, not MetaWork's.
 fn officeSkillFailureOrigin(failure: anyerror) log.Origin {
-    return if (std.mem.startsWith(u8, @errorName(failure), "SkillArchive")) .internal else .unknown;
+    return if (failure == error.OutOfMemory) .internal else .environment;
 }
 
 test "startup classifies Office Skill failures" {
-    for ([_]anyerror{ error.SkillArchiveCorrupt, error.SkillArchiveBudget, error.SkillArchivePath }) |err|
-        try std.testing.expectEqual(log.Origin.internal, officeSkillFailureOrigin(err));
-    for ([_]anyerror{ error.AccessDenied, error.OutOfMemory }) |err|
-        try std.testing.expectEqual(log.Origin.unknown, officeSkillFailureOrigin(err));
+    try std.testing.expectEqual(log.Origin.internal, officeSkillFailureOrigin(error.OutOfMemory));
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.InvalidSkillResource }) |err|
+        try std.testing.expectEqual(log.Origin.environment, officeSkillFailureOrigin(err));
 }
 
 test "startup reports an unclean previous exit without disclosing the report" {
