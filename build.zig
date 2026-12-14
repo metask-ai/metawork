@@ -95,11 +95,9 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&builtin_skills.step);
     const target_id = agentCoreTargetId(app_target);
     const bundle = agentcore_bundle.resolve(b, target_id, app_target.os.tag);
-    const office_skill_shell_step = b.step("build-office-skill-shell", "Build canonical Core materialized Office Skill qualification");
     for (bundle.runtime_files) |file| {
         const install = b.addInstallBinFile(.{ .cwd_relative = file }, std.fs.path.basename(file));
         b.getInstallStep().dependOn(&install.step);
-        office_skill_shell_step.dependOn(&install.step);
     }
     const distribution = b.option(bool, "distribution", "Build an installed distribution") orelse false;
     var code: u8 = 0;
@@ -298,14 +296,6 @@ pub fn build(b: *std.Build) void {
     const instructions_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-instructions-pipeline", .root_module = instructions_cases }));
     b.step("test-instructions-pipeline", "Run canonical Core and Product user instruction delivery against a local provider").dependOn(&instructions_tests.step);
     artifacts.tests.step.dependOn(&instructions_tests.step);
-    const office_skill_shell = b.addExecutable(.{ .name = "office-skill-shell", .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/office_skill_shell.zig"),
-        .target = test_modules.app.resolved_target,
-        .optimize = test_modules.app.optimize,
-        .link_libc = bundle.link_libc,
-    }) });
-    office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
-    office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{
