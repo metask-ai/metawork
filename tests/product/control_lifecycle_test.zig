@@ -783,6 +783,98 @@ test "Task recent order advances once for a completed or failed Run" {
     }
 }
 
+/// Records a wake a worker sends Control while the Run it watches is handed
+/// to Core.
+const RunHandoffWakeProbe = struct {
+    const Handoff = @FieldType(task_state.RunRecord, "agent_handoff");
+
+    control_thread: std.Thread.Id,
+    handoff: std.atomic.Value(?*const Handoff) = .init(null),
+    woke_running: std.atomic.Value(bool) = .init(false),
+
+    fn wake(context: ?*anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.control_thread) return true;
+        const handoff = self.handoff.load(.acquire) orelse return true;
+        if (handoff.load(.acquire) == .running) self.woke_running.store(true, .release);
+        return true;
+    }
+};
+
+test "a Run whose Core reports nothing shows running: its worker wakes Control after the handoff" {
+    // Control takes a Run's phase from its worker's handoff on a pass. The
+    // Session wakes Control as the Run begins, before the worker hands the
+    // Run to Core, and this Core says nothing until it is released. The
+    // first Task's Run holds the one worker, so the second Task's Run is
+    // watched from before its worker begins.
+    fake_core.reset();
+    var probe: RunHandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = RunHandoffWakeProbe.wake } };
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 2,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&control);
+
+    var gate = fixture.CallbackSignal{};
+    gate.arm();
+    fake_core.lock();
+    fake_core.admission_gate = &gate;
+    fake_core.unlock();
+    defer {
+        fake_core.lock();
+        fake_core.admission_gate = null;
+        fake_core.unlock();
+        gate.markFinished();
+    }
+    const holder = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, holder, .{ .text = "hold the worker" });
+    gate.waitUntilEntered();
+    fake_core.lock();
+    fake_core.admission_gate = null;
+    fake_core.unlock();
+
+    fake_core.setNextPlan(.controlled);
+    const quiet = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try runPreparedTask(&control, quiet, .{ .text = "Core stays quiet" });
+    const task = control.testTask(quiet).?;
+    probe.handoff.store(&task_state.findRun(task.durable.runs, run_id).?.agent_handoff, .release);
+    gate.markFinished();
+
+    var handed = wakes.begin();
+    while (true) : (try handed.next()) {
+        // Read before the pass, so the pass that ends the wait began after
+        // the wake: it shows the Run running.
+        const woke = probe.woke_running.load(.acquire);
+        try control.drainAgentEvents();
+        if (woke) break;
+    }
+    try std.testing.expectEqual(task_state.RunPhase.running, task_policy.currentRunPhase(task).?);
+
+    fake_core.releaseControlled();
+    var ended = wakes.begin();
+    while (true) : (try ended.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+}
+
 test "an environment fault without a tool or a code ends its Run as a tool failure and its history saves" {
     const Case = struct { event: []const u8, outcome: []const u8, cause: []const u8, guidance: []const u8, saved: []const u8 };
     for ([_]Case{
@@ -5348,6 +5440,10 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         "\"logical_session_id\":\"000000000000000000000001\"",
     ) != null);
 
+    // The checkpoint is committed while the Run's worker still holds the
+    // Task's leases; with a checkpoint store, compaction waits for them.
+    // Compact once the Task offers it.
+    try waitControlSnapshot(&control, "\"compactBlocker\":null");
     fake_core.setCheckpointGeneration(1);
     _ = try control.compactTaskAtBinding(
         task_id,
@@ -5367,6 +5463,14 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     try checkpoint_store.verify(compact_identity);
     try std.testing.expectError(error.BlobMissing, checkpoint_store.verify(identity));
 
+    // So is the compaction's terminal, and a Run waits for the same leases
+    // (a pending checkpoint mutation).
+    const task = control.testTask(task_id).?;
+    var released = beginControlWait(&control);
+    while (true) : (try released.next()) {
+        try control.drainAgentEvents();
+        if (!task.runtime.worker_leases.hasLive()) break;
+    }
     fake_core.setCheckpointGeneration(2);
     _ = try runPreparedTask(&control, task_id, .{ .text = "checkpoint after compact" });
     try waitHistoryNeedle(
