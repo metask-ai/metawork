@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { useHostClient } from "../../services/react/host.tsx";
-import type { TaskRequests } from "../../services/requests/tasks.ts";
+import { useHostClient } from "../../../services/react/host.tsx";
+import type { TaskRequests } from "../../../services/requests/tasks.ts";
 import {
   completionAcknowledgementCandidate,
   completionReminderSuppressionTaskId,
-} from "./completion-receipt.ts";
+} from "../completion-receipt.ts";
 
 /** The one Host request the receipt sends. */
 type CompletionHost = { tasks: Pick<TaskRequests, "markCompletionSeen"> };

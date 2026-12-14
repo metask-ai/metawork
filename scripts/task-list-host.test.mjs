@@ -108,6 +108,18 @@ const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { TaskListProvider, useTaskList } = await vite.ssrLoadModule(
+  "/src/features/tasks/hooks/task-list.ts",
+);
+const { TaskHistoryRecovery } = await vite.ssrLoadModule(
+  "/src/features/tasks/TaskHistoryRecovery.tsx",
+);
+const { feedbackWriter } = await vite.ssrLoadModule(
+  "/src/stores/feedback-writer.ts",
+);
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 test.beforeEach(() => {
@@ -1006,4 +1018,100 @@ test("a history recovery confirmed after the session became unavailable is not s
     ),
   );
   assert.equal(app.named(command.recoverHistory).length, 0);
+});
+
+// The history recovery's notice, without the App: in it, a new generation
+// drops the snapshot and the notice with it, so an older answer has
+// nowhere to show. Here the notice stays mounted across the generation.
+
+test("without a remount, a history recovery answered in a newer generation shows nothing and ends its wait", async (ctx) => {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const sent = [];
+  const answer = deferred();
+  ctx.mock.method(BridgeClient.prototype, "bridge", () => ({
+    invoke(name, payload) {
+      sent.push([name, payload]);
+      return answer.promise;
+    },
+    on: () => () => {},
+  }));
+  const generationNow = { current: "1" };
+  function Recovery() {
+    const taskList = useTaskList({
+      snapshot: { ...fixture, taskIndex: [] },
+      snapshotLoaded: true,
+      feedback: feedbackWriter,
+      generationNow,
+      openTask() {},
+    });
+    return createElement(
+      TaskListProvider,
+      { value: taskList },
+      createElement(TaskHistoryRecovery, {
+        capabilities: {
+          taskHistoryPersistenceHealth: "read_failed",
+          taskHistoryRecoveryAvailable: true,
+        },
+        revision: "9",
+      }),
+    );
+  }
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(
+        HostProvider,
+        { client: new BridgeClient() },
+        createElement(Recovery),
+      ),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const raise = (name, ...values) =>
+    act(() => connections.at(-1).callbacks[name](...values));
+  await raise("onGeneration", "1");
+  await raise("onSecurityInvalidated", "1", "1");
+  await raise("onReady", true);
+
+  fireEvent.click(
+    screen.getByRole("button", { name: t("persistence.recovery.action") }),
+  );
+  const confirm = await waitFor(() =>
+    within(deleteDialog()).getByRole("button", {
+      name: t("persistence.recovery.confirm"),
+    }),
+  );
+  fireEvent.click(confirm);
+  await waitFor(() => assert.equal(sent.length, 1));
+  assert.deepEqual(sent[0], [
+    command.recoverHistory,
+    { expectedRevision: "9" },
+  ]);
+  generationNow.current = "2";
+  await raise("onGeneration", "2");
+  await raise("onSecurityInvalidated", "1", "2");
+  await raise("onReady", true);
+  await act(async () => {
+    answer.resolve({ outcome: "stale_revision" });
+    await settled();
+  });
+  // Nothing to show, and the wait is over: the confirmation can be used.
+  assertNotShown(
+    document.querySelector(".task-persistence-error small[role=status]"),
+    "an answer",
+  );
+  await waitFor(() =>
+    assert.equal(
+      within(deleteDialog()).getByRole("button", {
+        name: t("persistence.recovery.confirm"),
+      }).disabled,
+      false,
+    ),
+  );
 });

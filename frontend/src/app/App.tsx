@@ -69,7 +69,16 @@ import {
   documentHasAttention,
   subscribeDocumentAttention,
 } from "./document-attention.ts";
-import { useCompletionReceipt } from "../features/tasks/hooks.ts";
+import { useCompletionReceipt } from "../features/tasks/hooks/completion-receipt.ts";
+import {
+  TaskListProvider,
+  useTaskList,
+} from "../features/tasks/hooks/task-list.ts";
+import { TaskArchiveNotice } from "../features/tasks/TaskArchiveNotice.tsx";
+import { TaskDeleteDialog } from "../features/tasks/TaskDeleteDialog.tsx";
+import { TaskHistoryRecovery } from "../features/tasks/TaskHistoryRecovery.tsx";
+import { TaskProjectFeedback } from "../features/tasks/TaskProjectFeedback.tsx";
+import { TaskRenameDialog } from "../features/tasks/TaskRenameDialog.tsx";
 import {
   attentionStatus,
   clearSecurityFeedback,
@@ -91,11 +100,7 @@ import {
 import { Icon } from "../components/ui/Icon.tsx";
 import { FeedbackNotice } from "../components/ui/FeedbackNotice.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
-import { ConfirmationNotice } from "../components/ConfirmationNotice.tsx";
-import { AlertDialog } from "../components/ui/alert-dialog.tsx";
 import { Button } from "../components/ui/button.tsx";
-import { Dialog } from "../components/ui/dialog.tsx";
-import { Input } from "../components/ui/input.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
@@ -104,7 +109,6 @@ import {
   useAccountCommands,
   useUpdateControls,
 } from "../features/account/hooks.ts";
-import { persistenceRecoveryErrorMessageId } from "../i18n/persistence-recovery.ts";
 import { Settings } from "./settings/Settings.tsx";
 import {
   LegacyImportNotice,
@@ -176,7 +180,7 @@ import {
   MediaLightbox,
   type MediaViewerTarget,
 } from "../components/MediaLightbox.tsx";
-import { TaskList, type TaskMenuAction } from "../features/tasks/TaskList.tsx";
+import { TaskList } from "../features/tasks/TaskList.tsx";
 import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
 import {
   TaskContent,
@@ -237,10 +241,6 @@ import {
   useHostCommandPending,
   useHostCommandsPending,
 } from "../services/react/host-command.ts";
-import {
-  isStaleHostCommand,
-  settledValue,
-} from "../services/react/settled-value.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -261,7 +261,6 @@ import type {
   TaskModelSelectionReason,
   TaskModelSelectionAvailability,
   ModelRef,
-  TaskSummary,
   WorkspaceView,
   FileReferenceView,
   FileTarget,
@@ -271,7 +270,6 @@ import type {
   AppSnapshot,
 } from "../contracts/contracts.ts";
 import { useI18n, type MessageId } from "../i18n/context.ts";
-import { taskActionBlockerMessageId } from "../i18n/formatters.ts";
 import {
   selectActiveTask,
   orderedProjects,
@@ -388,10 +386,6 @@ type LocalTaskSubmission = {
   reusableDraft?: boolean;
   inputSize?: import("../contracts/contracts.ts").InputSizeLimit;
 };
-import {
-  ArchiveNotice,
-  type ArchiveNoticeValue,
-} from "../features/tasks/ArchiveNotice.tsx";
 
 function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
   const target = taskPanelFileTarget(tab);
@@ -421,16 +415,6 @@ function AppContent() {
   const { locale, t } = useI18n();
   const inputRetryActions = useRef(new Set<string>());
   const [appState, dispatchApp] = useReducer(appReducer, initialAppState);
-  const [archivedQuery, setArchivedQuery] = useState("");
-  const [archiveNotice, setArchiveNotice] = useState<ArchiveNoticeValue | null>(
-    null,
-  );
-  const archiveNoticeId = useRef(0);
-  const deleteOpener = useRef<HTMLElement | null>(null);
-  const deleteCancel = useRef<HTMLButtonElement>(null);
-  const [taskArchiveErrors, setTaskArchiveErrors] = useState<
-    Record<string, string>
-  >({});
   // Where the person is (stores/navigation.ts). The navigation below writes
   // it, never while rendering.
   const {
@@ -450,17 +434,6 @@ function AppContent() {
 
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
-  const [renameEditor, setRenameEditor] = useState<{
-    taskId: string;
-    draft: string;
-    message: MessageId | null;
-  } | null>(null);
-  const renameInput = useRef<HTMLInputElement>(null);
-  const renameComposing = useRef(false);
-  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
-  const [deleteError, setDeleteError] = useState<MessageId | null>(null);
-  const deleteDialogRevision = useRef(0);
-  const confirmDelete = deleteTargetId !== null;
   const [fileChanges, setFileChanges] = useState<FileChangesUiState>({
     kind: "closed",
   });
@@ -538,9 +511,6 @@ function AppContent() {
   // through the committed view it waits for.
   const taskOperation = useHostCommand({ exclusive: true });
   const taskOperationPending = useHostCommandsPending();
-  // A Task list command's Host request: an answer of an older generation
-  // ends the command there, before any view is read for it.
-  const taskListRequest = useHostCommand();
   const reasoningEffort = useReasoningEffort();
   const {
     generation: bridgeGeneration,
@@ -843,12 +813,7 @@ function AppContent() {
   } = feedbackWriter;
   function resetFeedbackContext() {
     stopFeedbackController.current.reset();
-    setTaskArchiveErrors({});
-    setArchiveNotice(null);
-    setRenameEditor(null);
-    deleteDialogRevision.current++;
-    setDeleteTargetId(null);
-    setDeleteError(null);
+    taskList.startGeneration();
     submissionSessions.current.clear();
     setLocalSubmissions((entries) =>
       entries.map((entry) =>
@@ -911,15 +876,16 @@ function AppContent() {
   useEffect(() => {
     stopFeedbackController.current.observe(snapshot);
   }, [snapshot]);
-  const deleteTarget =
-    snapshot.taskIndex.find((task) => task.id === deleteTargetId) ?? null;
-  useEffect(() => {
-    if (snapshotLoaded && deleteTargetId && !deleteTarget)
-      setDeleteTargetId(null);
-  }, [snapshotLoaded, deleteTargetId, deleteTarget]);
-  const noticeTask = snapshot.taskIndex.find(
-    (task) => task.id === archiveNotice?.taskId,
-  );
+  // The Task list's commands, dialogs, archive notice and archived rows
+  // (features/tasks), provided to the views below with TaskListProvider.
+  const taskList = useTaskList({
+    snapshot,
+    snapshotLoaded,
+    feedback: feedbackWriter,
+    generationNow: hostConnection.generation,
+    // Navigation's own, below; called only once this render is done.
+    openTask: (taskId) => navigation.openTask(taskId),
+  });
   const newTaskApprovalMode =
     newTaskApprovalOverride ?? snapshot.permissions.defaultMode;
   const activeTask = useMemo(() => selectActiveTask(appState), [appState]);
@@ -1644,7 +1610,7 @@ function AppContent() {
     workbenchRoute: route === "workbench",
     settingsOpen,
     searchOpen,
-    modalOpen: confirmDelete,
+    modalOpen: taskList.deletion.open,
     taskStageExposed,
     documentAttention,
     bridgeAvailable: !bridgeUnavailable,
@@ -1654,25 +1620,6 @@ function AppContent() {
     (activeTask !== null && taskOperationPending(`task:${activeTask.id}`)) ||
     approvals.taskMutationPending(activeTask);
   const taskMutationDisabled = appMutationDisabled || taskMutationPending;
-  const renameTarget = renameEditor
-    ? snapshot.taskIndex.find((task) => task.id === renameEditor.taskId)
-    : null;
-  const renamePending = renameEditor
-    ? taskOperationPending(`task:${renameEditor.taskId}`)
-    : false;
-  useEffect(() => {
-    if (
-      renameEditor &&
-      (settingsOpen ||
-        route !== "workbench" ||
-        (snapshotLoaded &&
-          (!renameTarget ||
-            renameTarget.archived ||
-            renameTarget.historyReadOnly ||
-            renameTarget.deletionStatus === "deleting")))
-    )
-      setRenameEditor(null);
-  }, [renameEditor, renameTarget, settingsOpen, route, snapshotLoaded]);
   const inputContinuation = pendingInputContinuation(activeTask);
   const taskCanCompose =
     newTaskDraftActive || Boolean(activeTask?.inputAcceptance.available);
@@ -1872,7 +1819,7 @@ function AppContent() {
     route,
     settingsOpen,
     searchOpen,
-    confirmDelete,
+    confirmDelete: taskList.deletion.open,
     draft: composerDraft,
     draftHasContent: composerDraftHasContent,
     introduced: hostSettings.settings?.modelSetupIntroduced ?? true,
@@ -1930,7 +1877,7 @@ function AppContent() {
     dispatch: dispatchApp,
     composer,
     modelSetup,
-    renaming: renameEditor !== null,
+    renaming: taskList.rename.editor !== null,
     newTaskProjectId: initialNewTaskProjectId,
     leaveHandoff: () => {
       setHandoffId(null);
@@ -2320,41 +2267,6 @@ function AppContent() {
     setRightPanelOpen(true);
     if (taskPanel.activeTab) focusTaskPanelTab(taskPanel.activeTab.tabId);
   }
-  function closeDeleteConfirmation() {
-    deleteDialogRevision.current++;
-    setDeleteError(null);
-    const targetId = deleteTargetId;
-    setDeleteTargetId(null);
-    window.requestAnimationFrame(() => {
-      if (deleteOpener.current?.isConnected) {
-        deleteOpener.current.focus();
-        return;
-      }
-      const archivedRow = document.querySelector<HTMLElement>(
-        `[data-archived-task-id="${CSS.escape(targetId ?? "")}"] button`,
-      );
-      if (archivedRow) {
-        archivedRow.focus();
-        return;
-      }
-      const taskRow = document.querySelector<HTMLElement>(
-        `[data-task-id="${CSS.escape(targetId ?? "")}"]`,
-      );
-      if (taskRow) taskRow.focus();
-      else
-        document.querySelector<HTMLElement>("#settings-archived h2")?.focus();
-    });
-  }
-  function requestTaskDeletion(task: TaskSummary) {
-    if (task.deleteBlocker !== null) return;
-    deleteDialogRevision.current++;
-    setDeleteError(null);
-    deleteOpener.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    setDeleteTargetId(task.id);
-  }
   function setCancelPendingForTask(taskId: string, pending: boolean) {
     if (pending) cancelPendingTasks.current.add(taskId);
     else cancelPendingTasks.current.delete(taskId);
@@ -2504,108 +2416,6 @@ function AppContent() {
         workspaceId === automaticWorkspaceOptionId ? null : workspaceId,
     });
     window.requestAnimationFrame(() => composer.current?.focus());
-  }
-  async function changeTaskProject(
-    task: TaskSummary,
-    projectId: string | null,
-  ) {
-    if (
-      appMutationDisabled ||
-      task.archived ||
-      task.historyReadOnly ||
-      task.lifecycle !== "open" ||
-      task.deletionStatus === "deleting"
-    )
-      return;
-    const audience = { scope: "task" as const, taskId: task.id };
-    const token = beginOperationFeedback(`task:project:${task.id}`, audience);
-    const outcome = await taskListRequest.run(() =>
-      client.tasks.setProject(task.id, projectId),
-    );
-    if (outcome.kind === "settled") {
-      const result = outcome.value;
-      settleOperationFeedback(
-        token,
-        result.applied
-          ? null
-          : attentionStatus("task.project_change_failed", audience, {
-              diagnostic: result.reason,
-            }),
-      );
-    } else if (outcome.kind === "failed") {
-      const error = outcome.error;
-      await refreshSnapshot().catch(() => undefined);
-      const confirmed =
-        error instanceof BridgeCommandTimeoutError &&
-        snapshotStore.get()?.taskIndex.find((current) => current.id === task.id)
-          ?.projectId === projectId;
-      settleOperationFeedback(
-        token,
-        confirmed
-          ? null
-          : attentionStatus(
-              error instanceof BridgeCommandTimeoutError
-                ? "task.project_change_not_confirmed"
-                : "task.project_change_failed",
-              audience,
-              { diagnostic: errorText(error) },
-            ),
-      );
-      return;
-    } else {
-      // An answer of an older generation reads no view and shows nothing.
-      return;
-    }
-    await refreshSnapshot().catch(() => undefined);
-  }
-  async function setTaskPinned(task: TaskSummary, pinned: boolean) {
-    if (
-      appMutationDisabled ||
-      task.historyReadOnly ||
-      task.lifecycle !== "open" ||
-      task.deletionStatus === "deleting"
-    )
-      return;
-    const audience = { scope: "task" as const, taskId: task.id };
-    const token = beginOperationFeedback(`task:pin:${task.id}`, audience);
-    const outcome = await taskListRequest.run(() =>
-      client.tasks.setPinned(task.id, pinned),
-    );
-    if (outcome.kind === "settled") {
-      const result = outcome.value;
-      settleOperationFeedback(
-        token,
-        result.applied
-          ? null
-          : attentionStatus("task.pin_failed", audience, {
-              diagnostic: result.reason,
-            }),
-      );
-    } else if (outcome.kind === "failed") {
-      const error = outcome.error;
-      await refreshSnapshot().catch(() => undefined);
-      const confirmed =
-        error instanceof BridgeCommandTimeoutError &&
-        snapshotStore.get()?.taskIndex.find((current) => current.id === task.id)
-          ?.pinned === pinned;
-      settleOperationFeedback(
-        token,
-        confirmed
-          ? null
-          : attentionStatus(
-              error instanceof BridgeCommandTimeoutError
-                ? "task.pin_not_confirmed"
-                : "task.pin_failed",
-              audience,
-              { diagnostic: errorText(error) },
-            ),
-      );
-      return;
-    } else {
-      // An answer of an older generation reads no view and shows nothing.
-      return;
-    }
-    await refreshSnapshot().catch(() => undefined);
   }
   function rememberHandoff(draft: HandoffDraft) {
     draftStore.set(
@@ -3738,228 +3548,6 @@ function AppContent() {
         return;
     }
   }
-  function closeRenameDialog() {
-    if (renameEditor && !taskOperationPending(`task:${renameEditor.taskId}`)) {
-      setRenameEditor(null);
-    }
-  }
-  async function renameTask() {
-    const editor = renameEditor;
-    const task = editor
-      ? snapshotStore.get()?.taskIndex.find((task) => task.id === editor.taskId)
-      : null;
-    if (
-      !editor ||
-      !task ||
-      task.archived ||
-      task.historyReadOnly ||
-      task.deletionStatus === "deleting" ||
-      appMutationDisabled ||
-      renameComposing.current ||
-      !editor.draft.trim()
-    )
-      return;
-    const taskId = task.id;
-    await taskOperation.run(
-      async () => {
-        const outcome = await taskListRequest.run(() =>
-          client.tasks.rename(taskId, editor.draft.trim()),
-        );
-        if (outcome.kind === "settled") {
-          setRenameEditor((current) => (current === editor ? null : current));
-          await refreshCommittedView();
-          return;
-        }
-        // An answer of an older generation reads no view and shows nothing.
-        if (outcome.kind !== "failed") return;
-        if (await refreshAfterTimeout(outcome.error)) {
-          const confirmed =
-            snapshotStore.get()?.taskIndex.find((entry) => entry.id === taskId)
-              ?.title === editor.draft.trim();
-          setRenameEditor((current) =>
-            current !== editor
-              ? current
-              : confirmed
-                ? null
-                : { ...editor, message: "task.rename_unconfirmed" },
-          );
-          return;
-        }
-        await refreshSnapshot().catch(() => undefined);
-        setRenameEditor((current) =>
-          current === editor
-            ? { ...editor, message: "task.rename_failed" }
-            : current,
-        );
-      },
-      { key: `task:${taskId}` },
-    );
-  }
-  function publishArchiveResult(taskId: string, archived: boolean) {
-    const task = snapshotStore
-      .get()
-      ?.taskIndex.find((entry) => entry.id === taskId);
-    if (!task || task.archived !== archived) return;
-    if (archived)
-      setArchiveNotice({
-        id: ++archiveNoticeId.current,
-        taskId,
-        kind: "archived",
-      });
-    else
-      setArchiveNotice((current) =>
-        current?.taskId === taskId ? null : current,
-      );
-  }
-  async function setArchived(archived: boolean, task: TaskSummary) {
-    if (appMutationDisabled || task.archiveBlocker !== null) return;
-    const taskId = task.id;
-    const generation = bridgeGenerationRef.current;
-    const current = () => generation === bridgeGenerationRef.current;
-    await taskOperation.run(
-      async () => {
-        const feedbackToken = beginOperationFeedback(`task-archive:${taskId}`, {
-          scope: "task",
-          taskId,
-        });
-        setTaskArchiveErrors((current) => ({ ...current, [taskId]: "" }));
-        const outcome = await taskListRequest.run(() =>
-          client.tasks.archive(taskId, archived),
-        );
-        // An answer of an older generation shows nothing.
-        if (outcome.kind === "failed") {
-          const error = outcome.error;
-          if (await refreshAfterTimeout(error)) {
-            if (!current()) return;
-            publishArchiveResult(taskId, archived);
-            if (
-              snapshotStore.get()?.taskIndex.find((item) => item.id === taskId)
-                ?.archived !== archived
-            ) {
-              setTaskArchiveErrors((current) => ({
-                ...current,
-                [taskId]: t("task.archive_unconfirmed"),
-              }));
-              if (archived)
-                setArchiveNotice({
-                  id: ++archiveNoticeId.current,
-                  taskId,
-                  kind: "unconfirmed",
-                });
-            }
-            settleOperationFeedback(
-              feedbackToken,
-              quietStatus(
-                "task.archive_unconfirmed",
-                { scope: "task", taskId },
-                { diagnostic: errorText(error) },
-              ),
-              snapshot.securityEpoch,
-            );
-            return;
-          }
-          if (archived)
-            setArchiveNotice({
-              id: ++archiveNoticeId.current,
-              taskId,
-              kind: "failed",
-            });
-          await refreshSnapshot().catch(() => undefined);
-          if (!current()) return;
-          setTaskArchiveErrors((current) => ({
-            ...current,
-            [taskId]: t(
-              archived ? "task.archive_failed" : "task.restore_failed",
-            ),
-          }));
-          settleOperationFeedback(
-            feedbackToken,
-            quietStatus(
-              archived ? "task.archive_failed" : "task.restore_failed",
-              { scope: "task", taskId },
-              { diagnostic: errorText(error) },
-            ),
-            snapshot.securityEpoch,
-          );
-          return;
-        }
-        if (outcome.kind !== "settled") return;
-        await refreshCommittedView();
-        if (!current()) return;
-        publishArchiveResult(taskId, archived);
-        settleOperationFeedback(feedbackToken, null);
-      },
-      { key: `task:${taskId}` },
-    );
-  }
-  async function deleteTask(task = deleteTarget) {
-    if (!task || appMutationDisabled || task.deleteBlocker !== null) return;
-    const taskId = task.id;
-    await taskOperation.run(
-      async () => {
-        const feedbackToken = beginOperationFeedback(`task-delete:${taskId}`, {
-          scope: "task",
-          taskId,
-        });
-        const dialogRevision = deleteDialogRevision.current;
-        const generation = bridgeGenerationRef.current;
-        const current = () =>
-          generation === bridgeGenerationRef.current &&
-          dialogRevision === deleteDialogRevision.current;
-        setDeleteError(null);
-        const outcome = await taskListRequest.run(() =>
-          client.tasks.delete(taskId),
-        );
-        if (outcome.kind === "settled") {
-          if (current()) setDeleteTargetId(null);
-          settleOperationFeedback(feedbackToken, null);
-          await refreshCommittedView();
-          return;
-        }
-        // An answer of an older generation reads no view and shows nothing.
-        if (outcome.kind !== "failed") return;
-        const error = outcome.error;
-        if (await refreshAfterTimeout(error)) {
-          if (current()) setDeleteError("task.delete_unconfirmed");
-          settleOperationFeedback(
-            feedbackToken,
-            quietStatus(
-              "task.delete_unconfirmed",
-              { scope: "task", taskId },
-              { diagnostic: errorText(error) },
-            ),
-            snapshot.securityEpoch,
-          );
-          return;
-        }
-        await refreshSnapshot().catch(() => undefined);
-        if (current()) setDeleteError("task.delete_failed");
-        settleOperationFeedback(
-          feedbackToken,
-          quietStatus(
-            "task.delete_failed",
-            { scope: "task", taskId },
-            { diagnostic: errorText(error) },
-          ),
-          snapshot.securityEpoch,
-        );
-      },
-      { key: `task:${taskId}` },
-    );
-  }
-  function handleTaskAction(task: TaskSummary, action: TaskMenuAction) {
-    if (action === "rename") {
-      renameComposing.current = false;
-      navigation.openTask(task.id);
-      setRenameEditor({ taskId: task.id, draft: task.title, message: null });
-      return;
-    }
-    if (action === "archive") {
-      void setArchived(!task.archived, task);
-      return;
-    }
-    requestTaskDeletion(task);
-  }
   const fileReferenceAudience = attachmentAudience.current;
   const fileReferenceAllowed =
     taskCanCompose &&
@@ -4149,11 +3737,6 @@ function AppContent() {
     }
     focusPreparedInput();
   }
-  async function refreshAfterTimeout(error: unknown) {
-    if (!(error instanceof BridgeCommandTimeoutError)) return false;
-    await refreshCommittedView();
-    return true;
-  }
   const connectionShellStatus = statuses.entries.connection;
   const connectionFailure = connectionFailurePresentation(
     connectionShellStatus,
@@ -4341,16 +3924,6 @@ function AppContent() {
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
   const modelsCatalogFeedback = statuses.entries["models:catalog"];
-  function renderProjectFeedback(task: TaskSummary) {
-    const entry = [`task:project:${task.id}`, `task:pin:${task.id}`]
-      .map((key) => statuses.entries[key])
-      .find((value) => value?.tone === "attention" && !value.dismissed);
-    return entry ? (
-      <p role="status" className="task-list-empty">
-        {t(entry.id, entry.values)}
-      </p>
-    ) : null;
-  }
   const historyTaskId = newTaskDraftActive ? null : activeTask?.id;
   function composerHistoryIsCurrent() {
     const latest = snapshotStore.get();
@@ -5229,56 +4802,10 @@ function AppContent() {
                     />
                   ) : (
                     <>
-                      {snapshot.capabilities.taskHistoryPersistenceHealth !==
-                        "ready" &&
-                        snapshot.capabilities.taskHistoryPersistenceHealth !==
-                          "degraded" &&
-                        snapshot.capabilities.taskHistoryPersistenceHealth !==
-                          "unavailable" && (
-                          <ConfirmationNotice
-                            className="task-persistence-error"
-                            message={t(
-                              `task.persistence.${snapshot.capabilities.taskHistoryPersistenceHealth}`,
-                            )}
-                            detail={t("persistence.recovery.original_retained")}
-                            actionLabel={t("persistence.recovery.action")}
-                            dialogTitle={t("persistence.recovery.task.title")}
-                            dialogDescription={t(
-                              "persistence.recovery.task.body",
-                            )}
-                            cancelLabel={t("persistence.recovery.cancel")}
-                            confirmLabel={t("persistence.recovery.confirm")}
-                            pendingLabel={t("persistence.recovery.running")}
-                            failureMessage={t("persistence.recovery.failed")}
-                            actionAvailable={
-                              snapshot.capabilities.taskHistoryRecoveryAvailable
-                            }
-                            disabled={bridgeUnavailable}
-                            onConfirm={async () => {
-                              let result;
-                              try {
-                                result = await settledValue(
-                                  taskListRequest.run(() =>
-                                    client.tasks.recoverHistory(
-                                      snapshot.revision,
-                                    ),
-                                  ),
-                                );
-                              } catch (error) {
-                                // An older generation's answer shows nothing.
-                                if (isStaleHostCommand(error)) return undefined;
-                                throw error;
-                              }
-                              return result.outcome === "recovered"
-                                ? null
-                                : t(
-                                    persistenceRecoveryErrorMessageId(
-                                      result.outcome,
-                                    ),
-                                  );
-                            }}
-                          />
-                        )}
+                      <TaskHistoryRecovery
+                        capabilities={snapshot.capabilities}
+                        revision={snapshot.revision}
+                      />
                       <TaskList
                         key={bridgeGeneration}
                         tasks={navigableTaskItems}
@@ -5291,12 +4818,14 @@ function AppContent() {
                           navigation.openTask(id);
                           dismissDrawer();
                         }}
-                        onTaskAction={handleTaskAction}
-                        onSetProject={changeTaskProject}
+                        onTaskAction={taskList.act}
+                        onSetProject={taskList.setProject}
                         onSetTaskPinned={(task, pinned) =>
-                          void setTaskPinned(task, pinned)
+                          void taskList.setPinned(task, pinned)
                         }
-                        renderProjectFeedback={renderProjectFeedback}
+                        renderProjectFeedback={(task) => (
+                          <TaskProjectFeedback task={task} />
+                        )}
                         onAddProject={() => void workspaceChoices.addProject()}
                         addProjectNotice={<AddProjectNotice />}
                         renderWorkspaceHeading={(workspace, heading) => (
@@ -5494,18 +5023,6 @@ function AppContent() {
             updateControls={updateControls}
             webLink={markdownWebLink}
             onOpenExternalLink={openExternalLink}
-            archive={{
-              query: archivedQuery,
-              pending: Object.fromEntries(
-                snapshot.taskIndex
-                  .filter((task) => taskOperationPending(`task:${task.id}`))
-                  .map((task) => [`task:${task.id}`, "pending"]),
-              ),
-              errors: taskArchiveErrors,
-              onQuery: setArchivedQuery,
-              onRestore: (task) => void setArchived(false, task),
-              onDelete: requestTaskDeletion,
-            }}
           />
         ) : null
       }
@@ -5791,188 +5308,15 @@ function AppContent() {
         }
       />
 
-      {archiveNotice && (
-        <ArchiveNotice
-          key={archiveNotice.id}
-          notice={archiveNotice}
-          disabled={
-            bridgeUnavailable ||
-            !noticeTask ||
-            !noticeTask.archived ||
-            noticeTask.archiveBlocker !== null ||
-            taskOperationPending(`task:${noticeTask.id}`)
-          }
-          onDismiss={() => setArchiveNotice(null)}
-          onUndo={() => {
-            const taskId = archiveNotice.taskId;
-            const task = snapshotStore
-              .get()
-              ?.taskIndex.find((entry) => entry.id === taskId);
-            if (!task?.archived) return;
-            void setArchived(false, task).then(() =>
-              window.requestAnimationFrame(() => {
-                if (activeTaskIdRef.current === taskId)
-                  composer.current?.focus();
-                else
-                  document
-                    .querySelector<HTMLElement>(
-                      `[data-task-id="${CSS.escape(taskId)}"]`,
-                    )
-                    ?.focus();
-              }),
-            );
-          }}
-        />
-      )}
-      <Dialog.Root
-        open={renameEditor !== null}
-        onOpenChange={(open) => !open && closeRenameDialog()}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop />
-          <Dialog.Popup
-            initialFocus={() => {
-              renameInput.current?.select();
-              return renameInput.current ?? false;
-            }}
-          >
-            <Dialog.Title>{t("task.rename_title")}</Dialog.Title>
-            <form
-              className="grid gap-4"
-              aria-busy={renamePending}
-              onSubmit={(event) => {
-                event.preventDefault();
-                void renameTask();
-              }}
-            >
-              <div className="grid gap-2">
-                <label htmlFor="task-rename-name" className="text-sm">
-                  {t("task.rename_name")}
-                </label>
-                <Input
-                  id="task-rename-name"
-                  ref={renameInput}
-                  maxLength={120}
-                  value={renameEditor?.draft ?? ""}
-                  disabled={renamePending}
-                  aria-describedby={
-                    renameEditor?.message ? "task-rename-error" : undefined
-                  }
-                  onChange={(event) => {
-                    const draft = event.target.value;
-                    setRenameEditor((current) =>
-                      current ? { ...current, draft, message: null } : current,
-                    );
-                  }}
-                  onCompositionStart={() => {
-                    renameComposing.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    renameComposing.current = false;
-                  }}
-                  onKeyDown={(event) => {
-                    if (
-                      (event.key === "Enter" || event.key === "Escape") &&
-                      (renameComposing.current || event.nativeEvent.isComposing)
-                    ) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                    }
-                  }}
-                />
-              </div>
-              {renameEditor?.message && (
-                <p
-                  id="task-rename-error"
-                  role="alert"
-                  className="text-sm text-(--ui-content-error)"
-                >
-                  {t(renameEditor.message)}
-                </p>
-              )}
-              <div className="flex justify-end gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  disabled={renamePending}
-                  onClick={closeRenameDialog}
-                >
-                  {t("common.cancel")}
-                </Button>
-                <Button
-                  type="submit"
-                  disabled={
-                    renamePending ||
-                    appMutationDisabled ||
-                    !renameEditor?.draft.trim()
-                  }
-                >
-                  {t(renamePending ? "common.saving" : "common.save")}
-                </Button>
-              </div>
-            </form>
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
-      {deleteTarget && (
-        <AlertDialog.Root
-          open={confirmDelete}
-          onOpenChange={(open) => !open && closeDeleteConfirmation()}
-        >
-          <AlertDialog.Portal>
-            <AlertDialog.Backdrop />
-            <AlertDialog.Popup
-              initialFocus={() => deleteCancel.current ?? false}
-            >
-              <AlertDialog.Title id="task-delete-title">
-                {t("task.delete_confirm_title", { title: deleteTarget.title })}
-              </AlertDialog.Title>
-              <AlertDialog.Description id="task-delete-description">
-                {t("task.delete_confirm_body")}
-              </AlertDialog.Description>
-              {deleteError && <p role="alert">{t(deleteError)}</p>}
-              <div className="delete-confirmation-actions">
-                <Button
-                  autoFocus
-                  type="button"
-                  variant="secondary"
-                  size="md"
-                  ref={deleteCancel}
-                  onClick={closeDeleteConfirmation}
-                >
-                  {t("common.cancel")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="danger"
-                  size="md"
-                  disabled={
-                    appMutationDisabled ||
-                    taskOperationPending(`task:${deleteTarget.id}`) ||
-                    deleteTarget.deleteBlocker !== null
-                  }
-                  title={
-                    deleteTarget.deleteBlocker
-                      ? t(
-                          taskActionBlockerMessageId(
-                            deleteTarget.deleteBlocker,
-                          ),
-                        )
-                      : undefined
-                  }
-                  onClick={() => void deleteTask()}
-                >
-                  {t(
-                    deleteTarget.activeOperation
-                      ? "task.stop_and_delete"
-                      : "task.delete",
-                  )}
-                </Button>
-              </div>
-            </AlertDialog.Popup>
-          </AlertDialog.Portal>
-        </AlertDialog.Root>
-      )}
+      <TaskArchiveNotice
+        focusComposer={(taskId) => {
+          if (activeTaskIdRef.current !== taskId) return false;
+          composer.current?.focus();
+          return true;
+        }}
+      />
+      <TaskRenameDialog />
+      <TaskDeleteDialog />
       <MediaLightbox
         target={attachmentViewer}
         load={loadAttachmentPreview}
@@ -5990,10 +5334,12 @@ function AppContent() {
   );
   return (
     <NavigationProvider value={navigation.actions}>
-      <FileMenuProvider value={fileMenuHandler}>
-        {shell}
-        {feedbackDialog}
-      </FileMenuProvider>
+      <TaskListProvider value={taskList}>
+        <FileMenuProvider value={fileMenuHandler}>
+          {shell}
+          {feedbackDialog}
+        </FileMenuProvider>
+      </TaskListProvider>
     </NavigationProvider>
   );
 }
