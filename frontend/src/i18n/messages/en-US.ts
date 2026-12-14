@@ -445,16 +445,18 @@ export const enUS = {
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
   "report.privacy_note":
-    "The report includes the MetaWork version, system details and MetaWork's logs. The logs contain no conversation, file paths or keys. Your conversation is only sent if you attach it below.",
+    "The report includes your MetaWork version, system details and logs. Standard logs exclude conversations, file paths and keys.",
+  "report.session_note":
+    "The conversation includes tool inputs and outputs. It’s sent only after you preview and confirm.",
   "report.detail_logs_note":
     "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
   "report.description_label": "Description",
   "report.description_placeholder":
-    "What happened, or what would you like to see?",
+    "What happened, or what would you like to see? (required)",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach the conversation of “{title}”",
+  "report.attach_session": "Attach the full conversation for “{title}”",
   "report.preparing": "Preparing…",
-  "report.preview": "Preview",
+  "report.preview": "Preview conversation",
   "report.send": "Send",
   "report.sending": "Sending…",
   "report.preview_description":
@@ -464,9 +466,9 @@ export const enUS = {
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
   "report.upload_session": "Upload",
-  "report.confirm_title": "Upload this conversation?",
+  "report.confirm_title": "Upload the full conversation?",
   "report.confirm_description":
-    "The conversation, including tool input and output, will be sent to Metask to investigate this report.",
+    "Metask will receive the entire conversation for this task, including tool inputs and outputs, to investigate the issue.",
   "report.confirm_upload": "Upload",
   "report.retry": "Try again",
   "report.copy_id": "Copy report number",

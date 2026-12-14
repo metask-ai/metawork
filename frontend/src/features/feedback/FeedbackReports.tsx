@@ -240,8 +240,13 @@ function FeedbackDialog({
   const { locale, t } = useI18n();
   const sessions = request.sessions ?? [];
   const [description, setDescription] = useState("");
-  // No session is attached unless the user chooses one.
-  const [session, setSession] = useState<string | null>(null);
+  const [session, setSession] = useState<string | null>(
+    request.kind === "error" &&
+      request.taskId &&
+      sessions.includes(request.taskId)
+      ? request.taskId
+      : null,
+  );
   const [detailLogs, setDetailLogs] = useState(false);
   const [step, setStep] = useState<Step>({ kind: "compose" });
   const [confirming, setConfirming] = useState(false);
@@ -340,7 +345,15 @@ function FeedbackDialog({
           {(step.kind === "compose" || step.kind === "preparing") && (
             <>
               <Dialog.Description>
+                {request.errorSummary && (
+                  <span className="mb-2 block text-(--ui-content-primary)">
+                    {request.errorSummary}
+                  </span>
+                )}
                 {t("report.privacy_note")}
+                {session !== null && (
+                  <span className="block">{t("report.session_note")}</span>
+                )}
               </Dialog.Description>
               {detailLogs && (
                 <p className="text-sm text-(--ui-content-muted)">
@@ -349,6 +362,7 @@ function FeedbackDialog({
               )}
               <Textarea
                 aria-label={t("report.description_label")}
+                required={descriptionRequired}
                 placeholder={t(
                   descriptionRequired
                     ? "report.description_placeholder"
@@ -398,6 +412,7 @@ function FeedbackDialog({
                   {t("common.cancel")}
                 </Button>
                 <Button
+                  className="disabled:opacity-50"
                   disabled={!ready || busy}
                   onClick={() => void prepare()}
                 >

@@ -181,6 +181,7 @@ import { TaskWorkspace } from "../features/tasks/NewTaskView.tsx";
 import {
   TaskContent,
   createTaskReadingMemory,
+  taskProblemRequest,
 } from "../features/tasks/TaskContent.tsx";
 import {
   useNewTaskDrafts,
@@ -4195,6 +4196,9 @@ function AppContent() {
                 : currentTaskState.kind === "outcome"
                   ? t(`outcome.${currentTaskState.value}`)
                   : t("task.ready");
+  const connectorName = (namespace: string) =>
+    snapshot.mcp?.servers.find((server) => server.namespace === namespace)
+      ?.displayName ?? null;
   const activeTaskTitle = activeTask
     ? activeTask.title || t("task.item", { id: activeTask.id })
     : selectedTaskSummary?.title ||
@@ -4921,17 +4925,9 @@ function AppContent() {
                 title={t("report.report_problem")}
                 disabled={bridgeUnavailable}
                 onClick={() =>
-                  feedback.open({
-                    kind: "bug",
-                    model: activeTask.binding.model,
-                    sessions: [activeTask.id],
-                    taskId: activeTask.id,
-                    // The Run going now, or else the latest one shown.
-                    runId:
-                      activeTask.currentRunId !== "0"
-                        ? activeTask.currentRunId
-                        : activeTask.runs.at(-1)?.id,
-                  })
+                  feedback.open(
+                    taskProblemRequest(activeTask, t, connectorName),
+                  )
                 }
               >
                 <Icon name="report" />
@@ -5685,11 +5681,7 @@ function AppContent() {
                 onEditInput={editRunInput}
                 onOpenSettings={navigation.openSettings}
                 onOpenConnectors={() => navigation.openAppPage("mcp")}
-                connectorName={(namespace) =>
-                  snapshot.mcp?.servers.find(
-                    (server) => server.namespace === namespace,
-                  )?.displayName ?? null
-                }
+                connectorName={connectorName}
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,

@@ -386,18 +386,20 @@ export const zhCN: Record<MessageId, string> = {
   "report.report_problem": "反馈问题",
   "report.report_error": "反馈此错误",
   "report.title.suggestion": "反馈建议",
-  "report.title.error": "反馈错误",
+  "report.title.error": "报告错误",
   "report.title.bug": "反馈问题",
   "report.privacy_note":
-    "报告会带上 MetaWork 版本、系统信息和运行日志。日志不含对话内容、文件路径和密钥。只有在下方勾选附上时，才会发送对话内容。",
+    "报告包含 MetaWork 版本、系统信息和运行日志。常规日志不含对话内容、文件路径或密钥。",
+  "report.session_note": "会话包含工具的输入和输出，预览并确认后才会发送。",
   "report.detail_logs_note":
     "日志中有详细诊断记录，可能含有文件路径和外部服务返回的原文。",
   "report.description_label": "描述",
-  "report.description_placeholder": "遇到了什么问题，或者希望有什么改进？",
+  "report.description_placeholder":
+    "遇到了什么问题，或者希望有什么改进？（必填）",
   "report.description_optional": "补充说明（可选）",
-  "report.attach_session": "附上任务「{title}」的会话",
+  "report.attach_session": "附上「{title}」的完整会话",
   "report.preparing": "正在准备…",
-  "report.preview": "预览",
+  "report.preview": "预览会话",
   "report.send": "发送",
   "report.sending": "正在发送…",
   "report.preview_description":
@@ -407,9 +409,9 @@ export const zhCN: Record<MessageId, string> = {
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
   "report.upload_session": "上传",
-  "report.confirm_title": "确认上传这段会话？",
+  "report.confirm_title": "确认上传完整会话？",
   "report.confirm_description":
-    "会话内容（包括工具的输入和输出）将发送给 Metask，用于排查这条反馈。",
+    "此任务的全部对话（包括工具的输入和输出）将发送给 Metask，用于排查问题。",
   "report.confirm_upload": "确认上传",
   "report.retry": "重试",
   "report.copy_id": "复制报告编号",

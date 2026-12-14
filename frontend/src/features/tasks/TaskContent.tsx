@@ -1,5 +1,8 @@
 import { useEventCallback } from "../../components/ui/useEventCallback.ts";
-import type { FeedbackRequest } from "../../contracts/feedback.ts";
+import {
+  runDiagnostics,
+  type FeedbackRequest,
+} from "../../contracts/feedback.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
 import { RunFiles } from "./RunFiles.tsx";
@@ -331,6 +334,40 @@ function terminalNoticeLabel(
       })
     : terminalLabel;
 }
+
+/** Capture the target when the dialog opens. Never reach past a newer Run. */
+export function taskProblemRequest(
+  task: TaskView,
+  t: I18nValue["t"],
+  connectorName?: (namespace: string) => string | null,
+): FeedbackRequest {
+  const currentRunId =
+    task.currentRunId !== "0" ? task.currentRunId : undefined;
+  const last = currentRunId ? undefined : task.runs.at(-1);
+  const target = {
+    sessions: [task.id],
+    taskId: task.id,
+    runId: currentRunId ?? last?.id,
+  };
+  if (last?.phase !== "failed" || !last.terminal)
+    return { ...target, kind: "bug", model: task.binding.model };
+
+  // A supplemental model error must not replace the primary failure.
+  const { cause } = last.terminal;
+  const modelDiagnostics =
+    cause === "provider_failure" ? runDiagnostics(last) : undefined;
+  return {
+    ...target,
+    kind: "error",
+    errorSummary: terminalNoticeLabel(last, t, connectorName),
+    model: last.execution.model,
+    diagnostics: modelDiagnostics ?? {
+      source: "run",
+      category: cause ?? undefined,
+    },
+  };
+}
+
 function outcomeState(
   outcome: RunOutcome,
 ): "completed" | "stopped" | "failed" | "interrupted" {

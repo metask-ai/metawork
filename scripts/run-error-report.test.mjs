@@ -86,6 +86,9 @@ const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
+const { taskProblemRequest } = await vite.ssrLoadModule(
+  "/src/features/tasks/TaskContent.tsx",
+);
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -305,16 +308,98 @@ test("automatic reports turned off in an older release stay off: the choice reac
   );
 });
 
-test("a problem reported from the title bar starts with no session attached and names the Task and its Run", async (ctx) => {
+test("the title bar reports only the latest failure and keeps its primary cause", () => {
+  const task = structuredClone(fixture.tasks[0]);
+  const run = task.runs[0];
+  const request = () =>
+    taskProblemRequest(task, (id, values) => translate("zh-CN", id, values));
+  task.currentRunId = "0";
+  task.binding.model = "new-model";
+  run.phase = "failed";
+  run.terminal = { outcome: "failed", cause: "tool_failure", modelError };
+  const failure = request();
+  assert.equal(failure.kind, "error");
+  assert.equal(failure.errorSummary, translate("zh-CN", "cause.tool_failure"));
+  assert.equal(failure.model, run.execution.model);
+  assert.deepEqual(failure.diagnostics, {
+    source: "run",
+    category: "tool_failure",
+  });
+
+  task.currentRunId = "8";
+  assert.equal(request().runId, "8");
+  assert.equal(request().kind, "bug");
+  assert.equal(request().diagnostics, undefined);
+  task.currentRunId = "0";
+  task.runs.push({
+    ...run,
+    id: "8",
+    phase: "completed",
+    terminal: { outcome: "completed" },
+  });
+  assert.equal(request().kind, "bug");
+  assert.equal(request().errorSummary, undefined);
+});
+
+test("unchecking the conversation lets the user send an error without text or a transcript", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const app = await renderApp(ctx);
+  await app.open("Failed task");
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  const attach = dialog.getByRole("checkbox");
+  assert.equal(attach.getAttribute("aria-checked"), "true");
+  await app.user.click(attach);
+  assert.equal(attach.getAttribute("aria-checked"), "false");
+  assert.equal(
+    dialog.queryByText(translate("en-US", "report.session_note")),
+    null,
+  );
+  const send = dialog.getByRole("button", { name: "Send" });
+  assert.equal(send.disabled, false);
+  assert.equal(dialog.queryAllByRole("radio").length, 0);
+  assert.equal(dialog.getByRole("textbox").required, false);
+  assert.equal(dialog.getByRole("textbox").value, "");
+  assert.equal(
+    dialog.getByRole("textbox").placeholder,
+    translate("en-US", "report.description_optional"),
+  );
+  assert.ok(
+    dialog.getByText(
+      translate("en-US", "run.model_error.category.invalid_request"),
+    ),
+  );
+  await app.user.click(send);
+  assert.equal(app.sent.length, 1);
+  const [report] = app.sent;
+  assert.equal(report.kind, "error");
+  assert.equal(report.description, "");
+  assert.equal("errorSummary" in report, false);
+  assert.equal(report.taskId, "3");
+  assert.equal(report.runId, "7");
+  assert.equal(report.model, fixture.tasks[0].runs[0].execution.model);
+  assert.equal(report.diagnostics.source, "run");
+  assert.equal(report.diagnostics.category, "invalid_request");
+  assert.equal(report.diagnostics.requestId, modelError.requestId);
+  assert.equal("message" in report.diagnostics, false);
+  assert.equal(report.transcript, undefined);
+  assert.equal(report.automatic, undefined);
+});
+
+test("run details also preselect the conversation and allow sending just a description", async (ctx) => {
   const app = await renderApp(ctx);
   await app.open("Failed task");
   await waitFor(() => assert.equal(app.sent.length, 1));
+  await app.user.click(screen.getByRole("button", { name: "Run actions" }));
   await app.user.click(
-    screen.getByRole("button", {
-      name: translate("en-US", "report.report_problem"),
-    }),
+    await screen.findByRole("menuitem", { name: "View run details" }),
   );
-  const dialog = await screen.findByRole("dialog");
+  await app.user.click(
+    await screen.findByRole("button", { name: "Report this error" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Report an error" });
   assert.equal(
     dialog.textContent.includes(translate("en-US", "report.privacy_note")),
     true,
@@ -323,25 +408,72 @@ test("a problem reported from the title bar starts with no session attached and 
     dialog.textContent.includes(translate("en-US", "report.detail_logs_note")),
     false,
   );
-  assert.equal(
-    within(dialog).getByRole("checkbox").getAttribute("aria-checked"),
-    "false",
-  );
-  await app.user.type(
-    within(dialog).getByRole("textbox"),
-    "It edited the wrong file",
-  );
+  const attach = within(dialog).getByRole("checkbox");
+  assert.equal(attach.getAttribute("aria-checked"), "true");
+  await app.user.click(attach);
+  await app.user.type(within(dialog).getByRole("textbox"), "Failed twice");
   await app.user.click(
     within(dialog).getByRole("button", {
       name: translate("en-US", "report.send"),
     }),
   );
   await waitFor(() => assert.equal(app.sent.length, 2));
-  assert.equal(app.sent[1].kind, "bug");
+  assert.equal(app.sent[1].kind, "error");
+  assert.equal(app.sent[1].description, "Failed twice");
+  assert.equal(app.sent[1].diagnostics.requestId, modelError.requestId);
   assert.equal(app.sent[1].taskId, "3");
   assert.equal(app.sent[1].runId, "7");
   assert.equal(app.sent[1].transcript, undefined);
   assert.equal(app.sent[1].automatic, undefined);
+});
+
+test("the title bar preselects the conversation but waits for preview and confirmation", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const app = await renderApp(ctx);
+  await app.open("Failed task");
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  const attach = dialog.getByRole("checkbox", {
+    name: /full conversation for “Failed task”/,
+  });
+  assert.equal(attach.getAttribute("aria-checked"), "true");
+  assert.ok(dialog.getByText(translate("en-US", "report.session_note")));
+  assert.equal(app.sent.length, 0);
+  await app.user.click(
+    dialog.getByRole("button", { name: "Preview conversation" }),
+  );
+  await app.user.click(await dialog.findByRole("button", { name: "Upload" }));
+  const confirm = within(await screen.findByRole("alertdialog"));
+  assert.equal(app.sent.length, 0);
+  await app.user.click(confirm.getByRole("button", { name: "Upload" }));
+  assert.equal(app.sent.length, 1);
+  assert.equal(app.sent[0].kind, "error");
+  assert.equal(app.sent[0].description, "");
+  assert.ok(app.sent[0].transcript);
+});
+
+test("a task with no failure still needs a description", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.open("Other task");
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  assert.equal(dialog.queryAllByRole("radio").length, 0);
+  assert.equal(
+    dialog.getByRole("checkbox").getAttribute("aria-checked"),
+    "false",
+  );
+  const send = dialog.getByRole("button", { name: "Send" });
+  assert.equal(dialog.getByRole("textbox").required, true);
+  await app.user.type(dialog.getByRole("textbox"), "  ");
+  assert.equal(send.disabled, true);
+  await app.user.type(dialog.getByRole("textbox"), "Wrong result");
+  await app.user.click(send);
+  assert.equal(app.sent[0].kind, "bug");
+  assert.equal(app.sent[0].diagnostics, undefined);
 });
 
 test("the report dialog says when the logs hold detailed diagnostics", async (ctx) => {
