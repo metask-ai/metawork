@@ -1934,6 +1934,16 @@ function AppContent() {
     searchButton,
     taskStage,
   });
+  // What global search shows (features/search).
+  const search = useGlobalSearch({
+    open: searchOpen,
+    snapshot,
+    generation: bridgeGeneration,
+    route,
+    activeTaskId: appState.activeTaskId,
+    openTask: navigation.openTask,
+    showResult: navigation.showSearchResult,
+  });
   const [quickModelOwner, setQuickModelOwner] = useState<string | null>(null);
   const modelOwner =
     route === "workbench" &&
@@ -1951,16 +1961,6 @@ function AppContent() {
     setQuickModelOwner(null);
     navigation.openSettings("models", composerModelTrigger.current);
   }
-  // What global search shows (features/search).
-  const search = useGlobalSearch({
-    open: searchOpen,
-    snapshot,
-    generation: bridgeGeneration,
-    route,
-    activeTaskId: appState.activeTaskId,
-    openTask: navigation.openTask,
-    showResult: navigation.showSearchResult,
-  });
   function runModelSetupAction(action: ModelSetupAction) {
     switch (action) {
       case "start":
