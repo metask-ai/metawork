@@ -6,7 +6,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- 首次创作 Office 文件时的下载确认：新增 Host 工具 `LoadOfficeDependencies`，只报告 Office Python 组件的状态，固定规则里单独放行，不发审批、不经自动审核；答案在准备一轮时冻结。组件未就绪且这一轮有人回答时，发起的那一轮下方出现 Office 卡片，所有审批模式下都由用户点击下载；就绪后「继续」按界面语言提交一句固定消息，同一请求只继续一次。请求只在内存。新增 Bridge 命令 `metawork.office.answerRequest` 与快照字段 `context.officeComponent`、`taskPage.officeRequest`。
+
 ### Changed
+
+- 执行链路修订号从 14 升到 15：新增回调 `office_dependencies`。Session 注册 7 个 Host 工具，Host 固定规则新增一条放行；旧版本的 checkpoint 首次恢复时，Core 会话授权失效一次。
 
 - `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
 - `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。

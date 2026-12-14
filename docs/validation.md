@@ -812,4 +812,6 @@ Windows 工作区文件树证据（`git show 6018338e203aa8550473ecea735aedbce4f
 
 运行 `zig build test-office-component` 验证用户确认、并发、取消、摘要失败、磁盘空间不足及崩溃清理。将 `METAWORK_OFFICE_INPUT_DIR` 指向按锁校验的原文件目录，可实测安装、冷启动修复和生产 Shell 跨重启读取旧代次。
 
+任务内的首次创作确认运行 `zig build test-office-request`，纳入 Native test graph：当前 canonical Core、本机 Provider fixture、Product Control 与 Application 的组件安装器一起运行，等待只经 Control 的唤醒计数。不设 `METAWORK_OFFICE_INPUT_DIR` 时覆盖定时任务的一轮得到 `unattended` 且不出卡片、手动模式下工具不发审批、拒绝后卡片消失且不下载也不继续；设置后另覆盖默认自动审核下首轮得到 `awaiting_confirmation`、点击前零传输、点击下载后真实安装、就绪后连点继续只进一条输入、第二轮拿到存在的解释器路径。卡片的渲染、按钮与连接代次由 `scripts/office-request.test.mjs` 验证，Task 的请求规则、Control 的交接与投影由各自的单元测试验证。
+
 真实安装的代次用其解释器执行 `-I -B scripts/office-component/smoke.py`，记录实际架构、扩展加载及三种格式的新建、修改和重开结果。区分正式站命中与上游回退；应用升级而输入摘要不变时应能在零传输下恢复同一代次。

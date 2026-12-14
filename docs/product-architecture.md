@@ -306,6 +306,16 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 取消和退出应用会立即结束正在运行的子进程。
 
+作业以就绪结束时报告它核验的代次名：恢复报告已发布的代次，复用报告完整校验过的代次，安装报告刚发布的代次。Product 的 Runtime 只在就绪期间持有这个代次名，任何作业开始或以其他结果结束时丢弃。Product Control 经 Application 交出的 `office_component.Jobs` 端口运行 Runtime 开始的作业，并按代次名取解释器的绝对路径；Installer 只回答它最近收取的作业核验过的代次，其他代次名一律没有路径。Task 卡片上可做的动作由组件决定（`Runtime.offers`）：照状态允许的动作，但不提供重装，取消只针对安装作业，不取消启动校验。
+
+##### 首次创作的下载确认
+
+`LoadOfficeDependencies` 的答案在 Product 准备一轮的 Office 效果时冻结（`src/product/control/file_readers.zig`）：组件就绪时为解释器绝对路径与组件版本，否则为阶段与原因，并按这一轮的 `permission_interaction` 记下是否有人回答。回调线程只读这份冻结值，不碰 Product 状态，不等主线程。冻结值可能过时（本轮期间组件在别处装好）：模型拿到的是未就绪，卡片显示的是实时状态，多一次点击，不出错。有人回答且未就绪时，回调把 `(task, run)` 非阻塞地放进 Control 持有的交接信箱（`control/office_handoff.zig`）并唤醒主线程；拿不到锁或信箱已满就丢弃，模型仍得到状态。
+
+请求属于 Task（`src/product/task/office_request.zig`），只在内存：哪一轮发起，状态为未答复、已拒绝或已继续。Control 在每次生命周期 pass 排空信箱，把请求交给 Task；Task 只为最新一轮保留请求，同一轮再次发起不改变已有答复。请求有效的条件由 Task 判断：是最新一轮的、未答复，Task 打开、未归档、未在删除，且没有等待中的输入；新消息、归档、删除使它立即失效。拒绝要求组件不在忙。继续要求组件就绪、发起的那一轮正常完成、Task 空闲；Task 在同一步里把 Renderer 给出的句子当作普通输入接收（与发送消息相同的检查，操作以该轮命名）并标为已继续，接收失败时状态不变，所以第二次继续看到的是已继续。组件的事实（是否就绪、是否在忙）由 Control 按值交给 Task。
+
+用户的答复经 `metawork.office.answerRequest` 进入 Control：下载、修复、取消先由 Task 回答请求是否仍有效，再由组件按用户看到的 revision 决定是否接受，Control 只运行组件开始的作业；没有 Application 端口时不接受。Control 发布 `context.officeComponent`（组件状态与卡片可做的动作）和 `taskPage.officeRequest`（Task 按自己状态算出的卡片）；进度变化只使 context 块失效，阶段变化使全部块失效。应用重启不恢复请求，也不重放输入。
+
 #### 内置 Office Skill
 
 普通 Office 读取由 Product 冻结本轮授权的附件原件和 Workspace 文件范围，Application 在 worker 上有界读取 OOXML 部件。创作依赖和 Skill 状态不影响读取。

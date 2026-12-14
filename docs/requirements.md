@@ -278,7 +278,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 审批和回答必须绑定 Task、Run 和请求标识，拒绝过期或重复响应；
 - 同步等待必须支持 deadline、用户取消、Task close 和 Application shutdown 唤醒；
 - 同步等待区间发生 Host/Core crash 后，Run 标记 `interrupted`，工具不得自动执行；
-- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。它们和其他读取一样送进判断，普通路径直接放行。该规则不进入用户设置或永久授权界面。用户在卡片上选择的「记住」存在 MetaWork 的历史里，不再依赖 checkpoint。Host 固定规则（包括上面这两项放行，以及数据目录的写入拒绝）变化后，旧 checkpoint 里的 Core 会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
+- `ViewImage` 与 `ReadOffice` 是 Host 固定的只读工具。它们和其他读取一样送进判断，普通路径直接放行。该规则不进入用户设置或永久授权界面。`LoadOfficeDependencies` 是 Host 固定的查询工具，只报告 Office Python 组件的状态，不接受路径、URL 或命令，也不开始下载；固定规则里单独放行它，任何审批模式下都不发审批、不经自动审核。用户在卡片上选择的「记住」存在 MetaWork 的历史里，不再依赖 checkpoint。Host 固定规则（包括上面这两项放行，以及数据目录的写入拒绝）变化后，旧 checkpoint 里的 Core 会话授权会失效一次，下一次相同操作重新审批，审批卡显示「恢复时部分会话规则已失效」。
 - 文本模型收到图片原件引用，可按需请同服务的视觉模型描述图片。用户可只发一张图，再切换模型继续对话。处理过程给出文件名和实际视觉模型，所属 Run 的用量包含视觉请求消耗的 token。
 - 当前产品不创建、管理或展示跨 Session 持久权限规则；AgentCore candidate 只能形成当前 Session scope choice，不得被 Renderer 显示成永久授权，也不得被 Host 复制成平行规则存储；
 - async pending、跨重启 pending request 恢复和 subagent suspend 不属于当前产品范围。
@@ -492,3 +492,10 @@ Windows 支持 x86_64 与 arm64，统一使用 [AgentCore ABI 合同](agentcore-
 ## 按需安装的 Office Python 组件
 
 应用管理四个目标各自锁定的 CPython 解释器与文档库，无需用户安装系统 Python、配置 PATH 或提权。组件独立于应用安装包发布。[发布流程](release.md#office-python-组件)
+
+组件没有设置页入口，唯一入口是任务内的首次创作确认：
+- 模型调用 `LoadOfficeDependencies` 查询组件。就绪时得到解释器的绝对路径和组件版本；未就绪时得到组件状态，然后停下，由用户在卡片上决定。
+- 未就绪且这一轮有人可以回答时，发起查询的那一轮下方出现 Office 卡片，说明组件版本、Python 版本、下载量和安装后占用。所有审批模式下都要用户点「下载」才开始下载，模型的工具调用本身从不下载。下载中可以取消；失败或损坏时说明原因，可以重试或修复；用户也可以选「暂不下载」。卡片不提供重装，也没有组件管理页。
+- 组件就绪后卡片提供「继续」：按界面语言提交一句固定的用户消息（中文「我已同意下载 Office 组件，请继续完成 Office 任务。」，英文「I approved the Office component download. Continue the Office task.」），Task 把它当作普通输入，开始新的一轮。同一个请求只能继续一次，连点只进一条消息。
+- 用户发了新消息、归档或删除 Task 后请求立即失效。请求只在内存里，应用重启后卡片不再出现，用户再提一次需求即可。
+- 定时任务的一轮无人回答：组件未就绪时工具直接返回「无人值守」，不出卡片，由模型在回复里说明。未处理的 Office 请求不计入导航的「等你确认」。
