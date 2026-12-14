@@ -20838,8 +20838,10 @@ test "approval unknown commit is read back by the writer without retrying or qua
         const task = control.testTask(3).?;
         _ = commitTerminal(&task.durable.runs[0].?, .completed, .completed, null, .reusable, "", false);
         finalizeTestTerminalEvents(&control);
-        _ = try control.setApprovalMode(3, .auto_review, task.durable.binding_epoch, 1);
+        // Admission queues the mode commit at once: configure its outcome
+        // first, so the worker's read of it cannot race this test.
         history.result = .outcome_unknown;
+        _ = try control.setApprovalMode(3, .auto_review, task.durable.binding_epoch, 1);
         for (0..2000) |_| {
             control.syncLifecycle();
             if (task.approval_change.?.phase == .outcome_unknown) break;
@@ -26577,12 +26579,10 @@ test "approval shutdown settles joined history outcomes before releasing Task re
         const revision = try control.setApprovalMode(3, .auto_review, task.durable.binding_epoch, 1);
         try std.testing.expectEqual(@as(u64, 2), revision);
         try std.testing.expectEqual(run_id, task.runtime.active_run_id);
-        // Observed admission stops at mode_commit with no queued job. Assert
-        // that exact precondition before advancing the single enqueue step;
-        // this synchronization cannot reap an existing completion.
+        // Admission takes the change on to its mode commit and queues that
+        // history job before it returns: no later pass has to come for it.
+        // Nothing below reaps the job's completion.
         try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
-        for (control.task_runtime.approval_jobs) |entry| try std.testing.expect(entry == null);
-        _ = control.history_writer.syncApproval();
         const pending = pending: {
             for (control.task_runtime.approval_jobs) |entry| if (entry) |slot| {
                 if (slot.recipient.taskId() == 3) break :pending slot.job;

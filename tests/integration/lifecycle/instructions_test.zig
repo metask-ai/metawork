@@ -144,8 +144,12 @@ const Rig = struct {
     checkpoints: task_api.checkpoint_store.FileStore,
     automatic_root: control_api.AutomaticWorkspaceRoot,
     control: control_api.Runtime,
+    /// Control's change notifications and the Agent's event readiness: the
+    /// waits below run a pass for each, and only for each.
+    wakes: f.ControlWakes = .{},
 
     fn init(self: *Rig) !void {
+        self.wakes = .{};
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try self.tmp.dir.createDirPath(io, "home" ++ sep ++ ".metawork");
@@ -164,7 +168,10 @@ const Rig = struct {
         defer allocator.free(target_path);
         self.provider = try Provider.start(self.trace, target_path);
         errdefer self.provider.deinit();
-        self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{ .max_sessions = 2 });
+        self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
+            .max_sessions = 2,
+            .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = f.ControlWakes.eventReady },
+        });
         errdefer {
             self.runtime.shutdown() catch unreachable;
             self.runtime.deinit();
@@ -182,6 +189,7 @@ const Rig = struct {
         self.automatic_root = try control_api.AutomaticWorkspaceRoot.open(io, allocator, automatic);
         errdefer self.automatic_root.deinit();
         var configuration = f.productControlConfiguration();
+        configuration.change_notifier = .{ .context = &self.wakes, .wake = f.ControlWakes.changed };
         configuration.directories.canonical_user_home = self.home;
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
         configuration.completion_factory = .{ .create_fn = FixtureReviewer.create };
@@ -234,11 +242,11 @@ const Rig = struct {
     fn run(self: *Rig, task_id: u64, text: []const u8) !Request {
         const run_id = try f.runPreparedTask(&self.control, task_id, .{ .text = text });
         const task = self.control.testTask(task_id).?;
-        for (0..20_000) |_| {
+        var settled = self.wakes.begin();
+        while (true) : (try settled.next()) {
             try self.turn();
             if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-        } else return error.RunDidNotSettle;
+        }
         const record = state.findRun(task.durable.runs, run_id).?;
         try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(record).?.outcome);
         return self.request(text);
@@ -256,38 +264,42 @@ const Rig = struct {
         });
         const task_id = try self.control.runScheduledTaskNow(id, 1);
         const task = self.control.testTask(task_id).?;
-        for (0..20_000) |_| {
+        var settled = self.wakes.begin();
+        while (true) : (try settled.next()) {
             try self.turn();
             if (task.durable.runs.len != 0) if (task.durable.runs[0]) |*record|
                 if (state.productTerminalFacts(record) != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-        } else return error.RunDidNotSettle;
+        }
         try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(&task.durable.runs[0].?).?.outcome);
         return task_id;
     }
 
+    /// Answers, as the user would, each request Product puts in front of
+    /// the user: the one its pass adopted and left to a person. The Agent
+    /// raises a request before Product adopts it, and Product answers a
+    /// routine read itself at adoption, so a request read straight from the
+    /// Session may be one nobody is ever asked about.
     fn probeMutation(self: *Rig, task_id: u64, text: []const u8, deny_manually: bool) !bool {
         const run_id = try f.runPreparedTask(&self.control, task_id, .{ .text = text });
         const task = self.control.testTask(task_id).?;
         var prompted = false;
-        var answered: ?u64 = null;
-        for (0..20_000) |_| {
+        var answered: u64 = 0;
+        var settled = self.wakes.begin();
+        while (true) : (try settled.next()) {
             try self.turn();
-            if (deny_manually and task.runtime.hasAttachedSession()) {
+            const request_id = task.runtime.pending_ui_request_id;
+            if (deny_manually and request_id != 0 and request_id != answered) {
                 var access = try task.runtime.acquireAccess();
                 defer access.deinit();
-                if (access.pendingUiObservation()) |pending| {
-                    if (answered != pending.request_id) {
-                        var request_bytes = try access.copyPendingUiRequest(allocator);
-                        defer request_bytes.deinit();
-                        var parsed_pending = try f.lifecycle.decodePermissionRequest(allocator, request_bytes.json);
-                        defer parsed_pending.deinit();
-                        const read = std.mem.eql(u8, parsed_pending.value().tool.name, "Read");
-                        prompted = prompted or !read;
-                        try self.control.respondUi(task_id, run_id, pending.request_id, .{ .permission = if (read) .allow_once else .deny_once });
-                        answered = pending.request_id;
-                    }
-                }
+                var request_bytes = try access.copyPendingUiRequest(allocator);
+                defer request_bytes.deinit();
+                try std.testing.expectEqual(request_id, request_bytes.request_id);
+                var parsed_pending = try f.lifecycle.decodePermissionRequest(allocator, request_bytes.json);
+                defer parsed_pending.deinit();
+                const read = std.mem.eql(u8, parsed_pending.value().tool.name, "Read");
+                prompted = prompted or !read;
+                try self.control.respondUi(task_id, run_id, request_id, .{ .permission = if (read) .allow_once else .deny_once });
+                answered = request_id;
             }
             if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
                 const run_record = state.findRun(task.durable.runs, run_id).?;
@@ -299,9 +311,7 @@ const Rig = struct {
                 }
                 return prompted;
             }
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         }
-        return error.RunDidNotSettle;
     }
 
     /// The last request whose latest user text carried `text`.
@@ -330,17 +340,17 @@ const Rig = struct {
     fn restore(self: *Rig, task_id: u64) !void {
         const task = self.control.testTask(task_id).?;
         try std.testing.expect(try control_api.TestSupport.retryTaskSessionClose(&self.control, task_id));
-        for (0..20_000) |_| {
+        var detached = self.wakes.begin();
+        while (true) : (try detached.next()) {
             try self.turn();
             if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-        } else return error.DetachDidNotSettle;
+        }
         _ = try self.control.restoreTaskConversation(task_id, task.durable.binding_epoch);
-        for (0..20_000) |_| {
+        var restored = self.wakes.begin();
+        while (true) : (try restored.next()) {
             try self.turn();
             if (task.runtime.attached() != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-        } else return error.RestoreDidNotSettle;
+        }
     }
 };
 

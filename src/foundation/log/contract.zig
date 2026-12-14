@@ -96,6 +96,7 @@ pub const Event = enum {
     @"task.compact_finished",
     @"task.recovery_started",
     @"task.recovery_finished",
+    @"task.approval_steps_exhausted",
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",

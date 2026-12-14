@@ -2289,61 +2289,127 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// The most steps one call takes for one Task's change. A step that goes
+    /// on moves the change to a later phase and `recovering` never goes on
+    /// (see `advanceApprovalChange`), so the longest chain, `waiting` to
+    /// `mode_commit` to `recovering`, is three steps; one step per phase
+    /// leaves room without letting a broken step spin the main thread.
+    pub const approval_steps_limit = @typeInfo(@FieldType(task_state.ApprovalChange, "phase")).@"enum".fields.len;
+
     pub fn advanceApprovalChanges(self: *Runtime, effects: ApprovalEffects) bool {
         var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             changed = finishPermissionVerification(task) or changed;
-            const change = task.approval_change orelse continue;
-            // A lost execution RPC has no history token to read. The link
-            // owner settles that Run before recovering the committed profile.
-            if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
-                self.failApprovalChange(task.durable.id, .outcome_unknown, true);
-                changed = true;
-                continue;
-            }
-            if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) continue;
-            if (effects.shutting_down) continue;
-            switch (change.phase) {
-                .waiting, .recovering => switch (self.advanceApprovalAttachment(task.durable.id)) {
-                    .wait => {},
-                    .changed => changed = true,
-                    .detached => changed = self.advanceDetachedApprovalRecovery(task.durable.id, effects.recovery) or changed,
-                    .detach => {
-                        _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
-                            error.CloseInProgress => {},
-                            else => self.failApprovalRecovery(task.durable.id),
-                        };
+            // A step that leaves the change in a phase this call can act on
+            // takes the next step now. Nothing in flight would wake Control
+            // for it, so a later pass might not come.
+            var steps: usize = 0;
+            while (true) : (steps += 1) {
+                if (steps == approval_steps_limit) {
+                    // Only a step that goes back can get here. Leave the
+                    // change to a later pass, as before steps went on, and
+                    // say so: the app no longer moves it on its own.
+                    self.recordApprovalStepsExhausted(task, steps);
+                    break;
+                }
+                switch (self.advanceApprovalChange(task, effects)) {
+                    .unchanged => break,
+                    .waits => {
                         changed = true;
+                        break;
                     },
-                    .checkpoint => |baseline_confirmed| {
-                        const resources = effects.operation_fn(effects.context).worker.checkpoint;
-                        self.queueApprovalCheckpoint(task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
-                            if (err == error.QueueFull) continue;
-                            self.rejectApprovalChange(effects, task.durable.id, .checkpoint_failed, false);
-                        };
-                        changed = true;
-                    },
-                },
-                .baseline_commit, .mode_commit => {
-                    if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
-                        closeStarted(task)) continue;
-                    var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
-                        self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                        changed = true;
-                        continue;
-                    };
-                    self.queueApprovalHistory(task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
-                        candidate.deinit();
-                        if (err == error.QueueFull) continue;
-                        self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                    };
-                    changed = true;
-                },
-                .baseline_export, .mutation_export, .outcome_unknown => {},
+                    .continues => changed = true,
+                }
             }
         }
         return changed;
+    }
+
+    fn recordApprovalStepsExhausted(self: *Runtime, task: *const task_state.Task, steps: usize) void {
+        const sink = self.log_sink orelse return;
+        const change = task.approval_change orelse return;
+        sink.record(.@"error", .@"task.approval_steps_exhausted", .{
+            .task_id = task.durable.id,
+            .phase = change.phase,
+            .steps = steps,
+            .origin = log.Origin.internal,
+        });
+    }
+
+    const ApprovalStep = enum {
+        /// Nothing to do now: the change waits on a job, a close, a restore,
+        /// the Core, the history writer, a person, or there is none.
+        unchanged,
+        /// Changed, and now waits on work that wakes Control when it is
+        /// done, or ended.
+        waits,
+        /// Changed into a phase the next step can act on at once.
+        continues,
+    };
+
+    /// One step of a Task's approval change. It goes on (`.continues`)
+    /// only forward: `outcome_unknown` to `recovering` once the Core is
+    /// idle; `waiting` to `mode_commit` or `outcome_unknown` through the
+    /// attachment; `waiting` (its checkpoint) or a commit phase to
+    /// `recovering` when queueing or capture failed and a restore is
+    /// required. From `recovering` it detaches, restores, waits or ends.
+    fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, effects: ApprovalEffects) ApprovalStep {
+        const change = task.approval_change orelse return .unchanged;
+        // A lost execution RPC has no history token to read. The link
+        // owner settles that Run before recovering the committed profile.
+        if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
+            self.failApprovalChange(task.durable.id, .outcome_unknown, true);
+            return approvalStepAfterChange(task);
+        }
+        if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) return .unchanged;
+        if (effects.shutting_down) return .unchanged;
+        switch (change.phase) {
+            .waiting, .recovering => switch (self.advanceApprovalAttachment(task.durable.id)) {
+                .wait => return .unchanged,
+                // A mode to commit or a recovery to take is the next step's.
+                .changed => return approvalStepAfterChange(task),
+                .detached => return if (self.advanceDetachedApprovalRecovery(task.durable.id, effects.recovery)) .waits else .unchanged,
+                .detach => {
+                    _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
+                        error.CloseInProgress => {},
+                        else => self.failApprovalRecovery(task.durable.id),
+                    };
+                    return .waits;
+                },
+                .checkpoint => |baseline_confirmed| {
+                    const resources = effects.operation_fn(effects.context).worker.checkpoint;
+                    self.queueApprovalCheckpoint(task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
+                        if (err == error.QueueFull) return .unchanged;
+                        self.rejectApprovalChange(effects, task.durable.id, .checkpoint_failed, false);
+                        return approvalStepAfterChange(task);
+                    };
+                    return .waits;
+                },
+            },
+            .baseline_commit, .mode_commit => {
+                if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
+                    closeStarted(task)) return .unchanged;
+                var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
+                    self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+                    return approvalStepAfterChange(task);
+                };
+                self.queueApprovalHistory(task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
+                    candidate.deinit();
+                    if (err == error.QueueFull) return .unchanged;
+                    self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+                    return approvalStepAfterChange(task);
+                };
+                return .waits;
+            },
+            .baseline_export, .mutation_export, .outcome_unknown => return .unchanged,
+        }
+    }
+
+    /// An ended change waits on nothing; one that goes on may be in a phase
+    /// the next step can act on, such as a mode to commit or a recovery.
+    fn approvalStepAfterChange(task: *const task_state.Task) ApprovalStep {
+        return if (task.approval_change == null) .waits else .continues;
     }
 
     pub fn searchRevision(self: *const Runtime) u64 {
@@ -12611,6 +12677,109 @@ test "archive abandons failed direct deletion only after admission" {
     try std.testing.expect(try runtime.setArchived(1, true));
     try std.testing.expectEqual(task_deletion.State.idle, task.deletion);
     try std.testing.expect(task.durable.archived);
+}
+
+/// Approval effects whose history capture always fails.
+const ApprovalStepProbe = struct {
+    captures: usize = 0,
+    starts: usize = 0,
+
+    /// Past this many captures the history reads as blocked, so a call whose
+    /// steps go round still returns and the counts fail the test.
+    const escape = 64;
+
+    fn effects(self: *ApprovalStepProbe) Runtime.ApprovalEffects {
+        return .{
+            .context = self,
+            // No step here queues a job: a capture that fails comes first.
+            .executor = undefined,
+            .notifier = .{ .notify_fn = notify },
+            .persistence = .{},
+            .recovery = .{ .context = self, .start_fn = start, .mcp_apply_pending_fn = applyPending },
+            .shutting_down = false,
+            .operation_fn = operation,
+            .history_blocked_fn = blocked,
+            .capture_history_fn = capture,
+            .projection_finished_fn = projectionFinished,
+            .history_health_fn = health,
+            .publish_fn = publish,
+            .retire_fn = retire,
+        };
+    }
+
+    fn of(context: *anyopaque) *ApprovalStepProbe {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn notify(_: ?*anyopaque) bool {
+        return true;
+    }
+
+    fn start(context: *anyopaque, _: u64, _: u64, _: u64) Runtime.ApprovalRecoveryOutcome {
+        of(context).starts += 1;
+        return .{ .waiting = .mcp_apply };
+    }
+
+    fn applyPending(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn operation(_: *anyopaque) OperationEffects {
+        unreachable;
+    }
+
+    fn blocked(context: *anyopaque) bool {
+        return of(context).captures >= escape;
+    }
+
+    fn capture(context: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
+        of(context).captures += 1;
+        return error.TaskStoreEncodeFailed;
+    }
+
+    fn projectionFinished(_: *anyopaque, _: Runtime.ApprovalProjectionCompletion) void {
+        unreachable;
+    }
+
+    fn health(_: *anyopaque, _: Runtime.ApprovalHistoryHealth, _: task_persistence.FailureOrigin) void {}
+
+    fn publish(_: *anyopaque) void {
+        unreachable;
+    }
+
+    fn retire(_: *anyopaque, _: checkpoint_store.Identity) void {
+        unreachable;
+    }
+};
+
+test "an approval change whose history capture keeps failing ends or waits after one capture" {
+    // Without a live Run the change fails; with one it must restore the
+    // committed mode, so it goes on to a recovery, which waits here.
+    for ([_]?u64{ null, 7 }) |live_run_id| {
+        var runtime = try Runtime.init(std.testing.allocator, 1);
+        defer runtime.deinitStorage();
+        var task_fixture = testModelIntentTask();
+        runtime.tasks[0] = &task_fixture;
+        defer runtime.tasks[0] = null;
+        var records: log.testing.Records = .{ .only = .@"task.approval_steps_exhausted" };
+        runtime.log_sink = records.sink();
+        const task = runtime.find(1).?;
+        task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit, .live_run_id = live_run_id };
+        var probe: ApprovalStepProbe = .{};
+        try std.testing.expect(runtime.advanceApprovalChanges(probe.effects()));
+        try std.testing.expectEqual(@as(usize, 1), probe.captures);
+        try std.testing.expectEqual(@as(usize, 0), records.count);
+        if (live_run_id == null) {
+            try std.testing.expect(task.approval_change == null);
+            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+            try std.testing.expectEqual(.persistence_failed, task.approval_result.?.reason.?);
+            try std.testing.expectEqual(@as(usize, 0), probe.starts);
+        } else {
+            try std.testing.expectEqual(.recovering, task.approval_change.?.phase);
+            try std.testing.expect(task.approval_change.?.recovery_wait != null);
+            try std.testing.expectEqual(@as(usize, 1), probe.starts);
+        }
+    }
 }
 
 test "Run execution reclamation waits for every publication and lease then preserves history" {

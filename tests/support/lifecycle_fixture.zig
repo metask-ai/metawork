@@ -697,6 +697,8 @@ pub const FakeCore = struct {
     completion_controlled: bool = false,
     completion_entered: bool = false,
     allow_completion: bool = false,
+    /// A controlled restore entering also ends this wait: see `Reached`.
+    reached_wakes: ?*std.atomic.Value(u32) = null,
 
     pub fn lock(self: *FakeCore) void {
         self.mutex.lockUncancelable(fixtureIo());
@@ -708,6 +710,18 @@ pub const FakeCore = struct {
 
     pub fn reset(self: *FakeCore) void {
         self.* = .{};
+    }
+
+    /// A controlled restore entering also ends `wake_wait`'s `next`, as
+    /// `Reached.alsoEnds` does; `reset` forgets it.
+    pub fn restoreEnteredAlsoEnds(self: *FakeCore, wake_wait: *const WakeWait) void {
+        self.lock();
+        defer self.unlock();
+        self.reached_wakes = wake_wait.count;
+    }
+
+    fn noteReachedLocked(self: *FakeCore) void {
+        if (self.reached_wakes) |count| countWake(count);
     }
 
     pub fn setNextPlan(self: *FakeCore, plan: Plan) void {
@@ -1909,6 +1923,7 @@ pub fn sessionRestore(
     if (fake_core.restore_controlled and !fake_core.restore_after_create) {
         fake_core.restore_controlled = false;
         fake_core.restore_entered = true;
+        fake_core.noteReachedLocked();
         fake_core.checkpoint_condition.broadcast(fixtureIo());
         while (!fake_core.allow_restore)
             fake_core.checkpoint_condition.waitUncancelable(fixtureIo(), &fake_core.mutex);
@@ -2015,6 +2030,7 @@ pub fn sessionRestore(
         if (fake_core.restore_controlled and fake_core.restore_after_create) {
             fake_core.restore_controlled = false;
             fake_core.restore_entered = true;
+            fake_core.noteReachedLocked();
             fake_core.checkpoint_condition.broadcast(fixtureIo());
             while (!fake_core.allow_restore)
                 fake_core.checkpoint_condition.waitUncancelable(fixtureIo(), &fake_core.mutex);
@@ -3858,7 +3874,8 @@ pub const TestCompositionLimits = struct {
     per_session_control_reserved_capacity: ?usize = null,
     max_event_bytes: ?usize = null,
     max_ui_response_bytes: ?usize = null,
-    event_ready_notifier: ?lifecycle.EventReadyNotifier = null,
+    /// Counted in `default_wakes` unless a test wires its own.
+    event_ready_notifier: ?lifecycle.EventReadyNotifier = .{ .context = &default_wakes, .notify_fn = ControlWakes.eventReady },
 
     pub fn hostLimits(self: @This()) lifecycle.Limits {
         var limits = lifecycle.Limits{ .max_sessions = self.max_sessions };
@@ -4070,7 +4087,7 @@ pub fn createTestRuntime(limits: lifecycle.Limits) !*lifecycle.Runtime {
 /// `var wait = wakes.begin(); while (true) : (try wait.next()) { pass; if (done) break; }`,
 /// with `begin` before the first pass.
 pub const WakeWait = struct {
-    count: *const std.atomic.Value(u32),
+    count: *std.atomic.Value(u32),
     /// Wakes a `LifecycleWakeLoop` holds that no pass has drained yet.
     undrained: ?*const std.atomic.Value(usize) = null,
     /// Wakes counted before the pass that just ran began.
@@ -4103,7 +4120,7 @@ fn countWake(count: *std.atomic.Value(u32)) void {
     fixtureIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
 }
 
-fn beginWait(count: *const std.atomic.Value(u32), undrained: ?*const std.atomic.Value(usize)) WakeWait {
+fn beginWait(count: *std.atomic.Value(u32), undrained: ?*const std.atomic.Value(usize)) WakeWait {
     return .{
         .count = count,
         .undrained = undrained,
@@ -4118,11 +4135,15 @@ fn beginWait(count: *const std.atomic.Value(u32), undrained: ?*const std.atomic.
 /// `event_ready_notifier`.
 pub const ControlWakes = struct {
     count: std.atomic.Value(u32) = .init(0),
+    /// A test's own observer of Control's change notifications. It runs
+    /// before the wake is counted, so a wait that wakes sees what it recorded.
+    also: ?product_control.ChangeNotifier = null,
 
     pub fn changed(context: ?*anyopaque) bool {
         const self: *ControlWakes = @ptrCast(@alignCast(context.?));
+        const result = if (self.also) |observer| observer.notify() else true;
         countWake(&self.count);
-        return true;
+        return result;
     }
 
     pub fn eventReady(context: ?*anyopaque) lifecycle.EventReadyNotification {
@@ -4136,12 +4157,49 @@ pub const ControlWakes = struct {
     }
 };
 
+/// A point a test fake reaches on a worker thread, such as entering a call it
+/// then blocks in. Product Control gets no wake for it, so the test waits on
+/// the fake: `wait` blocks until the point is reached. A loop that has to run
+/// Control's passes until a worker gets there registers its wait with
+/// `alsoEnds` first, so reaching the point also ends that `WakeWait.next`.
+pub const Reached = struct {
+    state: std.atomic.Value(u32) = .init(0),
+    wakes: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
+
+    pub fn mark(self: *Reached) void {
+        self.state.store(1, .seq_cst);
+        fixtureIo().futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        if (self.wakes.load(.seq_cst)) |count| countWake(count);
+    }
+
+    pub fn isMarked(self: *const Reached) bool {
+        return self.state.load(.seq_cst) != 0;
+    }
+
+    /// Reaching this point also ends `wake_wait`'s `next`. Call it before
+    /// the loop checks `isMarked` the first time.
+    pub fn alsoEnds(self: *Reached, wake_wait: *const WakeWait) void {
+        self.wakes.store(wake_wait.count, .seq_cst);
+    }
+
+    pub fn wait(self: *const Reached) error{NotReachedBeforeDeadline}!void {
+        const deadline: std.Io.Clock.Timestamp = .fromNow(fixtureIo(), WakeWait.limit);
+        while (!self.isMarked()) {
+            if (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.gte, deadline))
+                return error.NotReachedBeforeDeadline;
+            fixtureIo().futexWaitTimeout(u32, &self.state.raw, 0, .{ .deadline = deadline }) catch {};
+        }
+    }
+};
+
 /// Models native wake queuing and the Agent coordinator's separate coalescing
 /// flag. Every delivered effects_wake drains Product exactly once.
 pub const LifecycleWakeLoop = struct {
     pending: std.atomic.Value(usize) = .init(0),
     agent_pending: std.atomic.Value(bool) = .init(false),
-    /// Every wake delivered, for `begin`.
+    /// Every wake delivered, and every Agent event readiness even when it
+    /// coalesces, for `begin`: a helper that drains the Agent's events
+    /// itself never clears the coalescing flag.
     delivered: std.atomic.Value(u32) = .init(0),
 
     pub fn wake(context: ?*anyopaque) bool {
@@ -4166,7 +4224,10 @@ pub const LifecycleWakeLoop = struct {
 
     pub fn agentWake(context: ?*anyopaque) lifecycle.EventReadyNotification {
         const self: *@This() = @ptrCast(@alignCast(context.?));
-        if (self.agent_pending.swap(true, .acq_rel)) return .already_pending;
+        if (self.agent_pending.swap(true, .acq_rel)) {
+            countWake(&self.delivered);
+            return .already_pending;
+        }
         _ = wake(context);
         return .scheduled;
     }
@@ -4179,8 +4240,31 @@ pub const LifecycleWakeLoop = struct {
     }
 };
 
+/// Its change notifier is counted in `default_wakes`, like the Agent's
+/// event readiness in a default `createTestComposition`.
 pub fn productControlConfiguration() product_control.Configuration {
-    return .{};
+    return .{ .change_notifier = default_change_notifier };
+}
+
+/// For a configuration a test writes out in full.
+pub const default_change_notifier: product_control.ChangeNotifier = .{ .context = &default_wakes, .wake = ControlWakes.changed };
+
+/// The wakes `productControlConfiguration` and `createTestComposition` count
+/// unless a test wires its own counter. Tests in one process run one at a
+/// time; a wake a previous test's worker sends late only costs a pass.
+pub var default_wakes: ControlWakes = .{};
+
+/// Begins a wait on what wakes `control`: the counter its change notifier
+/// feeds, which the composition's event readiness must feed too. For a
+/// helper whose passes are `control.drainAgentEvents` and need no test
+/// state: a `LifecycleWakeLoop`'s queued wakes do not end it.
+pub fn beginControlWait(control: *const product_control.Runtime) WakeWait {
+    const notifier = control.change_notifier;
+    if (notifier.wake == &ControlWakes.changed)
+        return @as(*ControlWakes, @ptrCast(@alignCast(notifier.context.?))).begin();
+    if (notifier.wake == &LifecycleWakeLoop.wake)
+        return @as(*LifecycleWakeLoop, @ptrCast(@alignCast(notifier.context.?))).beginWithoutPasses();
+    @panic("a wait on Product Control needs its wakes counted: wire ControlWakes or LifecycleWakeLoop");
 }
 
 pub fn installProductControlExecution(
@@ -4217,13 +4301,12 @@ pub fn waitProductControlSnapshot(
     needle: []const u8,
 ) !void {
     var output: [512 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         try control.drainAgentEvents();
         const snapshot = try control.writeAggregateFixture(&output);
         if (std.mem.indexOf(u8, snapshot, needle) != null) return;
-        std.Thread.yield() catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 pub fn closeOnThread(session: *lifecycle.Session) void {
