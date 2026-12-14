@@ -445,6 +445,8 @@ pub fn build(b: *std.Build) void {
     addMcpHttpTests(b, test_modules, bundle.link_libc);
     const envelope_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-agent-mcp-envelope", .root_module = test_modules.agent_mcp_envelope }));
     b.step("test-mcp-envelope", "Run bounded MCP routing tests").dependOn(&envelope_tests.step);
+    const tool_observation_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-agent-mcp-tool-observation", .root_module = test_modules.agent_mcp_tool_observation }));
+    b.step("test-mcp-tool-observation", "Run the tests of what MCP listings declare of their tools").dependOn(&tool_observation_tests.step);
     addMcpRuntimeTests(b, test_modules, bundle.link_libc);
     addMcpCatalogTests(b, test_modules, bundle.link_libc);
     artifacts.tests.step.dependOn(addMcpConfigurationTests(b, test_modules, bundle.link_libc));
@@ -457,11 +459,6 @@ pub fn build(b: *std.Build) void {
     addMcpOauthTests(b, test_modules, bundle.link_libc);
     addMcpAppTests(b, test_modules, bundle.link_libc);
     addProductControlMcpTests(b, test_modules, bundle.link_libc);
-    artifacts.tests.step.dependOn(addMcpInteropTests(
-        b,
-        test_modules,
-        bundle.link_libc,
-    ));
     const module_tests = [_]struct {
         name: []const u8,
         root_module: *std.Build.Module,
@@ -497,6 +494,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-automation-enabled", .root_module = test_modules.automation_enabled },
         .{ .name = "metawork-bridge", .root_module = test_modules.bridge },
         .{ .name = "metawork-agent-mcp-connector", .root_module = test_modules.agent_mcp_connector },
+        .{ .name = "metawork-agent-mcp-tool-observation", .root_module = test_modules.agent_mcp_tool_observation },
         .{ .name = "metawork-agent-model-binding", .root_module = test_modules.agent_model_binding },
         .{ .name = "metawork-agent-completion", .root_module = test_modules.agent_completion },
         .{ .name = "metawork-product-permission-review", .root_module = test_modules.product_permission_review },
@@ -1046,6 +1044,7 @@ pub fn build(b: *std.Build) void {
         .root_module = execution_link_fixture_module,
     });
     artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
+    artifacts.tests.step.dependOn(addMcpInteropTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     const install_execution_link_fixture = b.addInstallArtifact(execution_link_fixture, .{});
     const execution_link_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/execution_link_test.zig"),
@@ -1370,6 +1369,7 @@ const WiredModules = struct {
     agent_checkpoint: *std.Build.Module,
     agent_provider_probe: *std.Build.Module,
     agent_mcp_connector: *std.Build.Module,
+    agent_mcp_tool_observation: *std.Build.Module,
     agent_mcp_catalog: *std.Build.Module,
     agent_mcp_http_protocol: *std.Build.Module,
     agent_mcp_envelope: *std.Build.Module,
@@ -1816,11 +1816,14 @@ fn addMcpInteropTests(
     b: *std.Build,
     modules: WiredModules,
     link_libc: bool,
+    execution_fixture: std.Build.LazyPath,
 ) *std.Build.Step {
     const node_path = b.findProgram(&.{"node"}, &.{}) catch
         @panic("Node.js is required for deterministic MCP interoperability tests");
     const fixture_options = b.addOptions();
     fixture_options.addOption([]const u8, "node_path", node_path);
+    // The execution half the application forks, over the canonical Core.
+    fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption(bool, "npx_release_probe", b.option(bool, "mcp-npx-release-probe", "Also download and activate the pinned public MCP reference server in an isolated npx cache") orelse false);
     fixture_options.addOption(
         ?[]const u8,
@@ -1855,6 +1858,7 @@ fn addMcpInteropTests(
     cases.addImport("metawork_product_task", modules.product_task);
     cases.addImport("metawork_product_skill", modules.product_skill);
     cases.addImport("product_models_ports", modules.models_ports);
+    cases.addImport("app_execution_client", modules.app_execution_client);
     // Exercise the production coordinator against the canonical Runtime and
     // real fixture transports, sharing the Application's dependency identities.
     const mcp_coordinator = b.createModule(.{ .root_source_file = b.path("src/app/mcp_management_coordinator.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
@@ -2057,12 +2061,18 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     agent_catalog.addImport("metask_agentcore", sdk);
+    const agent_mcp_tool_observation = b.createModule(.{
+        .root_source_file = b.path("src/agent/mcp/tool_observation.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const agent_mcp_connector = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp/connector.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     agent_mcp_connector.addImport("metask_agentcore", sdk);
+    agent_mcp_connector.addImport("agent_mcp_tool_observation", agent_mcp_tool_observation);
     const agent_mcp_http_protocol = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp/http_protocol.zig"),
         .target = target,
@@ -3632,6 +3642,7 @@ fn wireAgentCore(
         .agent_checkpoint = agent_checkpoint,
         .agent_provider_probe = agent_provider_probe,
         .agent_mcp_connector = agent_mcp_connector,
+        .agent_mcp_tool_observation = agent_mcp_tool_observation,
         .agent_mcp_catalog = agent_mcp_catalog,
         .agent_mcp_http_protocol = agent_mcp_http_protocol,
         .agent_mcp_envelope = agent_mcp_envelope,

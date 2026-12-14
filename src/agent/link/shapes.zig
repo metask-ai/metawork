@@ -692,6 +692,19 @@ test "every shape round-trips through the structural codec" {
     const fetch: PendingUiRequest = .{ .session_id = 3, .run_id = 4, .request_id = 6, .input_adopted_count = 0, .json = "{}", .facts = .{ .target = .{ .url = .{ .host = "example.com" } } } };
     const fetch_back = try payload.decodeExact(PendingUiRequest, allocator, try payload.encodeAlloc(PendingUiRequest, allocator, fetch));
     try testing.expectEqualStrings("example.com", fetch_back.facts.target.url.host);
+    const mcp: PendingUiRequest = .{ .session_id = 3, .run_id = 4, .request_id = 7, .input_adopted_count = 0, .json = "{}", .facts = .{ .target = .{ .mcp = .{
+        .server = "mcp-0123",
+        .observed = true,
+        .read_only = .yes,
+        .destructive = .invalid,
+        .digest = "ab" ** 32,
+    } } } };
+    const mcp_back = try payload.decodeExact(PendingUiRequest, allocator, try payload.encodeAlloc(PendingUiRequest, allocator, mcp));
+    try testing.expectEqualStrings("mcp-0123", mcp_back.facts.target.mcp.server);
+    try testing.expect(mcp_back.facts.target.mcp.observed);
+    try testing.expectEqual(surface.permission_facts.McpHint.yes, mcp_back.facts.target.mcp.read_only);
+    try testing.expectEqual(surface.permission_facts.McpHint.invalid, mcp_back.facts.target.mcp.destructive);
+    try testing.expectEqualStrings("ab" ** 32, mcp_back.facts.target.mcp.digest);
 
     const terminal: TerminalResult = .{
         .diagnostic = "core said no",

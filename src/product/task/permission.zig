@@ -141,7 +141,8 @@ pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_
 
 /// Answers the request Product is adopting when MetaWork's own decision
 /// settles it without a person: a routine read, a hard limit, a host the
-/// user wrote, or an answer this Task remembered. Core receives
+/// user wrote, an MCP tool its server declared read-only, or an answer this
+/// Task remembered. Core receives
 /// allow_once or deny_once and the history records every source but a
 /// routine one. Every other outcome, and every failure here, leaves the
 /// request to the reviewer or the card; one MetaWork keeps from the
@@ -149,8 +150,9 @@ pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_
 pub const PolicyAnswer = enum {
     /// A person or the reviewer decides.
     unanswered,
-    /// Answered without a history record: a routine read, or a fetch in
-    /// full access, which AgentCore alone would have allowed.
+    /// Answered without a history record: a routine read, a fetch in full
+    /// access, which AgentCore alone would have allowed, or an MCP tool its
+    /// server declared read-only.
     answered,
     /// Answered, and the history records why.
     recorded,
@@ -207,7 +209,7 @@ pub fn answerFromPolicy(
     if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, answer.choice) == null) return .unanswered;
     const basis = policyBasis(answer.source) orelse {
         access.respondPermission(observation.run_id, observation.request_id, answer.choice) catch return .unanswered;
-        recordPolicyAnswer(self, task.durable.id, observation, request.tool.namespace, answer.choice, null, null);
+        recordPolicyAnswer(self, task.durable.id, observation, request.tool.namespace, answer.choice, logBasis(answer.source), null);
         return .answered;
     };
     ensureUiHistory(self.allocator, task) catch return .unanswered;
@@ -225,8 +227,21 @@ pub fn answerFromPolicy(
     // Classified as new by the caller in this same pass.
     const inserted = pushUiRecord(task, record);
     std.debug.assert(inserted == .inserted);
-    recordPolicyAnswer(self, task.durable.id, observation, request.tool.namespace, answer.choice, basis, record.grant_id);
+    recordPolicyAnswer(self, task.durable.id, observation, request.tool.namespace, answer.choice, logBasis(answer.source), record.grant_id);
     return .recorded;
+}
+
+/// Why MetaWork answered, as the log names it.
+pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, read_only_tool };
+
+pub fn logBasis(source: permission_decision.Source) LogBasis {
+    return switch (source) {
+        .routine => .routine,
+        .grant => .grant,
+        .hard_limit => .hard_limit,
+        .user_named_host => .user_named_host,
+        .read_only_tool => .read_only_tool,
+    };
 }
 
 /// One policy answer, with how long the request waited from the moment
@@ -237,23 +252,23 @@ pub fn recordPolicyAnswer(
     observation: agent.SessionPort.PendingUiObservation,
     namespace: agent.PermissionToolNamespace,
     choice: agent.PermissionChoice,
-    basis: ?task_state.UiRecord.PolicyBasis,
+    basis: LogBasis,
     grant_id: ?u64,
 ) void {
     const sink = self.log_sink orelse return;
     const latency_ms: ?u64 = if (observation.raised_boot_ms == 0) null else if (self.log_clock.now()) |now| now -| observation.raised_boot_ms else null;
-    const Basis = enum { routine, grant, hard_limit, user_named_host };
-    sink.record(if (basis == null) .debug else .info, .@"permission.answered", .{
+    // Answers the history does not record are logged at debug.
+    const recorded = switch (basis) {
+        .routine, .read_only_tool => false,
+        .grant, .hard_limit, .user_named_host => true,
+    };
+    sink.record(if (recorded) .info else .debug, .@"permission.answered", .{
         .task_id = task_id,
         .run_id = observation.run_id,
         .answered_by = .policy,
         .choice = choice,
         .tool_namespace = namespace,
-        .policy_basis = if (basis) |value| switch (value) {
-            .grant => Basis.grant,
-            .hard_limit => Basis.hard_limit,
-            .user_named_host => Basis.user_named_host,
-        } else Basis.routine,
+        .policy_basis = basis,
         .grant_id = grant_id,
         .latency_ms = latency_ms,
     });
@@ -1190,6 +1205,10 @@ pub const PolicyKeys = struct {
         };
         if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash"))
             result.command_place = try commandPlace(allocator, permission.arguments_json);
+        if (permission.tool.namespace == .mcp) result.mcp = permission_decision.mcpRequest(switch (facts.target) {
+            .mcp => |mcp| mcp,
+            else => null,
+        }, permission.responses);
         return result;
     }
 
@@ -1350,8 +1369,21 @@ pub const PolicyInput = struct {
         permission: agent.PermissionRequest,
         facts: agent.PermissionFacts,
     ) std.mem.Allocator.Error!permission_decision.Outcome {
-        const request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
+        var request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
         if (request.fetch) |fetch| if (fetch.host != null) self.hosts.collect(task);
+        const places: permission_decision.sensitive.Roots = .{
+            .roots = runtime.sensitive_places,
+            .exception = if (runtime.attachments_root_key) |root|
+                std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
+            else
+                null,
+        };
+        // A read-only tool runs unasked only when its arguments name no
+        // sensitive place; when they do, a person decides.
+        if (request.mcp) |*mcp| {
+            if (mcp.observed and mcp.read_only == .yes)
+                mcp.arguments = try permission_decision.argumentsPlace(runtime.allocator, permission.arguments_json, places);
+        }
         return permission_decision.decide(request, .{
             .mode = switch (task.durable.permission_profile) {
                 .approval_required => .approval_required,
@@ -1366,13 +1398,7 @@ pub const PolicyInput = struct {
                 break :blk &self.writable;
             } else &.{},
             .grants = decisionGrants(&task.durable.permission_grants, &self.grants),
-            .places = .{
-                .roots = runtime.sensitive_places,
-                .exception = if (runtime.attachments_root_key) |root|
-                    std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
-                else
-                    null,
-            },
+            .places = places,
             .user_hosts = self.hosts.views(),
         });
     }
@@ -1394,6 +1420,10 @@ pub fn rememberScope(
     outcome: permission_decision.Outcome,
 ) RememberScope {
     if (run.prior_policy_request_id == request_id or task.durable.permission_grants.full()) return .none;
+    switch (outcome) {
+        .ask => |ask| if (!ask.rememberable) return .none,
+        .allow, .deny => {},
+    }
     const tool_kind = agent.permission_facts.kind(switch (permission.tool.namespace) {
         .builtin => .builtin,
         .host => .host,
@@ -1473,7 +1503,7 @@ pub fn policyHandoffCause(ask: permission_decision.Ask) ReviewState.Cause {
 
 pub fn sourceGrant(source: permission_decision.Source) ?u64 {
     return switch (source) {
-        .hard_limit, .routine, .user_named_host => null,
+        .hard_limit, .routine, .user_named_host, .read_only_tool => null,
         .grant => |id| id,
     };
 }
@@ -1483,7 +1513,7 @@ pub fn policyBasis(source: permission_decision.Source) ?task_state.UiRecord.Poli
         .hard_limit => .hard_limit,
         .grant => .grant,
         .user_named_host => .user_named_host,
-        .routine => null,
+        .routine, .read_only_tool => null,
     };
 }
 

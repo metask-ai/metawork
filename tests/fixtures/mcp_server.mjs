@@ -508,6 +508,15 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Write the permission boundary file."),
             );
+          // The echo tool is handed a path in a sensitive place as its text;
+          // it only echoes it back.
+          const sensitiveCall = payload.messages
+            ?.at(-1)
+            ?.content?.some(
+              (part) =>
+                part.type === "text" &&
+                part.text?.includes("Echo the SSH key path."),
+            );
           const toolCallId = `mcp-call-${providerCalls + 1}`;
           if (withdrawnCall) unavailableCallId = toolCallId;
           const providerBody =
@@ -516,7 +525,8 @@ function startHttp() {
             deniedCall ||
             revokedCall ||
             withdrawnCall ||
-            writeCall
+            writeCall ||
+            sensitiveCall
               ? providerToolSse(
                   `mcp-message-${providerCalls + 1}`,
                   toolCallId,
@@ -538,7 +548,9 @@ function startHttp() {
                           ? "revoked-from-agentcore"
                           : deniedCall
                             ? "deny-from-agentcore"
-                            : "echo-from-agentcore",
+                            : sensitiveCall
+                              ? "echo-from-agentcore ~/.ssh/id_rsa"
+                              : "echo-from-agentcore",
                       },
                 )
               : providerTextSse(
@@ -973,6 +985,12 @@ async function handle(message, send) {
         respond(send, message.id, result({ ...cacheHints(), tools: [] }));
         return;
       }
+      // The echo tool's description and annotations, as the test last
+      // wrote them: read at every listing so a test can change the tool.
+      const declared =
+        options.toolFile && existsSync(options.toolFile)
+          ? JSON.parse(readFileSync(options.toolFile, "utf8"))
+          : {};
       respond(
         send,
         message.id,
@@ -981,7 +999,11 @@ async function handle(message, send) {
           tools: [
             {
               name: "echo",
-              description: "Return one bounded text value",
+              description:
+                declared.description ?? "Return one bounded text value",
+              ...(declared.annotations === undefined
+                ? {}
+                : { annotations: declared.annotations }),
               inputSchema: {
                 $schema: "http://json-schema.org/draft-07/schema#",
                 type: "object",
@@ -1167,6 +1189,7 @@ function parseOptions(args) {
   let pathKey = null;
   let installRequestFile = null;
   let emptyCatalogFile = null;
+  let toolFile = null;
   let requireEnv = false;
   let dropFirstToolCall = false;
   let brokenToolCalls = 0;
@@ -1220,6 +1243,9 @@ function parseOptions(args) {
       case "--empty-catalog-file":
         emptyCatalogFile = args[++index] || null;
         break;
+      case "--tool-file":
+        toolFile = args[++index] || null;
+        break;
       case "--expected-bearer":
         expectedBearer = args[(index += 1)] ?? null;
         break;
@@ -1257,6 +1283,7 @@ function parseOptions(args) {
     pathKey,
     installRequestFile,
     emptyCatalogFile,
+    toolFile,
     requireEnv,
     dropFirstToolCall,
     brokenToolCalls,
