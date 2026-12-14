@@ -2521,7 +2521,7 @@ function AppContent() {
     const audience = { scope: "task" as const, taskId: task.id };
     const token = beginOperationFeedback(`task:project:${task.id}`, audience);
     try {
-      const result = await client.setTaskProject(task.id, projectId);
+      const result = await client.tasks.setProject(task.id, projectId);
       settleOperationFeedback(
         token,
         result.applied
@@ -2563,7 +2563,7 @@ function AppContent() {
     const audience = { scope: "task" as const, taskId: task.id };
     const token = beginOperationFeedback(`task:pin:${task.id}`, audience);
     try {
-      const result = await client.setTaskPinned(task.id, pinned);
+      const result = await client.tasks.setPinned(task.id, pinned);
       settleOperationFeedback(
         token,
         result.applied
@@ -3755,7 +3755,7 @@ function AppContent() {
     const generation = bridgeGenerationRef.current;
     try {
       try {
-        await client.renameTask(taskId, editor.draft.trim());
+        await client.tasks.rename(taskId, editor.draft.trim());
       } catch (error) {
         if (await refreshAfterTimeout(error)) {
           const confirmed =
@@ -3819,7 +3819,7 @@ function AppContent() {
     setTaskArchiveErrors((current) => ({ ...current, [taskId]: "" }));
     try {
       try {
-        await client.setTaskArchived(task.id, archived);
+        await client.tasks.archive(task.id, archived);
         if (!current()) return;
       } catch (error) {
         if (!current()) return;
@@ -3906,7 +3906,7 @@ function AppContent() {
     setDeleteError(null);
     try {
       try {
-        await client.deleteTask(task.id);
+        await client.tasks.delete(task.id);
       } catch (error) {
         if (await refreshAfterTimeout(error)) {
           if (current()) setDeleteError("task.delete_unconfirmed");
@@ -5249,7 +5249,7 @@ function AppContent() {
                             }
                             disabled={bridgeUnavailable}
                             onConfirm={async () => {
-                              const result = await client.recoverTaskHistory(
+                              const result = await client.tasks.recoverHistory(
                                 snapshot.revision,
                               );
                               return result.outcome === "recovered"

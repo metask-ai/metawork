@@ -41,8 +41,6 @@ import {
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeSendInputResult,
-  decodeTaskPinnedResult,
-  decodeTaskProjectResult,
 } from "../contracts/decode-contracts.ts";
 import {
   commands,
@@ -82,8 +80,6 @@ import {
   assertCompactCancelAccepted,
   assertDisconnected,
   assertSignalAcknowledged,
-  assertTaskArchived,
-  assertTaskFlag,
   decodeInboxCommandResult,
   decodeInboxConversationPage,
   decodeInboxTaskDetail,
@@ -104,7 +100,6 @@ import {
   decodeTaskRestoreResult,
   decodeTaskRunResult,
   decodeTaskModelSelectionResult,
-  decodePersistenceRecoveryResult,
   decodeFileChangeDiff,
   decodeAttachmentReleaseResult,
   decodeAttachmentAddBegin,
@@ -920,18 +915,6 @@ export class BridgeClient {
       sequence,
     );
   }
-  async setTaskPinned(taskId: string, pinned: boolean) {
-    return decodeTaskPinnedResult(
-      await this.invoke(commands.setTaskPinned, { taskId, pinned }),
-      taskId,
-    );
-  }
-  async setTaskProject(taskId: string, projectId: string | null) {
-    return decodeTaskProjectResult(
-      await this.invoke(commands.setTaskProject, { taskId, projectId }),
-      taskId,
-    );
-  }
   async handoffSessions(binding: string, account: string, referenced: string) {
     return decodeHandoffSessions(
       await this.invoke(commands.taskHandoff, {
@@ -1193,35 +1176,6 @@ export class BridgeClient {
       await this.invoke(commands.cancel, { taskId, runId }),
       taskId,
       runId,
-    );
-  }
-  async renameTask(taskId: string, title: string) {
-    assertTaskFlag(
-      await this.invoke(commands.renameTask, { taskId, title }),
-      taskId,
-      "renamed",
-    );
-  }
-  async setTaskArchived(taskId: string, archived: boolean) {
-    assertTaskArchived(
-      await this.invoke(commands.archiveTask, {
-        taskId,
-        archived,
-      }),
-      taskId,
-      archived,
-    );
-  }
-  async deleteTask(taskId: string) {
-    assertTaskFlag(
-      await this.invoke(commands.deleteTask, { taskId }),
-      taskId,
-      "deleting",
-    );
-  }
-  async recoverTaskHistory(expectedRevision: string) {
-    return decodePersistenceRecoveryResult(
-      await this.invoke(commands.recoverTaskHistory, { expectedRevision }),
     );
   }
 }

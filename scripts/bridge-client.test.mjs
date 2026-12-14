@@ -198,7 +198,7 @@ test("Product store recovery uses revision-bound typed commands", async () => {
     }),
   });
 
-  assert.deepEqual(await client.recoverTaskHistory("17"), {
+  assert.deepEqual(await client.tasks.recoverHistory("17"), {
     outcome: "recovered",
   });
   assert.deepEqual(await client.scheduledTasks.recoverStore("18"), {
@@ -1480,7 +1480,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
       return response;
     }),
   });
-  assert.deepEqual(await client.setTaskPinned("3", true), response);
+  assert.deepEqual(await client.tasks.setPinned("3", true), response);
   response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
   assert.deepEqual(
     await client.workspaces.setProjectPinned("1", "7", false),
@@ -1498,7 +1498,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
   ]);
   response = { applied: true, taskId: "4", pinned: true, reason: null };
   await assert.rejects(
-    client.setTaskPinned("3", true),
+    client.tasks.setPinned("3", true),
     /Invalid Host contract/,
   );
   response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };
