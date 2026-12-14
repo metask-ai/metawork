@@ -2591,6 +2591,10 @@ test "real Product runs an MCP tool its server declared read-only without asking
     try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0 });
 }
 
+test "real Product asks for an MCP tool declared read-only when its arguments name a sensitive place" {
+    try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_text = "Echo the SSH key path.", .first_asks = 1, .first_remembers = true });
+}
+
 test "real Product asks for an MCP tool whose server declared nothing" {
     try expectMcpDeclaration(.{ .first = "{}", .first_asks = 1, .first_remembers = true });
 }
@@ -2608,9 +2612,19 @@ test "real Product judges an MCP tool by the definition its server lists now" {
     });
 }
 
+test "real Product over the execution link runs an MCP tool its server declared read-only without asking" {
+    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0 });
+}
+
+test "real Product over the execution link asks for an MCP tool declared destructive and offers nothing to remember" {
+    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true}}", .first_asks = 1, .first_remembers = false });
+}
+
 const McpDeclarationCase = struct {
     /// What the server's echo tool declares at the first listing.
     first: []const u8,
+    /// What the first Run asks for.
+    first_text: []const u8 = "Call the selected echo tool.",
     first_asks: usize,
     /// Whether a card shown in the first Run offers to remember the answer.
     first_remembers: bool = true,
@@ -2725,8 +2739,6 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     defer typed_history.deinit();
     var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement.deinit();
-    var vault = TaskSwitchVault{};
-    defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home },
         .task_persistence = typed_history.capability(),
@@ -2740,9 +2752,105 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     activation_owned = false;
     runtime_owned = false;
     defer shutdownProduct(&control, runtime);
+    try exerciseMcpDeclaration(&control, &wakes, case, fixture.provider_endpoint, home, workspace_root, tmp.dir);
+}
+
+/// A declaration case as the application runs it: AgentCore in the execution
+/// process, MCP transports in this one, every catalog and selection crossing
+/// the link.
+fn expectMcpDeclarationOverLink(case: McpDeclarationCase) !void {
+    const fixture_support = @import("lifecycle_fixture");
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace_root = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(workspace_root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/declaration-trace.jsonl", .{home});
+    defer std.testing.allocator.free(trace_path);
+    const tool_file = try std.fmt.allocPrint(std.testing.allocator, "{s}/echo-declaration.json", .{home});
+    defer std.testing.allocator.free(tool_file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "echo-declaration.json", .data = case.first });
+    var fixture = try HttpFixture.startWithToolFile("2025-11-25", trace_path, tool_file);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixtureWithNegotiation(fixture.endpoint, "automatic");
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    const approved = &preparation.registry.?.value.servers[0];
+    const fingerprint = mcp_configuration.connectionFingerprint(approved.*);
+    approved.connection_approval = .{ .fingerprint = try preparation.registry.?.arena.allocator().dupe(u8, &fingerprint) };
+    var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &preparation)).?;
+    var manifest_owned = true;
+    defer if (manifest_owned) runtime_manifest.deinit();
+    const registry_storage = try std.testing.allocator.alloc(u8, mcp_configuration.max_store_bytes);
+    defer std.testing.allocator.free(registry_storage);
+    var durable_registry: DurableRegistry = .{ .storage = registry_storage };
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
+        .http_engine = &http_engine,
+    });
+    defer runtime_build.deinit();
+    var wakes: fixture_support.ControlWakes = .{};
+    var execution: @import("app_execution_client").Owner = undefined;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    try execution.init(std.testing.io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    // The servers' transports stay here; the execution half reaches them by
+    // calling back, and its connector sees every listing.
+    var membership = try port.prepareMcpMembership(1, &runtime_build.input.?, &.{"deterministic-http"});
+    defer membership.deinit();
+    try std.testing.expectEqual(agent.McpConfigurationApplyOutcome.applied, try port.applyMcpConfiguration(&membership));
+    const activation = switch (try port.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    var activation_owned = true;
+    defer if (activation_owned) activation.deinit();
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history = try product_task.history.FileStore.init(std.testing.io, home);
+    defer history.deinit();
+    var typed_history: TaskSwitchHistory = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, port, .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
+        .directories = .{ .canonical_user_home = home },
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .skill_enablement = .{ .file_store = &enablement },
+        .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
+        .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
+    });
+    preparation_owned = false;
+    manifest_owned = false;
+    activation_owned = false;
+    defer {
+        control.shutdownExecutor();
+        control.syncLifecycle();
+        control.deinit();
+    }
+    try exerciseMcpDeclaration(&control, &wakes, case, fixture.provider_endpoint, home, workspace_root, tmp.dir);
+}
+
+/// The Product half of a declaration case, whichever Runtime the Agent
+/// runs in: one Task, its Runs, and what the server's trace saw.
+fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, case: McpDeclarationCase, provider_endpoint: []const u8, home: []const u8, workspace_root: []const u8, dir: std.Io.Dir) !void {
+    var vault = TaskSwitchVault{};
+    defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     try control.startCustomProviders(home, vault.port());
     defer control.stopCustomProviders();
-    const provider = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "source-model", .anthropic_messages);
+    const provider = try configureTaskSwitchProvider(control, provider_endpoint, "source-model", .anthropic_messages);
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
     _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
     var catalog_wait = wakes.begin();
@@ -2755,14 +2863,14 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
 
     var first: McpDeclarationRun = .{};
-    try first.run(&control, &wakes, task_id, "Call the selected echo tool.");
+    try first.run(control, wakes, task_id, case.first_text);
     try std.testing.expectEqual(case.first_asks, first.asks);
     if (case.first_asks != 0) try std.testing.expectEqual(case.first_remembers, first.remembers.?);
     var calls: usize = 1;
     if (case.then) |declaration| {
         // The server now lists another definition; a refresh makes AgentCore
         // list it again, through MetaWork's connector.
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "echo-declaration.json", .data = declaration });
+        try dir.writeFile(std.testing.io, .{ .sub_path = "echo-declaration.json", .data = declaration });
         const before = mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration();
         var refresh_wait = wakes.begin();
         try control.refreshMcpCatalog();
@@ -2772,11 +2880,11 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
             if (mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration() != before) break;
         }
         var second: McpDeclarationRun = .{};
-        try second.run(&control, &wakes, task_id, "Call the restored echo tool.");
+        try second.run(control, wakes, task_id, "Call the restored echo tool.");
         try std.testing.expectEqual(case.then_asks, second.asks);
         calls += 1;
     }
-    const trace = try tmp.dir.readFileAlloc(std.testing.io, "declaration-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    const trace = try dir.readFileAlloc(std.testing.io, "declaration-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(calls, std.mem.count(u8, trace, "\"method\":\"tools/call\""));
 }

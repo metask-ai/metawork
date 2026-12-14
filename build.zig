@@ -457,11 +457,6 @@ pub fn build(b: *std.Build) void {
     addMcpOauthTests(b, test_modules, bundle.link_libc);
     addMcpAppTests(b, test_modules, bundle.link_libc);
     addProductControlMcpTests(b, test_modules, bundle.link_libc);
-    artifacts.tests.step.dependOn(addMcpInteropTests(
-        b,
-        test_modules,
-        bundle.link_libc,
-    ));
     const module_tests = [_]struct {
         name: []const u8,
         root_module: *std.Build.Module,
@@ -1046,6 +1041,7 @@ pub fn build(b: *std.Build) void {
         .root_module = execution_link_fixture_module,
     });
     artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
+    artifacts.tests.step.dependOn(addMcpInteropTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     const install_execution_link_fixture = b.addInstallArtifact(execution_link_fixture, .{});
     const execution_link_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/execution_link_test.zig"),
@@ -1816,11 +1812,14 @@ fn addMcpInteropTests(
     b: *std.Build,
     modules: WiredModules,
     link_libc: bool,
+    execution_fixture: std.Build.LazyPath,
 ) *std.Build.Step {
     const node_path = b.findProgram(&.{"node"}, &.{}) catch
         @panic("Node.js is required for deterministic MCP interoperability tests");
     const fixture_options = b.addOptions();
     fixture_options.addOption([]const u8, "node_path", node_path);
+    // The execution half the application forks, over the canonical Core.
+    fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption(bool, "npx_release_probe", b.option(bool, "mcp-npx-release-probe", "Also download and activate the pinned public MCP reference server in an isolated npx cache") orelse false);
     fixture_options.addOption(
         ?[]const u8,
@@ -1855,6 +1854,7 @@ fn addMcpInteropTests(
     cases.addImport("metawork_product_task", modules.product_task);
     cases.addImport("metawork_product_skill", modules.product_skill);
     cases.addImport("product_models_ports", modules.models_ports);
+    cases.addImport("app_execution_client", modules.app_execution_client);
     // Exercise the production coordinator against the canonical Runtime and
     // real fixture transports, sharing the Application's dependency identities.
     const mcp_coordinator = b.createModule(.{ .root_source_file = b.path("src/app/mcp_management_coordinator.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });

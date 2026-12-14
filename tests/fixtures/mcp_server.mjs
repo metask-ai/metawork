@@ -508,6 +508,15 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Write the permission boundary file."),
             );
+          // The echo tool is handed a path in a sensitive place as its text;
+          // it only echoes it back.
+          const sensitiveCall = payload.messages
+            ?.at(-1)
+            ?.content?.some(
+              (part) =>
+                part.type === "text" &&
+                part.text?.includes("Echo the SSH key path."),
+            );
           const toolCallId = `mcp-call-${providerCalls + 1}`;
           if (withdrawnCall) unavailableCallId = toolCallId;
           const providerBody =
@@ -516,7 +525,8 @@ function startHttp() {
             deniedCall ||
             revokedCall ||
             withdrawnCall ||
-            writeCall
+            writeCall ||
+            sensitiveCall
               ? providerToolSse(
                   `mcp-message-${providerCalls + 1}`,
                   toolCallId,
@@ -538,7 +548,9 @@ function startHttp() {
                           ? "revoked-from-agentcore"
                           : deniedCall
                             ? "deny-from-agentcore"
-                            : "echo-from-agentcore",
+                            : sensitiveCall
+                              ? "echo-from-agentcore ~/.ssh/id_rsa"
+                              : "echo-from-agentcore",
                       },
                 )
               : providerTextSse(
