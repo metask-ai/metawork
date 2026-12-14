@@ -25,6 +25,7 @@ export const zhCN: Record<MessageId, string> = {
   "quick_model.show_key": "显示 API Key",
   "quick_model.hide_key": "隐藏 API Key",
   "quick_model.model_choice": "请选择或输入模型 ID",
+  "quick_model.suggestions": "查看可选模型 ID",
   "quick_model.model_entry": "请输入模型 ID",
   "quick_model.long_key": "API Key 超过 4096 字节，请重新输入。",
   "quick_model.long_id": "模型 ID 不能超过 256 字节。",

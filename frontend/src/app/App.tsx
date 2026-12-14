@@ -1945,18 +1945,29 @@ function AppContent() {
     showResult: navigation.showSearchResult,
   });
   const [quickModelOwner, setQuickModelOwner] = useState<string | null>(null);
-  const modelOwner =
+  const modelContext =
     route === "workbench" &&
     !settingsOpen &&
     !searchOpen &&
+    !viewSyncFailed &&
+    !connectionBusy
+      ? JSON.stringify([bridgeGeneration, composerDraftScope])
+      : null;
+  const modelOwner =
     !bridgeUnavailable &&
     modelSetup.customProvidersAvailable &&
     snapshot.models.persistenceHealth === "ready"
-      ? [bridgeGeneration, snapshot.securityEpoch, composerDraftScope].join(":")
+      ? modelContext
       : null;
+  // Admitting a new key briefly revokes the snapshot. Keep only the original
+  // conversation's dialog controller mounted while it verifies the new view.
+  const showQuickModel =
+    quickModelOwner !== null &&
+    quickModelOwner === modelContext &&
+    (modelOwner !== null || !snapshotLoaded || !bridgeReady);
   useEffect(() => {
-    if (quickModelOwner !== modelOwner) setQuickModelOwner(null);
-  }, [quickModelOwner, modelOwner]);
+    if (!showQuickModel) setQuickModelOwner(null);
+  }, [showQuickModel]);
   function manageModels() {
     setQuickModelOwner(null);
     navigation.openSettings("models", composerModelTrigger.current);
@@ -5776,7 +5787,7 @@ function AppContent() {
         {...search.dialog}
         onClose={() => navigation.closeSearch("opener")}
       />
-      {modelOwner && quickModelOwner === modelOwner && (
+      {showQuickModel && (
         <QuickModelDialog
           models={snapshot.models}
           configuration={modelConfiguration}

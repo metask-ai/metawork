@@ -24,6 +24,7 @@ export const enUS = {
   "quick_model.show_key": "Show API key",
   "quick_model.hide_key": "Hide API key",
   "quick_model.model_choice": "Select or enter a model ID",
+  "quick_model.suggestions": "Show available model IDs",
   "quick_model.model_entry": "Enter the model ID",
   "quick_model.long_key":
     "The API key exceeds the 4096-byte limit. Re-enter the key.",

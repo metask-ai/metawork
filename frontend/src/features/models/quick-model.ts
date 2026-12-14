@@ -13,7 +13,7 @@ export type TestTarget = Pick<
 /** Create returns no id. Only a single new, untested source in the
  * committed view with all submitted non-secret attributes can be tested. */
 export function createdModelTarget(
-  before: ModelsView,
+  prior: ReadonlySet<string>,
   after: ModelsView,
   submitted: {
     provider: BuiltinProviderId | null;
@@ -22,7 +22,6 @@ export function createdModelTarget(
     modelId: string;
   },
 ): TestTarget | null {
-  const prior = new Set(before.customProviders.map((source) => source.id));
   const added = after.customProviders.filter((source) => !prior.has(source.id));
   if (after.customProviders.length !== prior.size + 1 || added.length !== 1)
     return null;

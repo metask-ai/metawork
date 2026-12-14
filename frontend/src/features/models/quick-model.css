@@ -43,6 +43,7 @@
 }
 .model-picker-actions button:is(:hover, :focus-visible),
 .quick-model header button:is(:hover, :focus-visible),
+.quick-model-input button:is(:hover, :focus-visible),
 .quick-model-key button:is(:hover, :focus-visible) {
   color: var(--ui-content-primary);
   background: var(--ui-action-hover-surface);
@@ -76,6 +77,7 @@
   font-weight: 500;
 }
 .quick-model header button,
+.quick-model-input button,
 .quick-model-key button {
   display: grid;
   place-items: center;
@@ -122,17 +124,28 @@
 .quick-model-fields input[aria-invalid="true"] {
   border-color: var(--ui-content-error);
 }
+.quick-model-input,
 .quick-model-key {
   position: relative;
   min-width: 0;
 }
+.quick-model-input input,
 .quick-model-key input {
   padding-inline-end: 42px;
 }
+.quick-model-input button,
 .quick-model-key button {
   position: absolute;
   top: 4px;
   right: 5px;
+}
+.quick-model-positioner {
+  z-index: 120;
+  width: var(--anchor-width);
+}
+.quick-model-list .selection-menu-item {
+  min-height: 34px;
+  font-size: 13px;
 }
 .quick-model-error,
 .quick-model-fields small,

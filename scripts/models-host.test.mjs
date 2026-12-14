@@ -911,9 +911,23 @@ async function quickModel(ctx) {
     });
   }
   snapshotWriter.accept(snapshot);
-  const view = await app.start((wrapper) =>
-    render(ui(snapshot.models), { wrapper }),
-  );
+  const view = await app.start((wrapper) => render(null, { wrapper }));
+  view.rerender(ui(snapshot.models));
+  async function invalidate() {
+    snapshotWriter.clear();
+    snapshot.securityEpoch = "2";
+    await act(async () => {
+      await app.raise("onReady", false);
+      await app.raise("onSecurityInvalidated", "2", "1");
+      view.rerender(
+        ui({
+          ...snapshot.models,
+          builtinProviderPresets: [],
+          customProviders: [],
+        }),
+      );
+    });
+  }
   async function publish(...sources) {
     const models = { ...snapshot.models, customProviders: [team, ...sources] };
     await act(async () => {
@@ -930,7 +944,14 @@ async function quickModel(ctx) {
     );
     await act(async () => app.refreshes.at(-1).resolve());
   }
-  return { ...app, publish, answerLast, closed: () => closed };
+  return {
+    ...app,
+    snapshot,
+    invalidate,
+    publish,
+    answerLast,
+    closed: () => closed,
+  };
 }
 
 function savedSource(testStatus) {
@@ -1059,4 +1080,113 @@ test("quick add avoids testing an unconfirmed creation or reusing its submitted 
   assert.equal(screen.queryByRole("button", { name: "Test and save" }), null);
   assert.ok(screen.getByRole("button", { name: "Manage" }));
   assert.equal(app.closed(), 0);
+});
+
+test("quick add offers Host model IDs by click while keeping free text and closing the choices on edit", async (ctx) => {
+  const app = await quickModel(ctx);
+  const user = userEvent.setup({ document });
+  const input = screen.getByLabelText("Model ID");
+  const trigger = screen.getByRole("button", {
+    name: "Show available model IDs",
+  });
+  assert.equal(screen.queryByRole("listbox"), null);
+  await user.click(trigger);
+  await user.click(
+    await screen.findByRole("option", { name: "glm-5.3-flash" }),
+  );
+  assert.equal(input.value, "glm-5.3-flash");
+  await user.click(input);
+  assert.ok(await screen.findByRole("option", { name: "glm-5.3" }));
+  await user.keyboard("-custom");
+  assert.equal(input.value, "glm-5.3-flash-custom");
+  assert.equal(screen.queryByRole("listbox"), null);
+  assert.equal(app.sent.length, 0);
+});
+
+async function submitNewModel(ctx) {
+  const app = await quickModel(ctx);
+  const user = userEvent.setup({ document });
+  await user.type(screen.getByLabelText("API key"), "fixture-key");
+  await user.type(screen.getByLabelText("Model ID"), "typed-id");
+  await user.click(screen.getByRole("button", { name: "Test and save" }));
+  assert.equal(app.sent[0].name, "createBuiltinProvider");
+  return app;
+}
+
+test("new credentials revoke the old view before a fresh snapshot starts the exact model test", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  await app.invalidate();
+  assert.equal(app.closed(), 0);
+  assert.equal(screen.queryByLabelText("API key"), null);
+  await app.publish(savedSource("untested"));
+  await app.answerLast();
+  assert.equal(app.sent.length, 1);
+  await app.raise("onReady", true);
+  assert.equal(app.sent[1].name, "testCustomModel");
+  assert.deepEqual(app.sent[1].values, ["fresh", "7", "typed-id", "11", "13"]);
+  assert.equal(screen.getByLabelText("Model ID").value, "typed-id");
+  await app.publish(savedSource("testing"));
+  await app.answerLast();
+  assert.equal(app.closed(), 0);
+  await app.publish(savedSource("connected"));
+  assert.equal(app.closed(), 1);
+  assert.equal(app.sent.length, 2);
+});
+
+for (const state of ["signed_out", "authenticated"]) {
+  test(
+    "quick add does not continue a submitted request after account change to " +
+      state,
+    async (ctx) => {
+      const app = await submitNewModel(ctx);
+      await app.invalidate();
+      const savedAccount = app.snapshot.account;
+      app.snapshot.account = {
+        ...savedAccount,
+        state,
+        accountId: state === "signed_out" ? "" : "different-account",
+      };
+      await app.publish(savedSource("untested"));
+      assert.equal(app.closed(), 1);
+      app.snapshot.account = savedAccount;
+      await app.publish(savedSource("untested"));
+      await app.raise("onReady", true);
+      await app.answerLast();
+      assert.equal(app.sent.length, 1);
+    },
+  );
+}
+
+test("a disconnected quick add cannot test after reconnect", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  await app.raise("onReady", false);
+  assert.equal(app.closed(), 1);
+  await app.publish(savedSource("untested"));
+  await app.raise("onReady", true);
+  await app.answerLast();
+  assert.equal(app.sent.length, 1);
+});
+
+test("quick add does not cross a second revocation while saving", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  await app.invalidate();
+  await app.raise("onSecurityInvalidated", "3", "1");
+  app.snapshot.securityEpoch = "3";
+  await app.publish(savedSource("untested"));
+  await app.raise("onReady", true);
+  await app.answerLast();
+  assert.equal(app.closed(), 1);
+  assert.equal(app.sent.length, 1);
+});
+
+test("quick add ignores a connected result from a replaced provider", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  await app.publish(savedSource("untested"));
+  await app.answerLast();
+  await app.publish(savedSource("testing"));
+  await app.answerLast();
+  await app.publish({ ...savedSource("connected"), providerRevision: "8" });
+  assert.equal(app.closed(), 0);
+  assert.ok(screen.getByRole("button", { name: "Manage" }));
+  assert.equal(app.sent.length, 2);
 });

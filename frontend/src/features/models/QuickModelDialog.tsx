@@ -6,7 +6,9 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type { ModelsView } from "../../contracts/contracts.ts";
+import { Autocomplete } from "@base-ui/react/autocomplete";
+import { cn, controlBase, controlFocus } from "../../components/ui/utils.ts";
+import type { AccountView, ModelsView } from "../../contracts/contracts.ts";
 import { BrandIcon } from "../../components/ui/BrandIcon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
@@ -34,7 +36,13 @@ import {
 } from "./quick-model.ts";
 import "./quick-model.css";
 
-type Stage = "draft" | "saving" | "starting" | "waiting" | "retry" | "review";
+type Stage =
+  "draft" | "saving" | "queued" | "starting" | "waiting" | "retry" | "review";
+
+function accountScope(account: AccountView) {
+  return JSON.stringify([account.state, account.accountId]);
+}
+
 type Field = "address" | "apiKey" | "modelId";
 
 export function QuickModelDialog({
@@ -54,7 +62,17 @@ export function QuickModelDialog({
   onManage: () => void;
 }) {
   const { t } = useI18n();
-  const { securityEpoch } = useHostSession();
+  const { generation, securityEpoch, unavailable, retrying, viewSyncFailed } =
+    useHostSession();
+  const [owner] = useState(() => {
+    const view = snapshotStore.get();
+    return {
+      generation,
+      securityEpoch,
+      account: view && accountScope(view.account),
+    };
+  });
+  const [epoch, setEpoch] = useState(securityEpoch);
   const configuring = useHostCommandPending("models.configuration");
   const [vendor, setVendor] = useState<string>(
     () =>
@@ -66,6 +84,8 @@ export function QuickModelDialog({
   const [address, setAddress] = useState("");
   const [gemini, setGemini] = useState(false);
   const [revealed, setRevealed] = useState(false);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [modelName, setModelName] = useState("");
   const [stage, setStage] = useState<Stage>("draft");
   const [target, setTarget] = useState<TestTarget | null>(null);
   const [issue, setIssue] = useState<{
@@ -81,7 +101,11 @@ export function QuickModelDialog({
   const endpoint = inspectModelEndpoint(address);
   const suggestion = suggestChatCompletionsEndpoint(address);
   const current = target && testedModel(models, target);
-  const busy = configuring || stage === "saving" || stage === "starting";
+  const busy =
+    configuring ||
+    stage === "saving" ||
+    stage === "queued" ||
+    stage === "starting";
   const saved = stage !== "draft" && stage !== "saving";
   const locked = busy || saved;
   const retry =
@@ -94,9 +118,48 @@ export function QuickModelDialog({
     };
   }, []);
 
+  // A new credential can advance the security epoch exactly once. Drop
+  // the old content immediately. Only an accepted create can resume, and
+  // only from its own fresh snapshot, under the same account and connection.
+  const rotating =
+    (stage === "saving" || (stage === "queued" && epoch === securityEpoch)) &&
+    BigInt(securityEpoch) === BigInt(owner.securityEpoch) + 1n;
+  const revoked =
+    owner.generation !== generation ||
+    retrying ||
+    viewSyncFailed ||
+    (!rotating && (unavailable || epoch !== securityEpoch));
+  useLayoutEffect(() => {
+    function verifyOwner() {
+      const view = snapshotStore.get();
+      if (
+        active.current &&
+        (revoked || (view && accountScope(view.account) !== owner.account))
+      ) {
+        active.current = false;
+        onClose();
+      }
+    }
+    verifyOwner();
+    return snapshotStore.subscribe(verifyOwner);
+  }, [revoked, owner, onClose]);
+
+  // Allow the refreshed Host session to become ready before issuing the
+  // second command. Its accepted response alone is not a successful test.
+  useEffect(() => {
+    if (
+      stage === "queued" &&
+      target &&
+      !configuring &&
+      !unavailable &&
+      active.current
+    )
+      void test(target);
+  }, [stage, target, configuring, unavailable]);
+
   // An accepted test starts a probe. Only its own verified snapshot closes the dialog.
   useEffect(() => {
-    if (stage !== "waiting") return;
+    if (!active.current || stage !== "waiting") return;
     if (!current || current.testStatus === "untested") setStage("review");
     else if (current.testStatus === "failed") setStage("retry");
     else if (current.testStatus === "connected") {
@@ -134,12 +197,14 @@ export function QuickModelDialog({
     setIssue(null);
     setRejected(false);
   }
-  function currentModels() {
+  function currentView(afterCreate = false) {
     const view = snapshotStore.get();
     if (
       !active.current ||
       !view ||
-      view.securityEpoch !== securityEpoch ||
+      accountScope(view.account) !== owner.account ||
+      (view.securityEpoch !== epoch &&
+        !(afterCreate && BigInt(view.securityEpoch) === BigInt(epoch) + 1n)) ||
       view.models.persistenceHealth !== "ready" ||
       !supportsCustomProviders({
         management: view.capabilities.customProviderManagement,
@@ -148,11 +213,11 @@ export function QuickModelDialog({
       })
     )
       return null;
-    return view.models;
+    return view;
   }
   async function test(next: TestTarget) {
-    const view = currentModels();
-    const model = view && testedModel(view, next);
+    const view = currentView();
+    const model = view && testedModel(view.models, next);
     if (
       !model ||
       (model.testStatus !== "untested" && model.testStatus !== "failed")
@@ -201,7 +266,9 @@ export function QuickModelDialog({
     if (!name) return report("modelId", "settings.model_form_error.model_id");
     if (new TextEncoder().encode(name).length > 256)
       return report("modelId", "quick_model.long_id");
-    const before = currentModels();
+    const before = currentView()?.models.customProviders.map(
+      (source) => source.id,
+    );
     if (!before) {
       setStage("review");
       return;
@@ -238,25 +305,41 @@ export function QuickModelDialog({
         setStage("draft");
         return;
       }
-      const after = currentModels();
+      const after = currentView(true);
       const next =
         after &&
-        createdModelTarget(before, after, {
+        createdModelTarget(new Set(before), after.models, {
           provider: preset?.id ?? null,
           protocol,
           endpoint: destination,
           modelId: name,
         });
-      if (!next) {
+      if (!after || !next) {
         setStage("review");
         return;
       }
+      setEpoch(after.securityEpoch);
       setTarget(next);
-      await test(next);
+      setStage("queued");
     } catch (e) {
       if (apiKey.current) apiKey.current.value = "";
       if (active.current && !isStaleHostCommand(e)) setStage("review");
     }
+  }
+  if (revoked || unavailable) return null;
+  const hasChoices = !!preset?.modelIds.length;
+  const modelInput = {
+    ...fieldProps("modelId"),
+    ref: modelId,
+    maxLength: 256,
+    placeholder: t(
+      hasChoices ? "quick_model.model_choice" : "quick_model.model_entry",
+    ),
+  };
+  function changeModel(value: string) {
+    setModelName(value);
+    setSuggestionsOpen(false);
+    setIssue(null);
   }
   return (
     <Dialog.Root
@@ -308,6 +391,7 @@ export function QuickModelDialog({
                   disabled={locked}
                   onValueChange={(choice) => {
                     setVendor(choice);
+                    changeModel("");
                     changeAddress("");
                     setRevealed(false);
                   }}
@@ -407,25 +491,61 @@ export function QuickModelDialog({
                 <label htmlFor={id + "modelId"}>
                   {t("settings.custom_model_id")}
                 </label>
-                <Input
-                  {...fieldProps("modelId")}
-                  key={vendor}
-                  ref={modelId}
-                  list={preset ? id + "ids" : undefined}
-                  maxLength={256}
-                  placeholder={t(
-                    preset
-                      ? "quick_model.model_choice"
-                      : "quick_model.model_entry",
-                  )}
-                  onChange={() => setIssue(null)}
-                />
-                {preset && (
-                  <datalist id={id + "ids"}>
-                    {preset.modelIds.map((value) => (
-                      <option key={value} value={value} />
-                    ))}
-                  </datalist>
+                {preset && hasChoices ? (
+                  <Autocomplete.Root
+                    key={vendor}
+                    items={preset.modelIds}
+                    mode="none"
+                    disabled={locked}
+                    value={modelName}
+                    onValueChange={changeModel}
+                    open={suggestionsOpen && !locked}
+                    openOnInputClick
+                    onOpenChange={(open, { reason }) =>
+                      setSuggestionsOpen(open && reason !== "input-change")
+                    }
+                  >
+                    <Autocomplete.InputGroup className="quick-model-input">
+                      <Autocomplete.Input
+                        {...modelInput}
+                        className={cn(controlBase, controlFocus)}
+                      />
+                      <Autocomplete.Trigger
+                        type="button"
+                        aria-label={t("quick_model.suggestions")}
+                      >
+                        <Icon name="chevron" />
+                      </Autocomplete.Trigger>
+                    </Autocomplete.InputGroup>
+                    <Autocomplete.Portal>
+                      <Autocomplete.Positioner
+                        className="quick-model-positioner"
+                        sideOffset={6}
+                        collisionPadding={12}
+                      >
+                        <Autocomplete.Popup className="selection-menu-content quick-model-list">
+                          <Autocomplete.List className="selection-menu-viewport">
+                            {(value: string) => (
+                              <Autocomplete.Item
+                                className="selection-menu-item"
+                                key={value}
+                                value={value}
+                              >
+                                {value}
+                              </Autocomplete.Item>
+                            )}
+                          </Autocomplete.List>
+                        </Autocomplete.Popup>
+                      </Autocomplete.Positioner>
+                    </Autocomplete.Portal>
+                  </Autocomplete.Root>
+                ) : (
+                  <Input
+                    {...modelInput}
+                    key={vendor}
+                    value={modelName}
+                    onChange={(e) => changeModel(e.target.value)}
+                  />
                 )}
                 {error("modelId")}
               </div>
