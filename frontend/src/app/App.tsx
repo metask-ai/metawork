@@ -4153,30 +4153,17 @@ function AppContent() {
   const connectionFailure = connectionFailurePresentation(
     connectionShellStatus,
   );
-  const connectionRetryable = connectionFailure.retryable;
   if (rootRenderBlockReason === "bootstrap_failed")
     return (
-      <>
-        <ConnectionFailureScreen
-          titleId={connectionFailure.titleId}
-          helpId={connectionFailure.helpId}
-          sourceId={connectionShellStatus?.sourceId}
-          diagnostic={connectionShellStatus?.diagnostic}
-          retryable={connectionRetryable}
-          retrying={connectionBusy}
-          onRetry={() => void retryViewSynchronization()}
-          onReport={() =>
-            feedback.open({
-              kind: "error",
-              diagnostics: {
-                source: "connection",
-                code: connectionFailure.titleId,
-              },
-            })
-          }
-        />
-        {feedbackDialog}
-      </>
+      <ConnectionFailureScreen
+        titleId={connectionFailure.titleId}
+        helpId={connectionFailure.helpId}
+        sourceId={connectionShellStatus?.sourceId}
+        diagnostic={connectionShellStatus?.diagnostic}
+        retryable={connectionFailure.retryable}
+        retrying={connectionBusy}
+        onRetry={() => void retryViewSynchronization()}
+      />
     );
   const currentTaskState = activeTask ? taskDisplayState(activeTask) : null;
   const currentTaskStatus = !currentTaskState

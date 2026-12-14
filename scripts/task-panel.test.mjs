@@ -11470,6 +11470,11 @@ test("bootstrap retry retains the root failure screen until fresh data and ping 
   await screen.findByRole("heading", {
     name: "Connection unavailable",
   });
+  assert.equal(
+    screen.queryByRole("button", { name: "Report this error" }),
+    null,
+  );
+  assert.doesNotMatch(screen.getByRole("alert").textContent, /Retry syncing/);
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   await waitFor(() => assert.ok(release));
   assert.ok(document.querySelector(".connection-failure-screen"));
