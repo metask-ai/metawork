@@ -547,7 +547,6 @@ function AppContent() {
   // The Tasks with a stop in flight, one at a time each (the Run's own).
   const cancelPendingTasks = useRef(new Set<string>());
   const taskPanelToggle = useRef<HTMLButtonElement>(null);
-  const taskInformationTrigger = useRef<HTMLButtonElement>(null);
   const taskPanelOpeners = useRef(new Map<string, HTMLButtonElement>());
   const composer = useRef<HTMLTextAreaElement>(null);
   const composerModelTrigger = useRef<HTMLButtonElement>(null);
@@ -4528,7 +4527,6 @@ function AppContent() {
                 permissionProfilesEnabled={
                   snapshot.capabilities.permissionProfiles
                 }
-                triggerRef={taskInformationTrigger}
                 diagnostics={
                   taskOperationFeedback.some((entry) => entry?.diagnostic) ||
                   currentStopFeedback?.diagnostic ? (
