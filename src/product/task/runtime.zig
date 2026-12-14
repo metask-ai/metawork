@@ -5,6 +5,7 @@
 
 const task_events = @import("events.zig");
 const input_queue = @import("input_queue.zig");
+pub const office_request = @import("office_request.zig");
 pub const recovery_runtime = @import("recovery_runtime.zig");
 const approval = @import("approval.zig");
 const task_permission = @import("permission.zig");
@@ -1200,6 +1201,19 @@ pub const RestoreOrigin = recovery_runtime.RestoreOrigin;
 pub const RestoreEnd = recovery_runtime.RestoreEnd;
 pub const runtimeAdmission = recovery_runtime.runtimeAdmission;
 
+/// The user's answer on an Office request's card.
+pub const OfficeAnswer = union(enum) {
+    install,
+    repair,
+    cancel,
+    decline,
+    /// The Renderer's sentence in the interface language, and the input's
+    /// operation id.
+    @"continue": struct { operation_id: []const u8, text: []const u8 },
+};
+
+pub const OfficeAnswerResult = enum { refused, component, declined, continued };
+
 pub const ProjectionEffects = struct {
     now_ms: ?u64 = null,
     checkpoint_health: checkpoint_store.Health = .unavailable,
@@ -1679,6 +1693,51 @@ pub const Runtime = struct {
             return phase != .stopped and phase != .cancelled and phase != .stopping;
         };
         return false;
+    }
+
+    /// A Run's LoadOfficeDependencies raised an Office request. Only the
+    /// Task's latest Run raises one (office_request.zig). False when nothing
+    /// changed.
+    pub fn raiseOfficeRequest(self: *Runtime, task_id: u64, run_id: u64) bool {
+        const task = self.find(task_id) orelse return false;
+        return office_request.raise(task, run_id);
+    }
+
+    /// What the user chose on an Office request's card. The component's
+    /// own actions come back as `component` for Control to hand to the
+    /// component; declining and continuing end the request here, and
+    /// continuing takes `text` as an ordinary input in the same step. A
+    /// request that does not admit the answer is refused with nothing
+    /// changed.
+    pub fn answerOfficeRequest(
+        self: *Runtime,
+        task_id: u64,
+        run_id: u64,
+        answer: OfficeAnswer,
+        facts: office_request.Facts,
+        effects: ?OperationEffects,
+    ) RunError!OfficeAnswerResult {
+        const task = self.find(task_id) orelse return .refused;
+        const kind: office_request.Answer = switch (answer) {
+            .install => .install,
+            .repair => .repair,
+            .cancel => .cancel,
+            .decline => .decline,
+            .@"continue" => .@"continue",
+        };
+        if (!office_request.admits(task, run_id, kind, facts)) return .refused;
+        switch (answer) {
+            .install, .repair, .cancel => return .component,
+            .decline => {
+                office_request.settle(task, .decline);
+                return .declined;
+            },
+            .@"continue" => |input| {
+                _ = try input_queue.receiveInput(self, task_id, input.operation_id, .{ .text = input.text }, effects orelse return .refused);
+                office_request.settle(self.find(task_id).?, .@"continue");
+                return .continued;
+            },
+        }
     }
 
     fn findConst(self: *const Runtime, task_id: u64) ?*const task_state.Task {
@@ -11390,4 +11449,8 @@ test "a remembered allow is offered only for what the card can state, judged wit
             return err;
         };
     }
+}
+
+test {
+    _ = office_request;
 }
