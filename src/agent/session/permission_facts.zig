@@ -1,7 +1,8 @@
 //! What MetaWork's permission decision needs to know about a request's
 //! target that only the side running the tools can establish: the file a
-//! path argument names once the operating system resolves it, and the host a
-//! URL really reaches.
+//! path argument names once the operating system resolves it, the host a
+//! URL really reaches, and what an MCP server's last complete listing
+//! declared of the tool (the connector reads it; `src/agent/mcp/tool_observation.zig`).
 //!
 //! The Agent establishes these facts on AgentCore's loop thread while the
 //! request waits for its answer, and Product decides from them without I/O.
@@ -57,10 +58,35 @@ pub const UrlTarget = struct {
     host: []const u8 = &.{},
 };
 
+/// One annotation hint as the MCP server declared it.
+pub const McpHint = enum {
+    /// No annotations, or no such hint in them.
+    absent,
+    yes,
+    no,
+    /// Annotations that are not an object, or a hint that is not a boolean.
+    invalid,
+};
+
+pub const McpTarget = struct {
+    /// MetaWork's registry identity of the server whose tool is asked for.
+    /// Empty when the Session selected no tool by the request's binding.
+    server: []const u8 = &.{},
+    /// False when no complete listing of the server named the tool (or named
+    /// it twice, differently): nothing below is then known.
+    observed: bool = false,
+    read_only: McpHint = .absent,
+    destructive: McpHint = .absent,
+    /// Lower-case hex SHA-256 of the tool's definition as listed; empty when
+    /// not observed.
+    digest: []const u8 = &.{},
+};
+
 pub const Target = union(enum) {
     none,
     path: PathTarget,
     url: UrlTarget,
+    mcp: McpTarget,
 };
 
 pub const Facts = struct {
@@ -75,6 +101,17 @@ pub const Facts = struct {
                 break :blk .{ .path = .{ .opened = opened, .final = try allocator.dupe(u8, path.final), .state = path.state } };
             },
             .url => |url| .{ .url = .{ .host = try allocator.dupe(u8, url.host) } },
+            .mcp => |mcp| blk: {
+                const server = try allocator.dupe(u8, mcp.server);
+                errdefer allocator.free(server);
+                break :blk .{ .mcp = .{
+                    .server = server,
+                    .observed = mcp.observed,
+                    .read_only = mcp.read_only,
+                    .destructive = mcp.destructive,
+                    .digest = try allocator.dupe(u8, mcp.digest),
+                } };
+            },
         } };
     }
 
@@ -86,6 +123,10 @@ pub const Facts = struct {
                 allocator.free(path.final);
             },
             .url => |url| allocator.free(url.host),
+            .mcp => |mcp| {
+                allocator.free(mcp.server);
+                allocator.free(mcp.digest);
+            },
         }
         self.* = .{};
     }
