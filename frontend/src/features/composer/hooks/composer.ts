@@ -325,6 +325,7 @@ export function useComposer(input: ComposerInput) {
     addAttachments,
     removeAttachment,
     pruneDrafts,
+    attachmentInputMode,
   } = useComposerAttachments({
     snapshot,
     activeTask,
@@ -916,6 +917,10 @@ export function useComposer(input: ComposerInput) {
         selectedTaskSummary.lifecycle === "closing")),
   );
   return {
+    projects,
+    taskIdentityPending,
+    handoffLocked,
+    attachmentInputMode,
     newTaskApprovalOverride,
     setNewTaskApprovalOverride,
     newTaskRequestedModel,

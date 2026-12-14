@@ -471,7 +471,10 @@ export function useComposerAttachments(input: ComposerAttachmentsInput) {
     },
     [client, taskDrafts.pruneDrafts],
   );
+  /** How this connection takes files, read as a drop arrives. */
+  const attachmentInputMode = () => client.attachments.inputMode;
   return {
+    attachmentInputMode,
     pruneDrafts,
     attachmentView,
     attachmentRemoving,

@@ -848,8 +848,28 @@ test("R10 keeps the Run's requests out of App once the Run has moved", async () 
   // Migration 13 took these to features/tasks: naming one in App again is
   // one member over App.tsx's cap.
   for (const call of [
-    "client.compact(taskId, bindingEpoch);",
+    "client.tasks.compact(taskId, bindingEpoch);",
     "client.readRunProcess(taskId, runId, afterOrder);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
+test("R10 keeps the Composer's requests out of App once the Composer has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 14 took these to features/composer: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.attachments.add(recover);",
+    "client.media.thumbnail(target);",
+    "client.tasks.selectModel(taskId, intent);",
+    "client.workspaces.refreshSkillCatalog(workspaceId);",
+    "client.onFileDrop(drop);",
   ])
     assert.deepEqual(
       rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),

@@ -97,8 +97,6 @@ import {
   ApprovalModeMenu,
   NewTaskApprovalModeMenu,
 } from "../features/approvals/ApprovalModeMenu.tsx";
-import { ComposerFooter } from "../features/composer/ComposerFooter.tsx";
-import { automaticWorkspaceOptionId } from "../features/composer/WorkspaceContextSelector.tsx";
 import { ApprovalPanel } from "../features/approvals/ApprovalPanel.tsx";
 import { GlobalSearch } from "../features/search/GlobalSearch.tsx";
 import { useGlobalSearch } from "../features/search/useGlobalSearch.ts";
@@ -123,7 +121,6 @@ import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDire
 import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
-import { ConversationContext } from "../features/composer/ConversationContext.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import { useTaskPanel } from "../features/task-panel/hooks.ts";
 import { TaskSidePanel } from "../features/task-panel/TaskSidePanel.tsx";
@@ -139,6 +136,7 @@ import { LocalSubmissionMessage } from "../features/tasks/LocalSubmissionMessage
 import { useTaskRun } from "../features/tasks/hooks/task-run.ts";
 import { useComposerDrafts } from "../features/composer/hooks/drafts.ts";
 import { useComposer } from "../features/composer/hooks/composer.ts";
+import { TaskComposer } from "../features/composer/TaskComposer.tsx";
 import {
   newTaskDraftStorageId,
   appendHandoffQuote,
@@ -185,7 +183,6 @@ import type {
   TaskRunReason,
   SendInputReason,
   TaskModelSelectionReason,
-  TaskModelSelectionAvailability,
   WorkspaceView,
   AppSnapshot,
 } from "../contracts/contracts.ts";
@@ -211,21 +208,6 @@ import {
 import { useHostSettings } from "./host-settings.ts";
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
-}
-function taskModelSelectionMessageId(
-  availability: TaskModelSelectionAvailability | undefined,
-): MessageId {
-  switch (availability) {
-    case "available":
-      return "settings.task_model_help";
-    case "catalog_loading":
-      return "settings.task_model_catalog_loading";
-    case "catalog_unavailable":
-      return "settings.task_model_catalog_unavailable";
-    case "task_unavailable":
-    default:
-      return "settings.task_model_task_unavailable";
-  }
 }
 type MutationReason =
   | TaskCreateReason
@@ -785,9 +767,7 @@ function AppContent() {
     composerDraftRef,
     composerDraftScope,
     composerDraftScopeRef,
-    draftDirectoryId,
     composerWorkspace,
-    composerWorkspaceTitle,
     personalComposerCatalog,
   } = composerDrafts;
   useEffect(() => {
@@ -989,50 +969,25 @@ function AppContent() {
     taskOperationInFlight,
     taskDraftAction,
     taskDraftActionContext,
-    attachmentView,
-    attachmentRemoving,
     attachmentRemoval,
-    attachmentBusy,
     referenceCheck,
     setCheckingReferences,
-    attachmentError,
     setAttachmentError,
     attachmentBusyRef,
     attachmentOperation,
-    loadAttachmentThumbnail,
     loadAttachmentPreview,
     releaseRejectedDraftAttachments,
-    addAttachments,
-    removeAttachment,
     pruneDrafts,
     skillCatalog,
     currentComposerDraft,
     outgoingDraft,
     newTaskModelState,
     canSubmit,
-    inputDisabledReason,
-    taskModelState,
-    modelOptions,
-    selectedModelId,
-    composerModelOption,
-    attachmentModelWarning,
-    selectedModelLabel,
-    taskModelLabel,
-    selectModelForTask,
-    beginDraftContextChange,
     reportDraftPreserved,
-    retireUnknownDraftSubmission,
-    chooseWorkspaceForDraft,
-    setDraftWorkspaceById,
     restoreQueuedDraftText,
-    refreshComposerSkillCatalog,
-    runSlashCommand,
     fileReferenceAllowed,
-    chooseConversationFile,
     prepareFileReferenceRef,
     prepareRetry,
-    slashCommands,
-    composerInputHistory,
     composerLocked,
   } = composerState;
   const modelSetup = useModelSetup({
@@ -2068,8 +2023,6 @@ function AppContent() {
     composerDraftScope,
     newTaskDraftActive ? null : activeTask,
   );
-  const workspaceSelectionFeedback =
-    statuses.entries[`workspace:selection:${composerDraftScope}`];
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
       entry?.local &&
@@ -2079,7 +2032,6 @@ function AppContent() {
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
-  const modelsCatalogFeedback = statuses.entries["models:catalog"];
   const handoffStatus =
     handoffNotice ??
     (handoff?.pendingWorkspace
@@ -2092,335 +2044,78 @@ function AppContent() {
   const originalMessage = handoff
     ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
     : undefined;
+  // The Composer as the workbench shows it (features/composer), with what
+  // other features give it; the stop and the handoff are still here (PR 15).
   const composerFooter = (
-    <>
-      {activeTask?.sessionCloseRetryAvailable && (
-        <div>
-          <p className="projection-note" role="status">
-            {t("input.session_close_failed")}
-          </p>
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            disabled={bridgeUnavailable}
-            onClick={() =>
-              run.retrySessionClose(activeTask.id, activeTask.binding.epoch)
+    <TaskComposer
+      composer={composerState}
+      drafts={composerDrafts}
+      task={activeTask}
+      snapshot={snapshot}
+      newTaskDraftActive={newTaskDraftActive}
+      approvalModeControl={
+        newTaskDraftActive ? (
+          <NewTaskApprovalModeMenu
+            approvalModes={
+              snapshot.capabilities.permissionProfiles
+                ? snapshot.permissions.availableModes
+                : []
             }
-          >
-            {t("input.retry_session_close")}
-          </Button>
-        </div>
-      )}
-      {activeTask?.lifecycle === "open" && activeTask.modelInputBlocker && (
-        <div>
-          <p className="projection-note" role="status">
-            {t(mutationReasonMessageId(activeTask.modelInputBlocker))}
-          </p>
-          {activeTask.modelInputBlocker === "models_catalog_failed" && (
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              disabled={bridgeUnavailable}
-              onClick={() => runModelSetupAction("refresh")}
-            >
-              {t("input.retry_models_catalog")}
-            </Button>
-          )}
-        </div>
-      )}
-      {[
-        ...taskOperationFeedback,
-        composerCatalogFeedback,
-        modelsCatalogFeedback,
-      ].map((entry) =>
-        entry && entry.tone === "attention" && !entry.dismissed ? (
-          <FeedbackNotice
-            key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
-            title={t(entry.id, entry.values)}
-            detailsLabel={t("feedback.details")}
-            dismissLabel={t("feedback.dismiss")}
-            onDismiss={() => {
-              updateFeedbackState((current) =>
-                dismissFeedback(current, entry.key, entry.cycle),
-              );
-              window.requestAnimationFrame(() => composer.current?.focus());
-            }}
+            approvalMode={newTaskApprovalMode}
+            disabled={appMutationDisabled}
+            onApprovalModeChange={setNewTaskApprovalOverride}
           />
-        ) : null,
-      )}
-      {currentStopFeedback &&
-        !(
-          stopRequestPending &&
-          currentStopFeedback.runId === activeTask?.currentRunId &&
-          activeTask?.currentRunPhase
-        ) && (
-          <p className="projection-note task-stop-feedback" role="status">
-            {t(
-              currentStopFeedback.phase === "requesting" ||
-                currentStopFeedback.phase === "awaiting"
-                ? "run.activity.requesting_stop"
-                : currentStopFeedback.phase === "failed"
-                  ? "run.stop_failed"
-                  : "run.stop_unconfirmed",
-            )}
-          </p>
-        )}
-      {activeTask && (
-        <ConversationContext key={activeTask.id} context={activeTask.context} />
-      )}
-      {handoffStatus && (
-        <div className="inbox-handoff-row" role="status">
-          {t(handoffStatus)}
-          {handoff?.pendingWorkspace && (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={handoffBusy || bridgeUnavailable}
-              onClick={() => void reconcileDraft()}
-            >
-              {t("handoff.check")}
-            </Button>
-          )}
-        </div>
-      )}
-      <SkillReadFailure scope={composerSkills} />
-      <ComposerFooter
-        onOpenConnectors={() => navigation.openAppPage("mcp")}
-        contextHeader={
-          handoff && (
-            <>
-              <div className="composer-task-source">
-                <span>{t("handoff.source_task")}</span>
-                {handoff.title && (
-                  <span
-                    className="composer-task-source-title"
-                    title={handoff.title}
-                  >
-                    {handoff.title}
-                  </span>
-                )}
-                <span>
-                  {t("inbox.item_number", { id: handoff.source.canonical })}
-                </span>
-                {originalMessage && (
-                  <label className="composer-source-quote">
-                    <input
-                      type="checkbox"
-                      checked={originalMessage.included}
-                      disabled={handoffLocked || !taskCanCompose}
-                      onChange={(event) => {
-                        newTaskDrafts.setOriginalMessage(
-                          handoffDraftKey(handoff.operationId),
-                          {
-                            ...originalMessage,
-                            included: event.currentTarget.checked,
-                          },
-                        );
-                        setHandoffNotice(null);
-                      }}
-                    />
-                    {t("handoff.quote")}
-                  </label>
-                )}
-              </div>
-              {originalMessage?.included && (
-                <blockquote className="composer-source-preview">
-                  {originalMessage.quote}
-                </blockquote>
-              )}
-            </>
-          )
-        }
-        modelTriggerRef={composerModelTrigger}
-        modelMenuActions={
-          modelOwner
-            ? {
-                add: () => setQuickModelOwner(modelOwner),
-                manage: manageModels,
-              }
-            : undefined
-        }
-        textareaRef={composer}
-        sendDisabledReason={inputDisabledReason}
-        approvalModeControl={
-          newTaskDraftActive ? (
-            <NewTaskApprovalModeMenu
-              approvalModes={
-                snapshot.capabilities.permissionProfiles
-                  ? snapshot.permissions.availableModes
-                  : []
-              }
-              approvalMode={newTaskApprovalMode}
-              disabled={appMutationDisabled}
-              onApprovalModeChange={setNewTaskApprovalOverride}
-            />
-          ) : activeTask ? (
-            <ApprovalModeMenu
-              task={activeTask}
-              request={approvals.request(activeTask.id)}
-              disabled={bridgeUnavailable}
-              onSelect={(mode) => void approvals.setMode(activeTask, mode)}
-              onRefresh={() => void approvals.refreshMode(activeTask)}
-            />
-          ) : null
-        }
-        archived={Boolean(activeTask?.archived)}
-        closing={activeTask?.lifecycle === "closing"}
-        unavailable={Boolean(
-          activeTask &&
-          activeTask.lifecycle === "open" &&
-          !activeTask.modelInputBlocker &&
-          !activeTask.continuationAvailable &&
-          (activeTask.continuationUnavailableReason !== "runtime_unavailable" ||
-            !activeTask.inputAcceptance.available),
-        )}
-        unavailableReason={activeTask?.continuationUnavailableReason ?? null}
-        draft={currentComposerDraft}
-        draftScope={`${bridgeGeneration}:${snapshot.securityEpoch}:${snapshot.historyEpoch}:${composerDraftScope}`}
-        inputHistory={composerInputHistory}
-        referenceFiles={fileReferenceAllowed ? filesInConversation : undefined}
-        onChooseReference={(file, detail) =>
-          void chooseConversationFile(file, detail)
-        }
-        onLoadEarlierFiles={run.history.loadEarlierFiles}
-        loadingEarlierFiles={run.history.loading}
-        attachmentsEnabled={snapshot.capabilities.attachments.enabled}
-        attachmentMaxFileBytes={snapshot.capabilities.attachments.maxFileBytes}
-        attachmentBusy={attachmentBusy}
-        pendingFiles={
-          attachmentView === "adding" &&
-          attachmentOperation.current?.scope === composerDraftScope
-            ? attachmentOperation.current.pendingFiles
-            : undefined
-        }
-        attachmentCancelling={attachmentView === "cancelling"}
-        attachmentRemoving={attachmentRemoving}
-        attachmentError={attachmentError}
-        attachmentModelWarning={attachmentModelWarning}
-        skillCatalog={skillCatalog}
-        slashCommands={slashCommands}
-        composeDisabled={composerLocked}
-        attachmentActionsDisabled={bridgeUnavailable}
-        canSubmit={canSubmit}
-        runInFlight={Boolean(taskCanCompose && taskOperationInFlight)}
-        accessRequired={Boolean(
-          newTaskDraftActive &&
-          composerWorkspace &&
-          composerWorkspace.authorization !== "available",
-        )}
-        workspaceLabel={
-          composerWorkspace?.displayName || composerWorkspaceTitle
-        }
-        workspaceTitle={composerWorkspaceTitle}
-        workspaceDiagnostic={composerCatalogFeedback?.diagnostic}
-        workspaceNotice={
-          workspaceSelectionFeedback?.tone === "attention" &&
-          !workspaceSelectionFeedback.dismissed ? (
-            <div
-              className="composer-workspace-notice"
-              key={workspaceSelectionFeedback.cycle}
-            >
-              <p>
-                {t(
-                  workspaceSelectionFeedback.id,
-                  workspaceSelectionFeedback.values,
-                )}
-              </p>
-              {workspaceSelectionFeedback.id !==
-                "workspace.directory_capacity" &&
-                workspaceSelectionFeedback.diagnostic && (
-                  <details>
-                    <summary>{t("feedback.details")}</summary>
-                    <pre>{workspaceSelectionFeedback.diagnostic}</pre>
-                  </details>
-                )}
-            </div>
-          ) : undefined
-        }
-        workspaceOptions={[
-          {
-            id: automaticWorkspaceOptionId,
-            label: t("workspace.automatic_directory"),
-            triggerLabel: t("workspace.select"),
-            authorization: "available" as const,
-            disabled:
-              Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
-          },
-          ...projects.map((workspace) => ({
-            path: workspace.redacted ? undefined : workspace.canonicalRoot,
-            id: workspace.id,
-            label: workspace.displayName || workspace.canonicalRoot,
-            authorization: workspace.authorization,
-          })),
-        ]}
-        selectedWorkspaceOptionId={
-          newTaskDraftActive
-            ? (draftDirectoryId ?? automaticWorkspaceOptionId)
-            : ""
-        }
-        workspaceEditable={newTaskDraftActive}
-        workspaceSelectionPending={taskIdentityPending || handoffLocked}
-        modelLabel={
-          newTaskDraftActive
-            ? modelSetup.notice?.action === "start" &&
-              !newTaskModelState.selectedModelLabel
-              ? t("model_setup.unconfigured")
-              : selectedModelLabel
-            : taskModelLabel || null
-        }
-        modelOptions={modelOptions}
-        selectedModelId={selectedModelId}
-        modelEditable={
-          newTaskDraftActive
-            ? newTaskModelState.editable &&
-              !taskIdentityPending &&
-              !handoffLocked
-            : taskModelState.showsSelector
-        }
-        modelSelectionDisabled={
-          handoffLocked ||
-          bridgeUnavailable ||
-          modelOptions.length === 0 ||
-          (!newTaskDraftActive && !taskModelState.selectable)
-        }
-        modelSelectionPending={
-          newTaskDraftActive
-            ? modelOptions.length === 0 &&
-              snapshot.models.operation === "refreshing_catalog"
-            : taskModelState.pending
-        }
-        modelContextTitle={
-          modelSetup.notice
-            ? t(modelSetupMessage(modelSetup.notice))
-            : newTaskDraftActive &&
-                newTaskRequestedModel !== null &&
-                !newTaskModelState.valid
-              ? t("settings.new_task_model_invalid")
-              : activeTask?.modelIntent?.state === "outcome_unknown"
-                ? t("mutation.reason.persistence_outcome_unknown")
-                : newTaskDraftActive
-                  ? undefined
-                  : t(
-                      taskModelState.selectable && modelOptions.length === 0
-                        ? "settings.task_model_catalog_unavailable"
-                        : taskModelSelectionMessageId(
-                            activeTask?.modelSelectionAvailability,
-                          ),
-                    )
-        }
-        modelNotice={
-          <ModelSetupNotices
-            setup={modelSetup}
-            onAction={runModelSetupAction}
+        ) : activeTask ? (
+          <ApprovalModeMenu
+            task={activeTask}
+            request={approvals.request(activeTask.id)}
+            disabled={bridgeUnavailable}
+            onSelect={(mode) => void approvals.setMode(activeTask, mode)}
+            onRefresh={() => void approvals.refreshMode(activeTask)}
           />
-        }
-        actionDisabled={appMutationDisabled || workspaceChoosing}
-        stopAction={
-          taskOperationInFlight || localSubmissionCount > 0 ? "run" : null
-        }
-        stopDisabled={
+        ) : null
+      }
+      modelSetup={{
+        unconfigured: modelSetup.notice?.action === "start",
+        title: modelSetup.notice
+          ? t(modelSetupMessage(modelSetup.notice))
+          : undefined,
+      }}
+      modelNotice={
+        <ModelSetupNotices setup={modelSetup} onAction={runModelSetupAction} />
+      }
+      modelMenuActions={
+        modelOwner
+          ? {
+              add: () => setQuickModelOwner(modelOwner),
+              manage: manageModels,
+            }
+          : undefined
+      }
+      skillReadFailure={<SkillReadFailure scope={composerSkills} />}
+      reasoningEffort={reasoningEffort}
+      conversationFiles={filesInConversation}
+      earlierFiles={{
+        load: run.history.loadEarlierFiles,
+        loading: run.history.loading,
+      }}
+      onRetrySessionClose={run.retrySessionClose}
+      onRetryModelsCatalog={() => runModelSetupAction("refresh")}
+      onOpenAttachment={(attachment, opener) => {
+        attachmentViewerOpener.current = opener;
+        setAttachmentViewer({
+          media: { kind: "draftAttachment", token: attachment.token },
+          name: attachment.displayName,
+        });
+      }}
+      onDismissFeedback={(key, cycle) =>
+        updateFeedbackState((current) => dismissFeedback(current, key, cycle))
+      }
+      submit={() => void submitRun()}
+      stop={{
+        action:
+          taskOperationInFlight || localSubmissionCount > 0 ? "run" : null,
+        disabled:
           bridgeUnavailable ||
           stopRequestPending ||
           Boolean(activeTask && activeTask.id in cancelPending) ||
@@ -2430,76 +2125,98 @@ function AppContent() {
               (record) => record.state === "waiting",
             ) &&
             localSubmissionCount === 0,
-          )
-        }
-        onDraftChange={updateComposerDraft}
-        onChooseAttachments={() => void addAttachments()}
-        onDropFiles={(files) => {
-          if (
-            client.attachments.inputMode === "file_bytes" &&
-            route === "workbench" &&
-            !settingsOpen &&
-            !searchOpen
-          )
-            void addAttachments({ kind: "file_bytes", files });
-        }}
-        onPasteImages={(files) => {
-          if (route === "workbench" && !settingsOpen && !searchOpen)
-            void addAttachments({ kind: "file_bytes", files });
-        }}
-        onCancelAttachments={
-          attachmentOperation.current && attachmentView === "adding"
-            ? () => {
-                const operation = attachmentOperation.current;
-                if (!operation) return;
-                operation.cancelled = true;
-                void operation.add.cancel().catch(() => undefined);
-              }
-            : undefined
-        }
-        onRemoveAttachment={(token) => void removeAttachment(token)}
-        loadAttachmentThumbnail={loadAttachmentThumbnail}
-        securityEpoch={snapshot.securityEpoch}
-        onOpenAttachment={(attachment, opener) => {
-          attachmentViewerOpener.current = opener;
-          setAttachmentViewer({
-            media: { kind: "draftAttachment", token: attachment.token },
-            name: attachment.displayName,
-          });
-        }}
-        onSubmit={() => void submitRun()}
-        onStop={() => void cancelRun()}
-        onSlashCommand={runSlashCommand}
-        onRefreshSkillCatalog={() => void refreshComposerSkillCatalog()}
-        onConfirmAccess={() => void chooseWorkspaceForDraft()}
-        onSelectWorkspace={(workspaceId) => setDraftWorkspaceById(workspaceId)}
-        onSelectModel={(id) => {
-          if (newTaskDraftActive) {
-            const option = newTaskModelState.options.find(
-              (candidate) => candidate.selectionId === id,
-            );
-            if (option && beginDraftContextChange()) {
-              retireUnknownDraftSubmission();
-              if (handoff) {
-                try {
-                  rememberHandoff({ ...handoff, model: option.modelRef });
-                } catch {
-                  setHandoffNotice("handoff.store_failed");
-                  return;
-                }
-              }
-              setNewTaskRequestedModel(option.modelRef);
-            }
-            return;
+          ),
+        onStop: () => void cancelRun(),
+        notice: currentStopFeedback &&
+          !(
+            stopRequestPending &&
+            currentStopFeedback.runId === activeTask?.currentRunId &&
+            activeTask?.currentRunPhase
+          ) && (
+            <p className="projection-note task-stop-feedback" role="status">
+              {t(
+                currentStopFeedback.phase === "requesting" ||
+                  currentStopFeedback.phase === "awaiting"
+                  ? "run.activity.requesting_stop"
+                  : currentStopFeedback.phase === "failed"
+                    ? "run.stop_failed"
+                    : "run.stop_unconfirmed",
+              )}
+            </p>
+          ),
+      }}
+      handoff={{
+        shown: Boolean(handoff),
+        header: handoff && (
+          <>
+            <div className="composer-task-source">
+              <span>{t("handoff.source_task")}</span>
+              {handoff.title && (
+                <span
+                  className="composer-task-source-title"
+                  title={handoff.title}
+                >
+                  {handoff.title}
+                </span>
+              )}
+              <span>
+                {t("inbox.item_number", { id: handoff.source.canonical })}
+              </span>
+              {originalMessage && (
+                <label className="composer-source-quote">
+                  <input
+                    type="checkbox"
+                    checked={originalMessage.included}
+                    disabled={handoffLocked || !taskCanCompose}
+                    onChange={(event) => {
+                      newTaskDrafts.setOriginalMessage(
+                        handoffDraftKey(handoff.operationId),
+                        {
+                          ...originalMessage,
+                          included: event.currentTarget.checked,
+                        },
+                      );
+                      setHandoffNotice(null);
+                    }}
+                  />
+                  {t("handoff.quote")}
+                </label>
+              )}
+            </div>
+            {originalMessage?.included && (
+              <blockquote className="composer-source-preview">
+                {originalMessage.quote}
+              </blockquote>
+            )}
+          </>
+        ),
+        row: handoffStatus && (
+          <div className="inbox-handoff-row" role="status">
+            {t(handoffStatus)}
+            {handoff?.pendingWorkspace && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={handoffBusy || bridgeUnavailable}
+                onClick={() => void reconcileDraft()}
+              >
+                {t("handoff.check")}
+              </Button>
+            )}
+          </div>
+        ),
+        rememberModel: (model) => {
+          if (!handoff) return true;
+          try {
+            rememberHandoff({ ...handoff, model });
+            return true;
+          } catch {
+            setHandoffNotice("handoff.store_failed");
+            return false;
           }
-          void selectModelForTask(id);
-        }}
-        reasoningEffortPending={reasoningEffort.pending}
-        onSelectReasoningEffort={(effort) =>
-          void reasoningEffort.select(composerModelOption, effort)
-        }
-      />
-    </>
+        },
+      }}
+    />
   );
   const pendingLocator =
     taskPanel.task?.pendingUi && taskPanel.task.signal === "attention" ? (
