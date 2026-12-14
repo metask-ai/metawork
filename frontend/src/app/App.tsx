@@ -1,3 +1,4 @@
+import { WorkbenchNavigationItem } from "./WorkbenchNavigationItem.tsx";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
   localReadingAnchor,
@@ -4668,28 +4669,13 @@ function AppContent() {
       navigation={(dismissDrawer) => (
         <div className="primary-sidebar">
           <nav className="primary-navigation" aria-label={t("app.navigation")}>
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                type="button"
-                className="primary-navigation-item focus-ring"
-                aria-label={t("app.workbench")}
-                aria-current={route === "workbench" ? "page" : undefined}
-                onClick={() => {
-                  navigation.openAppPage("workbench");
-                  dismissDrawer();
-                }}
-              >
-                <Icon name="workbench" />
-                <span className="primary-navigation-label" aria-hidden="true">
-                  {t("app.workbench")}
-                </span>
-              </Tooltip.Trigger>
-              <Tooltip.Portal>
-                <Tooltip.Positioner side="right">
-                  <Tooltip.Popup>{t("app.workbench")}</Tooltip.Popup>
-                </Tooltip.Positioner>
-              </Tooltip.Portal>
-            </Tooltip.Root>
+            <WorkbenchNavigationItem
+              active={route === "workbench"}
+              onOpen={() => {
+                navigation.openAppPage("workbench");
+                dismissDrawer();
+              }}
+            />
             {inboxAvailable && (
               <MessageNavigationItem
                 active={inboxOpen}

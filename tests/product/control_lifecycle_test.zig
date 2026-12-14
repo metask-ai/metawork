@@ -520,7 +520,7 @@ const ReviewScenario = struct {
             .worker_count = 1,
             .queue_capacity = 1,
             .max_sessions = 1,
-            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else null,
+            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
         });
         errdefer {
             shutdownTestComposition(runtime) catch unreachable;
@@ -665,6 +665,9 @@ const ReviewerTransport = struct {
     calls: std.atomic.Value(usize) = .init(0),
     invalid: std.atomic.Value(bool) = .init(false),
     hold_cancel_cleanup: bool = false,
+    /// `held` is marked when this many review calls have entered.
+    held_calls: usize = 0,
+    held: fixture.Reached = .{},
     status: u16 = 200,
     result: []const u8 = "{\"decision\":\"allow_once\",\"reason\":\"Matches the user request\"}",
 
@@ -676,12 +679,13 @@ const ReviewerTransport = struct {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
         if (is_review) {
-            _ = self.calls.fetchAdd(1, .acq_rel);
+            const call = self.calls.fetchAdd(1, .acq_rel) + 1;
             if (std.mem.indexOf(u8, request.body, "fixture-secret") != null or
                 std.mem.indexOf(u8, request.body, "unrelated-secret") != null or
                 std.mem.indexOf(u8, request.body, "\\\"tools\\\"") != null)
                 self.invalid.store(true, .release);
             self.entered.mark();
+            if (call == self.held_calls) self.held.mark();
             defer self.exited.store(true, .release);
             while (!self.released.load(.acquire)) {
                 if (cancellation.isRequested() and !self.hold_cancel_cleanup) return error.Cancelled;
@@ -1318,7 +1322,7 @@ test "Control permission reviewer capacity includes cancelled workers until they
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var transport: ReviewerTransport = .{ .hold_cancel_cleanup = true };
+    var transport: ReviewerTransport = .{ .hold_cancel_cleanup = true, .held_calls = 8 };
     var configuration = productControlConfiguration();
     configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 9, .queue_capacity = 9, .max_tasks = 9, .max_runs_per_task = 2 }, configuration);
@@ -1339,6 +1343,12 @@ test "Control permission reviewer capacity includes cancelled workers until they
             if (if (index < 8) task.runtime.permission_review.phase == .reviewing else task.runtime.permission_review.phase == .needs_user) break;
         }
     }
+    // A Task is `.reviewing` once its review job starts, before the job's
+    // call reaches the transport. A job cancelled before then ends without
+    // a call and is reaped, which frees the capacity this test is about, so
+    // the first Task's next review starts and never reaches `.needs_user`.
+    // Every one of the eight calls is held before anything is cancelled.
+    try transport.held.wait();
     const first = control.testTask(ids[0]).?;
     try control.cancel(ids[0], first.runtime.active_run_id);
     try waitSetTaskArchived(&control, ids[0]);
@@ -1735,6 +1745,7 @@ const AuditShape = struct {
     phase: []const u8,
     state: []const u8,
     answeredBy: ?[]const u8,
+    policyBasis: ?[]const u8,
     review: ?ReviewShape,
 
     const ReviewShape = struct {
@@ -1751,6 +1762,7 @@ const AuditShape = struct {
             .phase = phase,
             .state = @tagName(record.state),
             .answeredBy = if (record.answered_by) |source| @tagName(source) else null,
+            .policyBasis = if (record.policy_basis) |basis| @tagName(basis) else null,
             .review = if (record.review) |*review| .{
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,

@@ -3160,11 +3160,28 @@ test("the narrow model menu offers the selected model's efforts inside details",
 });
 
 test("the wide model menu shows effort only in the selected model's details", async (ctx) => {
-  const originalMatchMedia = dom.window.matchMedia;
-  ctx.mock.method(dom.window, "matchMedia", (query) => ({
-    ...originalMatchMedia(query),
-    matches: query === "(min-width: 1101px)",
-  }));
+  // Move the same menu without remounting it. A right-side gap of exactly
+  // 260 px + 12 px + 12 px must fit even on a sub-1100 px window.
+  let left = 356;
+  let width = 960;
+  Object.defineProperty(document.documentElement, "clientWidth", {
+    configurable: true,
+    get: () => width,
+  });
+  ctx.after(() => {
+    delete document.documentElement.clientWidth;
+  });
+  const originalRect =
+    dom.window.HTMLDivElement.prototype.getBoundingClientRect;
+  ctx.mock.method(
+    dom.window.HTMLDivElement.prototype,
+    "getBoundingClientRect",
+    function () {
+      if (!this.classList.contains("model-picker-positioner"))
+        return originalRect.call(this);
+      return new dom.window.DOMRect(left, 100, 320, 240);
+    },
+  );
   const chosen = [];
   const user = userEvent.setup({ document });
   const metadata = emptyModelMetadata();
@@ -3189,6 +3206,13 @@ test("the wide model menu shows effort only in the selected model's details", as
     within(details).getByRole("radiogroup", { name: "Reasoning effort" }),
   );
 
+  const popup = details.closest(".model-picker-popup");
+  assert.equal(popup.dataset.detailPlacement, "right");
+  left++;
+  // A sidebar can reposition the catalog without a viewport resize.
+  popup.closest(".model-picker-positioner").style.left = left + "px";
+  await waitFor(() => assert.equal(popup.dataset.detailPlacement, "left"));
+
   const beta = screen.getByRole("option", { name: "Beta" });
   await user.hover(beta);
   assert.ok(within(details).getByRole("heading", { name: "Beta" }));
@@ -3200,6 +3224,19 @@ test("the wide model menu shows effort only in the selected model's details", as
   assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
   await user.click(within(details).getByRole("radio", { name: "Low" }));
   assert.deepEqual(chosen, ["low"]);
+  await user.hover(beta);
+  left = 280;
+  width = 880;
+  fireEvent(window, new window.Event("resize"));
+  await waitFor(() => assert.equal(popup.dataset.detailPlacement, "inline"));
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  assert.ok(
+    await screen.findByRole("complementary", { name: "Model details" }),
+  );
 });
 
 test("detached Conversation uses the ordinary send action", async () => {
@@ -5564,4 +5601,86 @@ test("Model picker details show only the name and Host-declared inputs without s
   await waitFor(() => assert.deepEqual(choices, ["beta"]));
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, trigger);
+});
+
+test("model rows and details show only their supplied brand and per-option presentation", async () => {
+  const loads = ["idle", "normal", "busy", "queued"];
+  const options = loads.map((load, index) => ({
+    selectionId: `source-${index}`,
+    displayName: "Shared name",
+    menuLabel: `Model ${index}`,
+    vendor: index ? "kimi" : "doubao",
+    presentation: {
+      load,
+      ...(index === 0 && {
+        recommendation: "Editors’ choice",
+        description: "A supplied description",
+        multiplier: 0,
+        aaScore: 32,
+      }),
+    },
+  }));
+  options.push({
+    selectionId: "other",
+    displayName: "Shared name",
+    menuLabel: "Other",
+    group: "custom",
+  });
+  const selected = [];
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Shared name",
+    selectedModelId: "source-0",
+    modelOptions: options,
+    onSelectModel: (id) => selected.push(id),
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const rows = await screen.findAllByRole("option");
+  assert.equal(rows.length, 5);
+  assert.deepEqual(
+    rows.map((row) => row.querySelector(".model-vendor-icon").dataset.vendor),
+    ["doubao", "kimi", "kimi", "kimi", "custom"],
+  );
+  for (const [i, label] of ["Idle", "Normal", "Busy", "Queued"].entries()) {
+    const status = within(rows[i]).getByRole("img", { name: label });
+    assert.equal(
+      status.querySelectorAll('rect[fill="currentColor"]').length,
+      i === 3 ? 0 : i + 1,
+    );
+    assert.equal(!!status.querySelector("circle"), i === 3);
+  }
+  assert.equal(rows[4].textContent, "Other");
+  assert.equal(rows[4].querySelector(".model-picker-load"), null);
+  assert.equal(within(rows[0]).getByText("0×").title, "Usage multiplier");
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const detail = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.equal(
+    detail.querySelector(".model-vendor-icon").dataset.vendor,
+    "doubao",
+  );
+  for (const label of [
+    "Editors’ choice",
+    "A supplied description",
+    "Idle",
+    "32",
+    "0×",
+  ]) {
+    assert.ok(within(detail).getByText(label));
+  }
+  await user.click(
+    within(detail).getByRole("button", { name: "Back to models" }),
+  );
+  act(() => rows[3].focus());
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const queued = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.ok(within(queued).getByText("Queued"));
+  assert.equal(within(queued).queryByText("AA score"), null);
+  assert.equal(within(queued).queryByText("Usage multiplier"), null);
+  assert.equal(queued.querySelector(".model-picker-tag"), null);
+  assert.deepEqual(selected, []);
 });

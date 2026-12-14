@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { CodeBlock, Intervention } from "../../components/ai/index.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -36,9 +42,9 @@ type ApprovalPanelProps = {
   task: Pick<
     TaskView,
     | "uiHistory"
-    | "restorePermission"
     | "permissionReviewState"
     | "permissionReviewExplanation"
+    | "permissionReviewStartedAtUnixMs"
     | "approvalMode"
   >;
   busy: boolean;
@@ -46,12 +52,44 @@ type ApprovalPanelProps = {
   respond: (payload: UiResponsePayload) => void;
 };
 
-export function ApprovalPanel(props: ApprovalPanelProps) {
-  if (props.task.permissionReviewState === "reviewing") return null;
-  return <ApprovalPanelContent {...props} />;
+/** Whole seconds since the Host began the review, by the wall clock now. */
+export function reviewElapsedSeconds(startedAtUnixMs: string, now: number) {
+  return Math.max(0, Math.floor((now - Number(startedAtUnixMs)) / 1000));
 }
 
-function ApprovalPanelContent({
+/**
+ * The review under way, with the seconds it has run. The seconds tick for
+ * the eye only: a screen reader hears the review start, not every second.
+ */
+function ReviewingStatus({
+  startedAtUnixMs,
+}: {
+  startedAtUnixMs: string | null;
+}) {
+  const { t } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAtUnixMs === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAtUnixMs]);
+  return (
+    <p className="approval-reviewing" role="status" aria-live="polite">
+      <span className="sr-only">{t("approval.reviewing_status")}</span>
+      <span aria-hidden="true">
+        {startedAtUnixMs === null
+          ? t("approval.reviewing_status")
+          : t("approval.reviewing", {
+              seconds: reviewElapsedSeconds(startedAtUnixMs, now),
+            })}
+      </span>
+    </p>
+  );
+}
+
+// Shown while the reviewer holds the request too: a person may decide first.
+export function ApprovalPanel({
   pending,
   task,
   busy,
@@ -69,18 +107,9 @@ function ApprovalPanelContent({
   // Older test objects may lack these; the Host always sends them.
   const remember = pending.remember ?? null;
   const reason = pending.reason ?? null;
-  const candidateAvailable =
-    !pending.previousPolicy &&
-    (remember !== null ||
-      pending.candidate?.scope === "exact_arguments" ||
-      pending.candidate?.scope === "file_target");
-  const choices = new Set(
-    pending.availableChoices.filter(
-      (choice) =>
-        candidateAvailable ||
-        (choice !== "allow_session" && choice !== "deny_session"),
-    ),
-  );
+  // The Host decides what may be remembered (it hides a remembered allow
+  // the card cannot state in full); the card shows exactly what it offers.
+  const choices = new Set(pending.availableChoices);
   const sessionChoiceAvailable =
     choices.has("allow_session") || choices.has("deny_session");
   const fileCandidate =
@@ -279,6 +308,12 @@ function ApprovalPanelContent({
         }
         status={status}
       >
+        {task.permissionReviewState === "reviewing" && (
+          <ReviewingStatus
+            // Older test objects may lack it; the Host always sends it.
+            startedAtUnixMs={task.permissionReviewStartedAtUnixMs ?? null}
+          />
+        )}
         {pending.previousPolicy && (
           <p role="status">{t("approval.previous_policy")}</p>
         )}
@@ -347,7 +382,12 @@ function ApprovalPanelContent({
                   ? t(`approval.scope_place_${remember.access}`)
                   : fileCandidate
                     ? t("approval.scope_file_session", { tool: pending.tool })
-                    : t("approval.scope_session_available")}
+                    : isCommand
+                      ? t("approval.scope_command_session")
+                      : t("approval.scope_session_available")}
+              {remember === null && !fileCandidate && partialPreview && (
+                <> {t("approval.scope_full_request")}</>
+              )}
             </p>
             {remember?.kind === "sensitive_read" &&
               remember.target !== null &&
@@ -432,9 +472,6 @@ function ApprovalPanelContent({
               <aside className="approval-diagnostic" role="note">
                 <strong>{t("approval.why_again")}</strong>
                 <span>{t(`approval.reason_${diagnostic.reason}`)}</span>
-                {diagnostic.restoreRulesInvalidated && (
-                  <span>{t("approval.restore_rules_invalidated")}</span>
-                )}
               </aside>
             )}
           </div>
