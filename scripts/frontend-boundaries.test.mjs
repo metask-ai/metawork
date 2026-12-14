@@ -841,6 +841,23 @@ test("R10 caps the distinct client members each app/ file names", () => {
   assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
 });
 
+test("R10 keeps the Run's requests out of App once the Run has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 13 took these to features/tasks: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.tasks.compact(taskId, bindingEpoch);",
+    "client.readRunProcess(taskId, runId, afterOrder);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
 test("AI UI stays above Foundation UI and below product features", async () => {
   const aiRoot = resolve(sourceRoot, "components", "ai");
   const files = await sourceFiles(aiRoot);

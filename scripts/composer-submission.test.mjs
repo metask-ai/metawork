@@ -1697,9 +1697,11 @@ test("An existing Task offers model catalog retry while preserving its draft", a
 
 test("A retryable Session close offers an epoch-bound action without sending input", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
-  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/tasks.ts",
+  );
   const close = ctx.mock.method(
-    BridgeClient.prototype,
+    TaskRequests.prototype,
     "retrySessionClose",
     async () => true,
   );
