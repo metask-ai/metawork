@@ -736,12 +736,41 @@ pub const ManagementError = enum {
     local_resource_exhausted,
 };
 
+/// The source an accepted create committed, as the Models view publishes it.
+/// Held by value: Models generated the identity, so the command holds none.
+pub const CreatedProvider = struct {
+    id_bytes: [Limits.instance_id_bytes]u8,
+    id_len: u8,
+    provider_revision: u64,
+    source_generation: u64,
+    catalog_generation: u64,
+
+    pub fn of(view: CustomProviderView) CreatedProvider {
+        std.debug.assert(view.id.len != 0 and view.id.len <= Limits.instance_id_bytes);
+        var created: CreatedProvider = .{
+            .id_bytes = undefined,
+            .id_len = @intCast(view.id.len),
+            .provider_revision = view.provider_revision,
+            .source_generation = view.source_generation,
+            .catalog_generation = view.catalog_generation,
+        };
+        @memcpy(created.id_bytes[0..view.id.len], view.id);
+        return created;
+    }
+
+    pub fn id(self: *const CreatedProvider) []const u8 {
+        return self.id_bytes[0..self.id_len];
+    }
+};
+
 pub const CommandResult = struct {
     accepted: bool,
     error_code: ?ManagementError = null,
     /// The source whose identity an accepted command may have changed:
     /// what was bound to it is judged again. Borrowed from the command.
     authority_changed: ?[]const u8 = null,
+    /// The source an accepted create committed; null for every other result.
+    created: ?CreatedProvider = null,
 
     pub fn acceptedResult() CommandResult {
         return .{ .accepted = true };

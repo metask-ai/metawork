@@ -1706,8 +1706,13 @@ pub const Runtime = struct {
             self.drainCredentialCleanup();
             return .rejected(.invalid_provider);
         };
-        const result = self.commitCandidate(&committed, true, .authority);
-        if (!result.accepted and self.store_healthy) self.drainCredentialCleanup();
+        var result = self.commitCandidate(&committed, true, .authority);
+        if (!result.accepted) {
+            if (self.store_healthy) self.drainCredentialCleanup();
+            return result;
+        }
+        // The new source as committed: the view publishes the same values.
+        result.created = .of(findProviderView(self.registry.views(), slot_id).?);
         return result;
     }
 
@@ -2456,6 +2461,62 @@ test "Models Runtime creates a connection and its first model in the same durabl
         try std.testing.expectEqual(@as(usize, 0), restored.views().len);
         try std.testing.expectEqual(@as(usize, 0), restored.registry.credentialDeletions().len);
         try std.testing.expect(!vault.present);
+    }
+}
+
+test "a create names the source it committed, and a refused one names none" {
+    for ([_]bool{ false, true }) |builtin_recipe| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
+        var vault: TestVault = .{};
+        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+        try runtime.start(directory_storage[0..directory_len], vault.port());
+        defer {
+            runtime.stop();
+            runtime.deinit();
+        }
+        const spec: contract.CustomProviderSpec = .{
+            .display_name = "Custom",
+            .protocol = .openai_responses,
+            .normalized_base_url = "https://example.com/responses",
+            .initial_model = .{ .id = "model-a" },
+        };
+        const Create = struct {
+            fn run(owner: *Runtime, recipe: bool, secret: []const u8, value: contract.CustomProviderSpec) contract.CommandResult {
+                return if (recipe)
+                    owner.createBuiltinWithCredential(secret, .deepseek, "https://api.deepseek.com", value.initial_model)
+                else
+                    owner.createWithCredential(secret, value);
+            }
+        };
+        var invalid = spec;
+        invalid.initial_model = .{ .id = "" };
+        const refused = Create.run(&runtime, builtin_recipe, "secret", invalid);
+        try std.testing.expect(!refused.accepted);
+        try std.testing.expect(refused.created == null);
+        vault.fail_store = true;
+        const unstored = Create.run(&runtime, builtin_recipe, "secret", spec);
+        try std.testing.expectEqual(contract.ManagementError.credential_write_failed, unstored.error_code.?);
+        try std.testing.expect(unstored.created == null);
+        vault.fail_store = false;
+
+        const result = Create.run(&runtime, builtin_recipe, "secret", spec);
+        try std.testing.expect(result.accepted);
+        const created = result.created orelse return error.TestExpectedEqual;
+        const source = runtime.views()[0];
+        try std.testing.expectEqualStrings(TestVault.slot, created.id());
+        try std.testing.expectEqualStrings(source.id, created.id());
+        try std.testing.expectEqual(source.provider_revision, created.provider_revision);
+        try std.testing.expectEqual(source.source_generation, created.source_generation);
+        try std.testing.expectEqual(source.catalog_generation, created.catalog_generation);
+
+        // The fixture's vault hands out the same slot again: refused, no source.
+        const collision = Create.run(&runtime, builtin_recipe, "second-secret", spec);
+        try std.testing.expect(!collision.accepted);
+        try std.testing.expect(collision.created == null);
+        try std.testing.expectEqual(@as(usize, 1), runtime.views().len);
     }
 }
 

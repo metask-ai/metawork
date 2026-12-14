@@ -8,6 +8,7 @@ import type {
 } from "../../contracts/contracts.ts";
 import {
   decodeExecutionCommandResult,
+  decodeProviderCreateResult,
   decodeReasoningEffortResult,
 } from "../../contracts/decode-contracts.ts";
 
@@ -54,7 +55,7 @@ export class ModelRequests {
     apiKey: string;
     model?: { id: string; displayName?: string; metadata?: ModelMetadata };
   }) {
-    return decodeExecutionCommandResult(
+    return decodeProviderCreateResult(
       await this.#invoke(commands.customProviderCreate, {
         displayName: input.displayName,
         protocol: input.protocol,
@@ -70,7 +71,7 @@ export class ModelRequests {
     apiKey: string;
     model?: { id: string; displayName?: string; metadata?: ModelMetadata };
   }) {
-    return decodeExecutionCommandResult(
+    return decodeProviderCreateResult(
       await this.#invoke(commands.builtinProviderCreate, input),
     );
   }

@@ -754,7 +754,7 @@ pub fn build(b: *std.Build) void {
     })).step);
     model_metadata_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = test_modules.bridge,
-        .filters = &.{ "complete model metadata", "Dispatcher validates authority" },
+        .filters = &.{ "complete model metadata", "Dispatcher validates authority", "a provider create" },
     })).step);
     const task_model_step = b.step("test-task-model-selection", "Run Task model intent, selection and strict Bridge tests");
     task_model_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_task_persistence })).step);

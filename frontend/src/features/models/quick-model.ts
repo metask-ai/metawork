@@ -1,53 +1,7 @@
-import type {
-  CustomProviderView,
-  ModelsView,
-  Protocol,
-  BuiltinProviderId,
-} from "../../contracts/contracts.ts";
+import type { CreatedProvider, ModelsView } from "../../contracts/contracts.ts";
 
-export type TestTarget = Pick<
-  CustomProviderView,
-  "id" | "providerRevision" | "sourceGeneration" | "catalogGeneration"
-> & { modelId: string };
-
-/** Create returns no id. Only a single new, untested source in the
- * committed view with all submitted non-secret attributes can be tested. */
-export function createdModelTarget(
-  prior: ReadonlySet<string>,
-  after: ModelsView,
-  submitted: {
-    provider: BuiltinProviderId | null;
-    protocol: Protocol;
-    endpoint: string;
-    modelId: string;
-  },
-): TestTarget | null {
-  const added = after.customProviders.filter((source) => !prior.has(source.id));
-  if (after.customProviders.length !== prior.size + 1 || added.length !== 1)
-    return null;
-  const source = added[0];
-  if (
-    source.builtinProviderId !== submitted.provider ||
-    source.protocol !== submitted.protocol ||
-    new URL(source.normalizedBaseUrl).href !==
-      new URL(submitted.endpoint).href ||
-    source.models.length !== 1 ||
-    source.models[0].id !== submitted.modelId ||
-    source.models[0].ready ||
-    source.models[0].testStatus !== "untested" ||
-    !source.enabled ||
-    source.credentialStatus !== "ready"
-  )
-    return null;
-  const { id, providerRevision, sourceGeneration, catalogGeneration } = source;
-  return {
-    id,
-    providerRevision,
-    sourceGeneration,
-    catalogGeneration,
-    modelId: submitted.modelId,
-  };
-}
+/** The model to test: on the source a create's receipt named. */
+export type TestTarget = CreatedProvider & { modelId: string };
 
 export function testedModel(models: ModelsView, target: TestTarget) {
   const source = models.customProviders.find(
