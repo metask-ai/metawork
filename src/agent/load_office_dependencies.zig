@@ -12,9 +12,9 @@ pub const schema =
 
 /// The component's state the Run started with, in the model's words.
 /// `awaiting_confirmation` is a component that is not installed while the
-/// user can answer the card; `unattended`, any state but ready while no one
-/// can.
-pub const Status = enum { ready, awaiting_confirmation, downloading, verifying, installing, failed, repair_required, cancelled, unattended };
+/// user can answer the card; `declined`, a card the user answered no to;
+/// `unattended`, any state but ready while no one can answer.
+pub const Status = enum { ready, awaiting_confirmation, downloading, verifying, installing, failed, repair_required, cancelled, declined, unattended };
 pub const Reason = enum { network, checksum, archive, no_space, storage, imports, blocked, timeout };
 
 /// The answer the model reads. `python` and `version` come only with
@@ -49,6 +49,7 @@ test "the answer carries only the fields its status has" {
         .{ .outcome = .{ .status = .failed, .reason = .network }, .json = "{\"status\":\"failed\",\"reason\":\"network\"}" },
         .{ .outcome = .{ .status = .repair_required, .reason = .checksum }, .json = "{\"status\":\"repair_required\",\"reason\":\"checksum\"}" },
         .{ .outcome = .{ .status = .unattended }, .json = "{\"status\":\"unattended\"}" },
+        .{ .outcome = .{ .status = .declined }, .json = "{\"status\":\"declined\"}" },
     };
     for (cases) |case| {
         const text = try case.outcome.json(a);

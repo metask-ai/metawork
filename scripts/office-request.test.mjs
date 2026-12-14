@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
-import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { createServer } from "vite";
 
@@ -45,8 +45,14 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
-const { OfficeRunRequest } = await vite.ssrLoadModule(
+const { OfficeRunRequest, OfficeRequestCard } = await vite.ssrLoadModule(
   "/src/features/office/OfficeRequestCard.tsx",
+);
+const { useOfficeRequestCommands } = await vite.ssrLoadModule(
+  "/src/features/office/hooks.ts",
+);
+const { OfficeRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/office.ts",
 );
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
@@ -85,16 +91,35 @@ const notInstalled = {
   bytes: "41943040",
   installedBytes: "167772160",
   received: "0",
+  cancelledStage: null,
   actions: ["install"],
 };
-const request = { runId: "7", canDecline: true, canContinue: false };
+const request = {
+  runId: "7",
+  canDecline: true,
+  canContinue: false,
+  continueBlocker: null,
+};
+
+/** The card left mounted across generations, as a keyless parent would. */
+function UnkeyedCard(props) {
+  const commands = useOfficeRequestCommands();
+  return createElement(OfficeRequestCard, {
+    ...props,
+    onAnswer: commands.answer,
+  });
+}
 
 /**
  * The Run's slot under a HostProvider whose connection never talks to a
  * Host: the test raises its callbacks, ends each wait for a committed view
  * (`refreshes`), and reads what the card sent (`sent`).
  */
-async function renderCard(ctx, props, { locale = "en-US", reply } = {}) {
+async function renderCard(
+  ctx,
+  props,
+  { locale = "en-US", reply, view = OfficeRunRequest } = {},
+) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -116,7 +141,7 @@ async function renderCard(ctx, props, { locale = "en-US", reply } = {}) {
       },
     },
   };
-  const view = (next) =>
+  const tree = (next) =>
     createElement(
       I18nContext.Provider,
       {
@@ -129,7 +154,7 @@ async function renderCard(ctx, props, { locale = "en-US", reply } = {}) {
       createElement(
         HostProvider,
         { client },
-        createElement(OfficeRunRequest, {
+        createElement(view, {
           component: notInstalled,
           request,
           taskId: "3",
@@ -139,7 +164,7 @@ async function renderCard(ctx, props, { locale = "en-US", reply } = {}) {
         }),
       ),
     );
-  const rendered = render(view(props));
+  const rendered = render(tree(props));
   const raise = (name, ...values) =>
     act(() => connections.at(-1).callbacks[name](...values));
   await raise("onGeneration", "1");
@@ -149,12 +174,14 @@ async function renderCard(ctx, props, { locale = "en-US", reply } = {}) {
     raise,
     refreshes,
     sent,
-    rerender: (next) => rendered.rerender(view({ ...props, ...next })),
+    rerender: (next) => rendered.rerender(tree({ ...props, ...next })),
   };
 }
 
 const button = (name) => screen.queryByRole("button", { name });
 const card = () => screen.queryByRole("region", { name: "Office component" });
+const buttons = () =>
+  screen.queryAllByRole("button").map((each) => each.textContent);
 
 test("the card shows the snapshot's facts and offers only what the Host published", async (ctx) => {
   const { sent, rerender } = await renderCard(ctx, {});
@@ -162,20 +189,17 @@ test("the card shows the snapshot's facts and offers only what the Host publishe
     card().textContent,
     /2026\.12\.12, Python 3\.14\.11\): a 40\.0 MB download, 160\.0 MB once installed/,
   );
-  assert.ok(button("Download"));
-  assert.ok(button("Not now"));
-  assert.equal(button("Continue"), null);
+  assert.deepEqual(buttons(), ["Download", "Don't download now"]);
   // Mounting asks the Host nothing; the card is the snapshot's.
   assert.deepEqual(sent, []);
 
-  // Ready: the component offers nothing, the request offers to continue.
+  // Ready: only Continue, never "Don't download now".
   rerender({
     component: { ...notInstalled, phase: "ready", actions: [] },
-    request: { runId: "7", canDecline: true, canContinue: true },
+    request: { ...request, canDecline: false, canContinue: true },
   });
-  assert.equal(button("Download"), null);
-  assert.ok(button("Continue"));
-  // A failed download offers a retry and names why.
+  assert.deepEqual(buttons(), ["Continue"]);
+  // Failed: a retry and why, nothing to decline.
   rerender({
     component: {
       ...notInstalled,
@@ -183,34 +207,119 @@ test("the card shows the snapshot's facts and offers only what the Host publishe
       reason: "network",
       actions: ["install"],
     },
+    request: { ...request, canDecline: false },
   });
-  assert.ok(button("Retry"));
+  assert.deepEqual(buttons(), ["Retry"]);
   assert.match(card().textContent, /The network could not be reached\./);
-  // Downloading: progress and the Host's cancel, nothing else.
+  // Damaged: repair and why.
   rerender({
+    component: {
+      ...notInstalled,
+      phase: "repair_required",
+      reason: "checksum",
+      actions: ["repair"],
+    },
+    request: { ...request, canDecline: false },
+  });
+  assert.deepEqual(buttons(), ["Repair"]);
+  assert.match(card().textContent, /needs repair\.A downloaded file did not/);
+  assert.deepEqual(sent, []);
+});
+
+test("downloading shows progress as a progress bar, and only the phase is announced", async (ctx) => {
+  const { rerender } = await renderCard(ctx, {
     component: {
       ...notInstalled,
       phase: "downloading",
       received: "10485760",
       actions: ["cancel"],
     },
-    request: { runId: "7", canDecline: false, canContinue: false },
+    request: { ...request, canDecline: false },
   });
-  assert.match(card().textContent, /Downloading… 10\.0 MB of 40\.0 MB/);
-  assert.deepEqual(
-    screen.getAllByRole("button").map((b) => b.textContent),
-    ["Cancel download"],
+  const progress = screen.getByRole("progressbar", {
+    name: "Download progress",
+  });
+  assert.equal(progress.getAttribute("aria-valuenow"), "10485760");
+  assert.equal(progress.getAttribute("aria-valuemax"), "41943040");
+  assert.equal(progress.getAttribute("aria-valuetext"), "10.0 MB of 40.0 MB");
+  const live = card().querySelectorAll("[aria-live]");
+  assert.equal(live.length, 1);
+  assert.equal(live[0].textContent, "Downloading…");
+  assert.ok(!card().hasAttribute("aria-live"));
+  // The region's name is its title, read once.
+  assert.equal(
+    card().getAttribute("aria-labelledby"),
+    card().querySelector("strong").id,
   );
-  assert.deepEqual(sent, []);
+  assert.deepEqual(buttons(), ["Cancel download"]);
+  // Verifying and installing cancel the installation, not a download.
+  for (const phase of ["verifying", "installing"]) {
+    rerender({
+      component: { ...notInstalled, phase, actions: ["cancel"] },
+      request: { ...request, canDecline: false },
+    });
+    assert.deepEqual(buttons(), ["Cancel installation"]);
+    assert.ok(screen.queryByRole("progressbar") === null);
+  }
+  // A cancellation says how far it got.
+  rerender({
+    component: {
+      ...notInstalled,
+      phase: "cancelled",
+      cancelledStage: "installing",
+      actions: ["install"],
+    },
+    request: { ...request, canDecline: false },
+  });
+  assert.match(card().textContent, /The installation was cancelled\./);
+  rerender({
+    component: {
+      ...notInstalled,
+      phase: "cancelled",
+      cancelledStage: "downloading",
+      actions: ["install"],
+    },
+  });
+  assert.match(card().textContent, /The download was cancelled\./);
+});
+
+test("the card speaks the interface language", async (ctx) => {
+  const { rerender } = await renderCard(ctx, {}, { locale: "zh-CN" });
+  const zhCard = () => screen.getByRole("region", { name: "Office 组件" });
+  assert.match(zhCard().textContent, /下载 40\.0 MB，安装后占用 160\.0 MB/);
+  assert.deepEqual(buttons(), ["下载", "暂不下载"]);
+  rerender({
+    component: { ...notInstalled, phase: "installing", actions: ["cancel"] },
+    request: { ...request, canDecline: false },
+  });
+  assert.match(zhCard().textContent, /正在安装…/);
+  assert.deepEqual(buttons(), ["取消安装"]);
+  rerender({
+    component: {
+      ...notInstalled,
+      phase: "cancelled",
+      cancelledStage: "downloading",
+      actions: ["install"],
+    },
+    request: { ...request, canDecline: false },
+  });
+  assert.match(zhCard().textContent, /已取消下载。/);
+  assert.deepEqual(buttons(), ["重试"]);
+});
+
+test("a disabled card offers nothing to click", async (ctx) => {
+  await renderCard(ctx, { disabled: true });
+  assert.ok(button("Download").disabled);
+  assert.ok(button("Don't download now").disabled);
 });
 
 test("the card shows only under the Run that raised the request", async (ctx) => {
   const { rerender } = await renderCard(ctx, { runId: "6" });
-  assert.equal(card(), null);
+  assert.ok(card() === null);
   rerender({ runId: "7" });
-  assert.ok(card());
+  assert.ok(card() !== null);
   rerender({ request: null });
-  assert.equal(card(), null);
+  assert.ok(card() === null);
 });
 
 test("a download is sent once for the revision shown, and the card waits for the committed view", async (ctx) => {
@@ -223,15 +332,15 @@ test("a download is sent once for the revision shown, and the card waits for the
   });
   assert.deepEqual(sent, [["3", "7", 3, "install", null]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
-  assert.equal(button("Download").disabled, true);
+  assert.ok(button("Download").disabled);
   await act(async () => refreshes[0].resolve());
-  assert.equal(button("Download").disabled, false);
-  assert.equal(screen.queryByRole("alert"), null);
+  assert.ok(!button("Download").disabled);
+  assert.ok(screen.queryByRole("alert") === null);
 });
 
-test("continuing sends the sentence of the interface language", async (ctx) => {
+test("continuing sends the sentence of the interface language, or shows why it cannot", async (ctx) => {
   const ready = { ...notInstalled, phase: "ready", actions: [] };
-  const continuing = { runId: "7", canDecline: true, canContinue: true };
+  const continuing = { ...request, canDecline: false, canContinue: true };
   for (const [locale, label, text] of [
     [
       "en-US",
@@ -252,42 +361,75 @@ test("continuing sends the sentence of the interface language", async (ctx) => {
     await act(async () => refreshes[0].resolve());
     cleanup();
   }
+  // The Host says the Task would refuse the message, in the Composer's words.
+  await renderCard(ctx, {
+    component: ready,
+    request: {
+      ...continuing,
+      canContinue: false,
+      continueBlocker: "workspace_unavailable",
+    },
+  });
+  assert.ok(button("Continue") === null);
+  assert.match(
+    card().textContent,
+    new RegExp(translate("en-US", "mutation.reason.workspace_unavailable")),
+  );
 });
 
-test("a refused answer changes nothing, and a failed one says so", async (ctx) => {
+test("an answer the Host does not take says so, and a failed one too", async (ctx) => {
   let outcome = Promise.resolve({ accepted: false });
   const { refreshes, sent } = await renderCard(
     ctx,
     {},
     { reply: () => outcome },
   );
-  fireEvent.click(button("Not now"));
+  fireEvent.click(button("Don't download now"));
   await waitFor(() => assert.equal(refreshes.length, 1));
   await act(async () => refreshes[0].resolve());
-  assert.equal(screen.queryByRole("alert"), null);
-  assert.ok(button("Not now"));
+  await waitFor(() =>
+    assert.equal(
+      screen.getByRole("alert").textContent,
+      "That did not go through. The card shows what is true now.",
+    ),
+  );
   outcome = Promise.reject(new Error("unavailable"));
-  fireEvent.click(button("Not now"));
+  fireEvent.click(button("Don't download now"));
   await waitFor(() => assert.equal(refreshes.length, 2));
   await act(async () => refreshes[1].resolve());
-  await waitFor(() => assert.ok(screen.getByRole("alert")));
+  await waitFor(() =>
+    assert.equal(
+      screen.getByRole("alert").textContent,
+      "The action could not be completed.",
+    ),
+  );
   assert.equal(sent.length, 2);
 });
 
-test("a card in a newer generation has nothing in flight, and the old result shows nothing", async (ctx) => {
+test("a card in a newer generation has nothing in flight", async (ctx) => {
+  const reply = deferred();
+  const { raise } = await renderCard(ctx, {}, { reply: () => reply.promise });
+  fireEvent.click(button("Download"));
+  assert.ok(button("Download").disabled);
+  await raise("onGeneration", "2");
+  assert.ok(!button("Download").disabled);
+});
+
+test("an older generation's result shows nothing on the card that sent it", async (ctx) => {
   const reply = deferred();
   const { raise, refreshes } = await renderCard(
     ctx,
     {},
-    { reply: () => reply.promise },
+    { reply: () => reply.promise, view: UnkeyedCard },
   );
   fireEvent.click(button("Download"));
-  assert.equal(button("Download").disabled, true);
+  assert.ok(button("Download").disabled);
   await raise("onGeneration", "2");
-  assert.equal(button("Download").disabled, false);
-  await act(async () => reply.reject(new Error("rejected late")));
+  // The same card instance, still waiting on the old generation's call.
+  await act(async () => reply.resolve({ accepted: false }));
+  await waitFor(() => assert.ok(!button("Download").disabled));
   assert.equal(refreshes.length, 0);
-  assert.equal(screen.queryByRole("alert"), null);
+  assert.ok(screen.queryByRole("alert") === null);
 });
 
 test("the snapshot decoder holds the component's facts and the card to the Task's latest Run", () => {
@@ -298,6 +440,7 @@ test("the snapshot decoder holds the component's facts and the card to the Task'
     { ...notInstalled, actions: ["reinstall"] },
     { ...notInstalled, revision: -1 },
     { ...notInstalled, bytes: 41943040 },
+    { ...notInstalled, cancelledStage: "downloading" },
   ])
     assert.throws(() => decodeOfficeComponent(broken));
   const state = JSON.parse(
@@ -311,28 +454,80 @@ test("the snapshot decoder holds the component's facts and the card to the Task'
   );
   const latest = state.tasks[0].runs.at(-1).id;
   const wire = (officeRequest) =>
-    productViewFixture({
-      ...state,
-      officeRequest,
-      officeComponent: notInstalled,
-    });
-  const decoded = decodeAppSnapshot(
-    wire({ runId: latest, canDecline: true, canContinue: false }),
-  );
+    productViewFixture({ ...state, officeRequest });
+  const decoded = decodeAppSnapshot(wire({ ...request, runId: latest }));
   assert.deepEqual(decoded.taskPage.officeRequest, {
+    ...request,
     runId: latest,
-    canDecline: true,
-    canContinue: false,
   });
-  assert.equal(decoded.officeComponent.phase, "not_installed");
   assert.equal(decodeAppSnapshot(wire(null)).taskPage.officeRequest, null);
-  assert.throws(() =>
-    decodeAppSnapshot(
-      wire({
-        runId: String(BigInt(latest) + 1n),
-        canDecline: true,
-        canContinue: false,
-      }),
+  for (const broken of [
+    { ...request, runId: String(BigInt(latest) + 1n) },
+    {
+      ...request,
+      runId: latest,
+      canContinue: true,
+      continueBlocker: "task_busy",
+    },
+    { ...request, runId: latest, continueBlocker: "not_a_reason" },
+  ])
+    assert.throws(() => decodeAppSnapshot(wire(broken)));
+});
+
+test("the fixtures Product Control wrote carry a real Office request and component", () => {
+  const view = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const decoded = decodeAppSnapshot(view);
+  assert.ok(decoded.taskPage.officeRequest !== null);
+  assert.equal(
+    decoded.taskPage.officeRequest.runId,
+    decoded.taskPage.runManifest.at(-1).id,
+  );
+  assert.equal(decoded.officeComponent.phase, "not_installed");
+  assert.deepEqual(decoded.officeComponent.actions, ["install"]);
+});
+
+test("the client sends the payload the Host's dispatcher test decodes", async () => {
+  const sent = [];
+  const requests = new OfficeRequests(async (command, payload) => {
+    sent.push([command, JSON.stringify(payload)]);
+    return { accepted: false };
+  });
+  assert.deepEqual(await requests.answerRequest("3", "7", 1, "install", null), {
+    accepted: false,
+  });
+  await requests.answerRequest(
+    "3",
+    "7",
+    1,
+    "continue",
+    "I approved the Office component download. Continue the Office task.",
+  );
+  // The same literals src/bridge/dispatcher.zig's Office test dispatches.
+  assert.deepEqual(sent, [
+    [
+      "metawork.office.answerRequest",
+      '{"taskId":"3","runId":"7","revision":1,"action":"install","text":null}',
+    ],
+    [
+      "metawork.office.answerRequest",
+      '{"taskId":"3","runId":"7","revision":1,"action":"continue","text":"I approved the Office component download. Continue the Office task."}',
+    ],
+  ]);
+  await assert.rejects(() =>
+    new OfficeRequests(async () => ({ accepted: "yes" })).answerRequest(
+      "3",
+      "7",
+      1,
+      "install",
+      null,
     ),
   );
 });

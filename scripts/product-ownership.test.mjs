@@ -33,9 +33,10 @@ const RATCHET = {
   // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
   taskCallbacks: 30,
   // G1, G8: distinct Task methods Control production code calls. The
-  // Office request PR added raising a Task's request from the Runs' handoff
-  // and the user's answer on its card (187 -> 189).
-  taskMethodsCalledByControl: 189,
+  // Office request PR added raising a Task's request from the Runs' handoff,
+  // the user's answer to it and whether it still stands for the
+  // component's own actions (187 -> 190).
+  taskMethodsCalledByControl: 190,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -54,7 +55,7 @@ const RATCHET = {
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
   portCommands: 28,
-  portQueries: 88,
+  portQueries: 89,
   portProtocol: 9,
   portOther: 64,
   // G4: paths from the execution table, an owner callback or any function

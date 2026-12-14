@@ -2408,13 +2408,20 @@ export type OfficeComponentView = {
   bytes: string;
   installedBytes: string;
   received: string;
+  /** How far a cancelled job got; null in every other phase. */
+  cancelledStage: "downloading" | "verifying" | "installing" | null;
   actions: OfficeComponentAction[];
 };
-/** A Task's Office request, `taskPage.officeRequest`: its card's Run and what it allows. */
+/**
+ * A Task's Office request, `taskPage.officeRequest`: its card's Run and what
+ * it allows. `continueBlocker` is why the Task would refuse the continuation
+ * as a message now, in the Composer's reasons.
+ */
 export type OfficeRequestView = {
   runId: string;
   canDecline: boolean;
   canContinue: boolean;
+  continueBlocker: SendInputReason | null;
 };
 export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
 export type OfficeAnswerResult = { accepted: boolean };

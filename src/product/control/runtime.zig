@@ -5979,8 +5979,14 @@ pub const Runtime = struct {
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         const facts = office_requests.facts(self);
         const accepted = switch (action) {
-            .install, .repair, .cancel => try self.officeComponentAction(task_id, run_id, revision, action, facts),
-            .decline => try self.task_runtime.answerOfficeRequest(task_id, run_id, .decline, facts, null) == .declined,
+            .install, .repair, .cancel => self.officeComponentAction(task_id, run_id, revision, action),
+            .decline => decline: {
+                if (try self.task_runtime.answerOfficeRequest(task_id, run_id, .decline, facts, self.inputOperationEffects(task_id)) != .declined) break :decline false;
+                // The Run that asked may still be running: its next call
+                // learns the answer instead of asking again.
+                self.office_handoff.decline(self.io, .{ .task_id = task_id, .run_id = run_id });
+                break :decline true;
+            },
             .@"continue" => self.continueOfficeRequest(task_id, run_id, text.?, facts),
         };
         if (accepted) self.bumpRevision();
@@ -5991,16 +5997,16 @@ pub const Runtime = struct {
     /// decides whether it takes the action on the revision the user saw.
     /// Its command runs on Application's installer, so none starts without
     /// one.
-    fn officeComponentAction(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction, facts: task_runtime.OfficeFacts) Error!bool {
+    fn officeComponentAction(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction) bool {
         const jobs = self.office_jobs orelse return false;
-        const component_action: office_component.Action, const task_answer: task_runtime.OfficeAnswer = switch (action) {
-            .install => .{ .install, .install },
-            .repair => .{ .repair, .repair },
-            .cancel => .{ .cancel, .cancel },
+        const component_action: office_component.Action = switch (action) {
+            .install => .install,
+            .repair => .repair,
+            .cancel => .cancel,
             .decline, .@"continue" => unreachable,
         };
         if (!self.office_python.offers(component_action)) return false;
-        if (try self.task_runtime.answerOfficeRequest(task_id, run_id, task_answer, facts, null) != .component) return false;
+        if (!self.task_runtime.officeRequestStands(task_id, run_id)) return false;
         const now_ms: u64 = @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds()));
         const reply = officeComponentRequest(self, now_ms, revision, component_action);
         if (reply.command) |command| jobs.run_fn(jobs.context, command);
@@ -6009,18 +6015,34 @@ pub const Runtime = struct {
 
     /// The Task takes the sentence with the checks a sent message meets and
     /// marks its request continued in the same step. The operation is named
-    /// after the Run, so a request's one continuation has one identity.
+    /// after the Run, so a request's one continuation has one identity. A
+    /// refusal is logged as a refused message is, and the projection says
+    /// why before the user tries (`continueBlocker`).
     fn continueOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, text: []const u8, facts: task_runtime.OfficeFacts) bool {
         var operation: [48]u8 = undefined;
         const operation_id = std.fmt.bufPrint(&operation, "office-continue-{d}", .{run_id}) catch unreachable;
         self.reapTaskInputResources();
-        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return false;
+        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, error.UnknownTask);
+            return false;
+        };
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = self.workspace.taskRunAuthority(workspace_id, workspace_epoch) catch return false;
+        _ = self.workspace.taskRunAuthority(workspace_id, workspace_epoch) catch |err| {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
+            return false;
+        };
         var effects = self.inputOperationEffects(task_id);
-        effects.input_catalog = self.workspaceCatalog(workspace_id) catch return false;
+        effects.input_catalog = self.workspaceCatalog(workspace_id) catch |err| {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
+            return false;
+        };
         const answer: task_runtime.OfficeAnswer = .{ .@"continue" = .{ .operation_id = operation_id, .text = text } };
-        if ((self.task_runtime.answerOfficeRequest(task_id, run_id, answer, facts, effects) catch return false) != .continued) return false;
+        const result = self.task_runtime.answerOfficeRequest(task_id, run_id, answer, facts, effects) catch |err| {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
+            return false;
+        };
+        // A refusal of the request itself the Task logged with its reason.
+        if (result != .continued) return false;
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         return true;
@@ -10929,6 +10951,8 @@ pub const Runtime = struct {
     /// Application's installer for the component, or null when it goes.
     pub fn attachOfficeComponentJobs(self: *Runtime, jobs: ?office_component.Jobs) void {
         self.office_jobs = jobs;
+        // What the card offers depends on it.
+        self.bumpRevision();
     }
 
     pub fn officeComponentManagement(self: *Runtime) office_component.Management {
@@ -11089,11 +11113,11 @@ test "an Office request reaches its Task through the handoff, and its card's com
     try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
     // The Run's tool callback hands its request over; the next pass gives
     // it to the Task.
-    try std.testing.expect(control.office_handoff.tryPut(control.io, .{ .task_id = 3, .run_id = 7 }));
+    try std.testing.expectEqual(office_handoff.Ask.kept, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
     _ = control.syncLifecycleFacts();
     var json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":true,\"canContinue\":false}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeComponent\":{\"phase\":\"not_installed\",\"reason\":null,\"revision\":1,\"version\":\"2026.12.12\",\"python\":\"3.14.11\",\"bytes\":\"100\",\"installedBytes\":\"400\",\"received\":\"0\",\"actions\":[\"install\"]}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":true,\"canContinue\":false,\"continueBlocker\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeComponent\":{\"phase\":\"not_installed\",\"reason\":null,\"revision\":1,\"version\":\"2026.12.12\",\"python\":\"3.14.11\",\"bytes\":\"100\",\"installedBytes\":\"400\",\"received\":\"0\",\"cancelledStage\":null,\"actions\":[\"install\"]}") != null);
     // Another Run's card, an older revision and an action the component
     // does not offer start nothing.
     try std.testing.expect(!try control.answerOfficeRequest(3, 6, revision, .install, null));
@@ -11122,14 +11146,25 @@ test "an Office request reaches its Task through the handoff, and its card's com
     try std.testing.expectEqual(@as(usize, 2), jobs.count);
     try std.testing.expect(jobs.commands[1] == .cancel);
     management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .finished = .cancelled });
-    // Declined, the card goes and stays gone for that Run.
+    // Cancelled: the card offers a retry and says how far it got, and no
+    // longer offers to skip a download the user started.
+    json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cancelledStage\":\"downloading\",\"actions\":[\"install\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false") != null);
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
+    // Back to not installed, the card can be declined; it goes, stays gone
+    // for that Run, and that Run's next call is told so.
+    _ = control.office_python.report(control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).recover, .{ .finished = .absent });
     try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
     try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
-    try std.testing.expect(control.office_handoff.tryPut(control.io, .{ .task_id = 3, .run_id = 7 }));
+    try std.testing.expectEqual(office_handoff.Ask.declined, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
     _ = control.syncLifecycleFacts();
     try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
     try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .install, null));
     try std.testing.expectEqual(@as(usize, 2), jobs.count);
+    // Without Application's installer the component offers nothing.
+    control.attachOfficeComponentJobs(null);
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"cancelledStage\":null,\"actions\":[]") != null);
     // The text comes with continue and only with it.
     try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .install, "text"));
     try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .@"continue", null));
@@ -14427,6 +14462,26 @@ test "Workspace projection derives aggregate Task signals and removal preserves 
     try std.testing.expectError(error.TaskClosing, control.runTask(3, .{ .text = "continue" }));
 }
 
+/// The shared Renderer fixtures carry a real Office request: the component
+/// recovered to not installed with Application's installer attached, so it
+/// offers install, and Task 3's Run 7 raised a request through the handoff
+/// a tool call uses.
+const FixtureOfficeJobs = struct {
+    var context: u8 = 0;
+    fn run(_: *anyopaque, _: office_component.Command) void {}
+    fn interpreter(_: *anyopaque, _: office_component.Generation, _: []u8) ?[]const u8 {
+        return null;
+    }
+};
+
+fn fixtureOfficeRequest(control: *Runtime) !void {
+    control.attachOfficeComponentJobs(.{ .context = &FixtureOfficeJobs.context, .run_fn = FixtureOfficeJobs.run, .interpreter_fn = FixtureOfficeJobs.interpreter });
+    const recovery = control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 41943040, .installed_bytes = 167772160 });
+    try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .absent }));
+    try std.testing.expectEqual(office_handoff.Ask.kept, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
+    try std.testing.expect(office_requests.takeRaised(control));
+}
+
 test "Automatic Workspace snapshot exposes unavailable Skill authority with no query authorization" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14439,6 +14494,7 @@ test "Automatic Workspace snapshot exposes unavailable Skill authority with no q
     product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
     control.testTaskSlots()[0].?.durable.project_id = null;
     try control.skill.setWorkspaceCatalogAuthorized(1, 1, false, control.skillProjectionBudget());
+    try fixtureOfficeRequest(&control);
 
     var fixture = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, contract_fixture.snapshot, .{});
     defer fixture.deinit();
@@ -14501,6 +14557,7 @@ test "Product Control snapshot serializer matches the Renderer contract fixture"
         CatalogAvailability.uninitialized,
         (try control.taskCatalog(3)).availability,
     );
+    try fixtureOfficeRequest(&control);
     var storage: [contract_fixture.snapshot.len + 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&storage);
     const fixture = std.mem.trimEnd(

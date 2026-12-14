@@ -20,78 +20,142 @@ pub const Facts = struct {
     ready: bool = false,
     /// A download, verification or installation is running.
     busy: bool = false,
+    /// Nothing is installed: the card asks whether to download.
+    not_installed: bool = false,
 };
 
-/// What the user may do on the card. `install`, `repair` and `cancel` are
-/// the component's to carry out; the Task only says whether its request
-/// still stands for them.
-pub const Answer = enum { install, repair, cancel, decline, @"continue" };
+/// What the user may do with the request itself. The component's own
+/// actions (install, repair, cancel) only ask whether it stands.
+pub const Answer = enum { decline, @"continue" };
 
 /// What the Renderer shows, or null for no card.
 pub const Projection = struct {
     run_id: u64,
     can_decline: bool,
     can_continue: bool,
+    /// Why the Task would not take the continuation now, in the reasons
+    /// the Composer shows; null when nothing stands in its way.
+    continue_blocker: ?task_state.SendInputReason,
 };
 
-/// The Run a request was raised by. A Run that is not the Task's latest
-/// raises nothing, and a Run asking again leaves its request as it is, as
-/// does an older Run's; a newer Run's replaces it. False when nothing
-/// changed.
+/// The Run a request was raised by. Only the Task's latest Run raises one.
+/// A Run asking again keeps the answer it has, and so does an older Run's
+/// request; a newer Run's replaces it. A request withdrawn by what the user
+/// did instead opens again when its Run, still the latest, asks again.
+/// False when nothing changed.
 pub fn raise(task: *Task, run_id: u64) bool {
     if (run_id == 0 or run_id != task_policy.runHistoryHighWater(task)) return false;
-    if (task.office_request) |request| if (request.run_id >= run_id) return false;
+    if (task.office_request) |request| {
+        if (request.run_id > run_id) return false;
+        if (request.run_id == run_id and request.state != .withdrawn) return false;
+    }
     task.office_request = .{ .run_id = run_id };
     return true;
 }
 
-/// The Run of the request that still stands: it is the Task's latest Run's,
-/// the user has not answered it, and the Task is open, not archived, not
-/// being deleted and holds no waiting input. A message the user sends, an
-/// archive or a deletion ends it at once.
+/// Ends an open request because the user did something else: sent a
+/// message (one that joins the Run in flight too), archived the Task or
+/// began deleting it. An undone archive or a message that fails later does
+/// not bring it back.
+pub fn withdraw(task: *Task) void {
+    if (task.office_request) |*request| if (request.state == .open) {
+        request.state = .withdrawn;
+    };
+}
+
+/// Whether the user declined the request of `run_id`: that Run's further
+/// calls are told so, not asked again.
+pub fn declined(task: *const Task, run_id: u64) bool {
+    const request = task.office_request orelse return false;
+    return request.run_id == run_id and request.state == .declined;
+}
+
+/// The Run of the request that still stands: it is open, its Run is the
+/// Task's latest and still shown, and that Run is running or completed;
+/// a Run stopped, cancelled, interrupted or failed takes its request with
+/// it. The Task is open, not archived and not being deleted.
 pub fn standing(task: *const Task) ?u64 {
     const request = task.office_request orelse return null;
     if (request.state != .open or request.run_id != task_policy.runHistoryHighWater(task)) return null;
     if (task.read_only_history != null or task.durable.archived or task.deletion != .idle) return null;
     if (task_policy.taskLifecycle(task) != .open) return null;
-    for (task.input_submissions.items) |submission| if (submission.state == .waiting) return null;
-    return request.run_id;
-}
-
-/// Whether the request for `run_id` admits `answer`. Declining waits while
-/// the component is busy, so a download never runs for a declined request.
-/// Continuing needs the component ready, the Run that asked to have ended
-/// normally and the Task to be idle.
-pub fn admits(task: *const Task, run_id: u64, answer: Answer, facts: Facts) bool {
-    if (standing(task) != run_id) return false;
-    return switch (answer) {
-        .install, .repair, .cancel => true,
-        .decline => !facts.busy,
-        .@"continue" => facts.ready and runCompleted(task, run_id) and !task_policy.hasActiveOperation(task),
+    const run = task_state.findRunConst(task.durable.runs, request.run_id) orelse return null;
+    if (!task_policy.runProjected(task, run)) return null;
+    if (task.runtime.active_run_id == request.run_id and task.runtime.cancel_requested) return null;
+    return switch (task_state.runPhase(run)) {
+        .queued, .running, .waiting_ui, .completed => request.run_id,
+        .stopping, .stopped, .cancelled, .interrupted, .failed => null,
     };
 }
 
-pub fn projection(task: *const Task, facts: Facts) ?Projection {
+/// Whether the request still stands for the component's own actions.
+pub fn standsFor(task: *const Task, run_id: u64) bool {
+    return standing(task) == run_id;
+}
+
+/// Why the request for `run_id` does not admit `answer`.
+pub const Refusal = enum {
+    /// The request does not stand: answered, withdrawn, or not this Run's.
+    request_unavailable,
+    /// Declining is offered only while nothing is installed and nothing runs.
+    not_offered,
+    component_not_ready,
+    run_not_completed,
+    task_busy,
+};
+
+/// Null when the request for `run_id` admits `answer`. Declining is offered
+/// while nothing is installed and nothing runs, so a download never runs
+/// for a declined request. Continuing needs the component ready, the Run
+/// that asked to have completed and the Task to be idle; whether the Task
+/// then takes the input is its input's acceptance.
+pub fn refusal(task: *const Task, run_id: u64, answer: Answer, facts: Facts) ?Refusal {
+    if (standing(task) != run_id) return .request_unavailable;
+    return switch (answer) {
+        .decline => if (facts.not_installed and !facts.busy) null else .not_offered,
+        .@"continue" => if (!facts.ready)
+            .component_not_ready
+        else if (!runCompleted(task, run_id))
+            .run_not_completed
+        else if (task_policy.hasActiveOperation(task))
+            .task_busy
+        else
+            null,
+    };
+}
+
+pub fn admits(task: *const Task, run_id: u64, answer: Answer, facts: Facts) bool {
+    return refusal(task, run_id, answer, facts) == null;
+}
+
+fn continuable(task: *const Task, run_id: u64, facts: Facts) bool {
+    return admits(task, run_id, .@"continue", facts);
+}
+
+/// The card. `input_blocker` is why the Task's input acceptance would
+/// refuse a message now, as the Composer is told; it counts only once the
+/// request could otherwise continue.
+pub fn projection(task: *const Task, facts: Facts, input_blocker: ?task_state.SendInputReason) ?Projection {
     const run_id = standing(task) orelse return null;
+    const blocker = if (continuable(task, run_id, facts)) input_blocker else null;
     return .{
         .run_id = run_id,
         .can_decline = admits(task, run_id, .decline, facts),
-        .can_continue = admits(task, run_id, .@"continue", facts),
+        .can_continue = admits(task, run_id, .@"continue", facts) and blocker == null,
+        .continue_blocker = blocker,
     };
 }
 
 /// Ends the request with the user's answer; only an admitted one.
 pub fn settle(task: *Task, answer: Answer) void {
-    const request = &task.office_request.?;
-    request.state = switch (answer) {
+    task.office_request.?.state = switch (answer) {
         .decline => .declined,
         .@"continue" => .continued,
-        .install, .repair, .cancel => unreachable,
     };
 }
 
 fn runCompleted(task: *const Task, run_id: u64) bool {
-    const run = task_state.findRun(task.durable.runs, run_id) orelse return false;
+    const run = task_state.findRunConst(task.durable.runs, run_id) orelse return false;
     return task_state.runPhase(run) == .completed;
 }
 
@@ -145,35 +209,50 @@ fn testTask(runs: []?task_state.RunRecord) Task {
 }
 
 const ready: Facts = .{ .ready = true };
+const absent: Facts = .{ .not_installed = true };
 
-test "an Office request is raised only by the Task's latest Run, once" {
+fn runningRun(id: u64) task_state.RunRecord {
+    var run = completedRun(id);
+    run.terminal_publication = .init(.open);
+    run.terminal_observed = false;
+    run.active_phase = .running;
+    return run;
+}
+
+test "an Office request is raised only by the Task's latest Run, and a Run asking again keeps its answer" {
     var runs = [_]?task_state.RunRecord{ completedRun(1), completedRun(2) };
     var task = testTask(&runs);
     try std.testing.expect(!raise(&task, 1));
     try std.testing.expect(!raise(&task, 3));
     try std.testing.expect(raise(&task, 2));
     try std.testing.expect(!raise(&task, 2));
-    // An answer is not reopened by the same Run asking again.
     settle(&task, .decline);
+    try std.testing.expect(declined(&task, 2));
     try std.testing.expect(!raise(&task, 2));
     try std.testing.expectEqual(State.declined, task.office_request.?.state);
-    try std.testing.expectEqual(@as(?Projection, null), projection(&task, ready));
+    try std.testing.expectEqual(@as(?Projection, null), projection(&task, absent, null));
+    // A request withdrawn by what the user did instead opens when its Run,
+    // still the latest, asks again.
+    task.office_request = .{ .run_id = 2 };
+    withdraw(&task);
+    try std.testing.expectEqual(@as(?u64, null), standing(&task));
+    try std.testing.expect(raise(&task, 2));
+    try std.testing.expectEqual(@as(?u64, 2), standing(&task));
 }
 
-test "an Office request continues only when the component is ready, its Run completed and the Task idle" {
+test "an Office request offers to decline only a download, and to continue once the Task would take the input" {
     var runs = [_]?task_state.RunRecord{completedRun(4)};
     var task = testTask(&runs);
     try std.testing.expect(raise(&task, 4));
-    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = true, .can_continue = false }, projection(&task, .{}).?);
-    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = false, .can_continue = false }, projection(&task, .{ .busy = true }).?);
-    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = true, .can_continue = true }, projection(&task, ready).?);
-    // The wrong Run, or one that did not end normally, cannot continue.
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = true, .can_continue = false, .continue_blocker = null }, projection(&task, absent, null).?);
+    // Nothing to decline while it downloads, once it failed, or once ready.
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = false, .can_continue = false, .continue_blocker = null }, projection(&task, .{ .busy = true }, null).?);
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = false, .can_continue = false, .continue_blocker = null }, projection(&task, .{}, null).?);
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = false, .can_continue = true, .continue_blocker = null }, projection(&task, ready, null).?);
+    // Why the Task would refuse the message shows, and only then.
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = false, .can_continue = false, .continue_blocker = .workspace_unavailable }, projection(&task, ready, .workspace_unavailable).?);
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = true, .can_continue = false, .continue_blocker = null }, projection(&task, absent, .workspace_unavailable).?);
     try std.testing.expect(!admits(&task, 3, .@"continue", ready));
-    runs[0].?.terminal_payload.phase = .failed;
-    runs[0].?.terminal_payload.outcome = .failed;
-    try std.testing.expect(!admits(&task, 4, .@"continue", ready));
-    try std.testing.expect(admits(&task, 4, .install, .{}));
-    runs[0] = completedRun(4);
     // A Task that is busy cannot continue.
     task.verifying_run_id = 4;
     try std.testing.expect(!admits(&task, 4, .@"continue", ready));
@@ -182,37 +261,64 @@ test "an Office request continues only when the component is ready, its Run comp
     // Continuing ends the request: a second continue is refused.
     settle(&task, .@"continue");
     try std.testing.expect(!admits(&task, 4, .@"continue", ready));
-    try std.testing.expectEqual(@as(?Projection, null), projection(&task, ready));
+    try std.testing.expectEqual(@as(?Projection, null), projection(&task, ready, null));
 }
 
-test "an Office request ends with a new Run, an archive, a deletion or a waiting input" {
+test "an Office request stands while its Run runs or completed, and goes with a Run that ended any other way" {
+    var runs = [_]?task_state.RunRecord{runningRun(6)};
+    var task = testTask(&runs);
+    task.runtime.active_run_id = 6;
+    try std.testing.expect(raise(&task, 6));
+    try std.testing.expectEqual(@as(?u64, 6), standing(&task));
+    try std.testing.expect(!admits(&task, 6, .@"continue", ready));
+    // A Stop the user asked for takes it at once.
+    task.runtime.cancel_requested = true;
+    try std.testing.expectEqual(@as(?u64, null), standing(&task));
+    task.runtime.cancel_requested = false;
+    for ([_]task_state.RunPhase{ .stopped, .cancelled, .interrupted, .failed }) |phase| {
+        runs[0] = completedRun(6);
+        runs[0].?.terminal_payload.phase = phase;
+        runs[0].?.terminal_payload.outcome = switch (phase) {
+            .stopped => .stopped,
+            .cancelled => .cancelled,
+            .interrupted => .interrupted,
+            else => .failed,
+        };
+        try std.testing.expectEqual(@as(?u64, null), standing(&task));
+        try std.testing.expect(!admits(&task, 6, .decline, absent));
+        try std.testing.expectEqual(@as(?Projection, null), projection(&task, ready, null));
+    }
+    runs[0] = completedRun(6);
+    try std.testing.expectEqual(@as(?u64, 6), standing(&task));
+    // A Run an edited message replaced is shown nowhere, its card neither.
+    runs[0].?.superseded_by_run_id = 9;
+    try std.testing.expectEqual(@as(?u64, null), standing(&task));
+}
+
+test "an Office request is withdrawn for good by an archive, a deletion or a message" {
     var runs = [_]?task_state.RunRecord{ completedRun(5), null };
     var task = testTask(&runs);
     try std.testing.expect(raise(&task, 5));
-    try std.testing.expectEqual(@as(?u64, 5), standing(&task));
+    // Archived, then restored: the request does not come back.
     task.durable.archived = true;
-    try std.testing.expectEqual(@as(?u64, null), standing(&task));
+    withdraw(&task);
     task.durable.archived = false;
+    try std.testing.expectEqual(@as(?u64, null), standing(&task));
+    try std.testing.expectEqual(State.withdrawn, task.office_request.?.state);
+    // A deletion that fails does not bring it back either.
+    task.office_request = .{ .run_id = 5 };
     task.deletion = .deleting;
     try std.testing.expectEqual(@as(?u64, null), standing(&task));
-    try std.testing.expect(!admits(&task, 5, .install, .{}));
+    withdraw(&task);
     task.deletion = .idle;
-    task.runtime.close_requested = true;
     try std.testing.expectEqual(@as(?u64, null), standing(&task));
-    task.runtime.close_requested = false;
-    try std.testing.expectEqual(@as(?u64, 5), standing(&task));
-    // A message waiting to start its Run ends it too.
-    try task.input_submissions.append(std.testing.allocator, .{
-        .submission = .{ .operation_id_len = 1 },
-        .input = .{ .text = .{ .value = @constCast("next") } },
-        .payload = null,
-    });
-    defer task.input_submissions.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(?u64, null), standing(&task));
-    task.input_submissions.items[0].state = .failed;
-    try std.testing.expectEqual(@as(?u64, 5), standing(&task));
-    // The user's next message starts a newer Run.
+    // An answered request stays answered.
+    task.office_request = .{ .run_id = 5, .state = .declined };
+    withdraw(&task);
+    try std.testing.expectEqual(State.declined, task.office_request.?.state);
+    // The user's next Run makes an older Run's request stale.
+    task.office_request = .{ .run_id = 5 };
     runs[1] = completedRun(6);
     try std.testing.expectEqual(@as(?u64, null), standing(&task));
-    try std.testing.expect(!admits(&task, 5, .decline, .{}));
+    try std.testing.expect(!admits(&task, 5, .decline, absent));
 }

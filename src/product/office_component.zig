@@ -123,6 +123,9 @@ pub const Snapshot = struct {
     bytes: u64,
     installedBytes: u64,
     received: u64 = 0,
+    /// The stage a cancelled job had reached: downloading, verifying or
+    /// installing. Null in every other phase.
+    cancelled_stage: ?Phase = null,
 
     pub fn busy(self: Snapshot) bool {
         return switch (self.phase) {
@@ -259,6 +262,7 @@ pub const Runtime = struct {
         self.view.phase = .downloading;
         self.view.reason = null;
         self.view.received = 0;
+        self.view.cancelled_stage = null;
         self.verified = null;
         // Installing and repairing keep a published generation that verifies
         // in full; only reinstalling always assembles a new one.
@@ -277,6 +281,7 @@ pub const Runtime = struct {
             .finished => |result| {
                 self.job = null;
                 self.verified = if (result == .ready) result.ready else null;
+                self.view.cancelled_stage = if (result == .cancelled) self.view.phase else null;
                 self.view.reason = switch (result) {
                     .repair, .failed => |reason| reason,
                     else => null,
@@ -441,6 +446,15 @@ test "Office component drops reports for any job but the current one" {
     try std.testing.expectEqual(@as(u64, 0), runtime.snapshot().received);
     try std.testing.expect(runtime.report(second, .{ .finished = .cancelled }));
     try std.testing.expectEqual(Phase.cancelled, runtime.snapshot().phase);
+    // It says how far it got, until the next job starts.
+    try std.testing.expectEqual(Phase.downloading, runtime.snapshot().cancelled_stage.?);
+    const third = runtime.request(runtime.snapshot().revision, .install).command.?.install.job;
+    try std.testing.expectEqual(@as(?Phase, null), runtime.snapshot().cancelled_stage);
+    _ = runtime.report(third, .{ .stage = .installing });
+    _ = runtime.report(third, .{ .finished = .cancelled });
+    try std.testing.expectEqual(Phase.installing, runtime.snapshot().cancelled_stage.?);
+    _ = runtime.report(runtime.request(runtime.snapshot().revision, .install).command.?.install.job, .{ .finished = .{ .failed = .network } });
+    try std.testing.expectEqual(@as(?Phase, null), runtime.snapshot().cancelled_stage);
     try std.testing.expect(!runtime.report(999, .{ .finished = .{ .ready = test_generation } }));
 }
 

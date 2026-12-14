@@ -19,7 +19,7 @@ const office_handoff = @import("office_handoff.zig");
 /// The component's facts a Task's request rules read.
 pub fn facts(self: *const Runtime) product_task.OfficeFacts {
     const view = self.office_python.snapshot();
-    return .{ .ready = view.phase == .ready, .busy = view.busy() };
+    return .{ .ready = view.phase == .ready, .busy = view.busy(), .not_installed = view.phase == .not_installed };
 }
 
 /// Hands each request Runs raised since the last pass to its Task, which
@@ -33,19 +33,23 @@ pub fn takeRaised(self: *Runtime) bool {
 }
 
 /// `context.officeComponent`: the component's state and the actions it
-/// offers a Task's card, which are all the card shows.
+/// offers a Task's card, which are all the card shows. Without Application's
+/// installer there is nothing to offer: any action would be refused.
 pub fn writeComponent(self: *const Runtime, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     const view = self.office_python.snapshot();
+    const installer = self.office_jobs != null;
     try writer.print("{{\"phase\":\"{s}\",\"reason\":", .{@tagName(view.phase)});
     if (view.reason) |why| try writer.print("\"{s}\"", .{@tagName(why)}) else try writer.writeAll("null");
     try writer.print(",\"revision\":{d},\"version\":", .{view.revision});
     try std.json.Stringify.value(view.version, .{}, writer);
     try writer.writeAll(",\"python\":");
     try std.json.Stringify.value(view.python, .{}, writer);
-    try writer.print(",\"bytes\":\"{d}\",\"installedBytes\":\"{d}\",\"received\":\"{d}\",\"actions\":[", .{ view.bytes, view.installedBytes, view.received });
+    try writer.print(",\"bytes\":\"{d}\",\"installedBytes\":\"{d}\",\"received\":\"{d}\",\"cancelledStage\":", .{ view.bytes, view.installedBytes, view.received });
+    if (view.cancelled_stage) |stage| try writer.print("\"{s}\"", .{@tagName(stage)}) else try writer.writeAll("null");
+    try writer.writeAll(",\"actions\":[");
     var first = true;
     for ([_]office_component.Action{ .install, .repair, .cancel }) |offered| {
-        if (!self.office_python.offers(offered)) continue;
+        if (!installer or !self.office_python.offers(offered)) continue;
         if (!first) try writer.writeByte(',');
         first = false;
         try writer.print("\"{s}\"", .{@tagName(offered)});

@@ -52,6 +52,7 @@ export const initialAppState: AppState = {
       bytes: "0",
       installedBytes: "0",
       received: "0",
+      cancelledStage: null,
       actions: [],
     },
     updates: {
@@ -309,6 +310,14 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         previous && state.snapshot.officeComponent,
         snapshot.officeComponent,
       ),
+      // So is the Task's Office card: the slot keeps its callback.
+      taskPage: {
+        ...page,
+        officeRequest: reuseSnapshotValue(
+          previous && state.snapshot.taskPage?.officeRequest,
+          page.officeRequest,
+        ),
+      },
       tasks: [
         {
           ...page.task,

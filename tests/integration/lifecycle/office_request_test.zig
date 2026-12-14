@@ -156,6 +156,41 @@ const Unused = struct {
 
 const continue_text = "I approved the Office component download. Continue the Office task.";
 
+/// A component generation already on disk, the way an installation leaves
+/// one, and the installer narrowed to it: a Download then verifies it in
+/// full and makes it current without fetching anything (the installer's
+/// reuse path). It lets the whole flow run without a download site.
+const SmallGeneration = struct {
+    const name = "generation-0123456789abcdef0123456789abcdef";
+    const module = "python/Lib/mod.py";
+    const source = "VALUE = 1\n";
+    const inventory = std.fmt.comptimePrint("{{\"{s}\":\"{s}\"}}", .{ module, digestHex(source) });
+    const index = digestHex(inventory);
+
+    fn digestHex(comptime bytes: []const u8) [64]u8 {
+        @setEvalBranchQuota(100_000);
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &sum, .{});
+        return std.fmt.bytesToHex(sum, .lower);
+    }
+
+    fn narrow(coordinator: *component.Coordinator) void {
+        coordinator.installer.spec.indexSha256 = &index;
+        coordinator.installer.spec.installedBytes = source.len;
+        coordinator.installer.spec.executable = module;
+    }
+
+    fn publish(rig: *Rig) !void {
+        const root = "data/components/office-python/";
+        try rig.tmp.dir.createDirPath(io, root ++ name ++ "/python/Lib");
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = root ++ name ++ "/" ++ module, .data = source });
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = root ++ name ++ "/inventory.json", .data = inventory });
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = root ++ name ++ "/sizes.json", .data = std.fmt.comptimePrint("{{\"{s}\":{d}}}", .{ module, source.len }) });
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = root ++ name ++ "/owner.sha256", .data = rig.coordinator.installer.spec.sha256 });
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = root ++ "current", .data = name });
+    }
+};
+
 const Rig = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
@@ -243,6 +278,7 @@ const Rig = struct {
         const data = try std.fs.path.join(allocator, &.{ self.root, "data" });
         defer allocator.free(data);
         self.coordinator = try component.Coordinator.init(allocator, io, data, @embedFile("office_input_lock"), self.fetcher.fetcher(), .{ .context = &self.wakes, .wake_fn = wakeControl }, self.control.officeComponentManagement(), null);
+        if (input_dir == null) SmallGeneration.narrow(&self.coordinator);
         self.control.attachOfficeComponentJobs(self.coordinator.jobs());
         self.coordinator.start();
         try self.waitComponent(.not_installed);
@@ -357,43 +393,18 @@ const Rig = struct {
 };
 
 fn card(buffer: []u8, run_id: u64, decline: bool, @"continue": bool) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "\"officeRequest\":{{\"runId\":\"{d}\",\"canDecline\":{},\"canContinue\":{}}}", .{ run_id, decline, @"continue" });
+    return std.fmt.bufPrint(buffer, "\"officeRequest\":{{\"runId\":\"{d}\",\"canDecline\":{},\"canContinue\":{},\"continueBlocker\":null}}", .{ run_id, decline, @"continue" });
 }
 
-test "an Office request asks before any download, installs on consent and continues once" {
-    const input_dir = std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return error.SkipZigTest,
-        else => return err,
-    };
-    defer allocator.free(input_dir);
-    var rig: Rig = undefined;
-    try rig.init(input_dir);
-    defer rig.deinit();
-    // The default approval mode: automatic review.
-    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
-    const first = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Write the quarterly report as a Word document." });
-    var expected: [128]u8 = undefined;
-    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(task_id, first, try card(&expected, first, true, false)));
-    const asked = try rig.traced("dependencies", 0);
-    defer allocator.free(asked);
-    try std.testing.expect(std.mem.indexOf(u8, asked, "\\\"status\\\":\\\"awaiting_confirmation\\\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try rig.view(task_id), "\"officeComponent\":{\"phase\":\"not_installed\"") != null);
-    // Nothing is downloaded before the user's consent.
-    try std.testing.expectEqual(@as(usize, 0), rig.fetcher.mirror_calls + rig.fetcher.upstream_calls);
-
-    const revision = rig.control.office_python.snapshot().revision;
-    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, revision, .install, null));
-    // While it downloads the card offers no second installation.
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, revision, .install, null));
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .install, null));
-    try rig.waitComponent(.ready);
-    try std.testing.expect(rig.fetcher.mirror_calls != 0);
+/// The flow from the first Run to the continuation, once the component
+/// has become ready on the card's Download.
+fn continueOnce(rig: *Rig, task_id: u64, first: u64) !void {
+    var expected: [160]u8 = undefined;
     var wait = rig.wakes.begin();
     while (true) : (try wait.next()) {
         try rig.turn();
-        if (std.mem.indexOf(u8, try rig.view(task_id), try card(&expected, first, true, true)) != null) break;
+        if (std.mem.indexOf(u8, try rig.view(task_id), try card(&expected, first, false, true)) != null) break;
     }
-
     // Continue twice: the Task takes one input.
     try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .@"continue", continue_text));
     try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .@"continue", continue_text));
@@ -417,11 +428,62 @@ test "an Office request asks before any download, installs on consent and contin
     try std.testing.expectEqualStrings(rig.control.office_python.snapshot().version, answer.value.version);
 }
 
+/// The first Run finds the component not installed and raises the card;
+/// nothing is fetched before the user answers it.
+fn askFirst(rig: *Rig, task_id: u64) !u64 {
+    const first = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Write the quarterly report as a Word document." });
+    var expected: [160]u8 = undefined;
+    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(task_id, first, try card(&expected, first, true, false)));
+    const asked = try rig.traced("dependencies", 0);
+    defer allocator.free(asked);
+    try std.testing.expect(std.mem.indexOf(u8, asked, "\\\"status\\\":\\\"awaiting_confirmation\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try rig.view(task_id), "\"officeComponent\":{\"phase\":\"not_installed\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), rig.fetcher.mirror_calls + rig.fetcher.upstream_calls);
+    return first;
+}
+
+test "an Office request asks first, becomes ready on its Download and continues once, without a download site" {
+    var rig: Rig = undefined;
+    try rig.init(null);
+    defer rig.deinit();
+    // The default approval mode: automatic review.
+    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const first = try askFirst(&rig, task_id);
+    // The component's files are already on disk: the Download verifies
+    // them in full instead of fetching.
+    try SmallGeneration.publish(&rig);
+    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .install, null));
+    try rig.waitComponent(.ready);
+    try std.testing.expectEqual(@as(usize, 0), rig.fetcher.mirror_calls + rig.fetcher.upstream_calls);
+    try continueOnce(&rig, task_id, first);
+}
+
+test "an Office request asks before any download, installs on consent and continues once" {
+    const input_dir = std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    defer allocator.free(input_dir);
+    var rig: Rig = undefined;
+    try rig.init(input_dir);
+    defer rig.deinit();
+    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const first = try askFirst(&rig, task_id);
+    const revision = rig.control.office_python.snapshot().revision;
+    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, revision, .install, null));
+    // While it downloads the card offers no second installation.
+    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, revision, .install, null));
+    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .install, null));
+    try rig.waitComponent(.ready);
+    try std.testing.expect(rig.fetcher.mirror_calls != 0);
+    try continueOnce(&rig, task_id, first);
+}
+
 test "an Office request is never raised for an unattended Run, and a declined one starts nothing" {
     var rig: Rig = undefined;
     try rig.init(null);
     defer rig.deinit();
-    var expected: [128]u8 = undefined;
+    var expected: [160]u8 = undefined;
 
     // A scheduled occurrence's Run: nobody to answer, so no card.
     const scheduled = try rig.control.createScheduledTask(.{

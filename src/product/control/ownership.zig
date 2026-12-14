@@ -174,6 +174,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "unitsWithWork", .category = .protocol },
     .{ .name = "addUserOutput", .category = .command },
     .{ .name = "answerOfficeRequest", .category = .command },
+    .{ .name = "officeRequestStands", .category = .query },
     .{ .name = "raiseOfficeRequest", .category = .command },
     .{ .name = "beginApprovalChange", .category = .command },
     .{ .name = "beginDeletion", .category = .command },

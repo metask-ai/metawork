@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type {
   OfficeAnswerAction,
+  OfficeAnswerResult,
   OfficeComponentView,
   OfficeRequestView,
 } from "../../contracts/contracts.ts";
@@ -17,13 +18,39 @@ export type OfficeAnswer = (
   revision: number,
   action: OfficeAnswerAction,
   text: string | null,
-) => Promise<unknown>;
+) => Promise<OfficeAnswerResult>;
+
+/** The words for a phase; a cancellation says how far it got. */
+function phaseMessage(component: OfficeComponentView): MessageId {
+  if (component.phase === "cancelled")
+    return component.cancelledStage === "downloading"
+      ? "office.request.phase.cancelled_download"
+      : "office.request.phase.cancelled_install";
+  return `office.request.phase.${component.phase}` as MessageId;
+}
+
+/** A component action's label, by what it acts on now. */
+function actionMessage(
+  action: OfficeComponentView["actions"][number],
+  component: OfficeComponentView,
+): MessageId {
+  if (action === "install")
+    return component.phase === "not_installed"
+      ? "office.request.install"
+      : "office.request.retry";
+  if (action === "cancel")
+    return component.phase === "downloading"
+      ? "office.request.cancel_download"
+      : "office.request.cancel_install";
+  return "office.request.repair";
+}
 
 /**
  * A Task's Office request under the Run that raised it: the component's
  * state, and the actions the Host published for it. The card renders what
- * the snapshot says and nothing else; an answer only disables it until
- * the Host's result, and the next snapshot shows what changed.
+ * the snapshot says and nothing else; an answer only disables it until the
+ * Host's result, and the next snapshot shows what changed. Only a change of
+ * phase is announced; progress is a progress bar, read on demand.
  */
 export function OfficeRequestCard({
   component,
@@ -39,31 +66,34 @@ export function OfficeRequestCard({
   onAnswer?: OfficeAnswer;
 }) {
   const { t, locale } = useI18n();
+  const titleId = useId();
   const [pending, setPending] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [outcome, setOutcome] = useState<"refused" | "failed" | null>(null);
   // A second click before the first's result sends nothing.
   const inFlight = useRef(false);
   useEffect(() => {
-    setFailed(false);
+    setOutcome(null);
   }, [component.phase, component.revision, request.runId]);
   async function answer(action: OfficeAnswerAction) {
     if (!onAnswer || disabled || inFlight.current) return;
     inFlight.current = true;
     setPending(true);
-    setFailed(false);
+    setOutcome(null);
     try {
       // The continuation is the user's message, in the interface language.
-      await onAnswer(
+      const result = await onAnswer(
         taskId,
         request.runId,
         component.revision,
         action,
         action === "continue" ? t("office.request.continue_text") : null,
       );
+      // Not taken: the next snapshot says why, if the Host knows it.
+      if (!result.accepted) setOutcome("refused");
     } catch (caught) {
       // A result of an older generation: nothing of it is shown.
       if (isStaleHostCommand(caught)) return;
-      setFailed(true);
+      setOutcome("failed");
     } finally {
       inFlight.current = false;
       setPending(false);
@@ -74,21 +104,46 @@ export function OfficeRequestCard({
     python: component.python,
     download: formatFileSize(locale, component.bytes),
     installed: formatFileSize(locale, component.installedBytes),
-    received: formatFileSize(locale, component.received),
   };
+  const received = formatFileSize(locale, component.received);
   const busy = disabled || pending || !onAnswer;
   return (
-    <section
-      className="office-request-card"
-      aria-label={t("office.request.title")}
-      aria-live="polite"
-    >
-      <strong>{t("office.request.title")}</strong>
-      <p>{t(`office.request.phase.${component.phase}` as MessageId, sizes)}</p>
+    <section className="office-request-card" aria-labelledby={titleId}>
+      <strong id={titleId}>{t("office.request.title")}</strong>
+      <p aria-live="polite">{t(phaseMessage(component), sizes)}</p>
+      {component.phase === "downloading" && (
+        <p
+          role="progressbar"
+          aria-label={t("office.request.progress_label")}
+          aria-valuemin={0}
+          aria-valuemax={Number(component.bytes)}
+          aria-valuenow={Number(component.received)}
+          aria-valuetext={t("office.request.progress", {
+            received,
+            download: sizes.download,
+          })}
+        >
+          {t("office.request.progress", {
+            received,
+            download: sizes.download,
+          })}
+        </p>
+      )}
       {component.reason && (
         <p>{t(`office.request.reason.${component.reason}` as MessageId)}</p>
       )}
-      {failed && <p role="alert">{t("office.request.action_failed")}</p>}
+      {request.continueBlocker && (
+        <p>{t(`mutation.reason.${request.continueBlocker}` as MessageId)}</p>
+      )}
+      {outcome && (
+        <p role="alert">
+          {t(
+            outcome === "refused"
+              ? "office.request.refused"
+              : "office.request.action_failed",
+          )}
+        </p>
+      )}
       <div className="office-request-actions">
         {component.actions.map((action) => (
           <Button
@@ -97,11 +152,7 @@ export function OfficeRequestCard({
             disabled={busy}
             onClick={() => void answer(action)}
           >
-            {t(
-              action === "install" && component.phase !== "not_installed"
-                ? "office.request.retry"
-                : `office.request.${action}`,
-            )}
+            {t(actionMessage(action, component))}
           </Button>
         ))}
         {request.canContinue && (
@@ -123,12 +174,23 @@ export function OfficeRequestCard({
   );
 }
 
+/** The card with the commands it sends, in one connection generation. */
+function HostedOfficeRequestCard(props: {
+  component: OfficeComponentView;
+  request: OfficeRequestView;
+  taskId: string;
+  disabled: boolean;
+}) {
+  const commands = useOfficeRequestCommands();
+  return <OfficeRequestCard {...props} onAnswer={commands.answer} />;
+}
+
 /**
  * What Office shows under one Run of a Task: the card of the Task's Office
  * request, when that Run raised it. The app composes it into the Task view,
- * which owns the slot. A card belongs to one connection generation: a new
- * one shows a card of its own, so nothing the old one had in flight stays
- * pending.
+ * which owns the slot. Only that Run's card holds commands, and it belongs
+ * to one connection generation: a new one shows a card of its own, so
+ * nothing the old one had in flight stays pending.
  */
 export function OfficeRunRequest({
   component,
@@ -144,16 +206,14 @@ export function OfficeRunRequest({
   disabled: boolean;
 }) {
   const { generation } = useHostSession();
-  const commands = useOfficeRequestCommands();
   if (!request || request.runId !== runId) return null;
   return (
-    <OfficeRequestCard
+    <HostedOfficeRequestCard
       key={`${generation}:${runId}`}
       component={component}
       request={request}
       taskId={taskId}
       disabled={disabled}
-      onAnswer={commands.answer}
     />
   );
 }

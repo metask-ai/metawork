@@ -921,13 +921,20 @@ export const enUS = {
   "mcp.install.credential": "Credential: {slot}",
   "mcp.install.title": "Connector setup",
   "office.request.title": "Office component",
+  "office.request.phase.cancelled_download": "The download was cancelled.",
+  "office.request.phase.cancelled_install": "The installation was cancelled.",
+  "office.request.progress": "{received} of {download}",
+  "office.request.progress_label": "Download progress",
+  "office.request.cancel_download": "Cancel download",
+  "office.request.cancel_install": "Cancel installation",
+  "office.request.refused":
+    "That did not go through. The card shows what is true now.",
   "office.request.phase.not_installed":
     "Creating and editing Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed.",
-  "office.request.phase.downloading": "Downloading… {received} of {download}",
+  "office.request.phase.downloading": "Downloading…",
   "office.request.phase.verifying": "Verifying…",
   "office.request.phase.installing": "Installing…",
   "office.request.phase.ready": "The Office component is ready.",
-  "office.request.phase.cancelled": "The download was cancelled.",
   "office.request.phase.failed": "The Office component could not be installed.",
   "office.request.phase.repair_required":
     "The Office component is damaged and needs repair.",
@@ -942,8 +949,7 @@ export const enUS = {
   "office.request.install": "Download",
   "office.request.retry": "Retry",
   "office.request.repair": "Repair",
-  "office.request.cancel": "Cancel download",
-  "office.request.decline": "Not now",
+  "office.request.decline": "Don't download now",
   "office.request.continue": "Continue",
   "office.request.continue_text":
     "I approved the Office component download. Continue the Office task.",

@@ -756,9 +756,8 @@ function AppContent() {
   );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
-  // The Office card belongs to the Task the page shows.
+  // The Office card is the page's Task's, the only Task whose Runs show.
   const officeComponent = snapshot.officeComponent;
-  const officeTaskId = snapshot.taskPage?.task.id ?? null;
   const officeRequest = snapshot.taskPage?.officeRequest ?? null;
   const renderRunSupplement = useMemo(
     () =>
@@ -782,7 +781,7 @@ function AppContent() {
               />
               <OfficeRunRequest
                 component={officeComponent}
-                request={taskId === officeTaskId ? officeRequest : null}
+                request={officeRequest}
                 taskId={taskId}
                 runId={runId}
                 disabled={disabled}
@@ -790,13 +789,7 @@ function AppContent() {
             </>
           )
         : undefined,
-    [
-      installation,
-      secretMaxBytes,
-      officeComponent,
-      officeTaskId,
-      officeRequest,
-    ],
+    [installation, secretMaxBytes, officeComponent, officeRequest],
   );
 
   const snapshotLoaded = appState.snapshotReceivedAt !== null;

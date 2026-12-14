@@ -235,12 +235,15 @@ const Files = struct {
     }
 
     /// The frozen answer, copied out. A Run that has the user to ask also
-    /// raises its Office request, without waiting for the main thread.
+    /// raises its Office request, without waiting for the main thread's
+    /// work; once the user declined it, the Run is told so instead.
     fn loadDependencies(ctx: *anyopaque, allocator: Allocator, run_id: u64) ?Dependencies.Outcome {
         const self: *Files = @ptrCast(@alignCast(ctx));
         const frozen = self.dependencies orelse return null;
-        if (frozen.handoff) |handoff| if (handoff.mailbox.tryPut(self.io, .{ .task_id = handoff.task_id, .run_id = run_id })) {
-            _ = handoff.notifier.notify();
+        if (frozen.handoff) |handoff| switch (handoff.mailbox.ask(self.io, .{ .task_id = handoff.task_id, .run_id = run_id })) {
+            .declined => return .{ .status = .declined },
+            .kept => _ = handoff.notifier.notify(),
+            .dropped => {},
         };
         var outcome = frozen.outcome;
         if (outcome.python) |path| outcome.python = allocator.dupe(u8, path) catch return null;
@@ -570,6 +573,11 @@ test "LoadOfficeDependencies answers what was frozen, and only a Run with someon
     const raised = mailbox.take(io, &out);
     try std.testing.expectEqual(@as(usize, 1), raised.len);
     try std.testing.expectEqual(office_handoff.Request{ .task_id = 7, .run_id = 4 }, raised[0]);
+    try std.testing.expectEqual(@as(usize, 1), Woken.count);
+    // Declined, the same Run is told so and raises nothing more.
+    mailbox.decline(io, .{ .task_id = 7, .run_id = 4 });
+    try std.testing.expectEqual(Dependencies.Status.declined, Files.loadDependencies(&files, arena.allocator(), 4).?.status);
+    try std.testing.expectEqual(@as(usize, 0), mailbox.take(io, &out).len);
     try std.testing.expectEqual(@as(usize, 1), Woken.count);
     // A request that cannot be kept still answers the model, and wakes no one.
     mailbox.close(io);

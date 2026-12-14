@@ -8114,9 +8114,20 @@ export function decodeOfficeComponent(
     "bytes",
     "installedBytes",
     "received",
+    "cancelledStage",
     "actions",
   ]);
   const phase = enumValue(item.phase, `${path}.phase`, officeComponentPhases);
+  const cancelledStage =
+    item.cancelledStage === null
+      ? null
+      : enumValue(item.cancelledStage, `${path}.cancelledStage`, [
+          "downloading",
+          "verifying",
+          "installing",
+        ] as const);
+  if (cancelledStage !== null && phase !== "cancelled")
+    fail(`${path}.cancelledStage`, "a stage without a cancellation");
   const reason =
     item.reason === null
       ? null
@@ -8148,16 +8159,34 @@ export function decodeOfficeComponent(
       `${path}.installedBytes`,
     ),
     received: decimalString(item.received, `${path}.received`),
+    cancelledStage,
     actions,
   };
 }
 
 function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
-  const item = object(value, path, ["runId", "canDecline", "canContinue"]);
+  const item = object(value, path, [
+    "runId",
+    "canDecline",
+    "canContinue",
+    "continueBlocker",
+  ]);
+  const canContinue = booleanValue(item.canContinue, `${path}.canContinue`);
+  const continueBlocker =
+    item.continueBlocker === null
+      ? null
+      : enumValue(
+          item.continueBlocker,
+          `${path}.continueBlocker`,
+          sendInputReasons,
+        );
+  if (canContinue && continueBlocker !== null)
+    fail(path, "a blocked continuation offered");
   return {
     runId: positiveU64WireId(item.runId, `${path}.runId`),
     canDecline: booleanValue(item.canDecline, `${path}.canDecline`),
-    canContinue: booleanValue(item.canContinue, `${path}.canContinue`),
+    canContinue,
+    continueBlocker,
   };
 }
 

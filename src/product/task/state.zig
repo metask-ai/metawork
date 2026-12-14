@@ -1830,10 +1830,12 @@ pub const ApprovalResult = struct {
 };
 
 /// A Run's LoadOfficeDependencies found the managed Office Python not ready
-/// while someone could answer; the user's answer ends the request.
+/// while someone could answer. The user's answer ends the request, and so
+/// does what the user did instead (`withdrawn`): a message, an archive, a
+/// deletion.
 pub const OfficeRequest = struct {
     run_id: u64,
-    state: enum { open, declined, continued } = .open,
+    state: enum { open, declined, continued, withdrawn } = .open,
 };
 
 pub const Task = struct {
