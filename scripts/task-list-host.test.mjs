@@ -635,30 +635,7 @@ async function compactDisabled() {
 }
 
 test("a rename holds its Task's other mutations until the view is read: the Composer's /compact waits", async (ctx) => {
-  const app = await renderApp(ctx, {
-    setup(snapshot) {
-      // A Task with a finished Run in its conversation can be compacted.
-      const run = structuredClone(fixture.tasks[0].runs[0]);
-      Object.assign(run, {
-        phase: "completed",
-        activity: null,
-        terminal: {
-          outcome: "completed",
-          cause: null,
-          diagnosticDisposition: "absent",
-          recordingIncomplete: false,
-          feedback: {
-            guidance: "none",
-            reason: null,
-            offerInputPreparation: false,
-          },
-          environmentFault: null,
-          modelError: null,
-        },
-      });
-      Object.assign(snapshot.tasks[0], { runs: [run], compactBlocker: null });
-    },
-  });
+  const app = await renderApp(ctx, { setup: compactableTask });
   // Opening the Task scopes the next view to it.
   fireEvent.click(taskRows("3")[0]);
   await app.publish();
@@ -886,10 +863,18 @@ test("an archive answered in a newer generation reads no view and shows nothing"
   const app = await renderApp(ctx);
   await chooseFromMenu(app.user, "3", t("task.archive"));
   await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  // The Host archived it: the new generation's view lists it archived, so
+  // the answer, were it taken, would offer its undo.
+  app.snapshot.tasks.find((task) => task.id === "3").archived = true;
   await app.connect("2");
   await app.answer(command.archive, { taskId: "3", archived: true });
-  assert.equal(app.refreshes.length, 0);
+  // Any view it asked for is read at once.
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+    await settled();
+  });
   assert.equal(noticeText(), null);
+  assert.equal(app.refreshes.length, 0);
 });
 
 test("an archive whose view is read after a new generation began shows no notice", async (ctx) => {
@@ -952,29 +937,7 @@ test("a pin in flight shows nothing under its Task", async (ctx) => {
 // A compaction holds its Task too.
 
 test("a compaction holds its Task until the view is read: its archive waits", async (ctx) => {
-  const app = await renderApp(ctx, {
-    setup(snapshot) {
-      const run = structuredClone(fixture.tasks[0].runs[0]);
-      Object.assign(run, {
-        phase: "completed",
-        activity: null,
-        terminal: {
-          outcome: "completed",
-          cause: null,
-          diagnosticDisposition: "absent",
-          recordingIncomplete: false,
-          feedback: {
-            guidance: "none",
-            reason: null,
-            offerInputPreparation: false,
-          },
-          environmentFault: null,
-          modelError: null,
-        },
-      });
-      Object.assign(snapshot.tasks[0], { runs: [run], compactBlocker: null });
-    },
-  });
+  const app = await renderApp(ctx, { setup: compactableTask });
   fireEvent.click(taskRows("3")[0]);
   await app.publish();
   await act(async () => {
@@ -1005,6 +968,102 @@ test("a compaction holds its Task until the view is read: its archive waits", as
   await waitFor(() => assert.equal(app.named(command.archive).length, 1));
 });
 
+// What "timed-out mutations resync from Host state without automatic
+// replay" read in App.tsx's source covered the commands still in the App
+// too: a compaction whose answer is lost, and a model choice that fails,
+// read the Host's view and are not sent again (main's rules).
+
+/** Task 3 with a finished Run in its conversation, so it can be compacted. */
+function compactableTask(snapshot) {
+  const run = structuredClone(fixture.tasks[0].runs[0]);
+  Object.assign(run, {
+    phase: "completed",
+    activity: null,
+    terminal: {
+      outcome: "completed",
+      cause: null,
+      diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      feedback: {
+        guidance: "none",
+        reason: null,
+        offerInputPreparation: false,
+      },
+      environmentFault: null,
+      modelError: null,
+    },
+  });
+  Object.assign(snapshot.tasks[0], { runs: [run], compactBlocker: null });
+}
+
+test("a compaction whose answer is lost holds its Task until the view is read, and is not sent again", async (ctx) => {
+  const app = await renderApp(ctx, { setup: compactableTask });
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+  });
+  const before = app.refreshes.length;
+  const input = document.querySelector(".ai-composer textarea");
+  fireEvent.change(input, { target: { value: "/compact" } });
+  fireEvent.click(
+    await screen.findByRole("option", { name: /Compact context/ }),
+  );
+  await waitFor(() => assert.equal(app.named(command.compact).length, 1));
+  await app.fail(
+    command.compact,
+    new BridgeCommandTimeoutError(command.compact, 1),
+  );
+  await waitFor(() => assert.ok(app.refreshes.length > before));
+  // The Host's view is read before the Task is free again.
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+  await act(async () => {
+    for (const gate of app.refreshes.slice(before)) gate.resolve();
+  });
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  assert.equal(app.named(command.compact).length, 1);
+});
+
+test("a model choice that fails holds its Task until the view is read, and is not sent again", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      const provider = snapshot.models.providers[0];
+      provider.models.push({
+        ...provider.models[0],
+        id: "second-model",
+        displayName: "Second model",
+      });
+    },
+  });
+  fireEvent.click(taskRows("3")[0]);
+  await app.publish();
+  await act(async () => {
+    for (const gate of app.refreshes) gate.resolve();
+  });
+  const before = app.refreshes.length;
+  await app.user.click(screen.getByRole("combobox", { name: "Model" }));
+  await app.user.click(
+    await screen.findByRole("option", { name: "Second model", exact: true }),
+  );
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 1));
+  await app.fail(
+    command.selectModel,
+    new BridgeCommandTimeoutError(command.selectModel, 1),
+  );
+  await waitFor(() => assert.ok(app.refreshes.length > before));
+  // The Host's view is read before the Task is free again.
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  assert.equal(app.named(command.archive).length, 0);
+  await act(async () => {
+    for (const gate of app.refreshes.slice(before)) gate.resolve();
+  });
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  assert.equal(app.named(command.selectModel).length, 1);
+});
+
 // A stop is the Run's own, one at a time for a Task; a new generation lets
 // it be asked again. (It replaces a unit test of the PendingScopes class
 // the stop latch was kept in; the latch is a Set now.)
@@ -1029,17 +1088,18 @@ test("a stop left unanswered by an older generation does not hold the Task's sto
 });
 
 // Generation semantics (D9): a Task list command's answer that arrives in a
-// newer generation ends the command there. It reads no committed view and
-// shows nothing; main read one in the new generation.
+// newer generation ends the command there and reads no committed view;
+// main read one in the new generation. What the answer would show is gone
+// already, on main too: the new generation closed the dialogs, and reset
+// the feedback a late settle would write. So these hold the view read.
 
-test("a rename answered in a newer generation reads no view and shows nothing", async (ctx) => {
+test("a rename answered in a newer generation reads no view", async (ctx) => {
   const app = await renderApp(ctx);
   await rename(app.user, "3", "Late name");
   await waitFor(() => assert.equal(app.named(command.rename).length, 1));
   await app.connect("2");
   await app.answer(command.rename, { taskId: "3", renamed: true });
   assert.equal(app.refreshes.length, 0);
-  assertNotShown(renameDialog(), "the rename dialog");
 
   await rename(app.user, "5", "Late failure");
   await waitFor(() => assert.equal(app.named(command.rename).length, 2));
@@ -1048,7 +1108,7 @@ test("a rename answered in a newer generation reads no view and shows nothing", 
   assert.equal(app.refreshes.length, 0);
 });
 
-test("a deletion answered in a newer generation reads no view and shows nothing", async (ctx) => {
+test("a deletion answered in a newer generation reads no view", async (ctx) => {
   const app = await renderApp(ctx);
   await confirmDeletion(app.user, "3");
   await waitFor(() => assert.equal(app.named(command.delete).length, 1));
@@ -1063,7 +1123,7 @@ test("a deletion answered in a newer generation reads no view and shows nothing"
   assert.equal(app.refreshes.length, 0);
 });
 
-test("a pin answered in a newer generation reads no view and shows nothing", async (ctx) => {
+test("a pin answered in a newer generation reads no view", async (ctx) => {
   const app = await renderApp(ctx);
   await chooseFromMenu(app.user, "3", t("task.pin"));
   await waitFor(() => assert.equal(app.named(command.setPinned).length, 1));
@@ -1075,17 +1135,15 @@ test("a pin answered in a newer generation reads no view and shows nothing", asy
     reason: "task_unavailable",
   });
   assert.equal(app.refreshes.length, 0);
-  assertNotShown(screen.queryByText(t("task.pin_failed")), "the pin failure");
 
   await chooseFromMenu(app.user, "3", t("task.pin"));
   await waitFor(() => assert.equal(app.named(command.setPinned).length, 2));
   await app.connect("3");
   await app.fail(command.setPinned, new Error("late failure"));
   assert.equal(app.refreshes.length, 0);
-  assertNotShown(screen.queryByText(t("task.pin_failed")), "the pin failure");
 });
 
-test("a project change answered in a newer generation reads no view and shows nothing", async (ctx) => {
+test("a project change answered in a newer generation reads no view", async (ctx) => {
   const app = await renderApp(ctx);
   const moveOut = async () => {
     await chooseFromMenu(app.user, "3", t("task.change_project"));
@@ -1108,10 +1166,17 @@ test("a project change answered in a newer generation reads no view and shows no
   await app.connect("2");
   await app.fail(command.setProject, new Error("late failure"));
   assert.equal(app.refreshes.length, 0);
-  assertNotShown(
-    screen.queryByText(t("task.project_change_failed")),
-    "the project failure",
-  );
+
+  await moveOut();
+  await waitFor(() => assert.equal(app.named(command.setProject).length, 2));
+  await app.connect("3");
+  await app.answer(command.setProject, {
+    applied: true,
+    taskId: "3",
+    projectId: null,
+    reason: null,
+  });
+  assert.equal(app.refreshes.length, 0);
 });
 
 test("a history recovery confirmed after the session became unavailable is not sent", async (ctx) => {

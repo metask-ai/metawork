@@ -252,6 +252,18 @@ test("a view asks about the keys it renders: each in flight in this generation, 
   });
 });
 
+test("a view's test of the registry stays the same function while nothing it answers for changes", async (ctx) => {
+  const { view } = await renderCommands(ctx, () => ({
+    pending: useHostCommandsPending(),
+  }));
+  const first = view.result.current.pending;
+  // A render for nothing the registry, the generation or the security
+  // epoch tell: a memoized reader of the test does not render again.
+  view.rerender();
+  view.rerender();
+  assert.equal(view.result.current.pending, first);
+});
+
 test("a command settles with its result, pending meanwhile, called at once", async (ctx) => {
   const { view } = await renderCommands(ctx, () => useHostCommand());
   const reply = deferred();
