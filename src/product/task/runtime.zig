@@ -8,6 +8,7 @@ const input_queue = @import("input_queue.zig");
 pub const recovery_runtime = @import("recovery_runtime.zig");
 const approval = @import("approval.zig");
 const task_permission = @import("permission.zig");
+const model_binding = @import("model_binding.zig");
 const run_admission = @import("run_admission.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -613,13 +614,7 @@ pub const ControlError = agent.Error || std.mem.Allocator.Error || error{
     TaskPersistenceOutcomeUnknown,
 };
 
-pub const ModelIntentError = std.mem.Allocator.Error || error{
-    UnknownTask,
-    TaskClosing,
-    TaskBusy,
-    TaskModelMismatch,
-    InvalidTaskModel,
-};
+pub const ModelIntentError = model_binding.ModelIntentError;
 
 pub const CloseError = ControlError || std.Thread.SpawnError || error{
     CloseInProgress,
@@ -784,30 +779,7 @@ pub const ReleaseEffects = struct {
     }
 };
 
-/// Synchronous history overlay. Control must complete the durable write before
-/// completing this transaction, or roll it back before publishing a snapshot.
-/// Neither path changes the installed Session, Run, or permission authority.
-const PreparedModelIntent = struct {
-    allocator: std.mem.Allocator,
-    task: *task_state.Task,
-    previous: ?task_state.ModelIntent,
-    active: bool = true,
-
-    pub fn complete(self: *PreparedModelIntent) void {
-        std.debug.assert(self.active);
-        if (self.previous) |*intent| intent.deinit(self.allocator);
-        self.task.model_intent_prepared = false;
-        self.active = false;
-    }
-
-    pub fn rollback(self: *PreparedModelIntent) void {
-        std.debug.assert(self.active);
-        self.task.durable.model_intent.?.deinit(self.allocator);
-        self.task.durable.model_intent = self.previous;
-        self.task.model_intent_prepared = false;
-        self.active = false;
-    }
-};
+const PreparedModelIntent = model_binding.PreparedModelIntent;
 
 pub const PreparedCreate = struct {
     runtime: *Runtime,
@@ -2169,10 +2141,8 @@ pub const Runtime = struct {
         return result.*;
     }
 
-    /// Why a Task's next message would wait or fail for Metask now.
-    pub fn modelInputBlocker(self: *const Runtime, task_id: u64, authority: ProjectionAuthority) ?SendInputReason {
-        const task = self.findConst(task_id) orelse return null;
-        return metaskInput(task, authority).blocker;
+    pub fn modelInputBlocker(self: *const Runtime, task_id: u64, authority: ProjectionAuthority) @typeInfo(@TypeOf(model_binding.modelInputBlocker)).@"fn".return_type.? {
+        return model_binding.modelInputBlocker(self, task_id, authority);
     }
 
     /// The query Control answers a Task's facts for.
@@ -2608,29 +2578,16 @@ pub const Runtime = struct {
         return task_permission.acceptPermissionReview(self, identity, outcome, effects);
     }
 
-    fn modelIntentEditable(task: *const task_state.Task) bool {
-        return task.read_only_history == null and !task.durable.archived and
-            task.deletion == .idle and !task.runtime.close_requested;
+    pub fn modelSelectionScope(self: *const Runtime, task_id: u64) @typeInfo(@TypeOf(model_binding.modelSelectionScope)).@"fn".return_type.? {
+        return model_binding.modelSelectionScope(self, task_id);
     }
 
-    pub fn modelSelectionScope(self: *const Runtime, task_id: u64) union(enum) {
-        unavailable,
-        editable: ?[]const u8,
-    } {
-        const task = self.findConst(task_id) orelse return .unavailable;
-        if (!modelIntentEditable(task)) return .unavailable;
-        return .{ .editable = if (task.durable.model_intent) |intent| intent.source_id else null };
+    pub fn committedModelRef(self: *const Runtime, task_id: u64) @typeInfo(@TypeOf(model_binding.committedModelRef)).@"fn".return_type.? {
+        return model_binding.committedModelRef(self, task_id);
     }
 
-    pub fn committedModelRef(self: *const Runtime, task_id: u64) ?models_contract.ModelRef {
-        const task = self.findConst(task_id) orelse return null;
-        if (task.model_intent_prepared) return null;
-        const intent = task.durable.model_intent orelse return null;
-        return intent.modelRef();
-    }
-
-    pub fn modelIntentPending(self: *const Runtime) bool {
-        return self.pending_model_intent != null;
+    pub fn modelIntentPending(self: *const Runtime) @typeInfo(@TypeOf(model_binding.modelIntentPending)).@"fn".return_type.? {
+        return model_binding.modelIntentPending(self);
     }
 
     pub fn prepareModelIntent(
@@ -2638,24 +2595,12 @@ pub const Runtime = struct {
         task_id: u64,
         expected_revision: u64,
         target: models_contract.ModelRef,
-    ) ModelIntentError!u64 {
-        if (self.modelIntentPending()) return error.TaskBusy;
-        const prepared = try self.prepareModelIntentOverlay(task_id, expected_revision, target);
-        self.pending_model_intent = prepared;
-        return prepared.task.durable.model_intent.?.revision;
+    ) @typeInfo(@TypeOf(model_binding.prepareModelIntent)).@"fn".return_type.? {
+        return model_binding.prepareModelIntent(self, task_id, expected_revision, target);
     }
 
-    /// Only confirmed history makes the new preference available to callers.
-    pub fn settleModelIntent(self: *Runtime, committed: bool) ?u64 {
-        var pending = self.pending_model_intent orelse return null;
-        self.pending_model_intent = null;
-        if (!committed) {
-            pending.rollback();
-            return null;
-        }
-        const task_id = pending.task.durable.id;
-        pending.complete();
-        return task_id;
+    pub fn settleModelIntent(self: *Runtime, committed: bool) @typeInfo(@TypeOf(model_binding.settleModelIntent)).@"fn".return_type.? {
+        return model_binding.settleModelIntent(self, committed);
     }
 
     fn prepareModelIntentOverlay(
@@ -2663,25 +2608,8 @@ pub const Runtime = struct {
         task_id: u64,
         expected_revision: u64,
         target: models_contract.ModelRef,
-    ) ModelIntentError!PreparedModelIntent {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (!modelIntentEditable(task)) return error.TaskClosing;
-        if (task.approval_change != null or task.model_intent_prepared) return error.TaskBusy;
-        const revision = if (task.durable.model_intent) |intent| intent.revision else 0;
-        if (expected_revision != revision) return error.TaskModelMismatch;
-        const next_revision = std.math.add(u64, revision, 1) catch return error.InvalidTaskModel;
-        const replacement = task_state.ModelIntent.init(self.allocator, target, next_revision) catch |err| switch (err) {
-            error.InvalidModelIntent => return error.InvalidTaskModel,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        const prepared = PreparedModelIntent{
-            .allocator = self.allocator,
-            .task = task,
-            .previous = task.durable.model_intent,
-        };
-        task.durable.model_intent = replacement;
-        task.model_intent_prepared = true;
-        return prepared;
+    ) @typeInfo(@TypeOf(model_binding.prepareModelIntentOverlay)).@"fn".return_type.? {
+        return model_binding.prepareModelIntentOverlay(self, task_id, expected_revision, target);
     }
 
     pub fn idleReleaseRouteId(self: *const Runtime, except_task_id: ?u64) ?u64 {
@@ -3003,36 +2931,15 @@ pub const Runtime = struct {
             return error.ExecutionGenerationMismatch;
     }
 
-    pub const CredentialRenewal = enum { unrelated, unchanged, updated, deferred };
+    pub const CredentialRenewal = model_binding.CredentialRenewal;
 
-    /// Account's delivery skips a generation that already failed; an admission
-    /// is the user asking again.
-    pub const CredentialOrigin = enum { delivery, admission };
+    pub const CredentialOrigin = model_binding.CredentialOrigin;
 
-    /// What Control observed for one plan. None of it is a credential.
-    pub const BindingFacts = protocol.BindingFacts;
+    pub const BindingFacts = model_binding.BindingFacts;
 
-    pub const BindingPlan = union(enum) {
-        keep,
-        renew,
-        set_model: struct { renew: bool },
-        /// The live Session cannot serve the intent.
-        rebind,
-        /// No Session is live.
-        restore,
-        blocked: enum { unknown_task, intent_unconfirmed, authorization, model_unavailable },
-    };
+    pub const BindingPlan = model_binding.BindingPlan;
 
-    pub const ModelFacts = struct {
-        intent: ?struct { target: models_contract.ModelRef, revision: u64 },
-        intent_pending: bool,
-        installed: ?struct {
-            target: ?models_contract.ModelRef,
-            is_metask: bool,
-            source_generation: u64,
-            protocol: models_contract.Protocol,
-        },
-    };
+    pub const ModelFacts = model_binding.ModelFacts;
 
     pub fn installedImageInput(self: *const Runtime, task_id: u64) ?bool {
         const task = self.findConst(task_id) orelse return null;
@@ -3041,43 +2948,12 @@ pub const Runtime = struct {
         return models_contract.declaredFacts(target.model_declarations, target.model).image_input;
     }
 
-    pub fn modelFacts(self: *const Runtime, task_id: u64) ?ModelFacts {
-        const task = self.findConst(task_id) orelse return null;
-        return .{
-            .intent = if (task.durable.model_intent) |intent| .{ .target = intent.modelRef(), .revision = intent.revision } else null,
-            .intent_pending = task.model_intent_prepared,
-            .installed = if (task.runtime.executionConst()) |execution| .{
-                .target = execution.modelRef(),
-                .is_metask = execution.isMetask(),
-                .source_generation = execution.source_generation,
-                .protocol = execution.protocol,
-            } else null,
-        };
+    pub fn modelFacts(self: *const Runtime, task_id: u64) @typeInfo(@TypeOf(model_binding.modelFacts)).@"fn".return_type.? {
+        return model_binding.modelFacts(self, task_id);
     }
 
-    /// The one answer to what this Task's next model use asks of its Session.
-    /// Projection and admission both read it, so they cannot disagree.
-    pub fn bindingPlan(self: *const Runtime, task_id: u64, facts: BindingFacts) BindingPlan {
-        const task = self.findConst(task_id) orelse return .{ .blocked = .unknown_task };
-        if (task.model_intent_prepared) return .{ .blocked = .intent_unconfirmed };
-        if (!facts.authorized) return .{ .blocked = .authorization };
-        const intent = task.durable.model_intent orelse
-            return if (facts.installed_available) .keep else .{ .blocked = .model_unavailable };
-        const installed = task.runtime.executionConst();
-        const same_intent = if (installed) |execution| execution.matchesIntentRevision(intent.revision) else false;
-        const target = facts.target orelse
-            return if (same_intent and facts.installed_available) .keep else .{ .blocked = .model_unavailable };
-        const execution = installed orelse return .restore;
-        // A Custom Provider's address and key wait for the user to choose it
-        // again; a new statement about the model's own image input or token
-        // limits on the same route rebuilds once.
-        if (same_intent and !execution.isMetask())
-            return if (execution.servesRoute(target) and !execution.declaresAsTarget(target)) .rebind else .keep;
-        if (!execution.servesTarget(target)) return .rebind;
-        const renew = facts.credential_generation != 0 and
-            (task.runtime.credential_update_failed or execution.credential_generation != facts.credential_generation);
-        if (!same_intent) return .{ .set_model = .{ .renew = renew } };
-        return if (renew) .renew else .keep;
+    pub fn bindingPlan(self: *const Runtime, task_id: u64, facts: BindingFacts) @typeInfo(@TypeOf(model_binding.bindingPlan)).@"fn".return_type.? {
+        return model_binding.bindingPlan(self, task_id, facts);
     }
 
     /// What the Task's live Session carries of the user's instructions, and
@@ -3089,175 +2965,28 @@ pub const Runtime = struct {
         return attached.instructions;
     }
 
-    fn renewsMetaskCredential(self: *const Runtime, task_id: u64) bool {
-        const task = self.findConst(task_id) orelse return false;
-        if (task.runtime.restore_job != null) return false;
-        const execution = task.runtime.executionConst() orelse return false;
-        return execution.isMetask();
+    pub fn renewMetaskCredential(self: *Runtime, task_id: u64, generation: u64, value: []const u8, origin: CredentialOrigin) @typeInfo(@TypeOf(model_binding.renewMetaskCredential)).@"fn".return_type.? {
+        return model_binding.renewMetaskCredential(self, task_id, generation, value, origin);
     }
 
-    /// Account authority is checked by Product Control. This owner owns the
-    /// Session/Host atomic handoff; any current login renews the installed
-    /// credential in place. `value` is the token of `generation`, lent for the
-    /// call.
-    pub fn renewMetaskCredential(self: *Runtime, task_id: u64, generation: u64, value: []const u8, origin: CredentialOrigin) !CredentialRenewal {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (task.runtime.restore_job != null) return .unrelated;
-        const execution = task.runtime.execution() orelse return .unrelated;
-        if (task.runtime.credential_update_failed and task.runtime.credential_failed_generation == generation and
-            origin == .delivery) return .unrelated;
-        task.runtime.credential_renewal_deferred = false;
-        if (!execution.isMetask()) return .unrelated;
-        if (task.durable.archived or task.deletion != .idle or task.runtime.close_requested or task.runtime.hasClosingSession()) return .unrelated;
-        if (task.runtime.active_operation == .restore or task.runtime.active_operation == .compact) {
-            task.runtime.credential_renewal_deferred = true;
-            return .deferred;
-        }
-        if (!task.runtime.credential_update_failed and execution.credential_generation == generation) return .unchanged;
-        var access = try task.runtime.acquireAccess();
-        defer access.deinit();
-        switch (access.sessionState()) {
-            .compact_queued, .compacting, .checkpointing => {
-                task.runtime.credential_renewal_deferred = true;
-                return .deferred;
-            },
-            .poisoned => return error.SessionPoisoned,
-            .closing, .closed => return .unrelated,
-            else => {},
-        }
-        if (std.mem.eql(u8, execution.secret, value)) {
-            execution.credential_generation = generation;
-            if (execution.credential_source) |source| source.replace(value);
-            task.runtime.credential_update_failed = false;
-            return .unchanged;
-        }
-        const replacement = try execution.prepareCredential(value);
-        var installed = false;
-        defer if (!installed) {
-            std.crypto.secureZero(u8, replacement);
-            execution.allocator.free(replacement);
-        };
-        const run = if (task.runtime.active_operation == .run)
-            task_state.findRun(task.durable.runs, task.runtime.active_run_id)
-        else
-            null;
-        if (run) |record| try record.credential_views.ensureUnusedCapacity(self.allocator, if (record.credential_views.items.len == 0) record.initialCredentialViews().len + 1 else 1);
-        access.updateCredential(replacement) catch |err| switch (err) {
-            // The worker may enter checkpoint export after sessionState.
-            error.SessionNotIdle => {
-                task.runtime.credential_renewal_deferred = true;
-                return .deferred;
-            },
-            error.SessionClosing => return .unrelated,
-            else => return err,
-        };
-        execution.installCredential(replacement, generation);
-        installed = true;
-        if (run) |record| {
-            if (record.credential_views.items.len == 0) record.credential_views.appendSliceAssumeCapacity(record.initialCredentialViews());
-            record.credential_views.appendAssumeCapacity(replacement);
-        }
-        task.runtime.credential_update_failed = false;
-        return .updated;
+    pub fn needsDeferredMetaskCredential(self: *const Runtime) @typeInfo(@TypeOf(model_binding.needsDeferredMetaskCredential)).@"fn".return_type.? {
+        return model_binding.needsDeferredMetaskCredential(self);
     }
 
-    pub fn needsDeferredMetaskCredential(self: *const Runtime) bool {
-        for (self.tasks) |entry| if (entry) |task| {
-            if (task.runtime.credential_renewal_deferred and task.runtime.active_operation != .compact and
-                self.renewsMetaskCredential(task.durable.id)) return true;
-        };
-        return false;
+    pub fn waitsForMetask(self: *const Runtime, epoch: u64) @typeInfo(@TypeOf(model_binding.waitsForMetask)).@"fn".return_type.? {
+        return model_binding.waitsForMetask(self, epoch);
     }
 
-    pub fn waitsForMetask(self: *const Runtime, epoch: u64) bool {
-        for (self.tasks) |entry| if (entry) |task| {
-            for (task.input_submissions.items) |record| {
-                const waited = record.metask_recovery_epoch orelse continue;
-                if (record.state == .waiting and waited == epoch) return true;
-            }
-        };
-        return false;
+    pub fn holdsMetaskCredential(self: *const Runtime) @typeInfo(@TypeOf(model_binding.holdsMetaskCredential)).@"fn".return_type.? {
+        return model_binding.holdsMetaskCredential(self);
     }
 
-    /// A Run uses a Metask credential now: its model, or an image or a video
-    /// it makes.
-    pub fn holdsMetaskCredential(self: *const Runtime) bool {
-        for (self.tasks) |entry| if (entry) |task| {
-            if (task.runtime.active_operation == .run and self.renewsMetaskCredential(task.durable.id)) return true;
-            for (task.durable.runs) |*slot| if (slot.*) |*run| {
-                if (run.image_execution) |*image| if (image.authorization.source != null) return true;
-                if (run.video_execution) |*video| if (video.authorization.source != null) return true;
-            };
-        };
-        return false;
+    pub fn renewMetaskExecutions(self: *Runtime, generation: u64, credential: []const u8, effects: OperationEffects) @typeInfo(@TypeOf(model_binding.renewMetaskExecutions)).@"fn".return_type.? {
+        return model_binding.renewMetaskExecutions(self, generation, credential, effects);
     }
 
-    pub fn renewMetaskExecutions(self: *Runtime, generation: u64, credential: []const u8, effects: OperationEffects) bool {
-        var changed = false;
-        for (self.tasks) |entry| if (entry) |task| {
-            const id = task.durable.id;
-            changed = self.renewMetaskMedia(id, generation, credential) or changed;
-            if (!self.renewsMetaskCredential(id)) continue;
-            const outcome = self.renewMetaskCredential(id, generation, credential, .delivery) catch |err| {
-                self.failMetaskCredentialUpdate(id, generation, err, effects);
-                changed = true;
-                continue;
-            };
-            changed = changed or outcome == .updated;
-        };
-        return changed;
-    }
-
-    pub fn failMetaskCredentialUpdate(self: *Runtime, task_id: u64, generation: u64, err: anyerror, effects: OperationEffects) void {
-        self.failCredentialRenewal(task_id, generation, err == error.OutOfMemory or err == error.CredentialUpdateResourceLimit, err == error.CredentialUpdateContract);
-        // Poisoned idle Sessions belong to the ordinary close owner.
-        if ((err == error.CredentialUpdateContract or err == error.SessionPoisoned) and !self.taskHasActiveOperation(task_id))
-            _ = self.beginDetach(task_id, effects) catch false;
-    }
-
-    pub fn failCredentialRenewal(self: *Runtime, task_id: u64, generation: u64, resource: bool, contract: bool) void {
-        const task = self.find(task_id) orelse return;
-        task.runtime.credential_renewal_deferred = false;
-        task.runtime.credential_update_failed = true;
-        task.runtime.credential_failed_generation = generation;
-        if (task.runtime.execution()) |execution| if (execution.credential_source) |source| source.invalidate();
-        if (task.runtime.active_operation != .run) return;
-        var access = task.runtime.acquireAccess() catch return;
-        defer access.deinit();
-        access.requestTermination(task.runtime.active_run_id, .{ .credential_update_failure = if (contract) .dependency_contract else if (resource) .resource_limit else .rejected }) catch {};
-    }
-
-    fn renewMetaskMedia(self: *Runtime, task_id: u64, generation: u64, value: []const u8) bool {
-        const task = self.find(task_id) orelse return false;
-        var changed = false;
-        for (task.durable.runs) |*entry| if (entry.*) |*run| {
-            if (run.image_execution) |*image|
-                changed = renewMediaCredential(self.allocator, run, &image.authorization, generation, value) or changed;
-            if (run.video_execution) |*video|
-                changed = renewMediaCredential(self.allocator, run, &video.authorization, generation, value) or changed;
-        };
-        return changed;
-    }
-
-    fn renewMediaCredential(allocator: std.mem.Allocator, run: *task_state.RunRecord, authorization: *task_state.MediaCredentials, generation: u64, value: []const u8) bool {
-        if (authorization.generation == generation) return false;
-        const source = authorization.source orelse return false;
-        authorization.generation = generation;
-        installMediaCredential(allocator, run, authorization, value) catch source.invalidate();
-        return true;
-    }
-
-    fn installMediaCredential(allocator: std.mem.Allocator, run: *task_state.RunRecord, authorization: *task_state.MediaCredentials, value: []const u8) !void {
-        const source = authorization.source.?;
-        if (!source.matches(value)) {
-            try authorization.versions.ensureUnusedCapacity(source.allocator, 1);
-            try run.credential_views.ensureUnusedCapacity(allocator, if (run.credential_views.items.len == 0) run.initialCredentialViews().len + 1 else 1);
-            const owned = try source.allocator.dupe(u8, value);
-            authorization.versions.appendAssumeCapacity(owned);
-            if (run.credential_views.items.len == 0) run.credential_views.appendSliceAssumeCapacity(run.initialCredentialViews());
-            run.credential_views.appendAssumeCapacity(owned);
-        }
-        source.replaceAt(value, authorization.generation);
+    pub fn failMetaskCredentialUpdate(self: *Runtime, task_id: u64, generation: u64, err: anyerror, effects: OperationEffects) @typeInfo(@TypeOf(model_binding.failMetaskCredentialUpdate)).@"fn".return_type.? {
+        return model_binding.failMetaskCredentialUpdate(self, task_id, generation, err, effects);
     }
 
     /// Returns one retired value only after every operation and worker that
@@ -6739,31 +6468,9 @@ fn markAutomaticTitleUserOverride(task: *task_state.Task) void {
     }
 }
 
-/// What a Metask use means for this Task's next message: a reason it waits
-/// or fails, and the renewal epoch a wait is for. Only a Task that uses
-/// Metask is held by it.
-pub const MetaskInput = struct {
-    blocker: ?SendInputReason = null,
-    /// The renewal epoch a message waits out while Account connects.
-    recovery_epoch: ?u64 = null,
-};
+pub const MetaskInput = model_binding.MetaskInput;
 
-pub fn metaskInput(task: *const task_state.Task, authority: ProjectionAuthority) MetaskInput {
-    const uses_metask = if (task.durable.model_intent) |intent|
-        std.mem.eql(u8, intent.modelRef().source_id, models_contract.metask_source_id)
-    else if (task.runtime.executionConst()) |execution|
-        execution.isMetask()
-    else
-        false;
-    if (!uses_metask) return .{};
-    return switch (authority.metask_gate orelse return .{}) {
-        .account_wait => |epoch| .{ .blocker = .metask_authorization_recovering, .recovery_epoch = epoch },
-        .stop, .absent => .{ .blocker = .metask_authorization_required },
-        .ready => .{},
-        .catalog_loading => .{ .blocker = .models_catalog_loading },
-        .catalog_failed => .{ .blocker = .models_catalog_failed },
-    };
-}
+pub const metaskInput = model_binding.metaskInput;
 
 pub fn projectionAuthorityQuery(
     task: *const task_state.Task,
