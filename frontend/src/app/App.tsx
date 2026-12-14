@@ -1,4 +1,3 @@
-import { KnowledgePage } from "../features/knowledge/KnowledgePage.tsx";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
 import {
   localReadingAnchor,
@@ -146,6 +145,7 @@ import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { ConversationContext } from "../features/composer/ConversationContext.tsx";
 import { findRunFileReference } from "../stores/run-file-references.ts";
+import { KnowledgePage } from "../features/knowledge/KnowledgePage.tsx";
 import { TaskPanel } from "../features/task-panel/TaskPanel.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
