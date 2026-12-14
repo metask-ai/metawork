@@ -1639,18 +1639,41 @@ test("Task list states how many saved Tasks this version kept unopened", () => {
   );
 });
 
-test("Sidebar typography reserves bold weight for the product identity", async () => {
+test("Navigation and task titles share the reading size without bold selection", async () => {
   const stylesheet = await readFile(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
   );
-  assert.match(stylesheet, /\.sidebar-action\s*\{[^}]*font-weight: 500/s);
+  const tokens = await readFile(
+    new URL("../frontend/src/styles/metask-tokens.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(tokens, /--metask-text-reading: 14px;/);
+  assert.match(tokens, /--text-reading: var\(--metask-text-reading\);/);
+  for (const selector of [
+    ".primary-navigation-label",
+    ".sidebar-action",
+    ".workspace-sidebar .section-label",
+    ".task-project-heading",
+    ".task-list-title",
+  ]) {
+    const rules = stylesheet
+      .split(selector + " {")
+      .map((block) => block.split("}")[0])
+      .slice(1);
+    assert.ok(
+      rules.some(
+        (block) =>
+          block.includes("font-size: var(--text-reading);") &&
+          block.includes("font-weight: 400;"),
+      ),
+      selector,
+    );
+  }
   assert.doesNotMatch(stylesheet, /\.task-group/);
-  assert.match(stylesheet, /\.section-label\s*\{[^}]*font-weight: 500/s);
-  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*font-weight: 400/s);
-  assert.match(
+  assert.doesNotMatch(
     stylesheet,
-    /\.task-list-item\[aria-current="page"\] \.task-list-title\s*\{[^}]*font-weight: 500/s,
+    /\.task-list-item\[aria-current="page"\] \.task-list-title\s*\{[^}]*font-weight:/,
   );
 });
 
@@ -1672,6 +1695,14 @@ test("Account identity and its menu stay compact without shrinking the hit targe
     stylesheet,
     /\.account-menu\s*\{[^}]*width: min\(224px, calc\(100vw - 24px\)\);/s,
   );
+  assert.match(
+    stylesheet,
+    /\.account-menu-heading\s*\{[^}]*padding: 8px 9px;/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.account-menu-heading \.account-avatar\s*\{[^}]*width: 36px;[^}]*height: 36px;/s,
+  );
 });
 
 test("Task list keeps compact row density without group-owned spacing", async () => {
@@ -1685,7 +1716,7 @@ test("Task list keeps compact row density without group-owned spacing", async ()
     stylesheet,
     /\.task-list-heading \+ \.task-list-entry\s*\{[^}]*margin-top: 4px;/s,
   );
-  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*line-height: 18px;/s);
+  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*line-height: 20px;/s);
   assert.doesNotMatch(stylesheet, /\.task-group/);
 });
 

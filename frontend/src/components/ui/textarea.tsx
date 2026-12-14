@@ -14,7 +14,7 @@ export const Textarea = forwardRef<
   <textarea
     ref={ref}
     className={cn(
-      "min-h-24 w-full resize-y rounded-[7px] px-3 py-2 text-sm",
+      "min-h-24 w-full resize-y rounded-[7px] px-3 py-2 text-[length:var(--text-control)]",
       controlBase,
       controlFocus,
       className,
