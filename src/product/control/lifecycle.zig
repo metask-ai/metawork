@@ -47,6 +47,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     var changed = self.syncSkillCatalogsNoFail();
     changed = self.commitMcpRefreshJobNoFail() or changed;
     changed = self.syncMcpHealthNoFail() or changed;
+    // Office requests Runs raised on their tool callbacks' threads.
+    changed = @import("office_requests.zig").takeRaised(self) or changed;
     // A completed history writer can confirm a restore candidate. Consume
     // it before Task reconciliation so this wake also installs/rejects the
     // candidate; snapshot reads never supply another lifecycle turn.

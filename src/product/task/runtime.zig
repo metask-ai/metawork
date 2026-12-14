@@ -1225,6 +1225,8 @@ pub const ProjectionEffects = struct {
     file_open: ?task_view.FileOpen = null,
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
+    /// The Office component's facts, for the card of the Task's request.
+    office: office_request.Facts = .{},
 
     pub fn authority(
         self: ProjectionEffects,
@@ -5860,6 +5862,12 @@ pub const Runtime = struct {
             .run_end = end,
             .file_references = self.allocator,
         });
+        // The card of the Task's Office request, under the Run that raised it.
+        writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;
+        if (office_request.projection(task, effects.office)) |card|
+            writer.print("{{\"runId\":\"{d}\",\"canDecline\":{},\"canContinue\":{}}}", .{ card.run_id, card.can_decline, card.can_continue }) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
 

@@ -43,6 +43,17 @@ export const initialAppState: AppState = {
   snapshot: {
     revision: "0",
     mcpInstallation: { operations: [], notice: null },
+    officeComponent: {
+      phase: "verifying",
+      reason: null,
+      revision: 0,
+      version: "",
+      python: "",
+      bytes: "0",
+      installedBytes: "0",
+      received: "0",
+      actions: [],
+    },
     updates: {
       checkState: "unavailable",
       checkError: "none",
@@ -293,6 +304,10 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       mcpInstallation: reuseSnapshotValue(
         previous && state.snapshot.mcpInstallation,
         snapshot.mcpInstallation,
+      ),
+      officeComponent: reuseSnapshotValue(
+        previous && state.snapshot.officeComponent,
+        snapshot.officeComponent,
       ),
       tasks: [
         {

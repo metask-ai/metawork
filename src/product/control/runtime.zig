@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const update = @import("metawork_product_update");
 const office_component = @import("metawork_product_office_component");
 const office_handoff = @import("office_handoff.zig");
+const office_requests = @import("office_requests.zig");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
@@ -5961,6 +5962,70 @@ pub const Runtime = struct {
         };
     }
 
+    pub const OfficeAction = enum { install, repair, cancel, decline, @"continue" };
+
+    /// The user's answer on a Task's Office card, for the component
+    /// revision the card showed. `text` comes only with `continue`: the
+    /// Renderer's sentence in the interface language, which the Task takes
+    /// as an ordinary input. False when nothing was accepted; the Renderer
+    /// then waits for the next snapshot. The request is the Task's and the
+    /// component decides its own actions; this hands over and runs what the
+    /// component starts (office_requests.zig).
+    // guard: reentry-root
+    pub fn answerOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction, text: ?[]const u8) Error!bool {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        if ((action == .@"continue") != (text != null)) return error.InvalidInput;
+        const mcp_refresh_needed = self.syncLifecycleFacts();
+        defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        const facts = office_requests.facts(self);
+        const accepted = switch (action) {
+            .install, .repair, .cancel => try self.officeComponentAction(task_id, run_id, revision, action, facts),
+            .decline => try self.task_runtime.answerOfficeRequest(task_id, run_id, .decline, facts, null) == .declined,
+            .@"continue" => self.continueOfficeRequest(task_id, run_id, text.?, facts),
+        };
+        if (accepted) self.bumpRevision();
+        return accepted;
+    }
+
+    /// The Task says whether its request still stands; the component
+    /// decides whether it takes the action on the revision the user saw.
+    /// Its command runs on Application's installer, so none starts without
+    /// one.
+    fn officeComponentAction(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction, facts: task_runtime.OfficeFacts) Error!bool {
+        const jobs = self.office_jobs orelse return false;
+        const component_action: office_component.Action, const task_answer: task_runtime.OfficeAnswer = switch (action) {
+            .install => .{ .install, .install },
+            .repair => .{ .repair, .repair },
+            .cancel => .{ .cancel, .cancel },
+            .decline, .@"continue" => unreachable,
+        };
+        if (!self.office_python.offers(component_action)) return false;
+        if (try self.task_runtime.answerOfficeRequest(task_id, run_id, task_answer, facts, null) != .component) return false;
+        const now_ms: u64 = @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds()));
+        const reply = officeComponentRequest(self, now_ms, revision, component_action);
+        if (reply.command) |command| jobs.run_fn(jobs.context, command);
+        return reply.accepted;
+    }
+
+    /// The Task takes the sentence with the checks a sent message meets and
+    /// marks its request continued in the same step. The operation is named
+    /// after the Run, so a request's one continuation has one identity.
+    fn continueOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, text: []const u8, facts: task_runtime.OfficeFacts) bool {
+        var operation: [48]u8 = undefined;
+        const operation_id = std.fmt.bufPrint(&operation, "office-continue-{d}", .{run_id}) catch unreachable;
+        self.reapTaskInputResources();
+        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return false;
+        const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
+        _ = self.workspace.taskRunAuthority(workspace_id, workspace_epoch) catch return false;
+        var effects = self.inputOperationEffects(task_id);
+        effects.input_catalog = self.workspaceCatalog(workspace_id) catch return false;
+        const answer: task_runtime.OfficeAnswer = .{ .@"continue" = .{ .operation_id = operation_id, .text = text } };
+        if ((self.task_runtime.answerOfficeRequest(task_id, run_id, answer, facts, effects) catch return false) != .continued) return false;
+        self.advanceTaskInputs();
+        self.history_writer.commitProjection();
+        return true;
+    }
+
     /// Measure the same representation the next binding will send, including a
     /// model selected while the previous Session is still installed.
     fn inputOperationEffects(self: *Runtime, task_id: u64) task_runtime.OperationEffects {
@@ -7944,6 +8009,8 @@ pub const Runtime = struct {
         try self.writeAutomaticWorkspaceRootConfiguration(writer, text);
         writer.writeAll(",\"mcpInstallation\":") catch return error.SnapshotTooLarge;
         if (self.mcp) |*runtime| try runtime.writeInstallation(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("{\"operations\":[],\"notice\":null}") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"officeComponent\":") catch return error.SnapshotTooLarge;
+        office_requests.writeComponent(self, writer) catch return error.SnapshotTooLarge;
     }
 
     pub fn writeSnapshot(self: *Runtime, output: []u8, request_input: ViewRequest) (Error || error{InvalidViewRequest})!SnapshotRead {
@@ -8407,6 +8474,7 @@ pub const Runtime = struct {
                 .write_fn = writeTaskCatalogProjection,
             },
             .max_pending_ui_json_bytes = self.limits.max_pending_ui_json_bytes,
+            .office = office_requests.facts(self),
         };
     }
 
@@ -10876,6 +10944,7 @@ pub const Runtime = struct {
     fn officeComponentRecover(context: *anyopaque, description: office_component.Description) ?office_component.Command {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down) return null;
+        defer self.bumpRevision(); // the locked version and sizes are known now
         return self.office_python.recover(description);
     }
     fn officeComponentRequest(context: *anyopaque, now_ms: u64, revision: u32, action: office_component.Action) office_component.Answer {
@@ -10900,7 +10969,21 @@ pub const Runtime = struct {
         const before = self.office_python.snapshot();
         if (self.office_python.report(job, event)) self.recordOfficeComponentChange(before, now_ms);
     }
+    /// Publishes a change of the component. Progress changes only its own
+    /// block; a new phase also changes what each Task's card allows.
+    fn publishOfficeComponentChange(self: *Runtime, before: office_component.Snapshot) void {
+        const after = self.office_python.snapshot();
+        const moved = after.phase != before.phase or after.reason != before.reason or after.revision != before.revision;
+        if (!moved and after.received == before.received) return;
+        if (moved) self.bumpRevision() else {
+            self.encoded_views.invalidate(.context);
+            self.snapshot.markChanged();
+            if (self.revision != std.math.maxInt(u64)) self.revision += 1;
+        }
+        _ = self.change_notifier.notify();
+    }
     fn recordOfficeComponentChange(self: *Runtime, before: office_component.Snapshot, now_ms: u64) void {
+        self.publishOfficeComponentChange(before);
         const after = self.office_python.snapshot();
         if (after.phase == before.phase and after.reason == before.reason) return;
         if (after.phase == .not_installed) return; // nothing was ever installed
@@ -10983,6 +11066,73 @@ pub const Runtime = struct {
         return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, through_order, tool_page_source_bytes) catch |err| return @errorCast(err);
     }
 };
+
+test "an Office request reaches its Task through the handoff, and its card's component actions reach Application's jobs" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const Jobs = struct {
+        commands: [4]office_component.Command = undefined,
+        count: usize = 0,
+        fn run(context: *anyopaque, command: office_component.Command) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.commands[self.count] = command;
+            self.count += 1;
+        }
+        fn interpreter(_: *anyopaque, _: office_component.Generation, _: []u8) ?[]const u8 {
+            return null;
+        }
+    };
+    var jobs: Jobs = .{};
+    control.attachOfficeComponentJobs(.{ .context = &jobs, .run_fn = Jobs.run, .interpreter_fn = Jobs.interpreter });
+    const management = control.officeComponentManagement();
+    const recovery = management.recover_fn(management.context, .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).?;
+    management.report_fn(management.context, 1, recovery.recover, .{ .finished = .absent });
+    const revision = control.office_python.snapshot().revision;
+    var snapshot: [256 * 1024]u8 = undefined;
+
+    // Without a request the card offers nothing, and nothing starts.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .install, null));
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    // The Run's tool callback hands its request over; the next pass gives
+    // it to the Task.
+    try std.testing.expect(control.office_handoff.tryPut(control.io, .{ .task_id = 3, .run_id = 7 }));
+    _ = control.syncLifecycleFacts();
+    var json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":true,\"canContinue\":false}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeComponent\":{\"phase\":\"not_installed\",\"reason\":null,\"revision\":1,\"version\":\"2026.12.12\",\"python\":\"3.14.11\",\"bytes\":\"100\",\"installedBytes\":\"400\",\"received\":\"0\",\"actions\":[\"install\"]}") != null);
+    // Another Run's card, an older revision and an action the component
+    // does not offer start nothing.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 6, revision, .install, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .install, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .repair, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .cancel, null));
+    try std.testing.expectEqual(@as(usize, 0), jobs.count);
+    // The card's download starts the component's one installation.
+    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision, .install, null));
+    try std.testing.expectEqual(@as(usize, 1), jobs.count);
+    try std.testing.expect(jobs.commands[0] == .install);
+    json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    // Declining waits while it runs; continuing waits for ready.
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false,\"canContinue\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"actions\":[\"cancel\"]") != null);
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .@"continue", "continue"));
+    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .cancel, null));
+    try std.testing.expectEqual(@as(usize, 2), jobs.count);
+    try std.testing.expect(jobs.commands[1] == .cancel);
+    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .finished = .cancelled });
+    // Declined, the card goes and stays gone for that Run.
+    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    try std.testing.expect(control.office_handoff.tryPut(control.io, .{ .task_id = 3, .run_id = 7 }));
+    _ = control.syncLifecycleFacts();
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .install, null));
+    try std.testing.expectEqual(@as(usize, 2), jobs.count);
+    // The text comes with continue and only with it.
+    try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .install, "text"));
+    try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .@"continue", null));
+}
 
 test "Office component state lives in Control and is logged as it changes" {
     var records: TestRunLog = .{ .only = .@"component.state_changed" };

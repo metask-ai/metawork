@@ -293,6 +293,17 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// What a Task's card offers the user: what the state allows, but
+    /// never reinstalling, and cancelling only an installation, not the
+    /// verification at startup.
+    pub fn offers(self: *const Runtime, action: Action) bool {
+        return switch (action) {
+            .reinstall => false,
+            .cancel => self.job != null and self.kind == .install and self.view.busy(),
+            .install, .repair => self.view.allows(action),
+        };
+    }
+
     /// The generation to run while the component is ready.
     pub fn ready(self: *const Runtime) ?Generation {
         return if (self.view.phase == .ready) self.verified else null;
@@ -459,4 +470,20 @@ test "Office component cancellation is idempotent and never moves a finished job
     var starting = testRuntime();
     const recovery = starting.recover(test_description).recover;
     try std.testing.expectEqual(recovery, starting.request(1, .cancel).command.?.cancel);
+}
+
+test "Office component offers a Task's card what it allows, but no reinstall and no cancelled startup check" {
+    var runtime = testRuntime();
+    const recovery = runtime.recover(test_description).recover;
+    // Verifying at startup is busy, yet the card cannot cancel it.
+    for ([_]Action{ .install, .repair, .reinstall, .cancel }) |action| try std.testing.expect(!runtime.offers(action));
+    _ = runtime.report(recovery, .{ .finished = .absent });
+    try std.testing.expect(runtime.offers(.install));
+    try std.testing.expect(!runtime.offers(.cancel));
+    const job = runtime.request(runtime.snapshot().revision, .install).command.?.install.job;
+    try std.testing.expect(runtime.offers(.cancel));
+    try std.testing.expect(!runtime.offers(.install));
+    _ = runtime.report(job, .{ .finished = .{ .ready = test_generation } });
+    try std.testing.expect(runtime.snapshot().allows(.reinstall));
+    for ([_]Action{ .install, .repair, .reinstall, .cancel }) |action| try std.testing.expect(!runtime.offers(action));
 }

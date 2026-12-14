@@ -32,8 +32,10 @@ const RATCHET = {
   // removed the input queue's seven callback fields and its four parameter
   // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
   taskCallbacks: 30,
-  // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 187,
+  // G1, G8: distinct Task methods Control production code calls. The
+  // Office request PR added raising a Task's request from the Runs' handoff
+  // and the user's answer on its card (187 -> 189).
+  taskMethodsCalledByControl: 189,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -51,7 +53,7 @@ const RATCHET = {
   // command, a query, a protocol entry or the migration remainder `other`.
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
-  portCommands: 26,
+  portCommands: 28,
   portQueries: 88,
   portProtocol: 9,
   portOther: 64,
@@ -260,6 +262,12 @@ const TASK_EXPORTS = [
   "SessionReleaseOutcome",
   "DeletionEffects",
   "OperationEffects",
+  // The Office request (task/office_request.zig): the user's answer on
+  // its card, what the Task made of it, and the component's facts Control
+  // gives by value.
+  "OfficeAnswer",
+  "OfficeAnswerResult",
+  "OfficeFacts",
   "WorkspaceOrderEffect",
   "RunClock",
   "RunTrace",

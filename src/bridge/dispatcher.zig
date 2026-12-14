@@ -706,6 +706,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_skill, .function = retrySkill },
             .{ .name = commands.skill_detail, .function = skillDetail },
             .{ .name = commands.mcp_cancel_installation, .function = cancelMcpInstallation },
+            .{ .name = commands.office_answer_request, .function = answerOfficeRequest },
             .{ .name = commands.mcp_create_stdio_server, .function = createMcpStdioServer },
             .{ .name = commands.mcp_create_http_server, .function = createMcpHttpServer },
             .{ .name = commands.mcp_update_stdio_connection, .function = updateMcpStdioConnection },
@@ -5609,6 +5610,27 @@ pub const Dispatcher = struct {
         const revision = try handlers.parseWireId(parsed.value.installationRevision);
         const control = try self.requireProductControl();
         return self.finishMcpMutation(control, output, try control.cancelMcpInstallation(parsed.value.serverId, revision));
+    }
+
+    /// The Office card's answer. The continuation's sentence is the
+    /// Renderer's, in the interface language; the Host checks it as a sent
+    /// message, never its words.
+    fn answerOfficeRequest(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parsePayload(handlers.OfficeAnswerRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const run_id = try handlers.parseWireId(parsed.value.runId);
+        const action = std.meta.stringToEnum(product_control.Runtime.OfficeAction, parsed.value.action) orelse return error.InvalidBridgePayload;
+        if (task_id == 0 or run_id == 0 or (action == .@"continue") != (parsed.value.text != null)) return error.InvalidBridgePayload;
+        if (parsed.value.text) |text| if (text.len == 0 or text.len > 1024) return error.InvalidBridgePayload;
+        const accepted = try (try self.requireProductControl()).answerOfficeRequest(task_id, run_id, parsed.value.revision, action, parsed.value.text);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"accepted\":{}}}", .{accepted});
     }
 
     fn createMcpStdioServer(
