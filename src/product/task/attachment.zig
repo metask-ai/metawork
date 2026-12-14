@@ -112,8 +112,11 @@ pub const PermissionReviewState = struct {
     pub const Phase = enum { idle, reviewing, needs_user };
     /// `sensitive_location` and `unverifiable_target`: MetaWork's own policy
     /// leaves the request to a person without asking the reviewer.
+    /// `reviewer_concern`: the reviewer said deny or needs_user, and the
+    /// request went to a person with its reason. `rejection_limit`: only in
+    /// records kept before every denial went to a person, when the third
+    /// denial in a row of a Run did.
     pub const Cause = enum { unavailable, reviewer_concern, rejection_limit, context_incomplete, timeout, call_failed, invalid_response, capacity, input_changed, state_changed, sensitive_location, unverifiable_target };
-    pub const rejection_limit = 3;
     /// `superseded`: the request was answered or ended while the reviewer
     /// still held it, so the review no longer counts. Not a failure.
     pub const Outcome = enum { allow_once, deny, needs_user, failed, not_started, superseded };
@@ -144,6 +147,10 @@ pub const PermissionReviewState = struct {
     /// for settle; the audit is copied only when the request resolves.
     pub const Explanation = struct {
         cause: Cause = .unavailable,
+        /// With `reviewer_concern`: the reviewer's verdict was deny. The
+        /// reviewer never denies on its own, so the request goes to a person
+        /// all the same; the audit keeps the verdict.
+        reviewer_denied: bool = false,
         reason: []const u8 = "",
         /// Measured by the caller, which holds the clock; kept only for a
         /// request that reached the reviewer.
@@ -153,8 +160,6 @@ pub const PermissionReviewState = struct {
 
     observation: Observation = .{},
     audit: ?Audit = null,
-    sequence_run_id: u64 = 0,
-    consecutive_denials: u8 = 0,
     generation: u64 = 1,
     exhausted: bool = false,
     phase: Phase = .idle,
@@ -193,8 +198,8 @@ pub const PermissionReviewState = struct {
             if (explanation.duration_ms) |value| audit.duration_ms = value;
             if (explanation.usage) |value| audit.usage = value;
         }
-        if (explanation.cause == .reviewer_concern or explanation.cause == .rejection_limit) {
-            audit.outcome = if (explanation.cause == .rejection_limit) .deny else .needs_user;
+        if (explanation.cause == .reviewer_concern) {
+            audit.outcome = if (explanation.reviewer_denied) .deny else .needs_user;
             if (explanation.reason.len <= audit.reason.len) {
                 @memcpy(audit.reason[0..explanation.reason.len], explanation.reason);
                 audit.reason_len = explanation.reason.len;
@@ -202,11 +207,10 @@ pub const PermissionReviewState = struct {
         }
         self.invalidate();
         self.audit = audit;
-        self.consecutive_denials = 0;
         self.phase = .needs_user;
         self.settled_request_id = request_id;
         self.cause = explanation.cause;
-        if ((explanation.cause == .reviewer_concern or explanation.cause == .rejection_limit) and explanation.reason.len <= self.reason.len) {
+        if (explanation.cause == .reviewer_concern and explanation.reason.len <= self.reason.len) {
             @memcpy(self.reason[0..explanation.reason.len], explanation.reason);
             self.reason_len = explanation.reason.len;
         }
@@ -225,6 +229,14 @@ pub const PermissionReviewState = struct {
                 .duration_ms = if (self.observation.started_ms) |start| if (now_ms) |now| now -| start else null else null,
             },
         };
+    }
+
+    /// The reviewer judged this request a deny and it went to a person, who
+    /// may allow it once but not remember that allow for the Task.
+    pub fn reviewerDenied(self: *const PermissionReviewState, run_id: u64, request_id: u64) bool {
+        if (self.phaseForRequest(run_id, request_id) != .needs_user) return false;
+        const audit = self.audit orelse return false;
+        return audit.outcome == .deny;
     }
 
     pub fn matches(self: *const PermissionReviewState, identity: PermissionReviewIdentity) bool {

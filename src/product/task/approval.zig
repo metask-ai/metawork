@@ -134,7 +134,6 @@ pub fn beginApprovalChange(
         .profile_changes = task.durable.permission_profile != target.profile(),
     } });
     const review = &task.runtime.permission_review;
-    review.consecutive_denials = 0;
     // What the review of the waiting request had come to. One under way
     // is superseded by the switch, with the time it ran; one already
     // handed to a person keeps its audit; none stays none.
