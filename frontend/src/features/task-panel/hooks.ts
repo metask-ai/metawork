@@ -3,6 +3,7 @@ import type { MenuFile } from "../../components/FileMenu.tsx";
 import type {
   AppSnapshot,
   FileChangeDiffResult,
+  FileActionState,
   FileChangeView,
   FilePreviewLoadOptions,
   FileReferenceView,
@@ -11,6 +12,8 @@ import type {
 } from "../../contracts/contracts.ts";
 import type { BridgeClient } from "../../services/client.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
+import { useHostCommand } from "../../services/react/host-command.ts";
+import { settledValue } from "../../services/react/settled-value.ts";
 import { navigationStore } from "../../stores/navigation.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
@@ -125,6 +128,8 @@ export function useTaskPanel({
   const [fileChanges, setFileChanges] = useState<FileChangesUiState>({
     kind: "closed",
   });
+  // Registering a change as an output is the panel's one Host command.
+  const registration = useHostCommand<FileActionState>();
   const fileChangesGeneration = useRef(0);
   const fileChangeRequestGeneration = useRef(0);
   const fileChangeFocusRequest = useRef(0);
@@ -690,14 +695,23 @@ export function useTaskPanel({
           : current,
       );
     },
-    /** Records one applied change of the reviewed Run as an output. */
+    /**
+     * Records one applied change of the reviewed Run as an output. An
+     * answer of an older generation rejects with StaleHostCommandError,
+     * which the review shows nothing for; one the session could not take
+     * was not sent, and fails.
+     */
     registerOutput(
       taskId: string,
       runId: string,
       changeId: string,
       signal: AbortSignal,
     ) {
-      return client.registerOutput(taskId, runId, changeId, signal);
+      return settledValue(
+        registration.run(() =>
+          client.registerOutput(taskId, runId, changeId, signal),
+        ),
+      );
     },
     refreshPreview,
     fileTreeOpen,

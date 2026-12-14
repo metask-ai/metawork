@@ -91,6 +91,15 @@ const { AppConnection } = await vite.ssrLoadModule(
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { useTaskPanel } = await vite.ssrLoadModule(
+  "/src/features/task-panel/hooks.ts",
+);
+const { FileChangesView } = await vite.ssrLoadModule(
+  "/src/features/task-panel/FileChangesView.tsx",
+);
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -344,5 +353,115 @@ test("a registration the Host fails says so and can be tried again", async (ctx)
   assert.equal(
     section.getByRole("button", { name: t("outputs.register") }).disabled,
     false,
+  );
+});
+
+// Generation semantics (plan D9): registering an output runs through
+// useHostCommand.
+
+test("a registration asked for while the session is unavailable is not sent and says it failed", async (ctx) => {
+  const app = await renderApp(ctx);
+  const section = await openReview();
+  await app.raise("onViewSyncFailed", true);
+  fireEvent.click(section.getByRole("button", { name: t("outputs.register") }));
+  await waitFor(() => assert.ok(section.getByText(t("outputs.state.failed"))));
+  assert.equal(app.named(command.registerOutput).length, 0);
+  assert.equal(
+    section.getByRole("button", { name: t("outputs.register") }).disabled,
+    false,
+  );
+});
+
+// The review, without the App: in it, a new generation closes the review,
+// and the button's own cleanup drops the answer. Here the review stays
+// mounted across the generation.
+
+test("without a remount, a registration answered in a newer generation shows nothing and frees its button", async (ctx) => {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  let generation = "1";
+  const sent = [];
+  const answers = [];
+  ctx.mock.method(BridgeClient.prototype, "bridge", () => ({
+    invoke(name, payload) {
+      if (name === command.connect)
+        return Promise.resolve(connected(generation));
+      sent.push([name, payload]);
+      const answer = deferred();
+      answers.push(answer);
+      return answer.promise;
+    },
+    on: () => () => {},
+  }));
+  function Review() {
+    const panel = useTaskPanel({
+      snapshot: fixture,
+      activeTask: null,
+      activeTaskId: null,
+      retainHistory() {},
+    });
+    return createElement(FileChangesView, {
+      changes: [change],
+      diffs: {},
+      expandedFiles: {},
+      focus: null,
+      scrollTop: 0,
+      onFileExpandedChange() {},
+      onFocusHandled() {},
+      onScrollTopChange() {},
+      onLoad() {},
+      onRegister: (changeId, signal) =>
+        panel.registerOutput("3", "7", changeId, signal),
+    });
+  }
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(
+        HostProvider,
+        { client: new BridgeClient() },
+        createElement(Review),
+      ),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const raise = (name, ...values) =>
+    act(() => connections.at(-1).callbacks[name](...values));
+  const connect = async (next) => {
+    generation = next;
+    await act(() => connections.at(-1).client.connect());
+    await raise("onGeneration", next);
+    await raise("onSecurityInvalidated", "1", next);
+    await raise("onReady", true);
+  };
+  await connect("1");
+  const button = () =>
+    within(document.body).getByRole("button", {
+      name: t("outputs.register"),
+    });
+  fireEvent.click(button());
+  await waitFor(() => assert.equal(sent.length, 1));
+  const [name, payload] = sent[0];
+  assert.equal(name, command.registerOutput);
+  await waitFor(() => assert.equal(button().disabled, true));
+  await connect("2");
+  await act(async () => {
+    answers[0].resolve({
+      generation: "1",
+      operationId: payload.operationId,
+      state: "registered",
+    });
+    await settled();
+  });
+  // The wait is over, and nothing is said about the older answer.
+  await waitFor(() => assert.equal(button().disabled, false));
+  assertNotShown(
+    document.querySelector(".task-panel-change-state [role=status]"),
+    "a registration state",
   );
 });

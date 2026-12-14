@@ -8,6 +8,7 @@ import type {
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { parseUnifiedDiff, type UnifiedDiffRow } from "./unified-diff.ts";
 
 export type FileChangeDiffViewState =
@@ -205,7 +206,9 @@ function RegisterOutputButton({
     try {
       const state = await register(changeId, controller.signal);
       if (!controller.signal.aborted) setResult(state);
-    } catch {
+    } catch (error) {
+      // An answer of an older generation is not this button's to show.
+      if (isStaleHostCommand(error)) return;
       if (!controller.signal.aborted) setResult("failed");
     } finally {
       active.current = null;
