@@ -840,7 +840,7 @@ test("Run process distinguishes automatic review from manual attention in both l
   });
   for (const [locale, automatic, manual] of [
     ["en-US", "Automatic review", "Needs attention"],
-    ["zh-CN", "自动评审中", "需要处理"],
+    ["zh-CN", "自动审核中", "需要处理"],
   ]) {
     const reviewing = renderTaskContent(value, locale);
     assert.ok(reviewing.includes(automatic));
@@ -859,7 +859,7 @@ test("Run process distinguishes automatic review from manual attention in both l
   }
 });
 
-test("Task only renders a permission card when the current request needs a user", () => {
+test("Task renders the permission card whenever a request waits, automatic review included", () => {
   const waiting = run({
     phase: "waiting_ui",
     activity: { kind: "waiting_user" },
@@ -883,7 +883,7 @@ test("Task only renders a permission card when the current request needs a user"
     unattendedDeadlineUnixMs: null,
   };
   for (const [approvalMode, permissionReviewState, visible] of [
-    ["auto_review", "reviewing", false],
+    ["auto_review", "reviewing", true],
     ["auto_review", "needs_user", true],
     ["manual", "idle", true],
     ["full_access", "idle", true],
@@ -931,7 +931,7 @@ test("Task only renders a permission card when the current request needs a user"
       );
       assert.ok(document.body.textContent.includes(pendingUi.args));
     }
-    if (!visible) {
+    if (permissionReviewState === "reviewing") {
       assert.ok(screen.getByText("Automatic review"));
       assert.equal(
         document
@@ -939,7 +939,8 @@ test("Task only renders a permission card when the current request needs a user"
           .getAttribute("aria-live"),
         "polite",
       );
-    }
+      assert.ok(document.querySelector(".approval-reviewing"));
+    } else assert.equal(document.querySelector(".approval-reviewing"), null);
     cleanup();
   }
 });
@@ -1013,7 +1014,7 @@ test("an unattended scheduled run's card says when its step is skipped; an atten
   }
 });
 
-test("resolved approval history is hidden and only manual denial effects are displayed", () => {
+test("every step that did not run reads on its own line; the reviewed ones that ran fold into one", () => {
   const waiting = run({ phase: "running", terminal: null });
   const records = [
     {
@@ -1080,29 +1081,365 @@ test("resolved approval history is hidden and only manual denial effects are dis
       screen.getAllByRole("note").map((item) => item.textContent),
       locale === "zh-CN"
         ? [
+            // A record kept before reviews were audited: its reason only.
+            "自动审核拒绝了 Bash，本次未执行。理由：Denied by reviewer.",
             "你拒绝了授权，本次 Write 未执行。",
             "你拒绝了授权，本次操作未执行。",
             "没人确认，本次 Bash 已跳过。",
             "没人确认，这一步已跳过。",
           ]
         : [
+            "Automatic review denied Bash, so it did not run.Reason: Denied by reviewer.",
             "Write did not run because you denied permission.",
             "The operation did not run because you denied permission.",
             "Nobody answered, so Bash was skipped.",
             "Nobody answered, so this step was skipped.",
           ],
     );
+    // The reviewer's allow and the person's allow after review ran: one
+    // closed line. A person's own allow and cancelled requests read nowhere.
+    const handled = screen.getByRole("button", {
+      name:
+        locale === "zh-CN"
+          ? "自动处理了 1 项，你允许了 1 项"
+          : "1 handled automatically, you allowed 1",
+    });
+    assert.equal(handled.getAttribute("aria-expanded"), "false");
     assert.doesNotMatch(
       view.container.textContent,
-      /审批记录|approval record|(?:Approved|Denied) by reviewer\.|Confirm this operation|could not continue|无法继续/i,
+      /审批记录|approval record|Approved by reviewer\.|Confirm this operation|could not continue|无法继续/i,
     );
     assert.ok(
       !view.container.textContent.includes(
         "permission-arguments-must-not-be-replayed",
       ),
     );
+    fireEvent.click(handled);
+    const items = within(
+      document.getElementById(handled.getAttribute("aria-controls")),
+    )
+      .getAllByRole("listitem")
+      .map((item) => item.textContent);
+    assert.deepEqual(
+      items,
+      locale === "zh-CN"
+        ? [
+            "Bashpermission-arguments-must-not-be-replayed自动审核允许了这一次理由：Approved by reviewer.",
+            "Bashpermission-arguments-must-not-be-replayed你允许了一次审核意见：Confirm this operation.",
+          ]
+        : [
+            "Bashpermission-arguments-must-not-be-replayedAutomatic review allowed it onceReason: Approved by reviewer.",
+            "Bashpermission-arguments-must-not-be-replayedYou allowed it onceReview's concern: Confirm this operation.",
+          ],
+    );
     cleanup();
   }
+});
+
+test("a step's review reads as its record keeps it: reason, time, tokens, and a failure that judged nothing", () => {
+  const waiting = run({ phase: "running", terminal: null });
+  const usage = {
+    input: "900",
+    output: "250",
+    cacheRead: "50",
+    cacheCreation: "0",
+  };
+  const records = [
+    {
+      state: "denied",
+      answeredBy: "reviewer",
+      permission: { toolName: "Write" },
+      reviewReason: "Writes outside the task.",
+      review: {
+        outcome: "deny",
+        cause: null,
+        reason: "Writes outside the task.",
+        durationMs: "3200",
+        usage,
+      },
+    },
+    {
+      state: "denied",
+      answeredBy: "user",
+      permission: { toolName: "Write" },
+      review: {
+        outcome: "failed",
+        cause: "timeout",
+        reason: null,
+        durationMs: "30000",
+        usage: null,
+      },
+    },
+    {
+      state: "denied",
+      answeredBy: "policy",
+      policyBasis: "hard_limit",
+      permission: { toolName: "Write" },
+    },
+    { state: "denied", answeredBy: "policy", policyBasis: "grant" },
+    {
+      state: "allowed_once",
+      answeredBy: "user",
+      review: {
+        outcome: "superseded",
+        cause: null,
+        reason: null,
+        durationMs: "1500",
+        usage: null,
+      },
+    },
+    {
+      state: "allowed_once",
+      answeredBy: "policy",
+      policyBasis: "user_named_host",
+      permission: { toolName: "WebFetch" },
+      detail: '{"url":"https://example.com/a"}',
+    },
+  ].map((record, index) => ({
+    requestId: `request-audit-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    review: null,
+    reviewReason: null,
+    agentRequestId: `agent-audit-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
+  for (const [locale, notes, toggle, items] of [
+    [
+      "en-US",
+      [
+        "Automatic review denied Write, so it did not run.Reason: Writes outside the task.Reviewed in 3.2s · 1.2K tokens",
+        "Write did not run because you denied permission.Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe.Reviewed in 30s · cost unknown",
+        "MetaWork doesn't allow writing to its own data folder, so Write did not run.",
+        "Bash did not run: this task remembers to deny it.",
+      ],
+      "1 handled automatically, you allowed 1",
+      [
+        "Bashgit statusYou allowed it onceYou decided before automatic review finished; it had run 1.5s.",
+        "WebFetchhttps://example.com/aAllowed: you named this site in this task",
+      ],
+    ],
+    [
+      "zh-CN",
+      [
+        "自动审核拒绝了 Write，本次未执行。理由：Writes outside the task.审核用时 3.2 秒 · 1200 tokens",
+        "你拒绝了授权，本次 Write 未执行。自动审核超时，未作判断，这不代表操作不安全。审核用时 30 秒 · 花费未知",
+        "MetaWork 不允许写入自己的数据目录，本次 Write 未执行。",
+        "按本任务记住的选择，本次 Bash 未执行。",
+      ],
+      "自动处理了 1 项，你允许了 1 项",
+      [
+        "Bashgit status你允许了一次你在自动审核完成前作了决定，审核当时已进行 1.5 秒。",
+        "WebFetchhttps://example.com/a你在本任务里写过这个网站，直接允许",
+      ],
+    ],
+  ]) {
+    render(
+      taskContentElement(
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    assert.deepEqual(
+      screen.getAllByRole("note").map((note) => note.textContent),
+      notes,
+    );
+    const button = screen.getByRole("button", { name: toggle });
+    fireEvent.click(button);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(
+      within(document.getElementById(button.getAttribute("aria-controls")))
+        .getAllByRole("listitem")
+        .map((listItem) => listItem.textContent),
+      items,
+    );
+    cleanup();
+  }
+});
+
+test("a step handed over by review reads as the reviewer's concern, whoever then answered", () => {
+  const waiting = run({ phase: "running", terminal: null });
+  const usage = {
+    input: "900",
+    output: "250",
+    cacheRead: "50",
+    cacheCreation: "0",
+  };
+  // What Product writes when the third denial in a row goes to a person.
+  const limit = {
+    outcome: "deny",
+    cause: "rejection_limit",
+    reason: "Third denial.",
+    durationMs: "2000",
+    usage,
+  };
+  const failed = (cause) => ({
+    outcome: "failed",
+    cause,
+    reason: null,
+    durationMs: "500",
+    usage: null,
+  });
+  const records = [
+    { state: "denied", permission: { toolName: "Write" }, review: limit },
+    { state: "allowed_once", review: limit },
+    { state: "denied", review: failed("state_changed") },
+    { state: "denied", review: failed("input_changed") },
+    { state: "denied", review: failed(null) },
+    // A decision with no cause under a person's answer: a shape the decoder
+    // accepts though no path writes it today. Still the reviewer's words.
+    {
+      state: "denied",
+      review: {
+        outcome: "deny",
+        cause: null,
+        reason: "Writes outside.",
+        durationMs: "800",
+        usage,
+      },
+    },
+    {
+      state: "allowed_always",
+      review: {
+        outcome: "needs_user",
+        cause: "reviewer_concern",
+        reason: "Check it.",
+        durationMs: "1200",
+        usage,
+      },
+    },
+  ].map((record, index) => ({
+    requestId: `request-limit-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    answeredBy: "user",
+    reviewReason: null,
+    agentRequestId: `agent-limit-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
+  for (const [locale, notes, toggle, items] of [
+    [
+      "en-US",
+      [
+        "Write did not run because you denied permission.Automatic review disagreed three times in a row, so this one was yours to decide.Review's concern: Third denial.Reviewed in 2s · 1.2K tokens",
+        "Bash did not run because you denied permission.Permission settings changed, so this review no longer counted.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Automatic review hadn't yet considered your new instructions.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Automatic review reached no decision.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Review's concern: Writes outside.Reviewed in 0.8s · 1.2K tokens",
+      ],
+      "You allowed 2",
+      [
+        "Bashgit statusYou allowed it onceAutomatic review disagreed three times in a row, so this one was yours to decide.Review's concern: Third denial.Reviewed in 2s · 1.2K tokens",
+        "Bashgit statusYou allowed it, and this task remembers the choiceReview's concern: Check it.Reviewed in 1.2s · 1.2K tokens",
+      ],
+    ],
+    [
+      "zh-CN",
+      [
+        "你拒绝了授权，本次 Write 未执行。自动审核已连续三次不同意，这一次交给了你。审核意见：Third denial.审核用时 2 秒 · 1200 tokens",
+        "你拒绝了授权，本次 Bash 未执行。授权设置变了，这次审核不再作数。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。自动审核当时还没考虑你的新指令。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。自动审核没有给出结论。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。审核意见：Writes outside.审核用时 0.8 秒 · 1200 tokens",
+      ],
+      "你允许了 2 项",
+      [
+        "Bashgit status你允许了一次自动审核已连续三次不同意，这一次交给了你。审核意见：Third denial.审核用时 2 秒 · 1200 tokens",
+        "Bashgit status你允许了，并为本任务记住了这个选择审核意见：Check it.审核用时 1.2 秒 · 1200 tokens",
+      ],
+    ],
+  ]) {
+    render(
+      taskContentElement(
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    const shown = screen.getAllByRole("note").map((note) => note.textContent);
+    assert.deepEqual(shown, notes);
+    // The reviewer's reason is never presented as the person's.
+    assert.ok(shown.every((note) => !/Reason:|理由：/.test(note)));
+    const button = screen.getByRole("button", { name: toggle });
+    fireEvent.click(button);
+    assert.deepEqual(
+      within(document.getElementById(button.getAttribute("aria-controls")))
+        .getAllByRole("listitem")
+        .map((listItem) => listItem.textContent),
+      items,
+    );
+    cleanup();
+  }
+});
+
+test("a handled step arriving under a live group keeps the group mounted and its header focused", () => {
+  const live = run({
+    phase: "running",
+    activity: { kind: "executing_tools", inFlight: "0" },
+    terminal: null,
+    tools: [technicalTool({ id: "bash-1", name: "Bash", state: "completed" })],
+  });
+  const handled = {
+    requestId: "request-handled",
+    runId: live.id,
+    order: "0",
+    kind: "permission",
+    state: "allowed_once",
+    answeredBy: "reviewer",
+    policyBasis: null,
+    reviewReason: "Within the task.",
+    review: null,
+    agentRequestId: "agent-handled",
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+  };
+  const value = (uiHistory) =>
+    task({
+      runs: [live],
+      currentRunId: live.id,
+      currentRunPhase: "running",
+      uiHistory,
+    });
+  const view = render(taskContentElement(value([]), "1"));
+  const header = document.querySelector(".run-process-header");
+  assert.ok(header, "the live group has a header");
+  header.focus();
+  view.rerender(taskContentElement(value([handled]), "2"));
+  assert.ok(
+    screen.getByRole("button", { name: "1 handled automatically" }),
+    "the handled step reads under the group",
+  );
+  assert.equal(document.querySelector(".run-process-header"), header);
+  assert.ok(document.activeElement === header, "the header keeps focus");
+  view.rerender(taskContentElement(value([]), "3"));
+  assert.equal(document.querySelector(".run-process-header"), header);
+  assert.ok(document.activeElement === header, "the header keeps focus");
 });
 
 test("a run terminated for missing permission explains that it cannot continue", () => {
@@ -6660,11 +6997,19 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
     } else {
       assert.equal(screen.queryByRole("status"), null);
     }
-    assert.equal(screen.queryByText(/could not finish/), null);
+    assert.equal(
+      screen.queryByText(/couldn't finish and made no judgment/),
+      null,
+    );
     const user = userEvent.setup({ document: dom.window.document });
     screen.getByRole("button", { name: "Request information" }).focus();
     await user.keyboard("{Enter}");
-    if (state === "needs_user") assert.ok(screen.getByText(/could not finish/));
+    if (state === "needs_user")
+      assert.ok(
+        screen.getByText(
+          /couldn't finish and made no judgment. That doesn't mean the operation is unsafe/,
+        ),
+      );
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
     assert.equal(
       screen.getByRole("button", { name: "Allow once" }).disabled,
@@ -6774,7 +7119,60 @@ test("permission actions expose all and only Host choices without granting on re
   }
 });
 
-test("permission actions withhold Session choices without a valid candidate", () => {
+test("the card offers exactly the choices the Host publishes, and judges none itself", () => {
+  // The Host hides a remembered allow the card cannot state, keeping the
+  // remembered denial; the card does not second-guess what it publishes.
+  for (const [candidate, availableChoices] of [
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once"],
+    ],
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once", "deny_session"],
+    ],
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once", "deny_session", "allow_session"],
+    ],
+    // Whatever the request carries, the Host's choices are the card's.
+    [null, ["deny_once", "allow_once", "deny_session"]],
+  ]) {
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "host-choices",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate,
+            availableChoices,
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond() {},
+        }),
+      ),
+    );
+    assert.deepEqual(
+      Array.from(
+        view.container.querySelectorAll("button.approval-choice"),
+        (button) => button.dataset.choice,
+      ).sort(),
+      [...availableChoices].sort(),
+    );
+    assert.equal(
+      view.container.querySelector(".approval-session-scope") !== null,
+      availableChoices.includes("deny_session"),
+    );
+    cleanup();
+  }
   for (const candidate of [null, undefined]) {
     const responses = [];
     const view = render(
@@ -6786,12 +7184,7 @@ test("permission actions withhold Session choices without a valid candidate", ()
             presentation: null,
             args: "{}",
             candidate,
-            availableChoices: [
-              "deny_once",
-              "allow_once",
-              "deny_session",
-              "allow_session",
-            ],
+            availableChoices: ["deny_once", "allow_once"],
           },
           task: {
             uiHistory: [],
@@ -6924,25 +7317,83 @@ test("permission actions remeasure card width and option text without changing t
   }
 });
 
-test("ApprovalPanel does not expose an intervention during automatic review", () => {
-  const markup = renderToStaticMarkup(
-    localizedView(
-      createElement(ApprovalPanel, {
-        pending: {},
-        task: {
-          uiHistory: [],
-          restorePermission: null,
-          permissionReviewState: "reviewing",
-        },
-        busy: false,
-        responsePhase: "idle",
-        respond() {
-          assert.fail("automatic review must not render manual actions");
-        },
-      }),
-    ),
-  );
-  assert.equal(markup, "");
+test("ApprovalPanel shows the review under way and its seconds, and takes an answer during it", (ctx) => {
+  const started = Date.UTC(2026, 11, 14, 9, 0, 0);
+  ctx.mock.timers.enable({
+    apis: ["setInterval", "Date"],
+    now: started + 2400,
+  });
+  const pending = {
+    requestId: "request-review",
+    runId: "7",
+    order: "1",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    presentation: { kind: "command", command: "git status", description: "" },
+    args: '{"command":"git status"}',
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest-review",
+    candidate: null,
+    availableChoices: ["deny_once", "allow_once"],
+    unattendedDeadlineUnixMs: null,
+  };
+  for (const [locale, at, later, spoken, allow] of [
+    [
+      "en-US",
+      "Automatic review in progress · 2s. You can also decide now.",
+      "Automatic review in progress · 3s. You can also decide now.",
+      "Automatic review in progress. You can also decide now.",
+      "Allow once",
+    ],
+    [
+      "zh-CN",
+      "自动审核中 · 已用 2 秒。你也可以直接决定。",
+      "自动审核中 · 已用 3 秒。你也可以直接决定。",
+      "自动审核中。你也可以直接决定。",
+      "允许一次",
+    ],
+  ]) {
+    const responses = [];
+    render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending,
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            approvalMode: "auto_review",
+            permissionReviewState: "reviewing",
+            permissionReviewExplanation: null,
+            permissionReviewStartedAtUnixMs: String(started),
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond: (payload) => responses.push(payload),
+        }),
+        locale,
+      ),
+    );
+    const status = document.querySelector(".approval-reviewing");
+    assert.equal(status.getAttribute("role"), "status");
+    // The seconds are for the eye: what a screen reader hears stays put.
+    assert.equal(status.querySelector(".sr-only").textContent, spoken);
+    const shown = status.querySelector('[aria-hidden="true"]');
+    assert.equal(shown.textContent, at);
+    act(() => ctx.mock.timers.tick(1000));
+    assert.equal(shown.textContent, later);
+    assert.equal(status.querySelector(".sr-only").textContent, spoken);
+    const button = screen.getByRole("button", { name: allow });
+    assert.equal(button.disabled, false);
+    fireEvent.click(button);
+    assert.deepEqual(responses, [
+      { kind: "permission", permission: "allow_once" },
+    ]);
+    cleanup();
+    ctx.mock.timers.setTime(started + 2400);
+  }
 });
 
 test("permission intervention never exposes internal Run identity", () => {
@@ -7026,7 +7477,7 @@ test("permission intervention exposes Session scope before deciding and explains
     runId: "8472",
     order: "1",
     kind: "permission",
-    state: "allowed_always",
+    state: "allowed_once",
     agentRequestId: "agent-request-1",
     permission: {
       requestId: "request-1",
@@ -7080,18 +7531,19 @@ test("permission intervention exposes Session scope before deciding and explains
     screen.getByRole("button", { name: "Deny future identical operations" }),
   );
   assert.ok(
-    screen.getByText(translate("en-US", "approval.scope_session_available")),
+    screen.getByText(translate("en-US", "approval.scope_command_session")),
   );
   assert.ok(screen.getByText(translate("en-US", "approval.session_expiry")));
   assert.equal(screen.queryByRole("note"), null);
   await user.click(screen.getByRole("button", { name: "Request information" }));
   assert.match(
     screen.getByRole("note").textContent,
-    /matches the previous session rule/,
+    /previous approval applied only to that request/,
   );
   assert.match(
-    screen.getByText(/The full operation details must match/).textContent,
-    /match this request exactly/,
+    screen.getByText(/The command and the Agent's description must/)
+      .textContent,
+    /both match this request exactly/,
   );
 
   const sessionAllow = screen.getByRole("button", {
@@ -7740,7 +8192,7 @@ test("task information uses a keyboard-accessible icon and retains creation MCP 
     assert.equal(screen.queryByRole("combobox"), null);
     assert.match(
       document.body.textContent,
-      /current mode of this conversation.*Change it in the composer/,
+      /this task's current mode.*Change it in the composer/,
     );
     assert.match(document.body.textContent, /not current connection status/);
     await user.keyboard("{Escape}");
@@ -9098,7 +9550,7 @@ function setRepeatedPermissionSource(source) {
   ];
 }
 
-test("permission restore counts remain a qualified supplement in both locales", () => {
+test("a repeat after a remembered allow is not explained by AgentCore's Session rules, nor by restore counts", () => {
   const source = { runs: [run()], currentRunId: "7" };
   setRepeatedPermissionSource(source);
   source.uiHistory[0].state = "allowed_always";
@@ -9129,17 +9581,10 @@ test("permission restore counts remain a qualified supplement in both locales", 
         name: translate(locale, "approval.full_request"),
       }),
     );
-    const note = screen.getByRole("note").textContent;
-    assert.ok(
-      note.includes(translate(locale, "approval.reason_session_grant_missed")),
-    );
-    assert.ok(
-      note.includes(translate(locale, "approval.restore_rules_invalidated")),
-    );
-    assert.doesNotMatch(
-      note,
-      /The previous session rule could not be restored|上次会话规则未能恢复/,
-    );
+    // MetaWork remembers choices itself, as Task grants the Host applies
+    // before asking: the old Session-rule notes would be wrong.
+    assert.equal(screen.queryByRole("note"), null);
+    assert.doesNotMatch(document.body.textContent, /session rule|会话规则/i);
     cleanup();
   }
 });
@@ -10416,14 +10861,19 @@ test("App attention only locates the original approval in docked and overlay lay
     await act(async () => publish());
     await screen.findAllByText("Automatic review");
     assert.equal(screen.queryByText("Your confirmation"), null);
+    // Under review the card shows and takes an answer, but nothing calls
+    // for attention: the Host signals it only once a person is needed.
     assert.equal(
       screen.queryByRole("button", { name: "Needs your attention" }),
       null,
     );
-    assert.equal(document.querySelector("#ui-request-request-1"), null);
-    assert.equal(document.querySelector(".ai-exchange-intervention"), null);
-    assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
-    assert.equal(screen.queryByRole("button", { name: "Allow once" }), null);
+    assert.ok(document.querySelector("#ui-request-request-1"));
+    assert.ok(document.querySelector(".approval-reviewing"));
+    assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
+    assert.equal(
+      screen.getByRole("button", { name: "Allow once" }).disabled,
+      false,
+    );
     assertTaskPanelShellHidden();
     assert.ok(document.activeElement === info);
     snapshot.tasks[0].permissionReviewState = "needs_user";
@@ -11117,7 +11567,7 @@ test("same-operation Session approval says on the card that it stays with this t
       ),
     );
     assert.ok(
-      screen.getByText(translate(locale, "approval.scope_session_available")),
+      screen.getByText(translate(locale, "approval.scope_command_session")),
     );
     assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.ok(
@@ -11126,6 +11576,83 @@ test("same-operation Session approval says on the card that it stays with this t
       }),
     );
     cleanup();
+  }
+});
+
+test("a remembered operation's scope says what must match, and where to read a cut preview in full", () => {
+  const long = Array.from({ length: 6 }, (_, line) => `line ${line}`).join(
+    "\n",
+  );
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const [tool, presentation, args, sentence, full] of [
+      [
+        "Bash",
+        { kind: "command", command: "git status", description: "" },
+        '{"command":"git status"}',
+        "approval.scope_command_session",
+        false,
+      ],
+      [
+        "Bash",
+        { kind: "command", command: long, description: "" },
+        JSON.stringify({ command: long }),
+        "approval.scope_command_session",
+        true,
+      ],
+      [
+        "mcp__notes__save",
+        null,
+        '{"title":"a"}',
+        "approval.scope_session_available",
+        false,
+      ],
+      [
+        "mcp__notes__save",
+        null,
+        long,
+        "approval.scope_session_available",
+        true,
+      ],
+    ]) {
+      const view = render(
+        localizedView(
+          createElement(ApprovalPanel, {
+            pending: {
+              requestId: "scope",
+              toolNamespace: tool === "Bash" ? "builtin" : "mcp",
+              tool,
+              presentation,
+              args,
+              candidate: { ruleId: "rule-1", scope: "exact_arguments" },
+              availableChoices: [
+                "deny_once",
+                "allow_once",
+                "deny_session",
+                "allow_session",
+              ],
+            },
+            task: {
+              uiHistory: [],
+              restorePermission: null,
+              permissionReviewState: "idle",
+            },
+            busy: false,
+            responsePhase: "idle",
+            respond() {},
+          }),
+          locale,
+        ),
+      );
+      const scope = view.container.querySelector(
+        ".approval-session-scope p",
+      ).textContent;
+      assert.equal(
+        scope,
+        translate(locale, sentence) +
+          (full ? " " + translate(locale, "approval.scope_full_request") : ""),
+      );
+      cleanup();
+    }
   }
 });
 

@@ -324,6 +324,7 @@ test("review audit only describes once-only reviewer decisions and keeps legal o
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -361,6 +362,7 @@ test("a policy answer is one allow or denial, with no reviewer reason or authori
     detailTruncated: false,
     redacted: false,
     answeredBy: "policy",
+    policyBasis: "grant",
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3886,6 +3888,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3908,6 +3911,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4010,6 +4014,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4037,6 +4042,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4064,6 +4070,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "agent-request-11",
@@ -4456,6 +4463,7 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -5044,6 +5052,7 @@ test("handoff history keeps model advice separate from user and cancellation att
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5094,6 +5103,7 @@ test("a review audit carries its time and usage, and refuses spending no review 
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5220,7 +5230,54 @@ test("a review audit carries its time and usage, and refuses spending no review 
   assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.state = "allowed_once";
   record.answeredBy = "policy";
+  record.policyBasis = "grant";
   assert.throws(() => decodeAppSnapshot(value), /superseded|review/);
+});
+
+test("a policy answer names why MetaWork's rules answered, and no other answer names a basis", () => {
+  // Product writes these exact records (task/view.zig pins them).
+  const records = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/permission-policy-records.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  value.tasks[0].uiHistory.push(...records);
+  assert.deepEqual(
+    decodeAppSnapshot(value)
+      .tasks[0].uiHistory.slice(-records.length)
+      .map((record) => [record.answeredBy, record.policyBasis]),
+    [
+      ["policy", "grant"],
+      ["policy", "hard_limit"],
+      ["policy", "user_named_host"],
+      ["reviewer", null],
+      ["user", null],
+    ],
+  );
+  const rejects = (index, change) => {
+    const broken = clone(value);
+    const tail = broken.tasks[0].uiHistory.length - records.length;
+    Object.assign(broken.tasks[0].uiHistory[tail + index], change);
+    assert.throws(() => decodeAppSnapshot(broken), /policy|basis/);
+  };
+  // A policy answer without its basis, or with one Product never writes.
+  rejects(0, { policyBasis: null });
+  rejects(0, { policyBasis: "whim" });
+  // Nobody else names one.
+  rejects(3, { policyBasis: "grant" });
+  rejects(4, { policyBasis: "hard_limit" });
+  // A hard limit only denies; a host the user wrote only allows.
+  rejects(1, { state: "allowed_once" });
+  rejects(2, { state: "denied" });
+  // A remembered choice does either.
+  const denied = clone(value);
+  denied.tasks[0].uiHistory.at(-records.length).state = "denied";
+  assert.doesNotThrow(() => decodeAppSnapshot(denied));
 });
 
 test("every review audit Product writes decodes, for each way a request ends at each review phase", () => {
@@ -5256,6 +5313,7 @@ test("every review audit Product writes decodes, for each way a request ends at 
       detailTruncated: false,
       redacted: false,
       answeredBy: shape.answeredBy,
+      policyBasis: shape.policyBasis,
       reviewReason: shape.answeredBy === "reviewer" ? reason : null,
       agentRequestId: "",
       permission: null,

@@ -7293,6 +7293,74 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   margin: 0 0 20px;
 }
 
+/* A step that did not run reads its review below its headline. */
+.projection-notice.permission-step {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.permission-step-review {
+  color: var(--ui-content-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Steps the reviewer or MetaWork's rules let through, under their group. */
+.permission-handled {
+  margin: 2px 0 0;
+  font-size: var(--text-micro);
+}
+
+.permission-handled-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  color: var(--ui-content-muted);
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.permission-handled-toggle:hover {
+  color: var(--ui-content-primary);
+}
+
+.permission-handled-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.permission-handled-list {
+  display: grid;
+  margin: 4px 0 0;
+  padding: 0 0 0 18px;
+  gap: 8px;
+  list-style: none;
+}
+
+.permission-handled-list .permission-step {
+  display: grid;
+  gap: 2px;
+}
+
+.permission-handled-operation {
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+  color: var(--ui-content-primary);
+}
+
+.permission-handled-operation strong {
+  font-weight: 400;
+}
+
+.permission-handled-operation code {
+  overflow: hidden;
+  color: var(--ui-content-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .run-conversation-coverage-notice {
   margin: 8px 0 0;
 }
@@ -7392,7 +7460,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-purpose,
 .approval-target,
 .approval-concern,
-.approval-unavailable {
+.approval-unavailable,
+.approval-reviewing {
   margin: 0;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -7408,7 +7477,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-purpose > span,
 .approval-concern > span,
 .approval-target,
-.approval-unavailable {
+.approval-unavailable,
+.approval-reviewing {
   color: var(--ui-content-muted);
   font-size: var(--text-label);
 }
@@ -7581,6 +7651,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-frame[data-layout="vertical"] .approval-target,
 .approval-frame[data-layout="vertical"] .approval-concern,
 .approval-frame[data-layout="vertical"] .approval-unavailable,
+.approval-frame[data-layout="vertical"] .approval-reviewing,
 .approval-frame[data-layout="vertical"] .approval-session-scope {
   text-align: center;
 }

@@ -1745,6 +1745,7 @@ const AuditShape = struct {
     phase: []const u8,
     state: []const u8,
     answeredBy: ?[]const u8,
+    policyBasis: ?[]const u8,
     review: ?ReviewShape,
 
     const ReviewShape = struct {
@@ -1761,6 +1762,7 @@ const AuditShape = struct {
             .phase = phase,
             .state = @tagName(record.state),
             .answeredBy = if (record.answered_by) |source| @tagName(source) else null,
+            .policyBasis = if (record.policy_basis) |basis| @tagName(basis) else null,
             .review = if (record.review) |*review| .{
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,

@@ -1409,6 +1409,12 @@ export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | "policy" | null;
+  /**
+   * Why MetaWork's own rules answered: a remembered choice (`grant`), a hard
+   * limit, or a host the user wrote in the Task. Present exactly when
+   * `answeredBy` is `policy`.
+   */
+  policyBasis: "grant" | "hard_limit" | "user_named_host" | null;
   reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
