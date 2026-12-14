@@ -78,6 +78,8 @@ Host 只有一种系统剪贴板写入：用户从文件菜单显式选择复制
 
 标准 WebView `paste` 事件只允许 Renderer 在普通 Composer 的用户显式粘贴处理中取得本次交付的图片 File，并按[文件附件合同](renderer-bridge-contract.md#文件-attachment-commands)传入既有有界字节接收链路。数据不得进入持久化草稿或日志；不开放主动 Clipboard API read、全局剪贴板监听、HTML 解析或远程资源读取，不授予路径、系统 effect 或 Product authority。
 
+账户设置可以在已登录用户点击头像时，通过标准 WebView 的 `<input type="file">` 单选一张不超过 2 MiB 的 JPEG、PNG 或 WebP 图片。Renderer 校验格式与文件头，在本地解码、居中裁切后只在内存中保留 128 × 128 的 PNG 缩略图。原图、文件名、路径和缩略图均不得写入日志或持久化，不发给 Host、模型或网络。此权限仅适用于会话头像，不改变 Composer 附件边界。
+
 ### 3.2 Bridge
 
 Bridge 是 Renderer 与 Host 之间的唯一产品通信边界。产品命令面只严格解码、校验 source/window authority、dispatch typed command 并运输 Snapshot/Event；受限平台 capability 面只接受已登记的封闭 intent 并交给 Application。两面可以复用 transport 和 origin policy，但不共享产品状态或系统执行 authority。
@@ -116,6 +118,7 @@ Native SDK Bridge API 是独立的正式 transport surface，不属于系统 eff
 | WebView UI/input API                | Renderer、browser-side Bridge                                         | 只消费 `app.zon` 已开放的呈现与用户输入能力，不授予 Product authority 或通用系统 effect                 |
 | 标准 WebView Clipboard API          | Renderer                                                              | 只允许上述 secure origin、用户手势限定的 canonical response/code 与已交付图片的 PNG 写入；禁止 clipboard read 与未登记内容 |
 | 标准 WebView paste 事件             | Renderer                                                              | 只允许普通 Composer 的显式图片粘贴输入，按文件附件合同消费本次 File；不开放主动 clipboard read          |
+| 标准 WebView 文件选择             | Renderer                                                              | 仅限已登录用户主动选择本次会话头像，使用上述图片格式、大小与内存保留限制 |
 | Bridge API / data-only DTO          | Bridge、Application                                                   | transport、source/window authority 与无执行权数据                                                       |
 | `PlatformServices` public primitive | Application 的主循环唤醒、附件图片解码、已登记一级 compatibility seam | 附件解码限于 Native loop thread，唤醒与附件仅按下述边界消费；其他调用只补 Runtime API 的明确缺口                                         |
 | 公开 OS API / platform handle       | 已登记二级 compatibility seam                                         | 只补 SDK 也未提供原语的明确缺口                                                                         |

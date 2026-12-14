@@ -97,6 +97,7 @@ import { Button } from "../components/ui/button.tsx";
 import { Dialog } from "../components/ui/dialog.tsx";
 import { Input } from "../components/ui/input.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
+import { AccountAvatarSession } from "../features/account/AccountAvatarSession.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
@@ -5970,7 +5971,15 @@ function AppContent() {
   return (
     <NavigationProvider value={navigation.actions}>
       <FileMenuProvider value={fileMenuHandler}>
-        {shell}
+        <AccountAvatarSession
+          account={snapshot.account}
+          generation={
+            bridgeReady && !bridgeUnavailable ? bridgeGeneration : null
+          }
+          securityEpoch={snapshot.securityEpoch}
+        >
+          {shell}
+        </AccountAvatarSession>
         {feedbackDialog}
       </FileMenuProvider>
     </NavigationProvider>

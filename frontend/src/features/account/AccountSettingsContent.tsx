@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { AccountView } from "../../contracts/contracts.ts";
-import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
+import { SettingsAvatar } from "./AccountAvatarSession.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -74,13 +74,7 @@ export function AccountSettingsContent({
           className="settings-identity-row"
           data-session-state={account.state}
         >
-          <span
-            className="settings-avatar"
-            data-avatar-icon="person"
-            aria-hidden="true"
-          >
-            <AccountAvatarIcon />
-          </span>
+          <SettingsAvatar disabled={disabled || accountDisabled} />
           <div className="settings-identity-copy">
             <strong title={accountIdentityTitle}>{accountIdentityTitle}</strong>
             {authenticated ? (

@@ -44,7 +44,7 @@ if (!HTMLElement.prototype.setPointerCapture)
 if (!HTMLElement.prototype.releasePointerCapture)
   HTMLElement.prototype.releasePointerCapture = () => undefined;
 
-const { act, cleanup, render, screen, waitFor, within } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const { default: userEvent } = await import("@testing-library/user-event");
 
@@ -56,6 +56,12 @@ const vite = await createServer({
 });
 const { AccountIdentity } = await vite.ssrLoadModule(
   "/src/features/account/AccountIdentity.tsx",
+);
+const { AccountAvatarSession } = await vite.ssrLoadModule(
+  "/src/features/account/AccountAvatarSession.tsx",
+);
+const { AccountSettingsContent } = await vite.ssrLoadModule(
+  "/src/features/account/AccountSettingsContent.tsx",
 );
 const SettingsPage = await loadSettingsPage(vite);
 const { AboutSettingsContent } = await vite.ssrLoadModule(
@@ -1215,4 +1221,184 @@ test("a check that did not fail shows no diagnostics entry at all", async () => 
   });
   assert.equal(dialog.querySelector("details.feedback-diagnostics"), null);
   assert.doesNotMatch(dialog.textContent, /Check details/u);
+});
+
+function avatarTree({
+  accountId = "user-1",
+  generation = "1",
+  securityEpoch = "1",
+  signedIn = true,
+  settings = true,
+} = {}) {
+  const view = {
+    ...snapshot.account,
+    ...account,
+    state: signedIn ? "authenticated" : "signed_out",
+    accountId,
+    summary: { ...snapshot.account.summary, usageEligibility: "disabled" },
+  };
+  return createElement(
+    AccountAvatarSession,
+    { account: view, generation, securityEpoch },
+    identityElement({}, view),
+    settings &&
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(AccountSettingsContent, {
+          account: view,
+          disabled: false,
+          accountDisabled: false,
+          metaskStopTargets: 0,
+        }),
+      ),
+  );
+}
+
+const png = new File(
+  [Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)],
+  "a.png",
+  { type: "image/png" },
+);
+const jpeg = new File([Uint8Array.of(255, 216, 255)], "b.jpg", {
+  type: "image/jpeg",
+});
+const webp = new File(["RIFF0000WEBP"], "c.webp", { type: "image/webp" });
+
+function renderAvatar(
+  ctx,
+  decode = (file) => ({ width: 300, height: 200, close() {}, file }),
+) {
+  const previous = globalThis.createImageBitmap;
+  const decoder = ctx.mock.fn(decode);
+  globalThis.createImageBitmap = decoder;
+  ctx.after(() => {
+    if (previous) globalThis.createImageBitmap = previous;
+    else delete globalThis.createImageBitmap;
+  });
+  const canvas = dom.window.HTMLCanvasElement.prototype;
+  const draw = ctx.mock.fn();
+  ctx.mock.method(canvas, "getContext", () => ({ drawImage: draw }));
+  ctx.mock.method(canvas, "toDataURL", function (format) {
+    assert.equal(format, "image/png");
+    assert.equal(this.width, 128);
+    assert.equal(this.height, 128);
+    return "data:image/png;base64," + btoa(String(draw.mock.callCount()));
+  });
+  const { container, rerender } = render(avatarTree());
+  const picker = () => container.querySelector('input[type="file"]');
+  const select = (file) =>
+    fireEvent.change(picker(), { target: { files: file ? [file] : [] } });
+  const sources = () =>
+    [...container.querySelectorAll(".session-avatar-image")].map(
+      (img) => img.src,
+    );
+  return { container, rerender, picker, select, sources, decoder, draw };
+}
+
+test("avatar editor opens the file picker directly and shares only the session thumbnail", async (ctx) => {
+  const { picker, select, rerender, sources, draw } = renderAvatar(ctx);
+  const open = ctx.mock.method(picker(), "click", () => {});
+  fireEvent.click(
+    screen.getByRole("button", { name: "Change avatar (this session only)" }),
+  );
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(picker().accept, "image/jpeg,image/png,image/webp");
+  assert.equal(picker().multiple, false);
+  select(png);
+  await screen.findByText("This avatar is only visible during this session.");
+  assert.deepEqual(
+    draw.mock.calls[0].arguments.slice(1),
+    [50, 0, 200, 200, 0, 0, 128, 128],
+  );
+  const src = sources()[0];
+  assert.match(src, /^data:image\/png;base64,/);
+  assert.deepEqual(sources(), [src, src]);
+  select(null);
+  assert.deepEqual(sources(), [src, src]);
+  rerender(avatarTree({ settings: false }));
+  assert.deepEqual(sources(), [src]);
+  rerender(avatarTree());
+  assert.deepEqual(sources(), [src, src]);
+  assert.equal(window.localStorage.getItem("metawork.account.avatar"), null);
+});
+
+test("avatar validation rejects oversized, empty, mismatched and undecodable files without replacing the current image", async (ctx) => {
+  const { select, sources, decoder } = renderAvatar(ctx);
+  select(jpeg);
+  await waitFor(() => assert.equal(sources().length, 2));
+  const original = sources();
+  for (const file of [
+    new File([], "empty.png", { type: "image/png" }),
+    new File([png], "a.gif", { type: "image/gif" }),
+    new File([png], "a.jpg", { type: "image/jpeg" }),
+    new File([png, new Uint8Array(2 * 1024 * 1024)], "large.png", {
+      type: "image/png",
+    }),
+  ]) {
+    select(file);
+    await screen.findByText("Choose a JPG, PNG or WebP image up to 2 MB.");
+    assert.deepEqual(sources(), original);
+  }
+  assert.equal(decoder.mock.callCount(), 1);
+  decoder.mock.mockImplementationOnce(() =>
+    Promise.reject(new Error("bad image")),
+  );
+  select(webp);
+  await screen.findByText("Unable to read this image. Try a different one.");
+  assert.deepEqual(sources(), original);
+  select(webp);
+  await waitFor(() => assert.notDeepEqual(sources(), original));
+  assert.equal(screen.queryByRole("alert"), null);
+});
+
+test("avatar decoding respects the newest choice and cannot cross sign-in or bridge boundaries", async (ctx) => {
+  const { select, rerender, sources, decoder, draw, picker } =
+    renderAvatar(ctx);
+  async function startDelayedDecode() {
+    const pending = Promise.withResolvers();
+    const called = decoder.mock.callCount();
+    decoder.mock.mockImplementationOnce(() => pending.promise);
+    select(png);
+    await waitFor(() => assert.equal(decoder.mock.callCount(), called + 1));
+    return async () => {
+      const close = ctx.mock.fn();
+      const previous = draw.mock.callCount();
+      await act(async () =>
+        pending.resolve({ width: 300, height: 200, close }),
+      );
+      assert.equal(close.mock.callCount(), 1);
+      assert.equal(draw.mock.callCount(), previous);
+    };
+  }
+  const finishFirst = await startDelayedDecode();
+  select(webp);
+  await waitFor(() => assert.equal(sources().length, 2));
+  await finishFirst();
+  assert.equal(draw.mock.calls[0].arguments[0].file, webp);
+  for (const boundary of [
+    { accountId: "user-2" },
+    { signedIn: false },
+    { generation: "2" },
+    { generation: null },
+    { securityEpoch: "2" },
+  ]) {
+    select(jpeg);
+    await waitFor(() => assert.equal(sources().length, 2));
+    const finish = await startDelayedDecode();
+    rerender(avatarTree(boundary));
+    assert.deepEqual(sources(), []);
+    if (boundary.signedIn === false || boundary.generation === null)
+      assert.equal(picker(), null);
+    rerender(avatarTree());
+    await finish();
+    assert.deepEqual(sources(), []);
+  }
 });

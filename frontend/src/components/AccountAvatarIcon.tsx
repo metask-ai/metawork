@@ -1,4 +1,18 @@
+import { createContext, useContext } from "react";
+
+export const AccountAvatarSource = createContext<string | null>(null);
+
 export function AccountAvatarIcon() {
+  const image = useContext(AccountAvatarSource);
+  if (image)
+    return (
+      <img
+        className="session-avatar-image"
+        src={image}
+        alt=""
+        draggable={false}
+      />
+    );
   return (
     <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
       <circle

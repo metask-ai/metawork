@@ -2125,6 +2125,11 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
+  "account.avatar.choose": "Change avatar (this session only)",
+  "account.avatar.session": "This avatar is only visible during this session.",
+  "account.avatar.invalid": "Choose a JPG, PNG or WebP image up to 2 MB.",
+  "account.avatar.unreadable":
+    "Unable to read this image. Try a different one.",
   "settings.account_profile": "Account information",
   "settings.account_usage": "Account usage",
   "settings.account_usage_scope":
