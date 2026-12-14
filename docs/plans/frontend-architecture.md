@@ -1917,7 +1917,16 @@ interface HostFeedbackRegister {}                // app/provider.tsx 用 declare
 | 新端口 | 没写 | `GenerationNow` | 见「中枢」 |
 
 **看到但没改的**（已记入 §13）：
-- 回答不按连接代次过滤，回答状态换代也不清（见「回答为什么不走 useHostCommand」）。
+- 回答不按连接代次过滤，回答状态换代也不清（见「回答为什么不走 useHostCommand」）。**已处理**，见下一段。
+
+**回答的代次（审批第 3 步 PR B，12-14）**：用户定以 Host 为准（审批第 3 步提议待决第 9 项）。
+- 回答改走 `useHostCommand`（不带选项、不 `exclusive`，每个请求自己上锁），结果经 `settledValue`；换代后才回来的结果以 `StaleHostCommandError` 拒绝，`catch` 认出后直接返回，不改阶段、不等视图。
+- 换代时 `startGeneration` 同时清掉回答的状态和锁（`useUiResponseStates.reset`），面板不会锁在「发送中」。新代次的快照里请求还在，就能再答；Host 已经接受过的回答，新快照里不会再有这个请求。
+- 安全代次失效不清回答，和模式切换一样（`useHostCommand` 默认只按代次划界）。
+- **代次语义差异**（D9，逐条列出，每条都有测试，在 `scripts/approvals-host.test.mjs`）：
+  1. 换代前发出的回答，新代次开始时就不再锁面板、不再显示「发送中」；它晚到的「被接受」不改阶段、不等已提交视图，请求在新快照里还在就能再答（main：阶段停在「发送中」，被接受后转「等快照」并一直锁着，直到请求消失）。用例「an answer sent in an older generation holds nothing in the new one…」。
+  2. 换代前发出的回答在新代次里失败，不显示「失败」（main：显示「回复结果尚未确认」，可以再答）。用例「an answer that fails in an older generation shows no failure in the new one」。
+  - 不变的一条也钉住：安全代次失效时回答照常进行，被接受照样转「等快照」（用例「a new security epoch keeps an answer in flight…」，main 上也通过）。
 
 **留给后面 PR 的**：
 - `metawork.tasks` 其余 22 个请求随任务列表（PR 10）、任务面板（PR 11）、Run 和输入框（PR 13–15）搬进 `TaskRequests`。
@@ -2240,7 +2249,7 @@ App.tsx 6,321 → 5,978（−343，方案估 −350 ~ −450）：提交 2 +15�
 - 全局指令的读和存不按连接代次过滤：换代后才回来的读取结果或保存结果照样显示（编辑器自己的序号只在重读和卸载时加一）；client 在 `HostProvider` 的生命期里不变，重连后编辑器也不重读。保存靠修订号 CAS，不会写错文件（PR 6 时发现，main 上就是这样）。**已处理**：PR 6 的提交 6 改走 `useHostRead` / `useHostCommand`，五条 D9 差异见 §10.13。
 - 自动工作目录的三个命令（选目录、恢复默认、重试）不走 `useHostCommand`，换代后才回来的结果不丢：只要那时快照里根目录的代次和发出时相同，失败照样显示「命令失败」（PR 6 时发现，main 上就是这样）。建议 PR 8 把 `metawork.workspaces` 搬进 `services/requests/` 时一起改，按 D9 列出并配测试。**已处理**：PR 8 的提交 4 改走 `useHostCommand`，这一行的「进行中」「失败」也按连接代次算，两条 D9 差异见 §10.15。
 - 测试里传了设置页从来不收的 props：`account-panel` 的 `permissionProfiles`、`onSetDefaultPermissionProfile`，`composer-controls` 的 `onRefresh` 和 `initialSection: "permissions"`（没有这一节，页面什么都不显示）。都是已删功能留下的，不影响结果（PR 6 时发现，没动）。
-- 权限请求的回答（`respondUi`）不按连接代次过滤，回答的状态（`useUiResponseStates`：阶段和锁）换代也不清：换代后才回来的结果照样改面板的阶段，例如旧连接上的发送失败在新代次里显示「失败」、可以再答；旧连接上被接受的回答在新代次里仍显示「等快照」、仍锁着，直到快照里请求消失（PR 7 时发现，main 上就是这样）。PR 7 照原样搬，没有走 `useHostCommand`：过期结果不再改状态的话，阶段会停在「发送中」、面板一直锁着。按 D9 改要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，属于审批的 UI 响应规则，交给审批机制的后续步骤（§10.14）。
+- 权限请求的回答（`respondUi`）不按连接代次过滤，回答的状态（`useUiResponseStates`：阶段和锁）换代也不清：换代后才回来的结果照样改面板的阶段，例如旧连接上的发送失败在新代次里显示「失败」、可以再答；旧连接上被接受的回答在新代次里仍显示「等快照」、仍锁着，直到快照里请求消失（PR 7 时发现，main 上就是这样）。PR 7 照原样搬，没有走 `useHostCommand`：过期结果不再改状态的话，阶段会停在「发送中」、面板一直锁着。按 D9 改要同时定「旧代次里已被接受的回答，换代后能不能再答一次」，属于审批的 UI 响应规则，交给审批机制的后续步骤（§10.14）。**已处理**：审批第 3 步 PR B 定为以 Host 为准，回答改走 `useHostCommand`，换代时清掉回答的状态，请求还在就能再答；两条 D9 差异见 §10.14「回答的代次（审批第 3 步）」。
 - 选目录（新任务草稿的「打开本地文件夹」）和移除项目：Host 已经接受之后（目录已登记、移除已生效），如果读不到已提交视图，界面说这次失败了（「未能打开工作区，请重新选择。」「未能移除项目，请重试。」）；加项目、置顶在同样情况下不算失败（读视图的错误归连接报告）。两种写法的规则不一致（PR 8 时发现，main 上就是这样），PR 8 照原样保留，见 §10.15。要不要统一，是这两个视图的规则。
 - 加项目在途时（`workspace.choose`），任务列表的「添加项目」按钮不禁用，点了什么也不发；输入框的目录选择器在途时是禁用的（PR 8 时发现，main 上就是这样）。按钮要不要禁用是任务列表的规则（PR 10）。
 - 置顶项目失败的原因（Host 的理由、超时的错误文字）写进反馈时没有带安全代次，反馈 store 不保留诊断，哪里都看不到（PR 8 时发现，main 上就是这样）。PR 8 保持不保留，见 §10.15。
