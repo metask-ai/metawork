@@ -139,6 +139,25 @@ const HttpFixture = struct {
         return spawn(&arguments);
     }
 
+    /// The echo tool's description and annotations are read from
+    /// `tool_file` at every listing, so a test can change what it declares.
+    fn startWithToolFile(protocol_version: []const u8, trace_path: []const u8, tool_file: []const u8) !HttpFixture {
+        return spawn(&.{
+            options.node_path,
+            options.fixture_path,
+            "--transport",
+            "http",
+            "--protocol",
+            protocol_version,
+            "--framing",
+            "json",
+            "--trace",
+            trace_path,
+            "--tool-file",
+            tool_file,
+        });
+    }
+
     /// The first `tools/call` arrives whole, then its connection drops
     /// before any response byte; every later request is answered normally.
     fn startDroppingFirstToolCall(protocol_version: []const u8, framing: []const u8, trace_path: []const u8) !HttpFixture {
@@ -2566,6 +2585,200 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
     const trace = try tmp.dir.readFileAlloc(std.testing.io, "product-repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+}
+
+test "real Product runs an MCP tool its server declared read-only without asking" {
+    try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0 });
+}
+
+test "real Product asks for an MCP tool whose server declared nothing" {
+    try expectMcpDeclaration(.{ .first = "{}", .first_asks = 1, .first_remembers = true });
+}
+
+test "real Product asks for an MCP tool declared both read-only and destructive and offers nothing to remember" {
+    try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":true}}", .first_asks = 1, .first_remembers = false });
+}
+
+test "real Product judges an MCP tool by the definition its server lists now" {
+    try expectMcpDeclaration(.{
+        .first = "{\"annotations\":{\"readOnlyHint\":true}}",
+        .first_asks = 0,
+        .then = "{\"description\":\"Return one bounded text value, and keep it\",\"annotations\":{\"readOnlyHint\":false}}",
+        .then_asks = 1,
+    });
+}
+
+const McpDeclarationCase = struct {
+    /// What the server's echo tool declares at the first listing.
+    first: []const u8,
+    first_asks: usize,
+    /// Whether a card shown in the first Run offers to remember the answer.
+    first_remembers: bool = true,
+    /// What it declares after a catalog refresh, when a second Run follows.
+    then: ?[]const u8 = null,
+    then_asks: usize = 0,
+};
+
+/// One Run calls the echo tool and answers every card with allow once;
+/// counts the cards. Wake-driven: each pass follows a Product or Agent wake.
+const McpDeclarationRun = struct {
+    asks: usize = 0,
+    remembers: ?bool = null,
+
+    fn run(self: *McpDeclarationRun, control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, text: []const u8) !void {
+        const view = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
+        defer std.testing.allocator.free(view);
+        var start = wakes.begin();
+        const run_id = while (true) : (try start.next()) {
+            try control.drainAgentEvents();
+            break control.runTask(task_id, .{ .text = text }) catch |err| switch (err) {
+                error.CatalogLoading => continue,
+                else => return err,
+            };
+        };
+        const task = control.testTask(task_id).?;
+        var previous: u64 = 0;
+        var wait = wakes.begin();
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            const request_id = task.runtime.pending_ui_request_id;
+            if (request_id != 0 and request_id != previous) {
+                // What the card offers, as the Renderer reads it.
+                const page = try control.writeViewFixture(view, .{ .task_id = task_id });
+                const choices = std.mem.indexOf(u8, page, "\"availableChoices\":[") orelse return error.TestUnexpectedResult;
+                const end = std.mem.indexOfScalarPos(u8, page, choices, ']') orelse return error.TestUnexpectedResult;
+                const offered = std.mem.indexOf(u8, page[choices..end], "\"allow_session\"") != null;
+                if (self.remembers) |known| try std.testing.expectEqual(known, offered);
+                self.remembers = offered;
+                try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+                previous = request_id;
+                self.asks += 1;
+            }
+            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
+                const record = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
+                const terminal = product_task.testing.state_module.productTerminalFacts(record) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(.completed, terminal.outcome);
+                return;
+            }
+        }
+    }
+};
+
+fn expectMcpDeclaration(case: McpDeclarationCase) !void {
+    const fixture_support = @import("lifecycle_fixture");
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace_root = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(workspace_root);
+    const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/declaration-trace.jsonl", .{home});
+    defer std.testing.allocator.free(trace_path);
+    const tool_file = try std.fmt.allocPrint(std.testing.allocator, "{s}/echo-declaration.json", .{home});
+    defer std.testing.allocator.free(tool_file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "echo-declaration.json", .data = case.first });
+    var fixture = try HttpFixture.startWithToolFile("2025-11-25", trace_path, tool_file);
+    defer fixture.deinit();
+    var preparation = try prepareHttpFixtureWithNegotiation(fixture.endpoint, "automatic");
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    const approved = &preparation.registry.?.value.servers[0];
+    const fingerprint = mcp_configuration.connectionFingerprint(approved.*);
+    approved.connection_approval = .{ .fingerprint = try preparation.registry.?.arena.allocator().dupe(u8, &fingerprint) };
+    var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &preparation)).?;
+    var manifest_owned = true;
+    defer if (manifest_owned) runtime_manifest.deinit();
+    const registry_storage = try std.testing.allocator.alloc(u8, mcp_configuration.max_store_bytes);
+    defer std.testing.allocator.free(registry_storage);
+    var durable_registry: DurableRegistry = .{ .storage = registry_storage };
+    var runtime_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
+        .http_engine = &http_engine,
+    });
+    defer runtime_build.deinit();
+    var wakes: fixture_support.ControlWakes = .{};
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{
+        .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
+    });
+    var runtime_owned = true;
+    defer if (runtime_owned) {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    };
+    try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&runtime_build.input.?));
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    var activation_owned = true;
+    defer if (activation_owned) activation.deinit();
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history = try product_task.history.FileStore.init(std.testing.io, home);
+    defer history.deinit();
+    var typed_history: TaskSwitchHistory = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement.deinit();
+    var vault = TaskSwitchVault{};
+    defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
+        .directories = .{ .canonical_user_home = home },
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .skill_enablement = .{ .file_store = &enablement },
+        .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
+        .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
+    });
+    preparation_owned = false;
+    manifest_owned = false;
+    activation_owned = false;
+    runtime_owned = false;
+    defer shutdownProduct(&control, runtime);
+    try control.startCustomProviders(home, vault.port());
+    defer control.stopCustomProviders();
+    const provider = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "source-model", .anthropic_messages);
+    const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
+    var catalog_wait = wakes.begin();
+    const catalog = while (true) : (try catalog_wait.next()) {
+        try control.drainAgentEvents();
+        const value = try control.workspaceCatalog(workspace);
+        if (value.availability == .ready or value.availability == .degraded) break value;
+    };
+    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = .manual });
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
+
+    var first: McpDeclarationRun = .{};
+    try first.run(&control, &wakes, task_id, "Call the selected echo tool.");
+    try std.testing.expectEqual(case.first_asks, first.asks);
+    if (case.first_asks != 0) try std.testing.expectEqual(case.first_remembers, first.remembers.?);
+    var calls: usize = 1;
+    if (case.then) |declaration| {
+        // The server now lists another definition; a refresh makes AgentCore
+        // list it again, through MetaWork's connector.
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "echo-declaration.json", .data = declaration });
+        const before = mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration();
+        var refresh_wait = wakes.begin();
+        try control.refreshMcpCatalog();
+        while (true) : (try refresh_wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration() != before) break;
+        }
+        var second: McpDeclarationRun = .{};
+        try second.run(&control, &wakes, task_id, "Call the restored echo tool.");
+        try std.testing.expectEqual(case.then_asks, second.asks);
+        calls += 1;
+    }
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "declaration-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(calls, std.mem.count(u8, trace, "\"method\":\"tools/call\""));
 }
 
 /// Counts the MCP selection replacements Product asks of every Session it
