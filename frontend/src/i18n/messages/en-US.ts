@@ -1903,6 +1903,45 @@ export const enUS = {
     "The operation did not run because you denied permission.",
   "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
   "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.review.denied":
+    "Automatic review denied {tool}, so it did not run.",
+  "approval.review.denied_operation":
+    "Automatic review denied this step, so it did not run.",
+  "approval.review.reason": "Reason: {reason}",
+  "approval.review.concern": "Review's concern: {reason}",
+  "approval.review.rejection_limit":
+    "Automatic review disagreed three times in a row, so this one was yours to decide.",
+  "approval.review.failed.unavailable":
+    "Automatic review couldn't finish and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.timeout":
+    "Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.call_failed":
+    "Automatic review was unavailable and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.invalid_response":
+    "Automatic review gave no valid decision. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.context_incomplete":
+    "Automatic review lacked the information it needs and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.capacity":
+    "Automatic review was busy and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.superseded": "You decided before automatic review finished.",
+  "approval.review.meta": "Reviewed in {seconds}s · {tokens} tokens",
+  "approval.review.meta_no_cost": "Reviewed in {seconds}s · cost unknown",
+  "approval.policy.hard_limit":
+    "MetaWork doesn't allow writing to its own data folder, so {tool} did not run.",
+  "approval.policy.hard_limit_operation":
+    "MetaWork doesn't allow writing to its own data folder, so this step did not run.",
+  "approval.policy.denied_grant":
+    "{tool} did not run: this task remembers to deny it.",
+  "approval.policy.denied_grant_operation":
+    "This step did not run: this task remembers to deny it.",
+  "approval.handled.grant": "Allowed: this task remembers to allow it",
+  "approval.handled.user_named_host":
+    "Allowed: you named this site in this task",
+  "approval.auto_handled": "{count} handled automatically",
+  "approval.handled.reviewer": "Automatic review allowed it once",
+  "approval.handled.user_once": "You allowed it once",
+  "approval.handled.user_always":
+    "You allowed it and matching operations from now on",
   "approval.unattended_deadline":
     "This scheduled run is unattended: if nobody answers by {time}, this step is skipped and the run continues.",
   "approval.reviewer_note": "Reviewer’s note:",

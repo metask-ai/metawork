@@ -93,6 +93,7 @@ import {
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
 import { formatRunTimestamp } from "./run-presentation.ts";
+import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
 import {
   copyCodeText,
   copyResponseMarkdown,
@@ -2037,7 +2038,7 @@ const RunExchange = memo(function RunExchange({
       // Once it ends they keep their summaries, failure reasons and review
       // links only.
       const live = presentation.active;
-      return (
+      const process = (
         <RunProcess
           key={entry.identity}
           segment={segment}
@@ -2066,22 +2067,35 @@ const RunExchange = memo(function RunExchange({
           }
         />
       );
+      // The steps the reviewer or MetaWork's rules let through read under
+      // the group that ran them.
+      return entry.handled.length === 0 ? (
+        process
+      ) : (
+        <Fragment key={entry.identity}>
+          {process}
+          <HandledSteps
+            identity={`${entry.identity}:handled`}
+            handled={entry.handled}
+          />
+        </Fragment>
+      );
     }
     if (entry.kind === "permission-denied")
       return (
-        <p
-          className="projection-notice"
-          data-reading-id={entry.identity}
-          role="note"
-        >
-          {entry.unanswered
-            ? entry.toolName
-              ? t("approval.tool_unanswered", { tool: entry.toolName })
-              : t("approval.operation_unanswered")
-            : entry.toolName
-              ? t("approval.tool_not_run", { tool: entry.toolName })
-              : t("approval.operation_not_run")}
-        </p>
+        <DeniedStep
+          key={entry.identity}
+          identity={entry.identity}
+          denial={entry.denial}
+        />
+      );
+    if (entry.kind === "permission-handled")
+      return (
+        <HandledSteps
+          key={entry.identity}
+          identity={entry.identity}
+          handled={entry.handled}
+        />
       );
     if (entry.kind === "pending")
       return (

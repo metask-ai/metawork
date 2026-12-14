@@ -1014,7 +1014,7 @@ test("an unattended scheduled run's card says when its step is skipped; an atten
   }
 });
 
-test("resolved approval history is hidden and only manual denial effects are displayed", () => {
+test("every step that did not run reads on its own line; the reviewed ones that ran fold into one", () => {
   const waiting = run({ phase: "running", terminal: null });
   const records = [
     {
@@ -1081,26 +1081,186 @@ test("resolved approval history is hidden and only manual denial effects are dis
       screen.getAllByRole("note").map((item) => item.textContent),
       locale === "zh-CN"
         ? [
+            // A record kept before reviews were audited: its reason only.
+            "自动审核拒绝了 Bash，本次未执行。理由：Denied by reviewer.",
             "你拒绝了授权，本次 Write 未执行。",
             "你拒绝了授权，本次操作未执行。",
             "没人确认，本次 Bash 已跳过。",
             "没人确认，这一步已跳过。",
           ]
         : [
+            "Automatic review denied Bash, so it did not run.Reason: Denied by reviewer.",
             "Write did not run because you denied permission.",
             "The operation did not run because you denied permission.",
             "Nobody answered, so Bash was skipped.",
             "Nobody answered, so this step was skipped.",
           ],
     );
+    // The reviewer's allow and the person's allow after review ran: one
+    // closed line. A person's own allow and cancelled requests read nowhere.
+    const handled = screen.getByRole("button", {
+      name: locale === "zh-CN" ? "自动处理了 2 项" : "2 handled automatically",
+    });
+    assert.equal(handled.getAttribute("aria-expanded"), "false");
     assert.doesNotMatch(
       view.container.textContent,
-      /审批记录|approval record|(?:Approved|Denied) by reviewer\.|Confirm this operation|could not continue|无法继续/i,
+      /审批记录|approval record|Approved by reviewer\.|Confirm this operation|could not continue|无法继续/i,
     );
     assert.ok(
       !view.container.textContent.includes(
         "permission-arguments-must-not-be-replayed",
       ),
+    );
+    fireEvent.click(handled);
+    const items = within(
+      document.getElementById(handled.getAttribute("aria-controls")),
+    )
+      .getAllByRole("listitem")
+      .map((item) => item.textContent);
+    assert.deepEqual(
+      items,
+      locale === "zh-CN"
+        ? [
+            "Bashpermission-arguments-must-not-be-replayed自动审核允许了这一次理由：Approved by reviewer.",
+            "Bashpermission-arguments-must-not-be-replayed你允许了一次审核意见：Confirm this operation.",
+          ]
+        : [
+            "Bashpermission-arguments-must-not-be-replayedAutomatic review allowed it onceReason: Approved by reviewer.",
+            "Bashpermission-arguments-must-not-be-replayedYou allowed it onceReview's concern: Confirm this operation.",
+          ],
+    );
+    cleanup();
+  }
+});
+
+test("a step's review reads as its record keeps it: reason, time, tokens, and a failure that judged nothing", () => {
+  const waiting = run({ phase: "running", terminal: null });
+  const usage = {
+    input: "900",
+    output: "250",
+    cacheRead: "50",
+    cacheCreation: "0",
+  };
+  const records = [
+    {
+      state: "denied",
+      answeredBy: "reviewer",
+      permission: { toolName: "Write" },
+      reviewReason: "Writes outside the task.",
+      review: {
+        outcome: "deny",
+        cause: null,
+        reason: "Writes outside the task.",
+        durationMs: "3200",
+        usage,
+      },
+    },
+    {
+      state: "denied",
+      answeredBy: "user",
+      permission: { toolName: "Write" },
+      review: {
+        outcome: "failed",
+        cause: "timeout",
+        reason: null,
+        durationMs: "30000",
+        usage: null,
+      },
+    },
+    {
+      state: "denied",
+      answeredBy: "policy",
+      policyBasis: "hard_limit",
+      permission: { toolName: "Write" },
+    },
+    { state: "denied", answeredBy: "policy", policyBasis: "grant" },
+    {
+      state: "allowed_once",
+      answeredBy: "user",
+      review: {
+        outcome: "superseded",
+        cause: null,
+        reason: null,
+        durationMs: "1500",
+        usage: null,
+      },
+    },
+    {
+      state: "allowed_once",
+      answeredBy: "policy",
+      policyBasis: "user_named_host",
+      permission: { toolName: "WebFetch" },
+      detail: '{"url":"https://example.com/a"}',
+    },
+  ].map((record, index) => ({
+    requestId: `request-audit-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    review: null,
+    reviewReason: null,
+    agentRequestId: `agent-audit-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
+  for (const [locale, notes, toggle, items] of [
+    [
+      "en-US",
+      [
+        "Automatic review denied Write, so it did not run.Reason: Writes outside the task.Reviewed in 3.2s · 1.2K tokens",
+        "Write did not run because you denied permission.Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe.Reviewed in 30s · cost unknown",
+        "MetaWork doesn't allow writing to its own data folder, so Write did not run.",
+        "Bash did not run: this task remembers to deny it.",
+      ],
+      "2 handled automatically",
+      [
+        "Bashgit statusYou allowed it onceYou decided before automatic review finished.Reviewed in 1.5s · cost unknown",
+        "WebFetchhttps://example.com/aAllowed: you named this site in this task",
+      ],
+    ],
+    [
+      "zh-CN",
+      [
+        "自动审核拒绝了 Write，本次未执行。理由：Writes outside the task.审核用时 3.2 秒 · 1200 tokens",
+        "你拒绝了授权，本次 Write 未执行。自动审核超时，未作判断，这不代表操作不安全。审核用时 30 秒 · 花费未知",
+        "MetaWork 不允许写入自己的数据目录，本次 Write 未执行。",
+        "按本任务记住的选择，本次 Bash 未执行。",
+      ],
+      "自动处理了 2 项",
+      [
+        "Bashgit status你允许了一次你在自动审核完成前作了决定。审核用时 1.5 秒 · 花费未知",
+        "WebFetchhttps://example.com/a你在本任务里写过这个网站，直接允许",
+      ],
+    ],
+  ]) {
+    render(
+      taskContentElement(
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    assert.deepEqual(
+      screen.getAllByRole("note").map((note) => note.textContent),
+      notes,
+    );
+    const button = screen.getByRole("button", { name: toggle });
+    fireEvent.click(button);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(
+      within(document.getElementById(button.getAttribute("aria-controls")))
+        .getAllByRole("listitem")
+        .map((listItem) => listItem.textContent),
+      items,
     );
     cleanup();
   }

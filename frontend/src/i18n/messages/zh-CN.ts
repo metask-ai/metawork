@@ -1681,6 +1681,40 @@ export const zhCN: Record<MessageId, string> = {
   "approval.operation_not_run": "你拒绝了授权，本次操作未执行。",
   "approval.tool_unanswered": "没人确认，本次 {tool} 已跳过。",
   "approval.operation_unanswered": "没人确认，这一步已跳过。",
+  "approval.review.denied": "自动审核拒绝了 {tool}，本次未执行。",
+  "approval.review.denied_operation": "自动审核拒绝了这一步，本次未执行。",
+  "approval.review.reason": "理由：{reason}",
+  "approval.review.concern": "审核意见：{reason}",
+  "approval.review.rejection_limit":
+    "自动审核已连续三次不同意，这一次交给了你。",
+  "approval.review.failed.unavailable":
+    "自动审核没能完成，未作判断，这不代表操作不安全。",
+  "approval.review.failed.timeout":
+    "自动审核超时，未作判断，这不代表操作不安全。",
+  "approval.review.failed.call_failed":
+    "自动审核当时不可用，未作判断，这不代表操作不安全。",
+  "approval.review.failed.invalid_response":
+    "自动审核没有给出有效结论，这不代表操作不安全。",
+  "approval.review.failed.context_incomplete":
+    "自动审核缺少必要信息，未作判断，这不代表操作不安全。",
+  "approval.review.failed.capacity":
+    "自动审核繁忙，未作判断，这不代表操作不安全。",
+  "approval.review.superseded": "你在自动审核完成前作了决定。",
+  "approval.review.meta": "审核用时 {seconds} 秒 · {tokens} tokens",
+  "approval.review.meta_no_cost": "审核用时 {seconds} 秒 · 花费未知",
+  "approval.policy.hard_limit":
+    "MetaWork 不允许写入自己的数据目录，本次 {tool} 未执行。",
+  "approval.policy.hard_limit_operation":
+    "MetaWork 不允许写入自己的数据目录，这一步未执行。",
+  "approval.policy.denied_grant": "按本任务记住的选择，本次 {tool} 未执行。",
+  "approval.policy.denied_grant_operation":
+    "按本任务记住的选择，这一步未执行。",
+  "approval.handled.grant": "按本任务记住的选择允许",
+  "approval.handled.user_named_host": "你在本任务里写过这个网站，直接允许",
+  "approval.auto_handled": "自动处理了 {count} 项",
+  "approval.handled.reviewer": "自动审核允许了这一次",
+  "approval.handled.user_once": "你允许了一次",
+  "approval.handled.user_always": "你允许了，此后相同的操作直接允许",
   "approval.unattended_deadline":
     "这是无人值守的定时任务：{time} 前没人确认，这一步会被跳过，任务继续。",
   "approval.reviewer_note": "审核意见：",
