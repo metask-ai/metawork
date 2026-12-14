@@ -98,6 +98,9 @@ const vite = await createServer({
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
@@ -4117,14 +4120,10 @@ async function renderReferenceApp(ctx) {
   );
   const checks = [];
   let check = "ready";
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "fileAction",
-    async (target, action) => {
-      checks.push([target, action]);
-      return check;
-    },
-  );
+  ctx.mock.method(FileRequests.prototype, "action", async (target, action) => {
+    checks.push([target, action]);
+    return check;
+  });
   const user = userEvent.setup({ document });
   return {
     fixture,
