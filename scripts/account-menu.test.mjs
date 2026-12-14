@@ -1162,67 +1162,6 @@ test(
   },
 );
 
-test("update entry works signed out in Chinese and never depends on account command availability", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  renderIdentity(
-    { updates: updateAvailable, disabled: true },
-    {
-      state: "signed_out",
-      actions: actions({ login: true }),
-      displayName: "",
-      emailHint: "",
-      phoneHint: "",
-    },
-    "zh-CN",
-  );
-  await user.click(screen.getByRole("button", { name: "查看新版本 0.2.10" }));
-  assert.match(screen.getByRole("dialog").textContent, /新版本 0.2.10 可用/u);
-  assert.equal(
-    screen.getByRole("button", { name: "在浏览器下载" }).disabled,
-    false,
-  );
-});
-
-test("a failed check keeps one sentence and hides the technical detail behind a disclosure", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  renderAboutSettings({ updates: updateFailed });
-  await user.click(screen.getByRole("link", { name: "About", exact: true }));
-  await user.click(screen.getByRole("button", { name: "Check for updates" }));
-  const dialog = await screen.findByRole("dialog", {
-    name: "Check for updates",
-  });
-  assert.match(
-    screen.getByRole("status").textContent,
-    /^Couldn.t check for updates\. Try again later\.$/u,
-  );
-  const details = dialog.querySelector("details.feedback-diagnostics");
-  assert.equal(details.open, false);
-  assert.equal(details.querySelector("summary").textContent, "Check details");
-  assert.equal(details.querySelector("pre"), null);
-  await user.click(details.querySelector("summary"));
-  await waitFor(() => assert.ok(details.querySelector("pre")));
-  const detail = details.querySelector("pre").textContent;
-  assert.match(detail, /Stage: connecting/u);
-  assert.match(detail, /Reason: the secure connection failed/u);
-  assert.match(detail, /Took: a few seconds/u);
-  assert.doesNotMatch(
-    detail,
-    /https?:|\/\/|\d+\.\d+\.\d+\.\d+|authorization|metask|manifest/iu,
-  );
-});
-
-test("a check that did not fail shows no diagnostics entry at all", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  renderAboutSettings({ updates: updateAvailable });
-  await user.click(screen.getByRole("link", { name: "About", exact: true }));
-  await user.click(screen.getByRole("button", { name: "Check for updates" }));
-  const dialog = await screen.findByRole("dialog", {
-    name: "Check for updates",
-  });
-  assert.equal(dialog.querySelector("details.feedback-diagnostics"), null);
-  assert.doesNotMatch(dialog.textContent, /Check details/u);
-});
-
 function avatarTree({
   accountId = "user-1",
   generation = "1",
@@ -1401,4 +1340,65 @@ test("avatar decoding respects the newest choice and cannot cross sign-in or bri
     await finish();
     assert.deepEqual(sources(), []);
   }
+});
+
+test("update entry works signed out in Chinese and never depends on account command availability", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  renderIdentity(
+    { updates: updateAvailable, disabled: true },
+    {
+      state: "signed_out",
+      actions: actions({ login: true }),
+      displayName: "",
+      emailHint: "",
+      phoneHint: "",
+    },
+    "zh-CN",
+  );
+  await user.click(screen.getByRole("button", { name: "查看新版本 0.2.10" }));
+  assert.match(screen.getByRole("dialog").textContent, /新版本 0.2.10 可用/u);
+  assert.equal(
+    screen.getByRole("button", { name: "在浏览器下载" }).disabled,
+    false,
+  );
+});
+
+test("a failed check keeps one sentence and hides the technical detail behind a disclosure", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  renderAboutSettings({ updates: updateFailed });
+  await user.click(screen.getByRole("link", { name: "About", exact: true }));
+  await user.click(screen.getByRole("button", { name: "Check for updates" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "Check for updates",
+  });
+  assert.match(
+    screen.getByRole("status").textContent,
+    /^Couldn.t check for updates\. Try again later\.$/u,
+  );
+  const details = dialog.querySelector("details.feedback-diagnostics");
+  assert.equal(details.open, false);
+  assert.equal(details.querySelector("summary").textContent, "Check details");
+  assert.equal(details.querySelector("pre"), null);
+  await user.click(details.querySelector("summary"));
+  await waitFor(() => assert.ok(details.querySelector("pre")));
+  const detail = details.querySelector("pre").textContent;
+  assert.match(detail, /Stage: connecting/u);
+  assert.match(detail, /Reason: the secure connection failed/u);
+  assert.match(detail, /Took: a few seconds/u);
+  assert.doesNotMatch(
+    detail,
+    /https?:|\/\/|\d+\.\d+\.\d+\.\d+|authorization|metask|manifest/iu,
+  );
+});
+
+test("a check that did not fail shows no diagnostics entry at all", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  renderAboutSettings({ updates: updateAvailable });
+  await user.click(screen.getByRole("link", { name: "About", exact: true }));
+  await user.click(screen.getByRole("button", { name: "Check for updates" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "Check for updates",
+  });
+  assert.equal(dialog.querySelector("details.feedback-diagnostics"), null);
+  assert.doesNotMatch(dialog.textContent, /Check details/u);
 });
