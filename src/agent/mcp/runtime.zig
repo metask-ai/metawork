@@ -244,6 +244,20 @@ pub const Member = struct {
         };
     }
 
+    /// Takes `other`'s observations in place of its own: a member that
+    /// replaces another for the same server and configuration. AgentCore keeps
+    /// the server instance it has for an unchanged configuration, so listings
+    /// keep arriving through `other`'s connector, and a Session that finds
+    /// this member must read what they say. Only before this member's
+    /// connector is handed to AgentCore.
+    fn shareObservations(self: *Member, other: *const Member) void {
+        if (self.observations == other.observations) return;
+        other.observations.retain();
+        self.observations.release();
+        self.observations = other.observations;
+        self.adapter.observations = other.observations;
+    }
+
     /// The concrete transport, for a caller that performs this member's
     /// exchanges on behalf of another process. Valid while the member is.
     pub fn transport(self: *const Member) connector.Transport {
@@ -317,7 +331,12 @@ pub const Servers = struct {
         errdefer self.deinit();
         var tool_count: usize = 0;
         for (ids, 0..) |id, index| {
-            const member = (if (additions) |value| value.find(id) else null) orelse current.find(id) orelse return error.InvalidConfig;
+            const added = if (additions) |value| value.find(id) else null;
+            const member = added orelse current.find(id) orelse return error.InvalidConfig;
+            if (added != null) if (current.find(id)) |previous| {
+                if (std.mem.eql(u8, &previous.expected.configuration_fingerprint, &member.expected.configuration_fingerprint))
+                    member.shareObservations(previous);
+            };
             tool_count = std.math.add(usize, tool_count, member.expected.allowed_tools.len) catch return error.InvalidConfig;
             if (tool_count > wire.MAX_MCP_TOOLS_V1) return error.InvalidConfig;
             for (self.members[0..index]) |previous| {
@@ -607,6 +626,46 @@ test "shared MCP members release old configuration lists without retiring a live
     try std.testing.expect(current.isQuiescent());
     current.deinit();
     try std.testing.expect(transport.deinitialized);
+}
+
+test "a member that replaces another for the same configuration reads and writes the same observed listings" {
+    const Server = struct {
+        fn input(owner: *connector.TransportOwner, fingerprint: u8) ServerInput {
+            return .{
+                .id = "server",
+                .transport_owner = owner,
+                .transport = .stdio,
+                .namespace = "server",
+                .client_name = "MetaWork",
+                .client_version = "1",
+                .timeout_ms = 1000,
+                .configuration_fingerprint = @splat(fingerprint),
+            };
+        }
+    };
+    var transports: [3]FakeTransport = .{ .{}, .{}, .{} };
+    var owners: [3]connector.TransportOwner = undefined;
+    for (&owners, &transports) |*owner, *transport| owner.* = connector.TransportOwner.init(transport.descriptor(), FakeTransport.deinit);
+    var first = try Input.init(std.testing.allocator, 1, &.{Server.input(&owners[0], 1)});
+    defer first.deinit();
+    var current = try first.take();
+    defer current.deinit();
+    const observed = current.memberList()[0].observations;
+    // The same configuration, added again: it shares the table, and so does
+    // its connector, whichever of the two AgentCore keeps using.
+    var same = try Input.init(std.testing.allocator, 2, &.{Server.input(&owners[1], 1)});
+    defer same.deinit();
+    var replaced = try Servers.compose(std.testing.allocator, &current, &same.servers.?, &.{"server"});
+    defer replaced.deinit();
+    try std.testing.expect(replaced.memberList()[0] != current.memberList()[0]);
+    try std.testing.expectEqual(observed, replaced.memberList()[0].observations);
+    try std.testing.expectEqual(observed, replaced.memberList()[0].adapter.observations.?);
+    // Another configuration is another connection: its table starts empty.
+    var changed = try Input.init(std.testing.allocator, 3, &.{Server.input(&owners[2], 2)});
+    defer changed.deinit();
+    var moved = try Servers.compose(std.testing.allocator, &current, &changed.servers.?, &.{"server"});
+    defer moved.deinit();
+    try std.testing.expect(moved.memberList()[0].observations != observed);
 }
 
 test "MCP membership composition rejects duplicate members without consuming the source" {
