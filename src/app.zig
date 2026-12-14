@@ -713,7 +713,10 @@ const App = struct {
                     office_component.reportUnavailable(std.heap.c_allocator, component_management, @embedFile("office_input_lock"), @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds())));
                     break :unavailable null;
                 };
-                if (self.office_component) |*component| component.start();
+                if (self.office_component) |*component| {
+                    control_storage.attachOfficeComponentJobs(component.jobs());
+                    component.start();
+                }
             }
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
@@ -1058,6 +1061,7 @@ const App = struct {
         self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
         if (self.office_component) |*component| {
+            if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
             self.office_component = null;
         }

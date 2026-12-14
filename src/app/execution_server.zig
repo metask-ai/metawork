@@ -868,7 +868,7 @@ fn answerSession(
                 installation,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
-                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice } else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .dependencies_fn = RunEffects.loadOfficeDependencies } else null,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -1435,6 +1435,20 @@ const RunEffects = struct {
         return switch (answer.value) {
             .failed => answer.value,
             .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .capacity } } else .{ .failed = .size_limit },
+        };
+    }
+
+    /// The Host froze the answer when the Run started; it is read back here.
+    fn loadOfficeDependencies(ctx: *anyopaque, allocator: std.mem.Allocator, _: u64) ?contract.load_office_dependencies.Outcome {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        var answer = callBack(self.server, .office_dependencies, self.handle, .{ .run_id = self.run_id }, null) orelse return null;
+        defer answer.deinit();
+        const outcome = answer.value orelse return null;
+        return .{
+            .status = outcome.status,
+            .reason = outcome.reason,
+            .python = if (outcome.python) |path| allocator.dupe(u8, path) catch return null else null,
+            .version = if (outcome.version) |version| allocator.dupe(u8, version) catch return null else null,
         };
     }
 

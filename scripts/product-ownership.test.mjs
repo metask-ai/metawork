@@ -41,8 +41,11 @@ const RATCHET = {
   controlInternalReads: 43,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
-  // (a component: its reentry tripwire and end-of-pass publication).
-  controlFields: 78,
+  // (a component: its reentry tripwire and end-of-pass publication). The
+  // Office request PR added Application's port to the component's jobs (a
+  // component) and the handoff of the requests Runs raise on their tool
+  // callback's thread (a lane) (78 -> 80).
+  controlFields: 80,
   // G1: the Task Port by category: every Task method Control calls is
   // registered in `task_port` (src/product/control/ownership.zig) as a
   // command, a query, a protocol entry or the migration remainder `other`.

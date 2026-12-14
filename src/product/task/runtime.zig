@@ -471,7 +471,8 @@ pub const FileReaderPreparation = struct {
     pub const Credential = owned_task_execution.credential.Source;
     context: *anyopaque,
     workspace_root: []const u8,
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
+    /// The last argument says whether someone can answer the Run.
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const OperationEffects = struct {

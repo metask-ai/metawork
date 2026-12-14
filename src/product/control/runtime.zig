@@ -5,6 +5,7 @@ const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
 const update = @import("metawork_product_update");
 const office_component = @import("metawork_product_office_component");
+const office_handoff = @import("office_handoff.zig");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
@@ -1969,6 +1970,12 @@ pub const Runtime = struct {
     office_python: office_component.Runtime = .{},
     /// When the current installation began, for the state log.
     office_python_started_ms: ?u64 = null,
+    /// Application's port to the component's jobs; null until Application
+    /// attaches its installer, and while it has none.
+    office_jobs: ?office_component.Jobs = null,
+    /// Office requests Runs raised on LoadOfficeDependencies' thread, for
+    /// the main thread to hand to their Tasks.
+    office_handoff: office_handoff.Mailbox = .{},
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
@@ -6190,6 +6197,7 @@ pub const Runtime = struct {
     /// Close admission before any Application shutdown drain can reconcile.
     pub fn beginShutdown(self: *Runtime) void {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
+        self.office_handoff.close(self.io);
         self.updates.stop();
         self.inbox.stop();
         self.file_actions.stopAdmission();
@@ -10854,6 +10862,11 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.updates.stop();
         self.updateChanged();
+    }
+
+    /// Application's installer for the component, or null when it goes.
+    pub fn attachOfficeComponentJobs(self: *Runtime, jobs: ?office_component.Jobs) void {
+        self.office_jobs = jobs;
     }
 
     pub fn officeComponentManagement(self: *Runtime) office_component.Management {
@@ -28344,6 +28357,7 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
 test {
     _ = file_action;
     _ = @import("file_readers.zig");
+    _ = office_handoff;
     _ = @import("ownership.zig");
 }
 

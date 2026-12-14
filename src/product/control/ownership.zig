@@ -55,6 +55,8 @@ const control_fields = [_]Field{
     .{ .name = "updates", .type_name = "update.Runtime", .category = .facade },
     .{ .name = "office_python", .type_name = "office_component.Runtime", .category = .facade },
     .{ .name = "office_python_started_ms", .type_name = "?u64", .category = .aggregate_state },
+    .{ .name = "office_jobs", .type_name = "?office_component.Jobs", .category = .component },
+    .{ .name = "office_handoff", .type_name = "office_handoff.Mailbox", .category = .lane },
     .{ .name = "inbox", .type_name = "inbox.Runtime", .category = .facade },
     .{ .name = "run_clock", .type_name = "runtime.RunClock", .category = .component },
     .{ .name = "run_trace", .type_name = "execution.RunTrace", .category = .component },

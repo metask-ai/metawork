@@ -90,7 +90,13 @@ test "Arguments accept earlier calls and bound every new field" {
     try std.testing.expectError(error.UnknownField, parse("{\"path\":\"a.xlsx\",\"file_path\":\"a.xlsx\"}"));
 }
 pub const Outcome = union(enum) { page: []const u8, failed: Failure };
+/// A Run's Office effects: reading documents, and the managed Python's
+/// state the Run started with.
 pub const Input = struct {
     context: *anyopaque,
     read_fn: *const fn (*anyopaque, std.mem.Allocator, Arguments, *const std.atomic.Value(bool)) Outcome,
+    /// LoadOfficeDependencies for the Run the Session names: its slices are
+    /// allocated with the allocator given. Null where the Run has no answer.
+    dependencies_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64) ?dependencies.Outcome = null,
 };
+const dependencies = @import("load_office_dependencies.zig");
