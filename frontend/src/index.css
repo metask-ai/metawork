@@ -3455,6 +3455,12 @@ button.run-process-tool:hover {
   grid-template-columns: 10px minmax(0, 1fr);
 }
 
+.run-service-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .run-terminal-activity .ai-activity-action {
   min-width: 0;
   grid-column: 2;
@@ -10380,27 +10386,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .composer-context [data-severity] {
   color: var(--ui-content-warning);
 }
-.run-diagnostics {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.run-diagnostics .task-facts {
-  margin: 0;
-}
-.run-diagnostics .task-facts > div {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-  align-items: baseline;
-}
-.run-diagnostics .task-facts .diagnostic-block {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-}
-.run-diagnostics .diagnostic-block dd {
-  text-align: start;
-  white-space: pre-wrap;
-  user-select: text;
-}
 .feedback-dialog {
   display: grid;
   gap: 12px;
@@ -10430,9 +10415,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font-size: 12px;
   white-space: pre-wrap;
   user-select: text;
-}
-.run-diagnostics .feedback-diagnostics {
-  border-top: 1px solid var(--ui-border);
 }
 .task-facts {
   display: grid;

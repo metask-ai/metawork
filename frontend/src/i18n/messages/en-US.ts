@@ -135,54 +135,6 @@ export const enUS = {
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
   "run.model_error.open_models": "Open model settings",
-  "run.model_error.supplemental":
-    "The following model error also occurred. The main reason this request ended is shown above.",
-  "run.model_error.message_hidden":
-    "The model error message was removed for privacy.",
-  "run.model_error.upstream_truncated":
-    "The model service detail was truncated upstream.",
-  "run.model_error.host_redacted":
-    "MetaWork removed sensitive content from this detail.",
-  "run.model_error.host_truncated":
-    "MetaWork shows only part of this detail because it is too long.",
-  "run.model_error.diagnostic_withheld":
-    "Additional technical details are stored on this device and cannot be shown here.",
-  "run.diagnostics.finished": "Finished at",
-  "run.diagnostics.unrecorded": "Not recorded",
-  "run.diagnostics.message": "Service message",
-  "run.diagnostics.http": "HTTP status",
-  "run.diagnostics.note": "Note",
-  "run.diagnostics.line": "{label}: {value}",
-  "run.diagnostics.copy": "Copy diagnostics",
-  "run.diagnostics.technical": "Technical details",
-  "run.model_error.kind.authentication": "Authentication",
-  "run.model_error.kind.permission": "Permission",
-  "run.model_error.kind.payment_required": "Payment",
-  "run.model_error.kind.not_found": "Not found",
-  "run.model_error.kind.invalid_request": "Invalid request",
-  "run.model_error.kind.context_window": "Context limit",
-  "run.model_error.kind.rate_limited": "Rate limit",
-  "run.model_error.kind.overloaded": "Busy",
-  "run.model_error.kind.server_error": "Server error",
-  "run.model_error.kind.timeout": "Timeout",
-  "run.model_error.kind.connection": "Connection",
-  "run.model_error.kind.stream_interrupted": "Stream interrupted",
-  "run.model_error.kind.output_limit": "Output limit",
-  "run.model_error.kind.unknown": "Unknown",
-  "run.model_error.category_label": "Error category",
-  "run.model_error.code": "Service error code",
-  "run.model_error.type": "Service error type",
-  "run.model_error.requestId": "Service request ID",
-  "run.model_error.attempts": "Attempts for this request",
-  "run.model_error.retry_label": "Trying the request again",
-  "run.model_error.retry.retryable":
-    "Another request may work. This does not mean earlier tool actions can safely be repeated.",
-  "run.model_error.retry.not_retryable":
-    "Sending the same request unchanged is unlikely to help.",
-  "run.model_error.retry.unknown":
-    "It is unknown whether resending this request would help.",
-  "run.model_error.retry_after": "Suggested retry delay",
-  "run.model_error.empty": "(empty)",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
 
@@ -1613,11 +1565,8 @@ export const enUS = {
     "No response was generated. You can try again later.",
   "run.provider_failure.partial_impact":
     "The response stopped before it was complete.",
-  "run.provider_failure.diagnostic_withheld":
-    "Additional technical details are stored on this device and cannot be shown here.",
   "run.provider_failure.review_tool_effects":
     "Review the earlier execution records before sending again.",
-  "run.view_diagnostics": "View run details",
   "slash.title": "Composer actions",
   "slash.group.commands": "Commands",
   "slash.group.skills": "Skills",
@@ -1785,10 +1734,6 @@ export const enUS = {
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
   "inspector.needs_attention": "Needs your attention",
-  "inspector.diagnostic_code": "Error identifier",
-  "inspector.diagnostic_run": "Run ID",
-  "inspector.diagnostic_model": "Model for this run",
-  "inspector.diagnostic_protocol": "Execution protocol",
   "inspector.work_process": "Work process",
   "inspector.tool.running": "In progress",
   "inspector.tool.completed": "Completed",

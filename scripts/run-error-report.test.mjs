@@ -388,18 +388,26 @@ test("unchecking the conversation lets the user send an error without text or a 
   assert.equal(report.automatic, undefined);
 });
 
-test("run details also preselect the conversation and allow sending just a description", async (ctx) => {
+test("the Run menu opens feedback directly with its conversation preselected", async (ctx) => {
   const app = await renderApp(ctx);
   await app.open("Failed task");
   await waitFor(() => assert.equal(app.sent.length, 1));
   await app.user.click(screen.getByRole("button", { name: "Run actions" }));
-  await app.user.click(
-    await screen.findByRole("menuitem", { name: "View run details" }),
+  const report = await screen.findByRole("menuitem", {
+    name: "Report this error",
+  });
+  assert.equal(
+    screen.queryByRole("menuitem", { name: "View run details" }),
+    null,
   );
-  await app.user.click(
-    await screen.findByRole("button", { name: "Report this error" }),
-  );
+  await app.user.click(report);
   const dialog = await screen.findByRole("dialog", { name: "Report an error" });
+  assert.equal(app.sent.length, 1);
+  assert.ok(
+    within(dialog).getByText(
+      translate("en-US", "run.model_error.category.invalid_request"),
+    ),
+  );
   assert.equal(
     dialog.textContent.includes(translate("en-US", "report.privacy_note")),
     true,
