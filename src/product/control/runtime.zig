@@ -9,6 +9,7 @@ const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
+const lifecycle_sync = @import("lifecycle.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
 const lifecycle = @import("metawork_agent_contract");
@@ -4090,7 +4091,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+    pub fn syncSkillCatalogsNoFail(self: *Runtime) bool {
         if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
             if (self.skillScopeReadable(.composer, reader.scope))
                 self.skill.requestObservedReconciliation(reader.scope);
@@ -4104,7 +4105,7 @@ pub const Runtime = struct {
 
     /// Runs only after Task/Session publication; prepared Schedule workspaces
     /// never acquire a catalog or a job and keep required durable admission.
-    fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
+    pub fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
         if (self.shutting_down) return false;
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
@@ -4165,7 +4166,7 @@ pub const Runtime = struct {
     pub const SkillReader = enum { composer, management };
     pub const SkillReadScope = skill_runtime.ManagementScope;
 
-    fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
+    pub fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
         for (self.skill_readers) |reader| if (reader) |active| {
             if (active.scope.eql(scope)) return;
         };
@@ -4545,7 +4546,7 @@ pub const Runtime = struct {
         self.markTaskMcpRunStarting(task_id);
     }
 
-    fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
+    pub fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
         const mcp = if (self.mcp) |*value| value else return false;
         return mcp.syncTaskRuns(.{ .context = self, .running_fn = taskRunInProgress });
     }
@@ -6401,7 +6402,7 @@ pub const Runtime = struct {
     /// Schedule and handed to Task by value: an unattended wait ends then at
     /// the latest, which its card shows. Display only, so memory pressure
     /// leaves the cards with the two-hour limit alone.
-    fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
+    pub fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
         self.plan_dues.clearRetainingCapacity();
         const capacity = self.limits.max_scheduled_tasks;
         self.schedule_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
@@ -6411,7 +6412,7 @@ pub const Runtime = struct {
         return self.plan_dues.items;
     }
 
-    fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+    pub fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
         const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
@@ -6541,7 +6542,7 @@ pub const Runtime = struct {
         return workspace.epoch == identity.workspace_epoch and workspace.authorization == .available;
     }
 
-    fn syncPermissionReviews(self: *Runtime) void {
+    pub fn syncPermissionReviews(self: *Runtime) void {
         defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
             self.history_writer.commitProjection();
             self.bumpRevision();
@@ -6705,177 +6706,37 @@ pub const Runtime = struct {
         return self.checkpoint_store_health.load(.acquire);
     }
 
-    /// Reconciles worker-owned lifecycle state into the main-thread product
-    /// projection, then schedules/reaps independently owned permission reviews.
     // guard: reentry-root
     pub fn syncLifecycle(self: *Runtime) void {
-        self.syncLifecycleWithScheduleTimer(false);
+        return lifecycle_sync.syncLifecycle(self);
     }
 
     // guard: reentry-root
     fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
-        const mcp_refresh_needed = self.syncLifecycleFactsWithScheduleTimer(timer_elapsed);
-        self.advanceTaskInputs();
-        self.history_writer.flushProjection();
-        self.syncPermissionReviews();
-        // A request the reviewer just handed to a person waits on one from
-        // now: its clock starts here, not on whatever wakes the next pass.
-        if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
-        self.rearmUnattendedWaitTimerNoFail();
-        self.retireQuiescentCredentials();
-        if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        return lifecycle_sync.syncLifecycleWithScheduleTimer(self, timer_elapsed);
     }
 
-    /// Lifecycle facts alone never accept or start a reviewer decision. The
-    /// manual-response entry point uses this before Task's acceptance boundary.
     // guard: reentry-root
     fn syncLifecycleFacts(self: *Runtime) bool {
-        return self.syncLifecycleFactsWithScheduleTimer(false);
-    }
-
-    // guard: reentry-root
-    fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) bool {
-        self.scrubPublishedTerminalData();
-        var changed = self.syncSkillCatalogsNoFail();
-        changed = self.commitMcpRefreshJobNoFail() or changed;
-        changed = self.syncMcpHealthNoFail() or changed;
-        // A completed history writer can confirm a restore candidate. Consume
-        // it before Task reconciliation so this wake also installs/rejects the
-        // candidate; snapshot reads never supply another lifecycle turn.
-        changed = self.history_writer.syncApproval() or changed;
-        // Restore attempts whose jobs finished settle first, so this wake
-        // also installs or rejects their candidates.
-        var recovery = task_driver.driveRecovery(self);
-        // One Account sample serves this pass's plan due times, reconcile
-        // and timer alike.
-        const schedule_authority = self.scheduleAuthority();
-        const task_sync = self.task_runtime.reconcileLifecycle(.{
-            .now_ms = self.run_clock.now(),
-            .now_unix_ms = self.run_clock.nowUnixMs(),
-            .successor_due = self.successor_due_tasks.items,
-            .plan_dues = self.collectPlanDues(schedule_authority.binding()),
-            .events = self.eventDrainStatus(),
-            .join_rebind_closes = self.shutting_down and self.executor_shutdown,
-            .max_title_bytes = self.limits.max_task_title_bytes,
-            .text = self.taskRuntimeTextProjection(),
-            .release = self.taskRuntimeReleaseEffects(),
-            .checkpoint = self.taskRuntimeCheckpointEffects(),
-            .notifier = .{
-                .context = self.change_notifier.context,
-                .notify_fn = self.change_notifier.wake,
-            },
-        });
-        // A rebind's settled close lets its restore go on in this turn.
-        if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
-        changed = task_sync.changed or recovery.changed or changed;
-        self.successor_due_tasks.clearRetainingCapacity();
-        // A member only an ended Run kept can now be released.
-        changed = self.syncMcpTaskRunsNoFail() or changed;
-        changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
-        // Reconciled Task facts can in turn unblock an approval transition.
-        changed = self.history_writer.syncApproval() or changed;
-        var durable_changed = task_sync.durable_changed or recovery.durable_changed;
-        if (self.finalizeWorkspaceRemovalsNoFail()) {
-            changed = true;
-            durable_changed = true;
-        }
-        var pending_continuations = self.task_runtime.continuations(false);
-        while (pending_continuations.next()) |task_id| {
-            if (self.schedule.hasPendingSubmittedOccurrence(task_id)) self.task_runtime.gateScheduledContinuation(task_id);
-        }
-        if (self.schedule.reconcileNoFail(
-            schedule_authority.binding(),
-            self.scheduleRedaction(),
-            self.scheduleTaskEffects(),
-        )) changed = true;
-        var gated_continuations = self.task_runtime.continuations(true);
-        while (gated_continuations.next()) |task_id| {
-            changed = self.task_runtime.settleScheduledContinuation(task_id, scheduleContinuationConfirmation(&self.schedule, task_id)) or changed;
-        }
-        if (durable_changed) self.history_writer.noteDurableChange();
-        if (self.task_runtime.syncDeletions(
-            self.checkpoint_store_health.load(.acquire) != .unavailable,
-            self.taskRuntimeDeletionEffects(),
-        ).changed) changed = true;
-        const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
-            !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
-        if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
-            self.schedule.onTimer(
-                schedule_authority.binding(),
-                self.scheduleRedaction(),
-                self.scheduleTaskEffects(),
-            );
-        }
-        if (self.schedule.takeChanged()) changed = true;
-        // Every owner's facts have settled by here, so each observation is of
-        // a published state: a Run that is terminal stays terminal, and the
-        // scheduled-task notifications for this wake have already gone out.
-        self.task_runtime.notifyRunAttention(
-            self.run_notifier,
-            &self.schedule,
-            scheduleOwnsTerminalNotification,
-        );
-        self.rearmUnattendedWaitTimerNoFail();
-        // Required history commits get this wake before an opportunistic projection.
-        // A confirmed full snapshot already includes the ordinary lifecycle facts.
-        if (durable_changed and self.history_writer.dirty) self.history_writer.commitProjection();
-        for (0..self.skill.catalogScopeCount()) |index| {
-            if (self.skill.retainedScopeAt(index)) |scope| self.releaseUnusedSkillScope(scope);
-        }
-        self.history_writer.flushProjection();
-        if (changed) self.bumpRevision();
-        return task_sync.mcp_refresh_needed or recovery.mcp_refresh_needed;
-    }
-
-    fn scheduleOwnsTerminalNotification(context: *const anyopaque, task_id: u64) bool {
-        const schedule: *const product_schedule.Runtime = @ptrCast(@alignCast(context));
-        return schedule.ownsTerminalNotification(task_id);
-    }
-
-    fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtime, task_id: u64) task_runtime.Runtime.ScheduleConfirmation {
-        return switch (schedule.continuationConfirmation(task_id)) {
-            .confirmed => .confirmed,
-            .pending => .pending,
-            .failed => .failed,
-        };
+        return lifecycle_sync.syncLifecycleFacts(self);
     }
 
     // guard: reentry-root
     fn advanceTaskInputs(self: *Runtime) void {
-        defer self.reapTaskInputResources();
-        task_driver.drive(self);
+        return lifecycle_sync.advanceTaskInputs(self);
     }
 
     fn reapTaskInputResources(self: *Runtime) void {
-        while (self.task_runtime.takeInputResourceSettlement()) |settlement|
-            self.settleTaskInputResource(settlement.task_id, settlement.resource_id, settlement.disposition);
-        self.pruneInputRetries();
+        return lifecycle_sync.reapTaskInputResources(self);
     }
 
     fn pruneInputRetries(self: *Runtime) void {
-        var changed = false;
-        var cursor: task_runtime.Runtime.RetryCursor = .{};
-        while (self.task_runtime.nextRetryAttachment(&cursor)) |kept| {
-            if (self.attachments.hasRetryInput(kept.resource_id, kept.task_id)) continue;
-            changed = self.task_runtime.dropRetryInput(kept.task_id, kept.resource_id, self.taskRuntimeReleaseEffects()) or changed;
-        }
-        if (changed) self.bumpRevision();
+        return lifecycle_sync.pruneInputRetries(self);
     }
 
     fn discardRetryAttachment(context: *anyopaque, task_id: u64, resource_id: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.attachments.discardRetryInput(resource_id, task_id);
-    }
-
-    fn settleTaskInputResource(self: *Runtime, task_id: u64, resource_id: u64, disposition: task_runtime.Runtime.InputResourceDisposition) void {
-        if (disposition == .retain_for_retry) {
-            _ = self.attachments.retainTaskInputForRetry(resource_id, task_id, disposition.retain_for_retry);
-            return;
-        }
-        self.attachments.settleTaskInput(resource_id, task_id, disposition == .keep_original) catch |err| switch (err) {
-            error.CleanupFailed => self.bumpRevision(),
-            else => @panic("Task attachment ownership invariant violated"),
-        };
     }
 
     /// Consumes the canonical Agent event stream and owns the complete product
@@ -7040,7 +6901,7 @@ pub const Runtime = struct {
         _ = self.task_runtime.markTerminalRunsBeforeEventDrain();
     }
 
-    fn scrubPublishedTerminalData(self: *Runtime) void {
+    pub fn scrubPublishedTerminalData(self: *Runtime) void {
         self.task_runtime.scrubPublishedTerminalData(self, redactTerminalText);
     }
 
@@ -7085,7 +6946,7 @@ pub const Runtime = struct {
         if (self.sanitizeMcpInstallation(learned)) self.publishMcpRuntimeChanges();
     }
 
-    fn syncMcpHealthNoFail(self: *Runtime) bool {
+    pub fn syncMcpHealthNoFail(self: *Runtime) bool {
         const runtime = if (self.mcp) |*value| value else return false;
         var changed = runtime.takeInstallation(self.io);
         changed = self.sanitizeMcpInstallation(null) or changed;
@@ -7709,7 +7570,7 @@ pub const Runtime = struct {
         self.finalizeTerminalRunsAfterDrain(self.eventDrainStatus());
     }
 
-    fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
+    pub fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
         return .{ .context = self.agent_runtime, .pending_fn = pendingAgentEvents };
     }
 
@@ -8774,11 +8635,11 @@ pub const Runtime = struct {
     /// the timer it arms and the projection it writes see the same
     /// authorization. A run then meets the Task's own admission, which reads
     /// the Account again.
-    const ScheduleAuthority = struct {
+    pub const ScheduleAuthority = struct {
         control: *Runtime,
         use: ?account_contract.Authorization.Use,
 
-        fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
+        pub fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
             return .{
                 .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted(),
                 .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
@@ -8793,7 +8654,7 @@ pub const Runtime = struct {
         }
     };
 
-    fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
+    pub fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
         return .{ .control = self, .use = self.metaskUse() };
     }
 
@@ -8835,7 +8696,7 @@ pub const Runtime = struct {
         if (candidate.input().target.protocol != input.protocol) return error.ExecutionGenerationMismatch;
     }
 
-    fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
+    pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
         return .{
             .context = self,
             .has_active_fn = scheduleTaskHasActive,
@@ -8962,7 +8823,7 @@ pub const Runtime = struct {
         } };
     }
 
-    fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
+    pub fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
         return .{
             .context = self,
             .redact_fn = redactScheduleProjection,
@@ -9401,7 +9262,7 @@ pub const Runtime = struct {
         self.projection_bytes -= bytes;
     }
 
-    fn taskRuntimeTextProjection(self: *Runtime) task_runtime.TextProjection {
+    pub fn taskRuntimeTextProjection(self: *Runtime) task_runtime.TextProjection {
         return .{
             .context = self,
             .project_fn = projectTaskRuntimeText,
@@ -9443,7 +9304,7 @@ pub const Runtime = struct {
         if (self.checkpoint_store) |store| store.delete(identity);
     }
 
-    fn taskRuntimeCheckpointEffects(self: *Runtime) task_runtime.CheckpointEffects {
+    pub fn taskRuntimeCheckpointEffects(self: *Runtime) task_runtime.CheckpointEffects {
         return .{
             .context = self,
             .commit_fn = commitTaskRuntimeCheckpoint,
@@ -9528,7 +9389,7 @@ pub const Runtime = struct {
         if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
     }
 
-    fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
+    pub fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
         return .{
             .context = self,
             .release_session_fn = releaseTaskRuntimeSession,
@@ -9749,7 +9610,7 @@ pub const Runtime = struct {
         self.projection_bytes -= bytes;
     }
 
-    fn taskRuntimeReleaseEffects(self: *Runtime) task_runtime.ReleaseEffects {
+    pub fn taskRuntimeReleaseEffects(self: *Runtime) task_runtime.ReleaseEffects {
         return .{
             .context = self,
             .prepare_credential_release_fn = prepareTaskRuntimeCredentialRelease,
@@ -9898,7 +9759,7 @@ pub const Runtime = struct {
         self.publishSkillManagementChanges(previous_health);
     }
 
-    fn commitMcpRefreshJobNoFail(self: *Runtime) bool {
+    pub fn commitMcpRefreshJobNoFail(self: *Runtime) bool {
         const runtime = if (self.mcp) |*value| value else return false;
         const changed = runtime.syncRefreshJob();
         return runtime.syncFreshness() or changed;
@@ -9911,7 +9772,7 @@ pub const Runtime = struct {
     /// Completes the second phase of Workspace removal only after every Task
     /// Session in that Workspace has reached a stable terminal owner state.
     /// A close failure restores admission so the user can retry explicitly.
-    fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
+    pub fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
             const workspace = self.workspace.factsAt(index) orelse continue;
@@ -10908,7 +10769,7 @@ pub const Runtime = struct {
         self.retireProjectionCredential(token);
     }
 
-    fn retireQuiescentCredentials(self: *Runtime) void {
+    pub fn retireQuiescentCredentials(self: *Runtime) void {
         self.task_runtime.retireQuiescentCredentials(self.taskRuntimeReleaseEffects(), taskHasPendingReview);
     }
 
