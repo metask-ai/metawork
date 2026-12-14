@@ -907,6 +907,26 @@ test("Models exposes a model list and Add model action instead of a Provider dir
   assert.ok(screen.getByRole("button", { name: "Add model" }));
 });
 
+test("switching vendors replaces the suggested IDs and preserves MiniMax casing", async () => {
+  const user = userEvent.setup({ document });
+  renderModelSettings();
+  await user.click(screen.getByRole("button", { name: "Add model" }));
+  const dialog = await chooseModelSource(user, "MiniMax");
+  const suggestions = () =>
+    presetSuggestions(
+      within(dialog).getByRole("combobox", { name: "Model ID" }),
+    );
+  assert.deepEqual(suggestions().slice(0, 3), [
+    "MiniMax-M4",
+    "MiniMax-M4-Highspeed",
+    "MiniMax-Internal-Model",
+  ]);
+  await chooseModelSource(user, "智谱 GLM");
+  assert.equal(suggestions()[0], "glm-5.4");
+  assert.ok(suggestions().includes("glm-5.3-flashx-legal"));
+  assert.ok(!suggestions().includes("MiniMax-M4"));
+});
+
 test("Add model uses the Host recipe and saves the first model with its official connection", async () => {
   const user = userEvent.setup({ document });
   const submitted = [];
@@ -996,8 +1016,8 @@ test("Add model uses the Host recipe and saves the first model with its official
 
   await user.type(within(dialog).getByLabelText("API key"), "official-secret");
   const modelId = within(dialog).getByRole("combobox", { name: "Model ID" });
-  assert.deepEqual(presetSuggestions(modelId), ["hy4", "hy4-preview", "hy3"]);
-  await user.type(modelId, "hy4");
+  assert.deepEqual(presetSuggestions(modelId), ["hy4", "hy4-flash", "hy3"]);
+  await user.type(modelId, "hy4-flash");
   await user.click(
     within(dialog).getByRole("button", { name: "Save", exact: true }),
   );
@@ -1006,7 +1026,7 @@ test("Add model uses the Host recipe and saves the first model with its official
       providerId: "hunyuan",
       baseUrl: "https://tokenhub.tencentmaas.com/v1",
       apiKey: "official-secret",
-      model: { id: "hy4", metadata: emptyModelMetadata() },
+      model: { id: "hy4-flash", metadata: emptyModelMetadata() },
     },
   ]);
   assert.equal(within(dialog).getByLabelText("API key").value, "");
