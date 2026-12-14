@@ -55,7 +55,10 @@ const RATCHET = {
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval
-  // callbacks (21 -> 14) and the scheduled launch decides no renewal (14 -> 13).
+  // callbacks (21 -> 14). The scheduled launch's renewal and its failure
+  // accounting became one Task method, so their two paths became one
+  // (14 -> 13): the launch still changes Task inside Schedule's transaction,
+  // under `schedule_launch`, until PR 5.
   g4ExceptionPaths: 13,
 };
 
