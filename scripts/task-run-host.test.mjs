@@ -308,6 +308,8 @@ async function renderApp(ctx, { setup = () => {}, receipts = () => false }) {
     publish,
     connect,
     named,
+    /** The view scope the App last gave the connection. */
+    scope: () => connection().scope,
     /** Settles the answer to the latest command of `name` with `value`. */
     answer: (name, value) =>
       act(async () => {
@@ -702,4 +704,50 @@ test("a Session close retry answered in a newer generation reads no view", async
   await app.answer(command.retrySessionClose, { accepted: false });
   assert.equal(app.refreshes.length, views);
   assert.equal(notices(t("input.session_close_failed")), 0);
+});
+
+// What the Run's move carries that no test above went through: the
+// remount of TaskContent, and the Composer's earlier files.
+
+/** Task 3 with twelve finished Runs; a page shows the last four. */
+function longTask(task) {
+  task.runs = Array.from({ length: 12 }, (_, index) =>
+    finishedRun({
+      id: String(index + 1),
+      input: {
+        kind: "text",
+        text: `History input ${index + 1}`,
+        redacted: false,
+      },
+    }),
+  );
+}
+
+test("a new history epoch closes a message edit being written", async (ctx) => {
+  const app = await renderApp(ctx, { setup: editableTask });
+  fireEvent.click(await screen.findByRole("button", { name: t("input.edit") }));
+  await screen.findByRole("textbox", { name: t("input.edit") });
+  app.snapshot.historyEpoch = "2";
+  await app.publish();
+  await screen.findByRole("button", { name: t("input.edit") });
+  assertNotShown(
+    screen.queryByRole("textbox", { name: t("input.edit") }),
+    "the edit being written",
+  );
+});
+
+test("the Composer's file picker loads earlier files through the Run's history", async (ctx) => {
+  const app = await renderApp(ctx, { setup: longTask });
+  await screen.findByText("History input 12");
+  assert.equal(app.scope().beforeRunId, null);
+  fireEvent.click(screen.getByRole("button", { name: t("composer.add") }));
+  fireEvent.click(
+    await screen.findByRole("menuitem", {
+      name: t("composer.reference_files"),
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("composer.older_files") }),
+  );
+  await waitFor(() => assert.ok(app.scope().beforeRunId !== null));
 });

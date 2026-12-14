@@ -299,6 +299,11 @@ export function useTaskRun(input: TaskRunInput) {
    * text is that run's own recorded input as the user edited it; Product
    * knows which conversation position it belongs to, so nothing is sent from
    * here but the run it replaces.
+   *
+   * Its answer is not ended by a new generation, unlike the commands above:
+   * the Host drops the queued messages as it accepts the edit, so an
+   * acceptance that arrives after a reconnection still gives their text back
+   * to the draft, or the person loses what they wrote (plan §10.19.3).
    */
   async function editRunInput(taskId: string, runId: string, text: string) {
     const key = `input-edit:${taskId}:${runId}`;
