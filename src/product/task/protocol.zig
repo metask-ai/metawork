@@ -125,6 +125,8 @@ pub const TaskFacts = struct {
     workspace: WorkspaceRun,
     /// The history writer cannot take this Task's work now.
     history_blocked: bool,
+    /// MCP is applying its configuration, or holds restores back for it.
+    mcp_applying: bool = false,
     /// The history writer lets a Session be detached for a checkpoint now.
     checkpoint_detach_open: bool,
     /// The Skill catalog of the Task's Workspace, as Skill answers it.
@@ -242,6 +244,10 @@ pub const Persist = enum {
     /// a candidate's binding. Its outcome when unknown is frozen until a
     /// readback decides it (§1.5, `restore_adoption`).
     restore_adoption,
+    /// An approval change's confirmed write of its baseline or its new
+    /// mode, captured by the writer and queued by Task on its approval lane.
+    /// Its outcome when unknown is frozen until a readback decides it (§1.5).
+    approval_confirmation,
 };
 
 pub const RestoreRequest = union(enum) {

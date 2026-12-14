@@ -30,13 +30,15 @@ const fixtures = "build_support/product_ownership";
 const RATCHET = {
   // G3: function types in Task code outside registered capabilities. PR 2a
   // removed the input queue's seven callback fields and its four parameter
-  // callbacks (57 -> 46).
-  taskCallbacks: 39,
+  // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
+  taskCallbacks: 30,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 192,
+  taskMethodsCalledByControl: 187,
   // G5: lines where Control production code reads an aggregate's own field
-  // or a record nested in what a Task query returned.
-  controlInternalReads: 61,
+  // or a record nested in what a Task query returned. PR 3: Task's model
+  // facts are Models' own terms and Models answers the route, so the
+  // binding's fields and the four protocol comparisons are gone (61 -> 43).
+  controlInternalReads: 43,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication).
@@ -47,15 +49,17 @@ const RATCHET = {
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
   portCommands: 26,
-  portQueries: 89,
+  portQueries: 88,
   portProtocol: 9,
-  portOther: 68,
+  portOther: 64,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
-  // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; the approval callback's restore
-  // publishes the Schedule changes its credential made before it returns,
-  // as before PR 2b (PR 3 removes the approval callbacks).
-  g4ExceptionPaths: 21,
+  // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval
+  // callbacks (21 -> 14). The scheduled launch's renewal and its failure
+  // accounting became one Task method, so their two paths became one
+  // (14 -> 13): the launch still changes Task inside Schedule's transaction,
+  // under `schedule_launch`, until PR 5.
+  g4ExceptionPaths: 13,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -67,11 +71,8 @@ const G4_EXCEPTIONS = {
   // steps.
   scheduleTaskLaunch: "schedule_launch",
   // Callbacks Task's own effects lend to Control and Control runs into Task
-  // again (the Task -> Control -> Task chains, §2.4). Approval effects: PR 3.
-  startApprovalRecovery: "approval_callbacks",
-  retireRecoveryCheckpoint: "approval_callbacks",
-  // Release effects, and Workspace removal releasing a Task's Session:
-  // PR 4 (S8).
+  // again (the Task -> Control -> Task chains, §2.4): release effects, and
+  // Workspace removal releasing a Task's Session. PR 4 (S8).
   releaseTaskRuntimeSession: "release_callbacks",
   redactTaskRuntimeProducts: "release_callbacks",
   prepareTaskRuntimeCredentialRelease: "release_callbacks",
@@ -274,7 +275,6 @@ const TASK_EXPORTS = [
   "approval_capacity",
   "ApprovalExecutor",
   "ApprovalNotifier",
-  "ApprovalRecoveryOutcome",
   "ApprovalFailureReason",
   "PermissionInteraction",
   "McpAuthority",
@@ -544,9 +544,11 @@ test("Control keeps to its counted Task methods, fields and reads (G1, G5, G8)",
   );
   assertRatchet("controlInternalReads", reads.length, describe(reads));
   // The bypass the old name-based guard missed (CR:8853 at 9ec33f29): Control
-  // compares an installed binding's protocol. It must be one of the reads.
+  // compared an installed binding's protocol. PR 3 took the binding's fields
+  // out of Task's model facts; the G5 fixture above still proves such a read
+  // is caught however it is written.
   assert.ok(
-    reads.some(
+    !reads.some(
       (read) =>
         read.file === runtime &&
         read.detail.startsWith("reads .protocol nested"),

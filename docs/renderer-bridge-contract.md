@@ -111,7 +111,7 @@ Host-only command 精确为 `metawork.workspaces.chooseAutomaticRoot`、`metawor
 
 `metawork.tasks.create` 必须提交非空 `modelSelection = { targetModelRef: { sourceId, modelId }, expectedSourceGeneration, expectedCatalogGeneration }`；generation 是非零 canonical decimal u64。删除 expectedExecutionGeneration、默认 expectedSelectionRevision 与 null 选择 shape。Host 校验具体来源、目录 membership、协议与 credential，建立 Task-owned 配置，不消费起始偏好作为执行 authority。
 
-每个 Task 根对象必须发布 Host-owned `modelSelectionAvailability`，精确取 `available | catalog_loading | catalog_unavailable | task_unavailable`。Product Control 根据 Task 生命周期与各来源 Models catalog 的跨 owner 事实一次性计算；`task_unavailable` 表示 Task 历史只读、归档、删除、关闭或 Host 退出所造成的不可编辑状态。detached attachment 与 Custom Provider 来源不撤销 Task 的模型选择能力。Renderer 只消费该枚举决定菜单可编辑、暂时禁用或只读及其原因，不得再比较根 `models`、`newTaskAdmission` 与 Task 字段重建 authority。缺失、已退休或未知值属于 snapshot contract failure。
+每个 Task 根对象必须发布 Host-owned `modelSelectionAvailability`，精确取 `available | catalog_loading | catalog_unavailable | task_unavailable`。Product Control 根据 Task 生命周期与各来源 Models catalog 的跨 owner 事实一次性计算；意图在 Metask 上、Account 已就绪而 Metask 目录尚未建立时为 `catalog_loading`；`task_unavailable` 表示 Task 历史只读、归档、删除、关闭或 Host 退出所造成的不可编辑状态。detached attachment 与 Custom Provider 来源不撤销 Task 的模型选择能力。Renderer 只消费该枚举决定菜单可编辑、暂时禁用或只读及其原因，不得再比较根 `models`、`newTaskAdmission` 与 Task 字段重建 authority。缺失、已退休或未知值属于 snapshot contract failure。
 
 每个 Task snapshot 必须发布 `modelIntent: null | { modelRef: { sourceId, modelId }, selectionRevision, state }`。非空时 revision 为非零 canonical decimal u64；`state = committed | outcome_unknown`。前者是已保存的 Task 意图，后者是等待 canonical 读回的精确候选，不表示选择成功，也不能接纳新 Run。该字段不包含 credential、endpoint 或连接句柄，可以与实际 `binding.model`、历史 Run 和 global default 不同，也允许目标暂时离开目录。旧记录缺少可证明的完整来源时发布 null；Renderer 不猜测来源或拒绝这类合法历史。
 
@@ -209,7 +209,7 @@ Skill catalog 的每个候选必填 `skillPolicyKey`，来自 Core 的逻辑策�
 
 `metawork.tasks.retryInput` 精确接收 `{ taskId, originalOperationId, operationId }`。Host 只以该 Task 的未执行失败提交及其进程内保留输入为源，返回普通发送接收结果。原提交已转交时返回已接收的新 `operationId`；响应未知时按操作 ID 查回既有快照回执。`metawork.tasks.discardInputRetry` 精确接收 `{ taskId, originalOperationId }`，返回 `{ discarded }`。这两个命令只接收身份，不接收原文、附件路径或 grant。失败提交可选 `retryAvailable: true` 仅表示 Host 持有可重发输入，重启或淘汰后省略。
 
-Task 的可选 `modelInputBlocker` 由 Host 给出当前 Metask 模型准入阻塞原因。没有目录时的加载期间等待，不代表提交已失败。`metask_authorization_recovering` 也不代表失败：它表示 token 已过期、Account 正在续期，或启动后正在确认登录，消息只等待这一次的结果。那次以可重试的失败结束时，等待的消息以 `metask_connection_unavailable` 失败；进入 `signed_out` 时，以 `metask_authorization_required` 失败。`metask_connection_unavailable` 作为阻塞原因时，表示 Account 读不到墙钟，没有可等的结果。这几个原因只在本进程内有效。现有 `metawork.models.refreshCatalog` 可由旧任务的目录失败提示调用，完成后等待 canonical view。
+Task 的可选 `modelInputBlocker` 由 Host 给出当前 Metask 模型准入阻塞原因。Metask 目录加载中以 `models_catalog_loading` 等待，不代表提交已失败；Account 已就绪而 Host 还没有随之建立 Metask 目录的那一刻同样如此，不报需要登录。`metask_authorization_recovering` 也不代表失败：它表示 token 已过期、Account 正在续期，或启动后正在确认登录，消息只等待这一次的结果。那次以可重试的失败结束时，等待的消息以 `metask_connection_unavailable` 失败；进入 `signed_out` 时，以 `metask_authorization_required` 失败。`metask_connection_unavailable` 作为阻塞原因时，表示 Account 读不到墙钟，没有可等的结果。这几个原因只在本进程内有效。现有 `metawork.models.refreshCatalog` 可由旧任务的目录失败提示调用，完成后等待 canonical view。
 
 Task 可选 `sessionCloseRetryAvailable: true` 表示当前关闭失败允许显式重试。`metawork.tasks.retrySessionClose` 精确接收 `{ taskId, expectedBindingEpoch }`，返回 `{ accepted }`。Host 复核同一 Task、binding 与关闭资格；接收只表示关闭重试已请求，结果由后续 Task 投影确认。
 

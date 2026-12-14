@@ -9,6 +9,8 @@ const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
+const lifecycle_sync = @import("lifecycle.zig");
+const snapshot_view = @import("snapshot.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
 const lifecycle = @import("metawork_agent_contract");
@@ -280,7 +282,7 @@ const task_recovery_testing = product_task.testing.recovery_runtime_module;
 const userRestoreRefusal = task_recovery_testing.userRestoreRefusal;
 const approvalRestoreOutcome = task_recovery_testing.approvalRestoreOutcome;
 const restore_dispositions = struct {
-    const Outcome = task_runtime.ApprovalRecoveryOutcome;
+    const Outcome = @typeInfo(@TypeOf(approvalRestoreOutcome)).@"fn".return_type.?;
     const Row = struct {
         err: Error,
         /// What a queued message fails with.
@@ -317,6 +319,311 @@ test "Product ownership: restore refusal dispositions by caller are pinned (S0 t
         try std.testing.expectEqual(row.queued, task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(userRestoreRefusal(row.err))).fail.reason);
         try std.testing.expectEqualDeep(row.approval_closing, approvalRestoreOutcome(row.err, 7));
         try std.testing.expectEqualDeep(row.approval, approvalRestoreOutcome(row.err, null));
+    }
+}
+
+// What each consumer answers for one Account sample and the Models answer for
+// the account it follows, pinned before PR 3 (S6) moves the Metask facts and
+// the binding plan into their owners (docs/plans/product-owner-architecture.md
+// §2.3, common issue 2). A row that changes is an intended behavior change and
+// is listed in that PR. A Task message's reason is Task's own table
+// ("Product ownership: a Metask message's reason by gate ...").
+const metask_gate_dispositions = struct {
+    const Catalog = enum { absent, loading, failed, ready };
+    const Row = struct {
+        account: account_contract.Authorization,
+        catalog: Catalog,
+        gate: product_task.protocol.MetaskGate,
+        /// What a due Scheduled Task on the fixture's Metask model does.
+        schedule: std.meta.Tag(product_schedule.Admission),
+        /// What a new Task on the fixture's Metask model is refused with.
+        new_task: ?Error,
+        /// What the model menu offers a Task whose intent is Metask's.
+        selection: @typeInfo(@TypeOf(models_aggregate.Runtime.selectionCatalogAvailability)).@"fn".return_type.?,
+        /// What choosing the Metask model for an open Task is refused with.
+        /// It asks Models for the exact choice and never asks Account.
+        select: ?Error,
+        /// What the Task's model menu says while its intent is Metask's:
+        /// Control's composition of the facts above.
+        menu: product_task.ModelSelectionAvailability,
+    };
+    const signed_in: account_contract.Authorization = .{ .available = .{ .account_id = "account-1", .generation = 1 } };
+    const rows = [_]Row{
+        .{ .account = signed_in, .catalog = .ready, .gate = .{ .ready = 1 }, .schedule = .run, .new_task = null, .selection = .available, .select = null, .menu = .available },
+        .{ .account = signed_in, .catalog = .loading, .gate = .catalog_loading, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_loading, .select = error.ModelSelectionChanged, .menu = .catalog_loading },
+        .{ .account = signed_in, .catalog = .failed, .gate = .catalog_failed, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged, .menu = .catalog_unavailable },
+        .{ .account = signed_in, .catalog = .absent, .gate = .absent, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged, .menu = .catalog_loading },
+        .{ .account = .{ .checking = 4 }, .catalog = .ready, .gate = .{ .account_wait = 4 }, .schedule = .wait, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null, .menu = .available },
+        .{ .account = .signed_out, .catalog = .ready, .gate = .stop, .schedule = .hold, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null, .menu = .available },
+    };
+
+    /// Puts the fixture's Models into `catalog` for the Metask account.
+    fn arrange(fixture: *MetaskScheduleFixture, catalog: Catalog) !void {
+        const generation = models_aggregate.TestSupport.shared_credentials.generation;
+        switch (catalog) {
+            .absent => {},
+            .ready => try fixture.loadCatalog("token-a"),
+            .loading, .failed => {
+                const control = &fixture.control;
+                models_aggregate.TestSupport.useSharedCredentials(&control.custom_providers, "account-1", "token-a");
+                _ = control.followMetaskPrincipal("account-1", generation);
+                const id = switch (control.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = generation } }, 0).outcome) {
+                    .started => |value| value,
+                    .skipped, .rejected => return error.TestUnexpectedResult,
+                };
+                if (catalog == .failed) _ = control.failMetaskCatalogRequest(id, .{ .code = .catalog_unavailable, .retryable = false }, 0);
+            },
+        }
+    }
+};
+
+test "Product ownership: Metask admissions by Account and Models are pinned (S6 table)" {
+    const metask_model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    for (metask_gate_dispositions.rows) |row| {
+        errdefer std.debug.print("metask row {s} {s}\n", .{ @tagName(row.account), @tagName(row.catalog) });
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const control = &fixture.control;
+        try metask_gate_dispositions.arrange(&fixture, row.catalog);
+        // The selection a person makes while the catalog is ready; later
+        // states keep it.
+        const found: ?models_aggregate.Present = switch (control.custom_providers.lookup(metask_model, .current)) {
+            .present => |value| value,
+            .source_changed, .not_ready, .missing => null,
+        };
+        var account: TestAccount = .{ .value = row.account };
+        control.setAccountAuthorization(account.query());
+        try std.testing.expectEqualDeep(@as(?product_task.protocol.MetaskGate, row.gate), control.metaskGate(control.metaskUse()));
+        const binding: product_schedule.ModelBinding = .{
+            .model_ref = metask_model,
+            .source_generation = if (found) |value| value.target.source_generation else 1,
+            .protocol = if (found) |value| value.target.protocol else .anthropic_messages,
+        };
+        try std.testing.expectEqual(row.schedule, std.meta.activeTag(control.scheduleAdmission(control.metaskUse(), binding)));
+        const selection: NewTaskModelSelectionInput = .{
+            .target = metask_model,
+            .expected_source_generation = if (found) |value| value.target.source_generation else 1,
+            .expected_catalog_generation = if (found) |value| value.catalog_generation else 1,
+        };
+        if (row.new_task) |refused|
+            try std.testing.expectError(refused, control.validateNewTaskModelAdmission(selection))
+        else
+            try control.validateNewTaskModelAdmission(selection);
+        try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view(), models_contract.metask_source_id));
+        // A Task whose intent is Metask's.
+        const task = control.testTask(3).?;
+        const previous_intent = task.durable.model_intent;
+        task.durable.model_intent = try product_task.testing.state_module.ModelIntent.init(std.testing.allocator, metask_model, 1);
+        defer {
+            task.durable.model_intent.?.deinit(std.testing.allocator);
+            task.durable.model_intent = previous_intent;
+        }
+        try std.testing.expectEqual(row.menu, control.taskModelSelectionAvailability(control.task_runtime.authorityQuery(3).?, control.metaskGate(control.metaskUse())));
+        const select = control.selectTaskModel(3, .{
+            .expected_selection_revision = control.task_runtime.modelFacts(3).?.intent_revision,
+            .target = metask_model,
+            .expected_source_generation = selection.expected_source_generation,
+            .expected_catalog_generation = selection.expected_catalog_generation,
+        });
+        if (row.select) |refused| try std.testing.expectError(refused, select) else _ = try select;
+    }
+}
+
+// What a Task's binding plan, and the admission that acts on it
+// (`prepareTaskBinding`, which the scheduled launch and a compaction use), come
+// to as Models' facts about the Task's installed Metask model and the Account's
+// renewal change. Written after PR 3 moved these decisions into Task and
+// Models: it pins the behavior as restructured, which the PR 3 review read
+// row by row against the code before it, for PR 4 and PR 5 to keep.
+//
+// A renewal that the Session takes in place (`updated`) needs a Session the
+// Task owns, which this fixture's binding is not: here the Session refuses
+// the update and the renewal is recorded as failed. The `updated` outcome is
+// pinned end to end on fake-Core Sessions in
+// tests/integration/lifecycle/metask_credential_test.zig ("Metask original
+// configuration restored across a renewal renews at the next admission",
+// "Metask hard expiry with no refresh underway renews on the next message and
+// runs it once").
+const binding_plan_dispositions = struct {
+    const Situation = enum {
+        /// Nothing changed since the intent was installed.
+        unchanged,
+        /// Account holds a newer login and the Session refuses the update:
+        /// the renewal fails and is recorded on the Task.
+        renewal_refused,
+        /// ... while the Task compacts: the renewal waits (`deferred`).
+        renewal_deferred,
+        /// ... while the Task's Session is asked to close: the renewal is
+        /// nothing to it (`unrelated`).
+        renewal_unrelated,
+        /// Models now serves the model over another wire protocol.
+        protocol_changed,
+        /// The catalog no longer lists the model.
+        model_removed,
+    };
+    const Prepared = union(enum) {
+        /// The plan the admission acts on; `keep` after a renewal in place.
+        plan: std.meta.Tag(task_runtime.Runtime.BindingPlan),
+        refused: Error,
+    };
+    const Row = struct {
+        situation: Situation,
+        plan: task_runtime.Runtime.BindingPlan,
+        /// Models still serves the installed model on the route it was bound to.
+        installed_available: bool,
+        prepared: Prepared,
+    };
+    const rows = [_]Row{
+        .{ .situation = .unchanged, .plan = .keep, .installed_available = true, .prepared = .{ .plan = .keep } },
+        .{ .situation = .renewal_refused, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.ExecutionUnavailable } },
+        .{ .situation = .renewal_deferred, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.TaskBusy } },
+        .{ .situation = .renewal_unrelated, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.ExecutionUnavailable } },
+        .{ .situation = .protocol_changed, .plan = .rebind, .installed_available = false, .prepared = .{ .plan = .rebind } },
+        .{ .situation = .model_removed, .plan = .{ .blocked = .model_unavailable }, .installed_available = false, .prepared = .{ .refused = error.ExecutionUnavailable } },
+    };
+    /// The fixture's Metask catalog, with its model now on the Responses API.
+    const responses_catalog =
+        \\{"object":"list","has_more":false,"data":[{"id":"fixture-model","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}}}}]}
+    ;
+};
+
+test "Product ownership: a Task's binding plan by Models and renewal facts is pinned (S6 table)" {
+    for (binding_plan_dispositions.rows) |row| {
+        errdefer std.debug.print("binding plan row {s}\n", .{@tagName(row.situation)});
+        var control = try testRuntime();
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        // The Task's intent is its installed model.
+        _ = try control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model"));
+        task.runtime.execution().?.model_intent_revision = task.durable.model_intent.?.revision;
+        var account: TestAccount = .{ .value = TestAccount.available(17) };
+        switch (row.situation) {
+            .unchanged => {},
+            .renewal_refused, .renewal_deferred, .renewal_unrelated => control.setAccountAuthorization(account.query()),
+            .protocol_changed => {
+                const principal = control.modelsView().providers[0].principal_ref;
+                const owned = try std.testing.allocator.dupe(u8, principal);
+                defer std.testing.allocator.free(owned);
+                try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, owned, binding_plan_dispositions.responses_catalog));
+            },
+            .model_removed => try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model-2", .display_name = "Second" }}, "fixture-model-2"),
+        }
+        switch (row.situation) {
+            .renewal_deferred => task.runtime.active_operation = .{ .compact = 1 },
+            .renewal_unrelated => task.runtime.close_requested = true,
+            else => {},
+        }
+        defer {
+            task.runtime.active_operation = .none;
+            task.runtime.close_requested = false;
+        }
+        try std.testing.expectEqualDeep(row.plan, control.taskBindingPlan(3, control.metaskUse()));
+        try std.testing.expectEqual(row.installed_available, control.installedModelAvailable(control.task_runtime.modelFacts(3).?));
+        if (control.prepareTaskBinding(3)) |prepared| {
+            var binding = prepared;
+            defer binding.deinit();
+            try std.testing.expectEqual(row.prepared, binding_plan_dispositions.Prepared{ .plan = std.meta.activeTag(binding.plan) });
+            // A plan that installs something comes with its candidate.
+            try std.testing.expectEqual(binding.plan != .keep, binding.candidate != null);
+        } else |err| try std.testing.expectEqual(row.prepared, binding_plan_dispositions.Prepared{ .refused = err });
+        // Only a renewal the Session refused is recorded as failed; one that
+        // waits is recorded as deferred.
+        try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
+        try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
+    }
+}
+
+// What a Scheduled Task's binding is admitted to as Models' facts about its
+// source change: whether a change Models reports lasts (a Custom Provider's
+// new endpoint or removal: the plan stops) or may give way again (another
+// Metask account: the plan holds), and which source a Models command says it
+// may have changed. Written after PR 3, like the table above.
+const schedule_source_dispositions = struct {
+    const Situation = enum {
+        metask_unchanged,
+        /// Models follows another account, whose catalog lists the model too.
+        metask_other_account,
+        /// Models now serves the model over another wire protocol.
+        metask_protocol_changed,
+        custom_unchanged,
+        /// The provider's display name changes; its endpoint stays.
+        custom_renamed,
+        /// The provider moves to another endpoint.
+        custom_endpoint_changed,
+        custom_removed,
+    };
+    const Row = struct {
+        situation: Situation,
+        /// Whether the Models command named the binding's source as one it
+        /// may have changed; null where no command ran.
+        authority_changed: ?bool,
+        /// What Models says about a change of the binding's source.
+        change_lasts: bool,
+        schedule: std.meta.Tag(product_schedule.Admission),
+    };
+    const rows = [_]Row{
+        .{ .situation = .metask_unchanged, .authority_changed = null, .change_lasts = false, .schedule = .run },
+        .{ .situation = .metask_other_account, .authority_changed = null, .change_lasts = false, .schedule = .hold },
+        .{ .situation = .metask_protocol_changed, .authority_changed = null, .change_lasts = false, .schedule = .skip },
+        .{ .situation = .custom_unchanged, .authority_changed = null, .change_lasts = true, .schedule = .run },
+        .{ .situation = .custom_renamed, .authority_changed = true, .change_lasts = true, .schedule = .run },
+        .{ .situation = .custom_endpoint_changed, .authority_changed = true, .change_lasts = true, .schedule = .stop },
+        .{ .situation = .custom_removed, .authority_changed = true, .change_lasts = true, .schedule = .stop },
+    };
+};
+
+test "Product ownership: a Scheduled binding by Models' source facts is pinned (S6 table)" {
+    for (schedule_source_dispositions.rows) |row| {
+        errdefer std.debug.print("schedule source row {s}\n", .{@tagName(row.situation)});
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const control = &fixture.control;
+        try fixture.loadCatalog("token-a");
+        const metask = switch (row.situation) {
+            .metask_unchanged, .metask_other_account, .metask_protocol_changed => true,
+            else => false,
+        };
+        // The binding a Scheduled Task holds, taken while its source was as
+        // the person chose it.
+        const binding: product_schedule.ModelBinding = if (metask) metask: {
+            const provider = control.modelsView().providers[0];
+            const model_ref: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+            break :metask .{ .model_ref = model_ref, .source_generation = provider.source_generation, .protocol = control.custom_providers.exact(model_ref, provider.source_generation, provider.catalog_generation).?.target.protocol };
+        } else custom: {
+            const selection = try createReadyTestCustomProvider(control);
+            const provider = control.modelsView().custom_providers[0];
+            break :custom .{ .model_ref = .{ .source_id = selection.source_id, .model_id = "gpt-5" }, .source_generation = provider.source_generation, .protocol = provider.protocol };
+        };
+        var authority_changed: ?bool = null;
+        switch (row.situation) {
+            .metask_unchanged, .custom_unchanged => {},
+            .metask_other_account => try fixture.loadAccountCatalog("account-2", "token-b", "fixture-model"),
+            .metask_protocol_changed => try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, "account-1", binding_plan_dispositions.responses_catalog)),
+            .custom_renamed, .custom_endpoint_changed => {
+                const provider = control.modelsView().custom_providers[0];
+                const result = control.submitCustomProviderCommand(.{ .update = .{
+                    .selection = .{ .source_id = binding.model_ref.source_id, .expected_provider_revision = provider.provider_revision },
+                    .spec = .{
+                        .display_name = if (row.situation == .custom_renamed) "Renamed" else provider.display_name,
+                        .protocol = provider.protocol,
+                        .normalized_base_url = if (row.situation == .custom_renamed) provider.normalized_base_url else "https://example.com/v1/responses",
+                    },
+                } });
+                try std.testing.expect(result.accepted);
+                authority_changed = if (result.authority_changed) |source_id| std.mem.eql(u8, source_id, binding.model_ref.source_id) else false;
+            },
+            .custom_removed => {
+                const provider = control.modelsView().custom_providers[0];
+                const result = control.submitCustomProviderCommand(.{ .remove = .{ .source_id = binding.model_ref.source_id, .expected_provider_revision = provider.provider_revision } });
+                try std.testing.expect(result.accepted);
+                authority_changed = if (result.authority_changed) |source_id| std.mem.eql(u8, source_id, binding.model_ref.source_id) else false;
+            },
+        }
+        try std.testing.expectEqual(row.authority_changed, authority_changed);
+        try std.testing.expectEqual(row.change_lasts, models_aggregate.Runtime.sourceChangeLasts(binding.model_ref));
+        try std.testing.expectEqual(row.schedule, std.meta.activeTag(control.scheduleAdmission(null, binding)));
     }
 }
 
@@ -3561,19 +3868,13 @@ pub const Runtime = struct {
         while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
             const task_id = active.task_id;
             const facts = self.task_runtime.modelFacts(task_id) orelse continue;
-            if (!runsOnMetask(facts)) continue;
+            if (!facts.runs_on_metask) continue;
             switch (active.operation) {
                 .run => |run_id| self.stopRun(task_id, run_id, .account_logout) catch {},
                 .compact => |operation_id| self.stopCompact(task_id, operation_id, .account_logout) catch {},
                 .none, .restore => {},
             }
         }
-    }
-
-    /// What the Task is running on now. A model chosen for its next turn
-    /// does not move the Run or the compaction underway.
-    fn runsOnMetask(facts: task_runtime.Runtime.ModelFacts) bool {
-        return if (facts.installed) |installed| installed.is_metask else false;
     }
 
     pub fn runningTaskCount(self: *const Runtime) usize {
@@ -3591,7 +3892,7 @@ pub const Runtime = struct {
         var cursor: task_runtime.Runtime.OperationCursor = .{};
         while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
             const facts = self.task_runtime.modelFacts(active.task_id) orelse continue;
-            if (!runsOnMetask(facts)) continue;
+            if (!facts.runs_on_metask) continue;
             switch (active.operation) {
                 .run, .compact => count += 1,
                 .none, .restore => {},
@@ -3640,10 +3941,9 @@ pub const Runtime = struct {
     }
 
     fn newTaskMetask(self: *Runtime, use: ?account_contract.Authorization.Use) execution_state.MetaskAdmission {
-        return switch (use orelse return .none) {
-            .ready => .none,
-            .wait => if (self.account_projection.view().cannot_reach) .@"unreachable" else .recovering,
-            .stop => .none,
+        return switch (self.metaskGate(use) orelse return .none) {
+            .account_wait => if (self.account_projection.view().cannot_reach) .@"unreachable" else .recovering,
+            .ready, .stop, .catalog_loading, .catalog_failed, .absent => .none,
         };
     }
 
@@ -3710,12 +4010,13 @@ pub const Runtime = struct {
         if (command == .test_model)
             return .rejected(.test_unavailable);
         const result = self.custom_providers.submitCommand(command);
-        if (result.accepted) switch (command) {
-            // Only these can change a source's identity.
-            .update => |value| self.finishModelsCommandNoFail(value.selection.source_id),
-            .remove => |value| self.finishModelsCommandNoFail(value.source_id),
-            else => self.finishModelsCommitNoFail(),
-        };
+        // Models says which source's identity the command may have changed.
+        if (result.accepted) {
+            if (result.authority_changed) |source_id|
+                self.finishModelsCommandNoFail(source_id)
+            else
+                self.finishModelsCommitNoFail();
+        }
         return result;
     }
 
@@ -3922,7 +4223,7 @@ pub const Runtime = struct {
                     restored.catalog_generation,
                 ) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    else => error.InvalidAutomationExecution,
+                    error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.InvalidAutomationExecution,
                 };
                 if (candidate) |existing| {
                     var owned = existing;
@@ -4090,7 +4391,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+    pub fn syncSkillCatalogsNoFail(self: *Runtime) bool {
         if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
             if (self.skillScopeReadable(.composer, reader.scope))
                 self.skill.requestObservedReconciliation(reader.scope);
@@ -4104,7 +4405,7 @@ pub const Runtime = struct {
 
     /// Runs only after Task/Session publication; prepared Schedule workspaces
     /// never acquire a catalog or a job and keep required durable admission.
-    fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
+    pub fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
         if (self.shutting_down) return false;
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
@@ -4165,7 +4466,7 @@ pub const Runtime = struct {
     pub const SkillReader = enum { composer, management };
     pub const SkillReadScope = skill_runtime.ManagementScope;
 
-    fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
+    pub fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
         for (self.skill_readers) |reader| if (reader) |active| {
             if (active.scope.eql(scope)) return;
         };
@@ -4545,7 +4846,7 @@ pub const Runtime = struct {
         self.markTaskMcpRunStarting(task_id);
     }
 
-    fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
+    pub fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
         const mcp = if (self.mcp) |*value| value else return false;
         return mcp.syncTaskRuns(.{ .context = self, .running_fn = taskRunInProgress });
     }
@@ -5049,10 +5350,7 @@ pub const Runtime = struct {
                 self.allocator,
                 skill.skill_id,
             );
-        var source = (self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var source = (try resolveError(self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation))) orelse return error.ExecutionUnavailable;
         defer source.deinit();
         const credential_generation = source.input().credential_generation;
         const generation = self.nextExecutionGeneration(self.executionGeneration()) catch return error.ExecutionUnavailable;
@@ -5339,12 +5637,11 @@ pub const Runtime = struct {
         const target_current: ?bool = if (scope.target) |target| current: {
             const facts = self.task_runtime.modelFacts(task_id) orelse break :current false;
             const intent = facts.intent orelse break :current false;
-            // Metask use requires a current Account authorization; `exact`
-            // answers for the generations.
-            if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id))
+            // Metask use requires a current Account authorization; Models
+            // answers for the generations and the wire dialect.
+            if (facts.uses_metask)
                 self.validateTaskMetaskAuthorization(task_id) catch break :current false;
-            const found = self.custom_providers.exact(intent.target, target.source_generation, target.catalog_generation) orelse break :current false;
-            break :current found.target.protocol == target.protocol;
+            break :current self.custom_providers.exactRoute(intent, .{ .source_generation = target.source_generation, .protocol = target.protocol }, target.catalog_generation) != null;
         } else null;
         return .{
             .shutting_down = self.shutting_down,
@@ -5475,7 +5772,7 @@ pub const Runtime = struct {
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
         self.bumpRevision();
-        _ = self.history_writer.syncApproval();
+        _ = task_driver.driveApproval(self);
         self.history_writer.flushProjection();
         return revision;
     }
@@ -5498,45 +5795,11 @@ pub const Runtime = struct {
         return .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
     }
 
-    /// Transitional (PR 3 removes it with the approval callbacks): an
-    /// approval change's restore goes through Task's one admission.
-    fn startApprovalRecovery(context: *anyopaque, task_id: u64, binding_epoch: u64, revision: u64) task_runtime.ApprovalRecoveryOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.approvalRecoveryOutcome(task_driver.admitApprovalRestore(self, task_id, binding_epoch, revision));
-    }
-
-    fn approvalMcpApplyPending(context: *anyopaque) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// MCP is applying its configuration, or the Agent holds restores back
+    /// for it: a fact for Task's approval changes.
+    pub fn mcpApplying(self: *Runtime) bool {
         if (self.mcp) |*mcp| if (mcp.configurationApplyInProgress()) return true;
         return self.agent_runtime.restoreAdmission(null) == .mcp_busy;
-    }
-
-    pub fn approvalEffects(self: *Runtime) task_runtime.Runtime.ApprovalEffects {
-        return .{
-            .context = self,
-            .executor = self.approvalExecutor(),
-            .notifier = self.approvalNotifier(),
-            .persistence = self.task_persistence,
-            .recovery = .{ .context = self, .start_fn = startApprovalRecovery, .mcp_apply_pending_fn = approvalMcpApplyPending },
-            .shutting_down = self.shutting_down,
-            .operation_fn = approvalOperationEffects,
-            .history_blocked_fn = history_writer.blockedFor,
-            .capture_history_fn = history_writer.captureFor,
-            .projection_finished_fn = history_writer.projectionFinishedFor,
-            .history_health_fn = history_writer.laneHealthFor,
-            .publish_fn = publishApprovalChange,
-            .retire_fn = retireRecoveryCheckpoint,
-        };
-    }
-
-    fn approvalOperationEffects(context: *anyopaque) task_runtime.OperationEffects {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.taskRuntimeOperationEffects();
-    }
-
-    fn publishApprovalChange(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.bumpRevision();
     }
 
     // guard: command
@@ -5878,19 +6141,21 @@ pub const Runtime = struct {
         const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
         var rollback = true;
         defer if (rollback) {
-            _ = self.task_runtime.settleModelIntent(false);
+            _ = self.task_runtime.settleModelIntent(.failed);
         };
         switch (gate) {
             .not_configured => {},
             .unavailable => return error.TaskPersistenceUnavailable,
-            .open => self.history_writer.commitModelIntent() catch |err| {
-                // An unknown outcome keeps the prepared intent for the readback.
-                if (err == error.TaskPersistenceOutcomeUnknown) rollback = false;
-                return err;
+            .open => if (try self.history_writer.commitModelIntent()) |token| {
+                // An unknown outcome keeps the prepared intent, with its
+                // token, for the readback.
+                rollback = false;
+                _ = self.task_runtime.settleModelIntent(.{ .unknown = token });
+                return error.TaskPersistenceOutcomeUnknown;
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(true).?;
+        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
         std.debug.assert(settled_task_id == task_id);
         rollback = false;
         self.rememberTaskModelPreference(task_id);
@@ -5914,13 +6179,7 @@ pub const Runtime = struct {
     /// The effort Models remembers for the model a Task's next Run uses.
     fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        const target = if (facts.intent) |intent|
-            intent.target
-        else if (facts.installed) |installed|
-            installed.target orelse return null
-        else
-            return null;
-        return self.custom_providers.reasoningEffortToApply(target);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -6401,7 +6660,7 @@ pub const Runtime = struct {
     /// Schedule and handed to Task by value: an unattended wait ends then at
     /// the latest, which its card shows. Display only, so memory pressure
     /// leaves the cards with the two-hour limit alone.
-    fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
+    pub fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
         self.plan_dues.clearRetainingCapacity();
         const capacity = self.limits.max_scheduled_tasks;
         self.schedule_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
@@ -6411,7 +6670,7 @@ pub const Runtime = struct {
         return self.plan_dues.items;
     }
 
-    fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+    pub fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
         const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
@@ -6541,7 +6800,7 @@ pub const Runtime = struct {
         return workspace.epoch == identity.workspace_epoch and workspace.authorization == .available;
     }
 
-    fn syncPermissionReviews(self: *Runtime) void {
+    pub fn syncPermissionReviews(self: *Runtime) void {
         defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
             self.history_writer.commitProjection();
             self.bumpRevision();
@@ -6705,177 +6964,37 @@ pub const Runtime = struct {
         return self.checkpoint_store_health.load(.acquire);
     }
 
-    /// Reconciles worker-owned lifecycle state into the main-thread product
-    /// projection, then schedules/reaps independently owned permission reviews.
     // guard: reentry-root
     pub fn syncLifecycle(self: *Runtime) void {
-        self.syncLifecycleWithScheduleTimer(false);
+        return lifecycle_sync.syncLifecycle(self);
     }
 
     // guard: reentry-root
     fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
-        const mcp_refresh_needed = self.syncLifecycleFactsWithScheduleTimer(timer_elapsed);
-        self.advanceTaskInputs();
-        self.history_writer.flushProjection();
-        self.syncPermissionReviews();
-        // A request the reviewer just handed to a person waits on one from
-        // now: its clock starts here, not on whatever wakes the next pass.
-        if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
-        self.rearmUnattendedWaitTimerNoFail();
-        self.retireQuiescentCredentials();
-        if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        return lifecycle_sync.syncLifecycleWithScheduleTimer(self, timer_elapsed);
     }
 
-    /// Lifecycle facts alone never accept or start a reviewer decision. The
-    /// manual-response entry point uses this before Task's acceptance boundary.
     // guard: reentry-root
     fn syncLifecycleFacts(self: *Runtime) bool {
-        return self.syncLifecycleFactsWithScheduleTimer(false);
-    }
-
-    // guard: reentry-root
-    fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) bool {
-        self.scrubPublishedTerminalData();
-        var changed = self.syncSkillCatalogsNoFail();
-        changed = self.commitMcpRefreshJobNoFail() or changed;
-        changed = self.syncMcpHealthNoFail() or changed;
-        // A completed history writer can confirm a restore candidate. Consume
-        // it before Task reconciliation so this wake also installs/rejects the
-        // candidate; snapshot reads never supply another lifecycle turn.
-        changed = self.history_writer.syncApproval() or changed;
-        // Restore attempts whose jobs finished settle first, so this wake
-        // also installs or rejects their candidates.
-        var recovery = task_driver.driveRecovery(self);
-        // One Account sample serves this pass's plan due times, reconcile
-        // and timer alike.
-        const schedule_authority = self.scheduleAuthority();
-        const task_sync = self.task_runtime.reconcileLifecycle(.{
-            .now_ms = self.run_clock.now(),
-            .now_unix_ms = self.run_clock.nowUnixMs(),
-            .successor_due = self.successor_due_tasks.items,
-            .plan_dues = self.collectPlanDues(schedule_authority.binding()),
-            .events = self.eventDrainStatus(),
-            .join_rebind_closes = self.shutting_down and self.executor_shutdown,
-            .max_title_bytes = self.limits.max_task_title_bytes,
-            .text = self.taskRuntimeTextProjection(),
-            .release = self.taskRuntimeReleaseEffects(),
-            .checkpoint = self.taskRuntimeCheckpointEffects(),
-            .notifier = .{
-                .context = self.change_notifier.context,
-                .notify_fn = self.change_notifier.wake,
-            },
-        });
-        // A rebind's settled close lets its restore go on in this turn.
-        if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
-        changed = task_sync.changed or recovery.changed or changed;
-        self.successor_due_tasks.clearRetainingCapacity();
-        // A member only an ended Run kept can now be released.
-        changed = self.syncMcpTaskRunsNoFail() or changed;
-        changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
-        // Reconciled Task facts can in turn unblock an approval transition.
-        changed = self.history_writer.syncApproval() or changed;
-        var durable_changed = task_sync.durable_changed or recovery.durable_changed;
-        if (self.finalizeWorkspaceRemovalsNoFail()) {
-            changed = true;
-            durable_changed = true;
-        }
-        var pending_continuations = self.task_runtime.continuations(false);
-        while (pending_continuations.next()) |task_id| {
-            if (self.schedule.hasPendingSubmittedOccurrence(task_id)) self.task_runtime.gateScheduledContinuation(task_id);
-        }
-        if (self.schedule.reconcileNoFail(
-            schedule_authority.binding(),
-            self.scheduleRedaction(),
-            self.scheduleTaskEffects(),
-        )) changed = true;
-        var gated_continuations = self.task_runtime.continuations(true);
-        while (gated_continuations.next()) |task_id| {
-            changed = self.task_runtime.settleScheduledContinuation(task_id, scheduleContinuationConfirmation(&self.schedule, task_id)) or changed;
-        }
-        if (durable_changed) self.history_writer.noteDurableChange();
-        if (self.task_runtime.syncDeletions(
-            self.checkpoint_store_health.load(.acquire) != .unavailable,
-            self.taskRuntimeDeletionEffects(),
-        ).changed) changed = true;
-        const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
-            !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
-        if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
-            self.schedule.onTimer(
-                schedule_authority.binding(),
-                self.scheduleRedaction(),
-                self.scheduleTaskEffects(),
-            );
-        }
-        if (self.schedule.takeChanged()) changed = true;
-        // Every owner's facts have settled by here, so each observation is of
-        // a published state: a Run that is terminal stays terminal, and the
-        // scheduled-task notifications for this wake have already gone out.
-        self.task_runtime.notifyRunAttention(
-            self.run_notifier,
-            &self.schedule,
-            scheduleOwnsTerminalNotification,
-        );
-        self.rearmUnattendedWaitTimerNoFail();
-        // Required history commits get this wake before an opportunistic projection.
-        // A confirmed full snapshot already includes the ordinary lifecycle facts.
-        if (durable_changed and self.history_writer.dirty) self.history_writer.commitProjection();
-        for (0..self.skill.catalogScopeCount()) |index| {
-            if (self.skill.retainedScopeAt(index)) |scope| self.releaseUnusedSkillScope(scope);
-        }
-        self.history_writer.flushProjection();
-        if (changed) self.bumpRevision();
-        return task_sync.mcp_refresh_needed or recovery.mcp_refresh_needed;
-    }
-
-    fn scheduleOwnsTerminalNotification(context: *const anyopaque, task_id: u64) bool {
-        const schedule: *const product_schedule.Runtime = @ptrCast(@alignCast(context));
-        return schedule.ownsTerminalNotification(task_id);
-    }
-
-    fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtime, task_id: u64) task_runtime.Runtime.ScheduleConfirmation {
-        return switch (schedule.continuationConfirmation(task_id)) {
-            .confirmed => .confirmed,
-            .pending => .pending,
-            .failed => .failed,
-        };
+        return lifecycle_sync.syncLifecycleFacts(self);
     }
 
     // guard: reentry-root
     fn advanceTaskInputs(self: *Runtime) void {
-        defer self.reapTaskInputResources();
-        task_driver.drive(self);
+        return lifecycle_sync.advanceTaskInputs(self);
     }
 
     fn reapTaskInputResources(self: *Runtime) void {
-        while (self.task_runtime.takeInputResourceSettlement()) |settlement|
-            self.settleTaskInputResource(settlement.task_id, settlement.resource_id, settlement.disposition);
-        self.pruneInputRetries();
+        return lifecycle_sync.reapTaskInputResources(self);
     }
 
     fn pruneInputRetries(self: *Runtime) void {
-        var changed = false;
-        var cursor: task_runtime.Runtime.RetryCursor = .{};
-        while (self.task_runtime.nextRetryAttachment(&cursor)) |kept| {
-            if (self.attachments.hasRetryInput(kept.resource_id, kept.task_id)) continue;
-            changed = self.task_runtime.dropRetryInput(kept.task_id, kept.resource_id, self.taskRuntimeReleaseEffects()) or changed;
-        }
-        if (changed) self.bumpRevision();
+        return lifecycle_sync.pruneInputRetries(self);
     }
 
     fn discardRetryAttachment(context: *anyopaque, task_id: u64, resource_id: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.attachments.discardRetryInput(resource_id, task_id);
-    }
-
-    fn settleTaskInputResource(self: *Runtime, task_id: u64, resource_id: u64, disposition: task_runtime.Runtime.InputResourceDisposition) void {
-        if (disposition == .retain_for_retry) {
-            _ = self.attachments.retainTaskInputForRetry(resource_id, task_id, disposition.retain_for_retry);
-            return;
-        }
-        self.attachments.settleTaskInput(resource_id, task_id, disposition == .keep_original) catch |err| switch (err) {
-            error.CleanupFailed => self.bumpRevision(),
-            else => @panic("Task attachment ownership invariant violated"),
-        };
     }
 
     /// Consumes the canonical Agent event stream and owns the complete product
@@ -7040,7 +7159,7 @@ pub const Runtime = struct {
         _ = self.task_runtime.markTerminalRunsBeforeEventDrain();
     }
 
-    fn scrubPublishedTerminalData(self: *Runtime) void {
+    pub fn scrubPublishedTerminalData(self: *Runtime) void {
         self.task_runtime.scrubPublishedTerminalData(self, redactTerminalText);
     }
 
@@ -7085,7 +7204,7 @@ pub const Runtime = struct {
         if (self.sanitizeMcpInstallation(learned)) self.publishMcpRuntimeChanges();
     }
 
-    fn syncMcpHealthNoFail(self: *Runtime) bool {
+    pub fn syncMcpHealthNoFail(self: *Runtime) bool {
         const runtime = if (self.mcp) |*value| value else return false;
         var changed = runtime.takeInstallation(self.io);
         changed = self.sanitizeMcpInstallation(null) or changed;
@@ -7687,7 +7806,7 @@ pub const Runtime = struct {
         if (self.mcp) |*runtime| runtime.rearmRefreshTimer();
     }
 
-    fn writeMcpProjection(
+    pub fn writeMcpProjection(
         self: *Runtime,
         writer: *std.Io.Writer,
         text: *const view_read.Text,
@@ -7709,7 +7828,7 @@ pub const Runtime = struct {
         self.finalizeTerminalRunsAfterDrain(self.eventDrainStatus());
     }
 
-    fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
+    pub fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
         return .{ .context = self.agent_runtime, .pending_fn = pendingAgentEvents };
     }
 
@@ -7748,7 +7867,7 @@ pub const Runtime = struct {
     pub const writeAggregateFixture = if (builtin.is_test) TestSupport.writeAggregateFixture else {};
     pub const writeViewFixture = if (builtin.is_test) TestSupport.writeViewFixture else {};
 
-    fn writeLiveContextFields(self: *Runtime, writer: *std.Io.Writer, include_revision: bool, text: *const view_read.Text) Error!void {
+    pub fn writeLiveContextFields(self: *Runtime, writer: *std.Io.Writer, include_revision: bool, text: *const view_read.Text) Error!void {
         const schedule_persistence_ready =
             self.schedule.persistenceHealth() == .ready;
         const task_persistence_ready = self.history_writer.health.operational();
@@ -7820,124 +7939,23 @@ pub const Runtime = struct {
     }
 
     pub fn writeSnapshot(self: *Runtime, output: []u8, request_input: ViewRequest) (Error || error{InvalidViewRequest})!SnapshotRead {
-        self.cancelSnapshot();
-        errdefer self.cancelSnapshot();
-        try request_input.validate();
-        if (self.projection_security_epoch == 0 or self.projection_history_epoch == 0 or self.task_runtime.searchRevision() == 0) return error.InvalidViewRequest;
-        const storage = self.snapshotStorage();
-        const request = try self.snapshot.begin(self.allocator, request_input, self.projection_security_epoch);
-        const credentials = self.snapshot.credentialCollector();
-        try self.visitOwnerCredentials(credentials, ProjectionCredentials.visit);
-        try self.task_runtime.visitExecutionCredentials(credentials, ProjectionCredentials.visit);
-        const text = self.snapshot.rootText(storage);
-        if (builtin.is_test) self.assembling_snapshot = true;
-        defer if (builtin.is_test) {
-            self.assembling_snapshot = false;
-        };
-        for (request.receipts) |query| if (text.contains(query.operation_id)) return error.InvalidViewRequest;
-        if (text.contains(request.search_query)) return error.InvalidViewRequest;
-        var writer = std.Io.Writer.fixed(output);
-        writer.print("{{\"revision\":\"{d}\",\"securityEpoch\":\"{d}\",\"historyEpoch\":\"{d}\",\"scope\":{{\"taskId\":", .{ self.revision, self.projection_security_epoch, self.projection_history_epoch }) catch return error.SnapshotTooLarge;
-        if (request.task_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"beforeRunId\":") catch return error.SnapshotTooLarge;
-        if (request.before_run_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"runLimit\":{d},\"management\":\"{s}\",\"search\":{}", .{ request.run_limit, @tagName(request.management), request.search }) catch return error.SnapshotTooLarge;
-        // Query is bounded and copied into this frozen scope; no Bridge borrow survives.
-        writer.writeAll(",\"searchQuery\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(&writer, request.search_query);
-        writer.writeAll(",\"searchCursor\":") catch return error.SnapshotTooLarge;
-        try product_task.writeSearchCursor(&writer, request.search_cursor);
-        writer.writeAll(",\"receipts\":") catch return error.SnapshotTooLarge;
-        try self.writeViewReceipts(&writer, request.receipts, false, &text);
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
-        // Time-dependent execution fields are sampled even without a new CoreEvent.
-        if (request.task_id) |id| if (self.task_runtime.taskHasActiveOperation(id)) {
-            self.encoded_views.invalidate(.taskPage);
-        };
-        if (request.management == .mcp) if (self.mcp) |*mcp|
-            if (mcp.admissionExpired() or mcp.catalogObservationExpired()) self.encoded_views.invalidate(.management);
-        try self.snapshot.captureBlocks(storage, &writer, request, &text, self, writeViewBlock);
-        var tail_storage: [16 * 1024]u8 = undefined;
-        var tail_writer = std.Io.Writer.fixed(&tail_storage);
-        const tail_text = self.snapshot.tailText(storage);
-        tail_writer.writeAll(",\"receipts\":") catch return error.SnapshotTooLarge;
-        try self.writeViewReceipts(&tail_writer, request.receipts, true, &tail_text);
-        tail_writer.writeByte('}') catch return error.SnapshotTooLarge;
-        try self.snapshot.sealTail(storage, tail_writer.buffered());
-        return self.snapshot.status();
-    }
-
-    fn snapshotStorage(self: *Runtime) view_read.Storage {
-        return .{ .allocator = self.allocator, .max_bytes = self.limits.max_snapshot_bytes, .cache = &self.encoded_views };
+        return snapshot_view.writeSnapshot(self, output, request_input);
     }
 
     pub fn continueSnapshot(self: *Runtime, read_id: u64, output: []u8) Error!SnapshotRead {
-        return self.snapshot.prepareNext(self.snapshotStorage(), self.projection_security_epoch, read_id, output);
+        return snapshot_view.continueSnapshot(self, read_id, output);
     }
 
     pub fn cancelSnapshotRead(self: *Runtime, read_id: u64) void {
-        self.snapshot.cancelId(self.snapshotStorage(), read_id);
+        return snapshot_view.cancelSnapshotRead(self, read_id);
     }
 
     pub fn cancelSnapshot(self: *Runtime) void {
-        self.snapshot.cancel(self.snapshotStorage());
+        return snapshot_view.cancelSnapshot(self);
     }
 
     pub fn writeSnapshotRange(self: *Runtime, read_id: u64, output: []u8, offset: usize, length: usize) Error!void {
-        return self.snapshot.writeRange(self.snapshotStorage(), self.io, self.projection_security_epoch, read_id, output, offset, length);
-    }
-
-    // guard: control-internal
-    fn writeViewBlock(self: *Runtime, writer: *std.Io.Writer, request: ViewRequest, kind: view_cache.Kind, text: *const view_read.Text) (Error || error{InvalidViewRequest})!void {
-        const workspace_context: WorkspaceViewContext = .{ .runtime = self, .text = text };
-        switch (kind) {
-            .context => {
-                try self.writeLiveContextFields(writer, false, text);
-                writer.writeByte('}') catch return error.SnapshotTooLarge;
-            },
-            .workspaces => product_workspace.writeProjectionList(writer, &self.workspace, workspaceViewProvider(&workspace_context)) catch return error.SnapshotTooLarge,
-            .taskIndex => {
-                writer.writeByte('[') catch return error.SnapshotTooLarge;
-                try self.task_runtime.writeSummaryList(writer, self.taskRuntimeProjectionEffects(text).text);
-                writer.writeByte(']') catch return error.SnapshotTooLarge;
-            },
-            .taskPage => {
-                if (request.task_id) |id| try self.task_runtime.writeProjectionPage(writer, self.taskRuntimeProjectionEffects(text), id, null, request.run_limit) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            },
-            .historyPage => {
-                if (request.before_run_id) |cursor| try self.task_runtime.writeHistoryPage(writer, self.taskRuntimeProjectionEffects(text), request.task_id.?, cursor, request.run_limit) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            },
-            .management => {
-                writer.print("{{\"kind\":\"{s}\",\"value\":", .{@tagName(request.management)}) catch return error.SnapshotTooLarge;
-                switch (request.management) {
-                    .none => writer.writeAll("null") catch return error.SnapshotTooLarge,
-                    .skills => try self.writeSkillManagement(writer, text, null),
-                    .mcp => try self.writeMcpProjection(writer, text),
-                    .schedules => {
-                        const authority = self.scheduleAuthority();
-                        self.schedule.writeProjection(writer, .{ .context = text, .write_json_fn = view_read.Text.writeCallback }, authority.binding(), self.scheduleTaskEffects()) catch return error.SnapshotTooLarge;
-                    },
-                }
-                writer.writeByte('}') catch return error.SnapshotTooLarge;
-            },
-            .searchIndex => {
-                if (request.search) {
-                    try self.task_runtime.writeSearchProjection(writer, self.taskRuntimeProjectionEffects(text).text, request.search_query, request.search_cursor, self.task_runtime.searchRevision(), self.projection_security_epoch);
-                } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            },
-        }
-    }
-
-    fn writeViewReceipts(self: *const Runtime, writer: *std.Io.Writer, queries: []const ViewReceiptQuery, results: bool, text: *const view_read.Text) Error!void {
-        writer.writeByte('[') catch return error.SnapshotTooLarge;
-        for (queries, 0..) |query, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.print("{{\"taskId\":\"{d}\",\"operationId\":", .{query.task_id}) catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, query.operation_id);
-            if (results) writer.print(",\"observed\":{}", .{self.task_runtime.hasInputReceipt(query.task_id, query.operation_id)}) catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte(']') catch return error.SnapshotTooLarge;
+        return snapshot_view.writeSnapshotRange(self, read_id, output, offset, length);
     }
 
     fn writeAutomaticWorkspaceRootConfiguration(
@@ -7945,71 +7963,11 @@ pub const Runtime = struct {
         writer: *std.Io.Writer,
         text: *const view_read.Text,
     ) Error!void {
-        const view = self.automaticWorkspaceRootConfiguration();
-        const redacted = if (view.canonical_root) |root|
-            text.contains(root)
-        else
-            false;
-        writer.print(
-            "{{\"generation\":\"{d}\",\"mode\":",
-            .{view.generation},
-        ) catch return error.SnapshotTooLarge;
-        if (view.mode) |mode|
-            writer.print("\"{s}\"", .{@tagName(mode)}) catch
-                return error.SnapshotTooLarge
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"canonicalRoot\":") catch
-            return error.SnapshotTooLarge;
-        if (view.canonical_root) |root|
-            try text.writeJson(writer, root)
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"health\":\"{s}\",\"redacted\":{},\"canChoose\":{},\"canReset\":{},\"canRetry\":{}}}", .{
-            @tagName(view.health),
-            redacted,
-            view.can_choose,
-            view.can_reset,
-            view.can_retry,
-        }) catch return error.SnapshotTooLarge;
+        return snapshot_view.writeAutomaticWorkspaceRootConfiguration(self, writer, text);
     }
 
     fn writeModelMetadata(writer: *std.Io.Writer, metadata: models_contract.ModelMetadata) Error!void {
-        var input_buffer: [20]u8 = undefined;
-        var output_buffer: [20]u8 = undefined;
-        const input: ?[]const u8 = if (metadata.max_input_tokens) |limit|
-            std.fmt.bufPrint(&input_buffer, "{d}", .{limit}) catch unreachable
-        else
-            null;
-        const output: ?[]const u8 = if (metadata.max_output_tokens) |limit|
-            std.fmt.bufPrint(&output_buffer, "{d}", .{limit}) catch unreachable
-        else
-            null;
-        const caps = metadata.capabilities;
-        std.json.Stringify.value(.{
-            .maxInputTokens = input,
-            .maxOutputTokens = output,
-            .capabilities = .{
-                .textInput = caps.text_input,
-                .audioInput = caps.audio_input,
-                .videoInput = caps.video_input,
-                .output = caps.output,
-                .imageInput = caps.image_input,
-                .pdfInput = caps.pdf_input,
-                .batch = caps.batch,
-                .citations = caps.citations,
-                .codeExecution = caps.code_execution,
-                .structuredOutputs = caps.structured_outputs,
-                .thinking = caps.thinking,
-                .effort = caps.effort,
-                .contextManagement = .{
-                    .supported = caps.context_management.supported,
-                    .clearThinking20251015 = caps.context_management.clear_thinking_20251015,
-                    .clearToolUses20250919 = caps.context_management.clear_tool_uses_20250919,
-                    .compact20260112 = caps.context_management.compact_20260112,
-                },
-            },
-        }, .{}, writer) catch return error.SnapshotTooLarge;
+        return snapshot_view.writeModelMetadata(writer, metadata);
     }
 
     fn writeAccount(
@@ -8017,290 +7975,21 @@ pub const Runtime = struct {
         writer: *std.Io.Writer,
         text: *const view_read.Text,
     ) Error!void {
-        const view = self.accountView();
-        const actions = view.actions;
-        writer.print(
-            "{{\"state\":\"{s}\",\"actions\":{{\"cancel\":{},\"retry\":{},\"login\":{},\"logout\":{},\"clear\":{}}},\"unreachable\":{},\"attempt\":",
-            .{ @tagName(view.state), actions.cancel, actions.retry, actions.login, actions.logout, actions.clear, view.cannot_reach },
-        ) catch return error.SnapshotTooLarge;
-        if (view.attempt) |attempt| {
-            writer.print("{{\"id\":\"{d}\",\"action\":\"{s}\",\"outcome\":", .{ attempt.id, @tagName(attempt.action) }) catch
-                return error.SnapshotTooLarge;
-            if (attempt.outcome) |outcome|
-                writer.print("\"{s}\"", .{@tagName(outcome)}) catch return error.SnapshotTooLarge
-            else
-                writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{@tagName(attempt.error_code)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, attempt.safe_diagnostic);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"accountId\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.account_id);
-        writer.writeAll(",\"displayName\":") catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.display_name);
-        writer.writeAll(",\"emailHint\":") catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.email_hint);
-        writer.writeAll(",\"phoneHint\":") catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.phone_hint);
-        writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{
-            @tagName(view.error_code),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.safe_diagnostic);
-        const summary = view.summary;
-        writer.print(",\"summary\":{{\"operation\":\"{s}\",\"usageEligibility\":\"{s}\",\"history\":{{\"availability\":\"{s}\",\"startDate\":", .{
-            @tagName(summary.operation),
-            @tagName(summary.usage_eligibility),
-            @tagName(summary.history.availability),
-        }) catch return error.SnapshotTooLarge;
-        try writeNullableProjectedJsonValue(writer, summary.history.start_date, text);
-        writer.writeAll(",\"endDate\":") catch return error.SnapshotTooLarge;
-        try writeNullableProjectedJsonValue(writer, summary.history.end_date, text);
-        writer.writeAll(",\"days\":[") catch return error.SnapshotTooLarge;
-        for (summary.history.days, 0..) |day, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.writeAll("{\"date\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.date);
-            writer.writeAll(",\"inputTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.input_tokens);
-            writer.writeAll(",\"outputTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.output_tokens);
-            writer.writeAll(",\"cacheCreationTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.cache_creation_tokens);
-            writer.writeAll(",\"cacheReadTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.cache_read_tokens);
-            writer.writeAll(",\"totalTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.total_tokens);
-            writer.writeAll(",\"actualCostU\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.actual_cost_u);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeAll("],\"syncedAt\":") catch return error.SnapshotTooLarge;
-        try writeNullableProjectedJsonValue(writer, summary.history.synced_at_unix_ms, text);
-        writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{@tagName(summary.history.error_code)}) catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, summary.history.safe_diagnostic);
-        writer.writeAll("}}}") catch return error.SnapshotTooLarge;
-    }
-
-    fn writeNullableProjectedJsonValue(
-        writer: *std.Io.Writer,
-        value: []const u8,
-        text: *const view_read.Text,
-    ) Error!void {
-        if (value.len == 0) {
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        } else {
-            try text.writeJson(writer, value);
-        }
+        return snapshot_view.writeAccount(self, writer, text);
     }
 
     fn writeModels(self: *Runtime, writer: *std.Io.Writer, text: *const view_read.Text) Error!void {
-        const view = self.modelsView();
-        writer.print(
-            "{{\"availability\":\"{s}\",\"persistenceHealth\":\"{s}\",\"providers\":[",
-            .{ @tagName(view.availability), @tagName(view.persistence_health) },
-        ) catch return error.SnapshotTooLarge;
-        for (view.providers, 0..) |provider, provider_index| {
-            if (provider_index != 0) writer.writeByte(',') catch
-                return error.SnapshotTooLarge;
-            writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.id);
-            writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.display_name);
-            writer.print(",\"recommended\":{},\"catalogState\":\"{s}\",\"principalRef\":", .{
-                provider.recommended,
-                @tagName(provider.catalog_state),
-            }) catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.principal_ref);
-            writer.writeAll(",\"models\":") catch return error.SnapshotTooLarge;
-            try writeCatalogModels(writer, provider.models, text);
-            writer.print(",\"catalogGeneration\":\"{d}\",\"sourceGeneration\":\"{d}\",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{
-                provider.catalog_generation,
-                provider.source_generation,
-                @tagName(provider.error_code),
-            }) catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.safe_diagnostic);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeAll("],\"defaultSelection\":") catch return error.SnapshotTooLarge;
-        try writeOptionalModelRef(writer, view.default_selection, text);
-        writer.writeAll(",\"defaultSelectionDisplayName\":") catch return error.SnapshotTooLarge;
-        if (view.default_selection_display_name) |name| {
-            try text.writeJson(writer, name);
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"selectionRevision\":\"{d}\",\"operation\":\"{s}\",\"errorCode\":\"{s}\",\"builtinProviderPresets\":[", .{
-            view.selection_revision,
-            @tagName(view.operation),
-            @tagName(view.error_code),
-        }) catch return error.SnapshotTooLarge;
-        for (view.builtin_provider_presets, 0..) |preset, index| {
-            if (index != 0) writer.writeByte(',') catch
-                return error.SnapshotTooLarge;
-            writer.print("{{\"id\":\"{s}\",\"displayName\":", .{@tagName(preset.id)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.display_name);
-            writer.print(",\"protocol\":\"{s}\",\"defaultBaseUrl\":", .{@tagName(preset.protocol)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.default_base_url);
-            writer.writeAll(",\"apiKeyUrl\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.api_key_url);
-            writer.writeAll(",\"documentationUrl\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.documentation_url);
-            writer.writeAll(",\"modelIds\":[") catch return error.SnapshotTooLarge;
-            for (preset.model_ids, 0..) |model_id, model_index| {
-                if (model_index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-                try text.writeJson(writer, model_id);
-            }
-            writer.writeByte(']') catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeAll("],\"customProviders\":[") catch return error.SnapshotTooLarge;
-        try writeCustomProviders(writer, view.custom_providers, text);
-        writer.writeAll("]}") catch return error.SnapshotTooLarge;
-    }
-
-    fn writeOptionalModelRef(
-        writer: *std.Io.Writer,
-        value: ?models_contract.ModelRef,
-        text: *const view_read.Text,
-    ) Error!void {
-        if (value) |model_ref| {
-            writer.writeAll("{\"sourceId\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model_ref.source_id);
-            writer.writeAll(",\"modelId\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model_ref.model_id);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    }
-
-    fn writeCatalogModels(writer: *std.Io.Writer, models: []const models_contract.ModelView, text: *const view_read.Text) Error!void {
-        writer.writeByte('[') catch return error.SnapshotTooLarge;
-        for (models, 0..) |model, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model.id);
-            writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model.display_name);
-            writer.writeAll(",\"metadata\":") catch return error.SnapshotTooLarge;
-            try writeModelMetadata(writer, model.metadata);
-            writer.print(",\"metadataProvenance\":\"{s}\",\"reasoningEffort\":", .{@tagName(model.metadata_provenance)}) catch return error.SnapshotTooLarge;
-            writeReasoningEffort(writer, model.reasoning_effort) catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte(']') catch return error.SnapshotTooLarge;
-    }
-
-    fn writeReasoningEffort(writer: *std.Io.Writer, value: ?models_contract.ReasoningEffortView) std.Io.Writer.Error!void {
-        const view = value orelse return writer.writeAll("null");
-        try writer.writeAll("{\"efforts\":[");
-        for (view.efforts, 0..) |effort, index| {
-            if (index != 0) try writer.writeByte(',');
-            try writer.print("\"{s}\"", .{@tagName(effort)});
-        }
-        try writer.writeAll("],\"selected\":");
-        if (view.selected) |effort| try writer.print("\"{s}\"", .{@tagName(effort)}) else try writer.writeAll("null");
-        try writer.writeByte('}');
-    }
-
-    fn writeCustomProviders(
-        writer: *std.Io.Writer,
-        providers: []const models_contract.CustomProviderView,
-        text: *const view_read.Text,
-    ) Error!void {
-        for (providers, 0..) |provider, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.id);
-            writer.writeAll(",\"builtinProviderId\":") catch return error.SnapshotTooLarge;
-            if (provider.builtin_provider_id) |provider_id|
-                writer.print("\"{s}\"", .{@tagName(provider_id)}) catch
-                    return error.SnapshotTooLarge
-            else
-                writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.display_name);
-            writer.print(",\"protocol\":\"{s}\",\"normalizedBaseUrl\":", .{@tagName(provider.protocol)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.normalized_base_url);
-            writer.print(",\"state\":\"{s}\",\"credentialStatus\":\"{s}\",\"enabled\":{},\"providerRevision\":\"{d}\",\"sourceGeneration\":\"{d}\",\"catalogGeneration\":\"{d}\",\"models\":[", .{
-                @tagName(provider.state),
-                @tagName(provider.credential_status),
-                provider.enabled,
-                provider.provider_revision,
-                provider.source_generation,
-                provider.catalog_generation,
-            }) catch return error.SnapshotTooLarge;
-            for (provider.models, 0..) |model, model_index| {
-                if (model_index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-                writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-                try text.writeJson(writer, model.id);
-                writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-                try text.writeJson(writer, model.display_name);
-                writer.writeAll(",\"metadata\":") catch return error.SnapshotTooLarge;
-                try writeModelMetadata(writer, model.metadata);
-                writer.print(",\"metadataProvenance\":\"{s}\",\"testStatus\":\"{s}\",\"ready\":{}", .{
-                    @tagName(model.metadata_provenance),
-                    @tagName(model.test_status),
-                    model.ready,
-                }) catch return error.SnapshotTooLarge;
-                writer.writeByte('}') catch return error.SnapshotTooLarge;
-            }
-            writer.writeAll("]}") catch return error.SnapshotTooLarge;
-        }
+        return snapshot_view.writeModels(self, writer, text);
     }
 
     fn writeNewTaskAdmission(self: *Runtime, writer: *std.Io.Writer) Error!void {
-        const value = self.newTaskAdmissionView();
-        writer.print("{{\"available\":{},\"reason\":\"{s}\",\"metask\":\"{s}\"}}", .{ value.available, @tagName(value.reason), @tagName(value.metask) }) catch return error.SnapshotTooLarge;
+        return snapshot_view.writeNewTaskAdmission(self, writer);
     }
 
-    const WorkspaceViewContext = struct {
-        runtime: *const Runtime,
-        text: *const view_read.Text,
-    };
-
-    fn workspaceViewSignals(
-        context: *const anyopaque,
-        workspace_id: u64,
-    ) WorkspaceSignals {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        const facts = view.runtime.task_runtime.workspaceSignals(workspace_id);
-        return .{
-            .running = facts.running,
-            .attention = facts.attention,
-            .failed_or_interrupted = facts.failed_or_interrupted,
-        };
-    }
-
-    fn workspaceViewContainsSensitive(
-        context: *const anyopaque,
-        value: []const u8,
-    ) bool {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        return view.text.contains(value);
-    }
-
-    fn workspaceViewWriteJson(
-        context: *const anyopaque,
-        writer: *std.Io.Writer,
-        value: []const u8,
-    ) product_workspace.ViewError!void {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        view.text.writeJson(writer, value) catch
-            return error.SnapshotTooLarge;
-    }
+    const WorkspaceViewContext = snapshot_view.WorkspaceViewContext;
 
     fn workspaceViewProvider(context: *const WorkspaceViewContext) product_workspace.ViewProvider {
-        return .{
-            .context = context,
-            .signals_fn = workspaceViewSignals,
-            .contains_sensitive_fn = workspaceViewContainsSensitive,
-            .write_json_fn = workspaceViewWriteJson,
-        };
+        return snapshot_view.workspaceViewProvider(context);
     }
 
     pub fn deinit(self: *Runtime) void {
@@ -8423,7 +8112,7 @@ pub const Runtime = struct {
         self.executor_shutdown = true;
         // Adopt confirmed history and release approval leases after join,
         // before the final event/checkpoint barrier. No new work is admitted.
-        _ = self.history_writer.syncApproval();
+        _ = task_driver.driveApproval(self);
         self.skill.finishShutdownAfterExecutorJoin(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -8543,18 +8232,24 @@ pub const Runtime = struct {
             },
             .authority_stable = !self.shutting_down and
                 self.canonical_user_home != null and workspace.exists,
-            .model_selection_availability = self.taskModelSelectionAvailability(query),
+            .model_selection_availability = self.taskModelSelectionAvailability(query, self.metaskGate(metask_use)),
             .model_rebind_required = model_rebind_required,
             .metask_gate = self.metaskGate(metask_use),
         };
     }
 
-    fn taskModelSelectionAvailability(self: *Runtime, query: task_runtime.ProjectionAuthorityQuery) product_task.ModelSelectionAvailability {
+    /// `gate`: the Metask facts of the same Account sample the projection
+    /// reads.
+    fn taskModelSelectionAvailability(self: *Runtime, query: task_runtime.ProjectionAuthorityQuery, gate: ?MetaskGate) product_task.ModelSelectionAvailability {
         if (self.shutting_down) return .task_unavailable;
         const intent_source = switch (self.task_runtime.modelSelectionScope(query.task_id)) {
             .unavailable => return .task_unavailable,
             .editable => |source| source,
         };
+        // Account has a login and Models has not followed it yet: the Metask
+        // catalog for it is on its way, as every consumer of the pair says.
+        if (intent_source) |source| if (std.mem.eql(u8, source, models_contract.metask_source_id))
+            if (gate) |value| if (value == .absent) return .catalog_loading;
         return switch (models_aggregate.Runtime.selectionCatalogAvailability(self.custom_providers.view(), intent_source)) {
             .available => .available,
             .catalog_loading => .catalog_loading,
@@ -8572,9 +8267,9 @@ pub const Runtime = struct {
     /// unknown Task.
     pub fn taskBindingFacts(self: *Runtime, task_id: u64, use: ?account_contract.Authorization.Use) ?task_runtime.Runtime.BindingFacts {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        const credential_generation = if (usesMetask(facts)) self.admittedMetaskGeneration(use) orelse
+        const credential_generation = if (facts.uses_metask) self.admittedMetaskGeneration(use) orelse
             return .{ .authorized = false } else 0;
-        const target = if (facts.intent) |intent| switch (self.custom_providers.lookup(intent.target, .current)) {
+        const target = if (facts.intent) |intent| switch (self.custom_providers.lookup(intent, .current)) {
             .present => |found| found.target,
             .source_changed, .not_ready, .missing => null,
         } else null;
@@ -8592,26 +8287,25 @@ pub const Runtime = struct {
         const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
         const intent = facts.intent orelse return error.ExecutionUnavailable;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (self.custom_providers.resolveModel(intent.target, authority.source_generation, authority.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         try self.registerTaskCredential(candidate.input().projectedKey());
         return candidate;
     }
 
-    fn usesMetask(facts: task_runtime.Runtime.ModelFacts) bool {
-        if (facts.intent) |intent| return std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id);
-        return if (facts.installed) |installed| installed.is_metask else false;
-    }
-
+    /// Whether a Task's installed binding may go on: Models still serves
+    /// its model on the route it was bound to.
     fn installedModelAvailable(self: *Runtime, facts: task_runtime.Runtime.ModelFacts) bool {
         const installed = facts.installed orelse return false;
-        const target = installed.target orelse return false;
-        return switch (self.custom_providers.lookup(target, .{ .bound = installed.source_generation })) {
-            .present => |found| found.target.protocol == installed.protocol,
-            .source_changed, .not_ready, .missing => false,
+        return self.custom_providers.lookupBound(installed) == .present;
+    }
+
+    /// What resolving a model reports: an allocation failure, or the model
+    /// is not available now. Every Models error is named.
+    fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
+        return result catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.ExecutionUnavailable,
         };
     }
 
@@ -8620,16 +8314,16 @@ pub const Runtime = struct {
         const intent = facts.intent orelse return null;
         // Metask use requires a current Account authorization.
         // Independent Custom Providers do not inherit that Account gate.
-        if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id)) {
+        if (facts.uses_metask) {
             self.validateTaskMetaskAuthorization(task_id) catch return null;
         }
-        const found = switch (self.custom_providers.lookup(intent.target, .current)) {
+        const found = switch (self.custom_providers.lookup(intent, .current)) {
             .present => |value| value,
             .source_changed, .not_ready, .missing => return null,
         };
         return .{
-            .source_id = intent.target.source_id,
-            .selection_revision = intent.revision,
+            .source_id = found.target.source_id,
+            .selection_revision = facts.intent_revision,
             .source_generation = found.target.source_generation,
             .catalog_generation = found.catalog_generation,
         };
@@ -8652,42 +8346,29 @@ pub const Runtime = struct {
 
     fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
         const plan = self.taskBindingPlan(task_id, self.metaskUse());
-        const renew = switch (plan) {
+        switch (plan) {
             .blocked => |reason| return switch (reason) {
                 .unknown_task => error.UnknownTask,
                 .intent_unconfirmed => error.TaskPersistenceOutcomeUnknown,
                 .authorization, .model_unavailable => error.ExecutionUnavailable,
             },
             .keep => return .{ .plan = plan },
-            .renew => true,
-            .set_model => |change| change.renew,
-            .rebind, .restore => false,
-        };
+            .renew, .set_model, .rebind, .restore => {},
+        }
         const intent = self.task_runtime.modelFacts(task_id).?.intent.?;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (self.custom_providers.resolveModel(intent.target, authority.source_generation, authority.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         const input = candidate.input();
         try self.prepareTaskCredential(input.projectedKey());
-        if (renew) {
-            const renewal = self.task_runtime.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-                self.task_runtime.failMetaskCredentialUpdate(task_id, input.credential_generation, err, self.taskRuntimeOperationEffects());
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable;
-            };
-            switch (renewal) {
-                .unrelated => return error.ExecutionUnavailable,
-                .deferred => return error.TaskBusy,
-                .updated, .unchanged => {},
-            }
+        // Renewing and its failure are Task's to decide and account for.
+        switch (try self.task_runtime.adoptBindingCandidate(task_id, plan, input, self.taskRuntimeOperationEffects())) {
+            .keep => {
+                candidate.deinit();
+                return .{ .plan = .keep };
+            },
+            .install => return .{ .plan = plan, .candidate = candidate },
         }
-        if (plan == .renew) {
-            candidate.deinit();
-            return .{ .plan = .keep };
-        }
-        return .{ .plan = plan, .candidate = candidate };
     }
 
     fn writeTaskCatalogProjection(
@@ -8703,7 +8384,7 @@ pub const Runtime = struct {
         ) catch return error.SnapshotTooLarge;
     }
 
-    fn taskRuntimeProjectionEffects(self: *Runtime, text: *const view_read.Text) task_runtime.ProjectionEffects {
+    pub fn taskRuntimeProjectionEffects(self: *Runtime, text: *const view_read.Text) task_runtime.ProjectionEffects {
         return .{
             .now_ms = self.run_clock.now(),
             .checkpoint_health = self.checkpoint_store_health.load(.acquire),
@@ -8735,7 +8416,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn writeSkillManagement(
+    pub fn writeSkillManagement(
         self: *Runtime,
         writer: *std.Io.Writer,
         text: *const view_read.Text,
@@ -8774,11 +8455,11 @@ pub const Runtime = struct {
     /// the timer it arms and the projection it writes see the same
     /// authorization. A run then meets the Task's own admission, which reads
     /// the Account again.
-    const ScheduleAuthority = struct {
+    pub const ScheduleAuthority = struct {
         control: *Runtime,
         use: ?account_contract.Authorization.Use,
 
-        fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
+        pub fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
             return .{
                 .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted(),
                 .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
@@ -8793,49 +8474,49 @@ pub const Runtime = struct {
         }
     };
 
-    fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
+    pub fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
         return .{ .control = self, .use = self.metaskUse() };
     }
 
     /// What one Scheduled Task binding allows now. Reads only `Use`, so the
     /// Account states behind it are mapped in one place, `Authorization.use`.
     fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
-        const metask = std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id);
-        if (metask) {
-            switch (use orelse account_contract.Authorization.Use{ .ready = 0 }) {
+        // The one composition of the Account sample and the Models answer for
+        // the account it follows; what it means for a plan is Schedule's.
+        if (std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id)) {
+            if (self.metaskGate(use)) |gate| switch (gate) {
                 .stop => return .{ .hold = .signed_out },
-                .wait => return .wait,
+                .account_wait => return .wait,
+                // Without a catalog for this account its content says
+                // nothing yet; a renewal leaves the catalog as it is.
+                .catalog_loading, .catalog_failed, .absent => return .catalog_loading,
                 .ready => {},
-            }
-            // Without a catalog for this account its content says nothing
-            // yet; a renewal leaves the catalog as it is.
-            _ = self.admittedMetaskGeneration(use) orelse return .catalog_loading;
+            };
+            if (self.shutting_down) return .catalog_loading;
         }
-        return switch (self.custom_providers.lookup(binding.model_ref, .{ .bound = binding.source_generation })) {
+        return switch (self.custom_providers.lookup(binding.model_ref, .{ .route = .{ .source_generation = binding.source_generation, .protocol = binding.protocol } })) {
             .not_ready => .catalog_loading,
-            // A Metask source is one account: another account's catalog is
-            // current. A Custom Provider's new key or endpoint never returns.
-            .source_changed => if (metask) .{ .hold = .other_account } else .stop,
+            // Models says whether the source's new identity lasts: then the
+            // plan stops; otherwise it holds for the bound one to return.
+            .source_changed => if (models_aggregate.Runtime.sourceChangeLasts(binding.model_ref)) .stop else .{ .hold = .other_account },
+            // Gone, or now on another wire dialect.
             .missing => .skip,
-            .present => |found| if (found.target.protocol != binding.protocol)
-                .skip
-            else
-                .{ .run = found.catalog_generation },
+            .present => |found| .{ .run = found.catalog_generation },
         };
     }
 
     /// The launch resolves what the due-time judgment admitted, without
     /// judging again.
     fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) Error!void {
-        var candidate = (self.custom_providers.resolveModel(input.model_ref, input.source_generation, input.catalog_generation) catch |err| switch (err) {
+        var candidate = (self.custom_providers.resolveRoute(input.model_ref, .{ .source_generation = input.source_generation, .protocol = input.protocol }, input.catalog_generation) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
+            error.ProtocolChanged => return error.ExecutionGenerationMismatch,
+            error.InvalidProvider, error.CredentialStoreUnavailable => return error.ExecutionUnavailable,
         }) orelse return error.ExecutionUnavailable;
         defer candidate.deinit();
-        if (candidate.input().target.protocol != input.protocol) return error.ExecutionGenerationMismatch;
     }
 
-    fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
+    pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
         return .{
             .context = self,
             .has_active_fn = scheduleTaskHasActive,
@@ -8962,7 +8643,7 @@ pub const Runtime = struct {
         } };
     }
 
-    fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
+    pub fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
         return .{
             .context = self,
             .redact_fn = redactScheduleProjection,
@@ -9401,7 +9082,7 @@ pub const Runtime = struct {
         self.projection_bytes -= bytes;
     }
 
-    fn taskRuntimeTextProjection(self: *Runtime) task_runtime.TextProjection {
+    pub fn taskRuntimeTextProjection(self: *Runtime) task_runtime.TextProjection {
         return .{
             .context = self,
             .project_fn = projectTaskRuntimeText,
@@ -9443,7 +9124,7 @@ pub const Runtime = struct {
         if (self.checkpoint_store) |store| store.delete(identity);
     }
 
-    fn taskRuntimeCheckpointEffects(self: *Runtime) task_runtime.CheckpointEffects {
+    pub fn taskRuntimeCheckpointEffects(self: *Runtime) task_runtime.CheckpointEffects {
         return .{
             .context = self,
             .commit_fn = commitTaskRuntimeCheckpoint,
@@ -9528,7 +9209,7 @@ pub const Runtime = struct {
         if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
     }
 
-    fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
+    pub fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
         return .{
             .context = self,
             .release_session_fn = releaseTaskRuntimeSession,
@@ -9749,7 +9430,7 @@ pub const Runtime = struct {
         self.projection_bytes -= bytes;
     }
 
-    fn taskRuntimeReleaseEffects(self: *Runtime) task_runtime.ReleaseEffects {
+    pub fn taskRuntimeReleaseEffects(self: *Runtime) task_runtime.ReleaseEffects {
         return .{
             .context = self,
             .prepare_credential_release_fn = prepareTaskRuntimeCredentialRelease,
@@ -9763,13 +9444,6 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         defer self.publishScheduleChangesNoFail();
         return self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
-    }
-
-    fn retireRecoveryCheckpoint(context: *anyopaque, identity: checkpoint_store.Identity) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        if (self.checkpoint_store) |store|
-            self.task_runtime.retireCheckpoint(store, identity, self.approvalExecutor(), self.approvalNotifier());
     }
 
     const HistoryWritePurpose = history_writer.HistoryWritePurpose;
@@ -9898,7 +9572,7 @@ pub const Runtime = struct {
         self.publishSkillManagementChanges(previous_health);
     }
 
-    fn commitMcpRefreshJobNoFail(self: *Runtime) bool {
+    pub fn commitMcpRefreshJobNoFail(self: *Runtime) bool {
         const runtime = if (self.mcp) |*value| value else return false;
         const changed = runtime.syncRefreshJob();
         return runtime.syncFreshness() or changed;
@@ -9911,7 +9585,7 @@ pub const Runtime = struct {
     /// Completes the second phase of Workspace removal only after every Task
     /// Session in that Workspace has reached a stable terminal owner state.
     /// A close failure restores admission so the user can retry explicitly.
-    fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
+    pub fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
             const workspace = self.workspace.factsAt(index) orelse continue;
@@ -9978,7 +9652,7 @@ pub const Runtime = struct {
     /// The credentials Host owners hold, which the projection masks and
     /// refuses on; a Task reports its own through the Task runtime. Each value
     /// is borrowed for the duration of its callback only.
-    fn visitOwnerCredentials(
+    pub fn visitOwnerCredentials(
         self: *const Runtime,
         context: *anyopaque,
         visit_fn: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void,
@@ -10908,7 +10582,7 @@ pub const Runtime = struct {
         self.retireProjectionCredential(token);
     }
 
-    fn retireQuiescentCredentials(self: *Runtime) void {
+    pub fn retireQuiescentCredentials(self: *Runtime) void {
         self.task_runtime.retireQuiescentCredentials(self.taskRuntimeReleaseEffects(), taskHasPendingReview);
     }
 
@@ -10964,7 +10638,7 @@ pub const Runtime = struct {
     /// A Task is not bound to a login: any current login admits it.
     fn validateTaskMetaskAuthorization(self: *Runtime, task_id: u64) Error!void {
         const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
-        if (usesMetask(facts)) try self.checkMetaskAuthorization(models_contract.metask_source_id);
+        if (facts.uses_metask) try self.checkMetaskAuthorization(models_contract.metask_source_id);
     }
 
     pub fn setImageRunPreparation(self: *Runtime, preparation: ?control_ports.ImageRunPreparation) void {
@@ -10973,7 +10647,7 @@ pub const Runtime = struct {
 
     /// Where Models reads the Metask credential of the moment when it resolves.
     pub fn setMetaskCredentials(self: *Runtime, credentials: ?models_ports.MetaskCredentials) void {
-        self.custom_providers.metask_credentials = credentials;
+        self.custom_providers.setMetaskCredentials(credentials);
     }
 
     pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.VideoRunPreparation) void {
@@ -11373,12 +11047,6 @@ pub const TestSupport = if (builtin.is_test) struct {
     /// One need through the Task driver's execution table, outside a pass.
     pub fn executeTaskNeed(control: *Runtime, need: product_task.protocol.Need) product_task.protocol.Outcome {
         return task_driver.testExecute(control, need);
-    }
-
-    /// An approval change's restore through the driver, as its callback asks
-    /// for it.
-    pub fn admitApprovalRestore(control: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
-        return task_driver.admitApprovalRestore(control, task_id, binding_epoch, revision);
     }
 
     pub const RunLog = TestRunLog;
@@ -12910,12 +12578,16 @@ fn testRuntimeWithLimits(limits: Limits, configuration: Configuration) !Runtime 
 }
 
 fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: Configuration) !void {
+    // Control's wakes are counted for `beginTestControlWait` unless the test
+    // wires its own notifier.
+    var counted = configuration;
+    if (counted.change_notifier.wake == &noChangeNotification) counted.change_notifier = test_control_wakes.notifier();
     control.* = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
         test_agent_port,
         limits,
-        configuration,
+        counted,
     );
     try installTestExecution(control);
     var task_execution = try TestSupport.cloneFixtureExecution(control, control.allocator);
@@ -14283,7 +13955,7 @@ test "Workspace upsert unknown outcome stays usable and heals once the writer re
         std.testing.io,
         test_agent_port,
         testLimits(),
-        .{ .task_persistence = persistence.capability(null) },
+        .{ .task_persistence = persistence.capability(null), .change_notifier = test_control_wakes.notifier() },
     );
     defer control.deinit();
     _ = try control.openWorkspace(.{
@@ -15619,13 +15291,79 @@ const TestUnknownHistory = struct {
 
 /// Lifecycle passes until no history job runs; the job itself runs on the
 /// approval executor.
+/// Runs lifecycle passes until no history job is left on the approval lane,
+/// waiting for Control's next wake between passes: a job publishes its result
+/// before it wakes Control, and a pass that leaves work for the next one
+/// must wake it, so a lost wake fails the wait instead of being polled past.
 fn settleTestHistoryWriter(control: *Runtime) !void {
-    for (0..2000) |_| {
+    var wait = beginTestControlWait(control);
+    while (true) : (try wait.next()) {
         control.syncLifecycle();
         if (!control.task_runtime.approvalHistoryWorkerActive()) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
+}
+
+/// Product Control's wakes from work off its thread (its change notifier),
+/// counted for Control's own tests, which run Control's passes themselves:
+/// what `ControlWakes` in tests/support/lifecycle_fixture.zig is for the
+/// lifecycle tests, which these cannot import. Every test Control wires it
+/// unless the test brings its own notifier. Write a wait as
+/// `var wait = beginTestControlWait(&control); while (true) : (try wait.next()) { pass; if (done) break; }`,
+/// with the wait begun before the first pass.
+const TestControlWakes = struct {
+    count: std.atomic.Value(u32) = .init(0),
+
+    fn changed(context: ?*anyopaque) bool {
+        const self: *TestControlWakes = @ptrCast(@alignCast(context.?));
+        _ = self.count.fetchAdd(1, .release);
+        std.testing.io.futexWake(u32, &self.count.raw, std.math.maxInt(u32));
+        return true;
+    }
+
+    fn notifier(self: *TestControlWakes) ChangeNotifier {
+        return .{ .context = self, .wake = changed };
+    }
+
+    const Wait = struct {
+        count: *std.atomic.Value(u32),
+        /// Wakes counted before the pass that just ran began.
+        seen: u32,
+        deadline: std.Io.Clock.Timestamp,
+
+        /// One deadline bounds a whole wait, for a lost wake only.
+        const limit: std.Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
+        /// The pass that just ran left the condition false. Returns once a
+        /// wake has come since that pass began.
+        fn next(self: *Wait) error{NoWakeBeforeDeadline}!void {
+            while (true) {
+                if (std.Io.Clock.Timestamp.now(std.testing.io, .awake).compare(.gte, self.deadline))
+                    return error.NoWakeBeforeDeadline;
+                const count = self.count.load(.acquire);
+                if (count != self.seen) {
+                    self.seen = count;
+                    return;
+                }
+                std.testing.io.futexWaitTimeout(u32, &self.count.raw, count, .{ .deadline = self.deadline }) catch {};
+            }
+        }
+    };
+};
+
+/// Tests in one process run one at a time; a wake a previous test's worker
+/// sends late only costs a pass.
+var test_control_wakes: TestControlWakes = .{};
+
+fn beginTestControlWait(control: *const Runtime) TestControlWakes.Wait {
+    const notifier = control.change_notifier;
+    if (notifier.wake != &TestControlWakes.changed)
+        @panic("a wait on Product Control needs its wakes counted: keep the test's default change notifier");
+    const wakes: *TestControlWakes = @ptrCast(@alignCast(notifier.context.?));
+    return .{
+        .count = &wakes.count,
+        .seen = wakes.count.load(.acquire),
+        .deadline = .fromNow(std.testing.io, TestControlWakes.Wait.limit),
+    };
 }
 
 // What the history writer does after each kind of write ends with an unknown
@@ -16139,6 +15877,7 @@ test "pending Task deletion waits for the background readback of an earlier ordi
     var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
         .task_persistence = persistence.capability(restored),
         .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now },
+        .change_notifier = test_control_wakes.notifier(),
     });
     defer control.deinit();
 
@@ -16296,7 +16035,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, .{
         .max_tasks = 1,
         .max_runs_per_task = 1,
-    }, .{});
+    }, .{ .change_notifier = test_control_wakes.notifier() });
     defer control.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -18400,14 +18139,14 @@ test "Product Control publishes Task model selection availability from cross-own
     };
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
 
     // A request with content in hand is out of sight; only a load is seen.
     const background = control.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = 17 } }, 0).outcome.started;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     _ = control.failMetaskCatalogRequest(background, .{ .code = .catalog_unavailable, .retryable = true }, 0);
     // Without content the account's load is what a selection waits for.
@@ -18416,7 +18155,7 @@ test "Product Control publishes Task model selection availability from cross-own
     const load = control.beginMetaskCatalogRequest(.due, .{ .ready = .{ .principal_ref = "account-1", .generation = 17 } }, 0).outcome.started;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.catalog_loading,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     var snapshot_storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&snapshot_storage);
@@ -18424,33 +18163,33 @@ test "Product Control publishes Task model selection availability from cross-own
     _ = control.failMetaskCatalogRequest(load, .{ .code = .catalog_unavailable, .retryable = false }, 0);
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.catalog_unavailable,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
 
     const ready_models = [_]models_contract.ModelView{.{ .id = "fixture-model", .display_name = "Fixture model" }};
     try TestSupport.replaceMetaskCatalog(&control, &ready_models, "fixture-model");
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
 
     query.runtime_attached = false;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     query.runtime_attached = true;
     query.execution_generation += 1;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     query.execution_generation -= 1;
 
     models_aggregate.TestSupport.clearFixturePreference(&control.custom_providers);
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     const provider = control.modelsView().custom_providers[0];
     _ = try control.selectTaskModel(task.durable.id, .{
@@ -18462,7 +18201,7 @@ test "Product Control publishes Task model selection availability from cross-own
     // Its Custom Provider stands on models.json; while that cannot be
     // trusted the menu waits, and Metask is not this intent's source.
     control.custom_providers.store_healthy = false;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = true;
     try std.testing.expect(control.submitCustomProviderCommand(.{ .update = .{
         .selection = .{ .source_id = custom.source_id, .expected_provider_revision = provider.provider_revision },
@@ -18474,25 +18213,25 @@ test "Product Control publishes Task model selection availability from cross-own
     } }).accepted);
     const configuring = control.modelsView().custom_providers[0];
     try std.testing.expectEqual(models_contract.CustomProviderCredentialStatus.ready, configuring.credential_status);
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     try std.testing.expect(control.submitCustomProviderCommand(.{ .remove = .{
         .source_id = custom.source_id,
         .expected_provider_revision = configuring.provider_revision,
     } }).accepted);
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     // The removed source scopes nothing, so the menu is every source's, and
     // Metask has no say from models.json.
     control.custom_providers.store_healthy = false;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = true;
     task.durable.archived = true;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     task.durable.archived = false;
     task.runtime.close_requested = true;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     task.runtime.close_requested = false;
     control.shutting_down = true;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.shutting_down = false;
 }
 
@@ -18513,16 +18252,16 @@ test "Task model selection unknown commit resolves the original candidate before
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model-2")));
         try std.testing.expect(task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
-        const witness = control.history_writer.background_unknown.?;
+        const witness = control.task_runtime.modelIntentUnknown().?;
         const digest = std.crypto.hash.sha2.Sha256.hash;
         var original_digest: [32]u8 = undefined;
         digest(&witness, &original_digest, .{});
         try std.testing.expectError(error.TaskBusy, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 1, "fixture-model")));
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.runTask(3, .{ .text = "must not use an unconfirmed selection" }));
         try control.renameTask(3, "later title");
-        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         var retained_digest: [32]u8 = undefined;
-        digest(&control.history_writer.background_unknown.?, &retained_digest, .{});
+        digest(&control.task_runtime.modelIntentUnknown().?, &retained_digest, .{});
         try std.testing.expectEqualSlices(u8, &original_digest, &retained_digest);
         var snapshot_bytes: [16 * 1024]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&snapshot_bytes), "\"state\":\"outcome_unknown\"") != null);
@@ -18531,20 +18270,15 @@ test "Task model selection unknown commit resolves the original candidate before
         try settleTestHistoryWriter(&control);
         try std.testing.expectEqual(@as(usize, 1), history.resolutions);
         try std.testing.expect(task.model_intent_prepared);
-        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         history.result = .committed;
         history.resolution_result = resolution;
+        var wait = beginTestControlWait(&control);
         try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-        var settled = false;
-        for (0..100_000) |_| {
+        while (true) : (try wait.next()) {
             control.syncLifecycle();
-            if (!control.task_runtime.modelIntentPending()) {
-                settled = true;
-                break;
-            }
-            std.Thread.yield() catch {};
+            if (!control.task_runtime.modelIntentPending()) break;
         }
-        try std.testing.expect(settled);
         try std.testing.expect(history.resolutions > 0);
         try std.testing.expect(!task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
@@ -26525,20 +26259,22 @@ test "full approval lane keeps confirmation pending and retires confirmed blob a
 
     const task = control.testTask(3).?;
     task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit };
-    Runtime.retireRecoveryCheckpoint(&control, retired);
+    control.task_runtime.retireCheckpoint(&store, retired, control.approvalExecutor(), control.approvalNotifier());
     try store.verify(retired);
     try std.testing.expectEqual(retired, task.pending_checkpoint_retirements[0].?);
     try std.testing.expectError(error.QueueFull, control.history_writer.queueProjection());
-    _ = control.history_writer.syncApproval();
+    _ = task_driver.driveApproval(&control);
     try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
     try std.testing.expect(task.approval_result == null);
     try std.testing.expectEqual(@as(usize, 0), history.commits);
 
+    // The held jobs end and wake Control; each approval pass then takes what
+    // the lane finished and goes on with the change.
+    var wait = beginTestControlWait(&control);
     for (&held) |*job| job.finish();
-    for (0..2000) |_| {
-        _ = control.history_writer.syncApproval();
+    while (true) : (try wait.next()) {
+        _ = task_driver.driveApproval(&control);
         if (task.approval_result != null) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
     try std.testing.expect(task.pending_checkpoint_retirements[0] == null);

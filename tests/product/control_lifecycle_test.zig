@@ -15888,10 +15888,11 @@ const PoisonedFrees = struct {
     }
 };
 
-test "a credential an approval change's restore learns reaches Schedule before the restore's entry returns" {
-    // The approval sync asks the driver for its restore. Resolving the
-    // binding learns a credential nothing in Product knew; the Schedule
-    // change that scrubbing it made is published before the sync goes on.
+test "a credential an approval change's restore learns reaches Schedule before the approval pass returns" {
+    // A detached Task's approval change admits its restore in Control's
+    // approval pass. Resolving the binding learns a credential nothing in
+    // Product knew; the Schedule change that scrubbing it made is published
+    // before the pass returns.
     const secret = "approval-restore-secret";
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
@@ -15906,9 +15907,14 @@ test "a credential an approval change's restore learns reaches Schedule before t
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, root);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = root;
     configuration.directories.testing_automatic_workspace_root = &automatic_root;
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.task_persistence = history.capability();
     configuration.schedule_timer = schedule_support.timer();
     configuration.schedule_persistence = schedule_support.persistence();
     configuration.schedule_notifier = schedule_support.notifier();
@@ -15932,16 +15938,24 @@ test "a credential an approval change's restore learns reaches Schedule before t
     });
     control.syncLifecycle();
     try std.testing.expect(!control.schedule.takeChanged());
-    const schedule_commits = schedule_support.commits;
-    // Models now resolves the Task's model with that credential, and the
-    // Task's binding is asked for again.
-    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    // The Task's Session is gone; Models now resolves the Task's model with
+    // that credential.
     const task = control.testTask(task_id).?;
     try std.testing.expect(task.durable.model_intent != null);
-    task.runtime.execution().?.model_intent_revision = 0;
-    _ = product_control.TestSupport.admitApprovalRestore(&control, task_id, task.durable.binding_epoch, 1);
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    var detached = beginControlWait(&control);
+    while (true) : (try detached.next()) {
+        control.syncLifecycle();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    const schedule_commits = schedule_support.commits;
+    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    const target: product_task.ApprovalMode = if (try control.taskApprovalMode(task_id) == .auto_review) .manual else .auto_review;
+    _ = try control.setApprovalMode(task_id, target, task.durable.binding_epoch, 1);
+    // The change admitted its restore: its binding was resolved.
+    try std.testing.expect(task.approval_change.?.recovery_attempt_id != null);
     // The plan's durable instructions were scrubbed, and that change was
-    // published before the entry returned.
+    // published before the pass returned.
     try std.testing.expect(schedule_support.commits > schedule_commits);
     try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
     try std.testing.expect(!control.schedule.takeChanged());
@@ -16754,6 +16768,103 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
     }
     try std.testing.expectEqual(.completed, closing.approval_result.?.outcome);
     try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(closing_id));
+}
+
+// What an approval mode change comes to for each outcome of its confirmed
+// write, and of the readback an unknown one waits for, pinned before PR 3
+// (S5, docs/plans/product-owner-architecture.md §4.2) moves the approval
+// switch onto Task's protocol. A row that changes is an intended behavior
+// change and is listed in that PR.
+const approval_write_dispositions = struct {
+    const Commit = product_task.history.Commit;
+    const Row = struct {
+        /// What the approval lane's confirmed write of the new mode returns.
+        write: Commit,
+        /// For an unknown write: what the user's "recover history" reads back
+        /// once the writer's own readback stayed unknown.
+        readback: ?Commit = null,
+        outcome: @FieldType(task_state.ApprovalResult, "outcome"),
+        reason: ?task_state.ApprovalFailureReason = null,
+        /// The Task's committed approval revision and review delegation after.
+        revision: u64,
+        delegated: bool,
+        /// The history writer's health after.
+        health: product_task.history.Health,
+    };
+    const rows = [_]Row{
+        .{ .write = .committed, .outcome = .completed, .revision = 2, .delegated = true, .health = .ready },
+        .{ .write = .failed, .outcome = .failed, .reason = .persistence_failed, .revision = 1, .delegated = false, .health = .ready },
+        .{ .write = .outcome_unknown, .readback = .committed, .outcome = .completed, .revision = 2, .delegated = true, .health = .ready },
+        .{ .write = .outcome_unknown, .readback = .failed, .outcome = .failed, .reason = .persistence_failed, .revision = 1, .delegated = false, .health = .ready },
+    };
+};
+
+test "Product ownership: approval mode outcomes by confirmed write are pinned (S5 table)" {
+    for (approval_write_dispositions.rows) |row| {
+        errdefer std.debug.print("approval write row {s} readback {?}\n", .{ @tagName(row.write), row.readback });
+        fake_core.reset();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var history: TaskPersistenceProbe = .{ .main_thread = std.Thread.getCurrentId() };
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.task_persistence = history.capability();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var input = productControlTaskInput();
+        input.workspace_root = home;
+        input.trust = .explicitly_trusted;
+        input.approval_mode = .manual;
+        const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        try waitInitialTaskCatalog(&control, task_id);
+        const task = control.testTask(task_id).?;
+        // Review delegation keeps the Session's profile: the change's only
+        // job is the confirmed write of the new mode.
+        history.result = row.write;
+        const main_commits = history.main_commits;
+        try std.testing.expectEqual(@as(u64, 2), try control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, 1));
+        var written = beginControlWait(&control);
+        while (true) : (try written.next()) {
+            control.syncLifecycle();
+            const change = task.approval_change orelse break;
+            if (change.phase == .outcome_unknown and history.readbacks.load(.acquire) == 1 and
+                !control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        if (row.readback) |readback| {
+            // The writer read the write back once by itself and it stayed
+            // unknown; the user's "recover history" reads it back again.
+            try std.testing.expect(task.approval_change.?.unknown_history != null);
+            history.result = readback;
+            history.store_on_outcome_unknown = readback == .committed;
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+            var decided = beginControlWait(&control);
+            while (true) : (try decided.next()) {
+                control.syncLifecycle();
+                if (task.approval_change == null and !control.task_runtime.approvalHistoryWorkerActive()) break;
+            }
+            try std.testing.expectEqual(@as(usize, 2), history.readbacks.load(.acquire));
+        } else try std.testing.expectEqual(@as(usize, 0), history.readbacks.load(.acquire));
+        try std.testing.expectEqual(row.outcome, task.approval_result.?.outcome);
+        try std.testing.expectEqual(row.reason, task.approval_result.?.reason);
+        try std.testing.expectEqual(row.revision, task.durable.approval_revision);
+        try std.testing.expectEqual(row.delegated, task.durable.permission_review_delegated);
+        try std.testing.expectEqual(row.health, control.history_writer.health);
+        // Only the approval lane wrote the change's confirmed record.
+        try std.testing.expectEqual(main_commits, history.main_commits);
+        try std.testing.expect(!task.runtime.worker_leases.hasLive());
+    }
 }
 
 test "Session pressure never cancels busy work or automatically retries a failed close" {
