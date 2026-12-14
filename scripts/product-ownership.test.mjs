@@ -31,10 +31,10 @@ const RATCHET = {
   // G3: function types in Task code outside registered capabilities. PR 2a
   // removed the input queue's seven callback fields and its four parameter
   // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30); PR 4
-  // the deletion effects' seven, the Session release effect, the retirement's
-  // review callback, and the release effects' four now that none of them
-  // comes back to Task (30 -> 17).
-  taskCallbacks: 17,
+  // the deletion effects' seven, the Session release effect and the
+  // retirement's review callback, and the release effects' two leaves,
+  // registered by field (30 -> 19).
+  taskCallbacks: 19,
   // G1, G8: distinct Task methods Control production code calls.
   // PR 4 (S7): the new-Task default approval mode is Task's, so Control asks
   // it (`defaultApprovalMode`) and restores it (`restoreApprovalDefault`);
@@ -71,9 +71,10 @@ const RATCHET = {
   // under `schedule_launch`, until PR 5. PR 4 (S7): Task answers Session
   // pressure inside its own create and drops a refused MCP selection there,
   // so the launch's release of an idle Session and its second open are gone
-  // (13 -> 11). PR 4 (S8) removed the release, credential and history-scrub
-  // callbacks' six paths (11 -> 5): only the scheduled launch is left.
-  g4ExceptionPaths: 5,
+  // (13 -> 11). PR 4 (S8) removed the release and credential callbacks'
+  // five paths; the history-scrub path is now Task's own function Control
+  // lends the store, which the guard counts where it is taken (11 -> 6).
+  g4ExceptionPaths: 6,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -84,6 +85,13 @@ const G4_EXCEPTIONS = {
   // moves occurrence creation into the protocol; PR 5 makes the launch two
   // steps.
   scheduleTaskLaunch: "schedule_launch",
+  // The history store's credential maintenance before every write and every
+  // credential sync scrubs Task's preserved history: Control lends the store
+  // Task's own write function. Every Task already scrubbed itself of each
+  // credential when it learned it; the store repeats it, idempotently. Goes
+  // only when the store's credential contract stops calling back into the
+  // aggregate (S9 or its own design).
+  "task.scrubPreservedHistory": "history_scrub",
 };
 
 // G1: the protocol is the driver's. A method registered as `protocol` is
@@ -146,9 +154,8 @@ const TASK_INTERNAL_MODULES = [
 // back to Task: executors, notifiers, clocks and traces; projection,
 // redaction and credential-scrub buffers; the history store port; the release
 // function of an owned lease; path and file-open checks; the Account 401 sink;
-// what Task is lent to let go of what it holds (Schedule's release
-// preparation and the scrub outside Task: Task scrubs every Task itself
-// first, PR 4); another owner's read-only walk over its credentials.
+// another owner's read-only walk over its credentials. An entry
+// `file:Container.field` registers one field and leaves the others counted.
 const TASK_CAPABILITIES = [
   "task/runtime.zig:ExecutorPort",
   "task/runtime.zig:ExecutorCancellation",
@@ -162,7 +169,13 @@ const TASK_CAPABILITIES = [
   "task/runtime.zig:TextProjection",
   "task/runtime.zig:RedactionEffects",
   "task/runtime.zig:MetaskUnauthorizedSink",
-  "task/runtime.zig:ReleaseEffects",
+  // Only its two leaves: the projection bytes a release gives back, and the
+  // retry attachment Attachment discards. Schedule's release preparation and
+  // the retirement outside Task are counted: the first commits Schedule's
+  // store, the second syncs the history store, whose maintenance scrubs Task
+  // (G4 `history_scrub`).
+  "task/runtime.zig:ReleaseEffects.release_projection_bytes_fn",
+  "task/runtime.zig:ReleaseEffects.discard_retry_attachment_fn",
   "task/protocol.zig:CredentialSource",
   "task/execution.zig:Notifier",
   "task/execution.zig:RunTrace",
@@ -462,9 +475,11 @@ function assertRatchet(name, actual, details) {
 
 test("G3 rejects a callback however it is written", () => {
   const file = `${fixtures}/callbacks.zig`;
-  const { violations } = guard("functions", { capabilities: "RunNotifier" }, [
-    file,
-  ]);
+  const { violations } = guard(
+    "functions",
+    { capabilities: "RunNotifier,callbacks.zig:Release.release_bytes_fn" },
+    [file],
+  );
   assert.deepEqual(
     reportedLines(violations, file),
     expectedLines(file, "G3"),
@@ -720,6 +735,7 @@ test("G4 reports every path from the execution table to a Task method that chang
     "executeThroughHelper -> prepare -> registerCredential -> task.scrub",
     "retire -> task.renew",
     "scheduleObservation -> task.renew",
+    "syncStore -> task.scrubRetained",
   ]);
 });
 

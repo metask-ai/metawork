@@ -4,6 +4,10 @@
 //! expects the guard to report; no other line may be reported.
 
 const product_task = @import("metawork_product_task");
+const task_facade = product_task;
+
+/// What another owner is lent to call back with.
+const Scrub = struct { context: ?*anyopaque, apply_fn: *const fn (?*anyopaque, u64) bool };
 
 pub const Runtime = struct {
     task_runtime: product_task.Runtime,
@@ -44,6 +48,10 @@ pub const Runtime = struct {
     fn scheduleObservation(context: *anyopaque, id: u64) void { // G4 violation: an owner callback changes Task
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.task_runtime.renew(id);
+    }
+
+    fn syncStore(self: *Runtime) Scrub {
+        return .{ .context = &self.task_runtime, .apply_fn = task_facade.scrubRetained }; // G4 violation: Task's own write function lent through the facade
     }
 
     /// Another owner's walk hands its callback the context it was given.
