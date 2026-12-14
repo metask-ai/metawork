@@ -23,9 +23,10 @@
 //!   5. Full access: what still asks is Core's own safety ceiling or a
 //!      command naming a sensitive place, and both stay a person's call.
 //!   6. MCP tools, by what their server's last complete listing declared: a
-//!      tool declared read-only (and not also destructive) is allowed; one
-//!      declared destructive is hard to undo. Nothing declared, or nothing
-//!      MetaWork could read, asks as before.
+//!      tool declared read-only, and declared not destructive or not at all,
+//!      is allowed when AgentCore asked by its own mode and the arguments
+//!      name no sensitive place; one declared destructive is hard to undo.
+//!      Anything else asks as before.
 //!   7. Hard to undo, or a write whose file cannot be keyed: never answered
 //!      from a remembered allow; one a server declared destructive is not
 //!      remembered either.
@@ -102,7 +103,87 @@ pub const Mcp = struct {
     observed: bool,
     read_only: Hint = .absent,
     destructive: Hint = .absent,
+    /// AgentCore offered its Session choice: the ask is its mode's own, not
+    /// its safety ceiling or an explicit rule, which a declaration must not
+    /// answer.
+    asked_by_mode: bool = false,
+    /// A string the arguments decode to names a sensitive place
+    /// (`argumentsNameSensitivePlace`). A person decides those reads.
+    names_sensitive_place: bool = false,
 };
+
+/// What MetaWork reads of an MCP request: the Agent's facts, and whether
+/// AgentCore offered its Session choice. A definition digest that is not 64
+/// lower-case hex digits is not one MetaWork keys anything by, so nothing is
+/// observed.
+pub fn mcpRequest(target: ?agent.permission_facts.McpTarget, responses: []const agent.PermissionChoice) Mcp {
+    const asked_by_mode = std.mem.indexOfScalar(agent.PermissionChoice, responses, .allow_session) != null;
+    const facts = target orelse return .{ .observed = false, .asked_by_mode = asked_by_mode };
+    if (!facts.observed or !definitionDigest(facts.digest)) return .{ .observed = false, .asked_by_mode = asked_by_mode };
+    return .{
+        .observed = true,
+        .read_only = hint(facts.read_only),
+        .destructive = hint(facts.destructive),
+        .asked_by_mode = asked_by_mode,
+    };
+}
+
+fn hint(value: agent.permission_facts.McpHint) Hint {
+    return switch (value) {
+        .absent => .absent,
+        .yes => .yes,
+        .no => .no,
+        .invalid => .invalid,
+    };
+}
+
+fn definitionDigest(digest: []const u8) bool {
+    if (digest.len != 64) return false;
+    for (digest) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return false;
+    return true;
+}
+
+/// Deepest nesting of arguments this module reads; deeper counts as naming.
+const max_argument_depth: usize = 64;
+
+/// Whether any key or string MCP arguments decode to names a sensitive
+/// place: by the words a command naming one contains, or as an absolute path
+/// in a place or above one. Arguments that do not decode count as naming one.
+/// Like the command words, it reads text only: a path built another way is
+/// not seen.
+pub fn argumentsNameSensitivePlace(allocator: std.mem.Allocator, arguments_json: []const u8, roots: sensitive.Roots) std.mem.Allocator.Error!bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else true;
+    defer parsed.deinit();
+    return valueNamesPlace(parsed.value, roots, sensitive.currentPlatform(), 0);
+}
+
+fn valueNamesPlace(value: std.json.Value, roots: sensitive.Roots, platform: ?sensitive.Platform, depth: usize) bool {
+    if (depth > max_argument_depth) return true;
+    switch (value) {
+        .string => |text| return textNamesPlace(text, roots, platform),
+        .array => |array| for (array.items) |item| {
+            if (valueNamesPlace(item, roots, platform, depth + 1)) return true;
+        },
+        .object => |object| {
+            var entries = object.iterator();
+            while (entries.next()) |entry| {
+                if (textNamesPlace(entry.key_ptr.*, roots, platform) or valueNamesPlace(entry.value_ptr.*, roots, platform, depth + 1)) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
+fn textNamesPlace(text: []const u8, roots: sensitive.Roots, platform: ?sensitive.Platform) bool {
+    if (platform) |value| if (sensitive.commandPlace(value, text) != null) return true;
+    var buffer: [4096]u8 = undefined;
+    const key = pathKey(&buffer, text, null, .{}) orelse return false;
+    return sensitive.reachedBySearch(roots, key) != null;
+}
 
 pub const Request = struct {
     tool_namespace: agent.PermissionToolNamespace,
@@ -205,7 +286,9 @@ pub fn decide(request: Request, facts: Facts) Outcome {
         // A tool declared both read-only and destructive says nothing
         // MetaWork can rely on, and is asked about as declared destructive.
         if (mcp.destructive == .yes) return .{ .ask = .{ .rememberable = false } };
-        if (mcp.read_only == .yes) return .{ .allow = .read_only_tool };
+        const not_destructive = mcp.destructive == .absent or mcp.destructive == .no;
+        if (mcp.read_only == .yes and not_destructive and mcp.asked_by_mode and !mcp.names_sensitive_place)
+            return .{ .allow = .read_only_tool };
     };
     if (request.hard_to_undo) return .{ .ask = command };
     // A write whose file cannot be keyed cannot be shown to stay out of the
@@ -661,41 +744,100 @@ test "a command naming a place goes to a person, in every mode" {
     try testing.expect(!decide(request, .{ .mode = .approval_required }).ask.reviewable);
 }
 
-fn mcpRequest(mcp: ?Mcp) Request {
+fn testMcp(mcp: ?Mcp) Request {
     return .{ .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .arguments_digest = "dd", .hard_to_undo = false, .mcp = mcp };
 }
 
 test "an MCP tool its server declared read-only is allowed; anything else declared or unread asks" {
     const facts: Facts = .{ .mode = .approval_required };
-    try testing.expectEqual(Outcome{ .allow = .read_only_tool }, decide(mcpRequest(.{ .observed = true, .read_only = .yes }), facts));
-    try testing.expectEqual(Outcome{ .allow = .read_only_tool }, decide(mcpRequest(.{ .observed = true, .read_only = .yes, .destructive = .no }), facts));
+    try testing.expectEqual(Outcome{ .allow = .read_only_tool }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true }), facts));
+    try testing.expectEqual(Outcome{ .allow = .read_only_tool }, decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .no, .asked_by_mode = true }), facts));
     for ([_]Mcp{
-        .{ .observed = true },
-        .{ .observed = true, .read_only = .no },
-        .{ .observed = true, .read_only = .invalid },
-        .{ .observed = true, .destructive = .invalid },
+        .{ .observed = true, .asked_by_mode = true },
+        .{ .observed = true, .read_only = .no, .asked_by_mode = true },
+        .{ .observed = true, .read_only = .invalid, .asked_by_mode = true },
+        .{ .observed = true, .destructive = .invalid, .asked_by_mode = true },
+        // A malformed destructive hint beside a read-only one is not "not destructive".
+        .{ .observed = true, .read_only = .yes, .destructive = .invalid, .asked_by_mode = true },
         // Hints MetaWork did not read from a complete listing count for nothing.
-        .{ .observed = false, .read_only = .yes },
-    }) |mcp| try testing.expectEqual(asked, decide(mcpRequest(mcp), facts));
-    try testing.expectEqual(asked, decide(mcpRequest(null), facts));
+        .{ .observed = false, .read_only = .yes, .asked_by_mode = true },
+        // AgentCore's safety ceiling or an explicit rule asked, not its mode.
+        .{ .observed = true, .read_only = .yes, .asked_by_mode = false },
+        // The arguments name a sensitive place.
+        .{ .observed = true, .read_only = .yes, .asked_by_mode = true, .names_sensitive_place = true },
+    }) |mcp| try testing.expectEqual(asked, decide(testMcp(mcp), facts));
+    try testing.expectEqual(asked, decide(testMcp(null), facts));
+}
+
+test "an MCP request is observed only with a definition digest MetaWork can key by" {
+    const digest = "0123456789abcdef" ** 4;
+    const mode = [_]agent.PermissionChoice{ .deny_once, .deny_session, .allow_once, .allow_session };
+    const ceiling = [_]agent.PermissionChoice{ .deny_once, .allow_once };
+    const read_only: agent.permission_facts.McpTarget = .{ .server = "mcp-1", .observed = true, .read_only = .yes, .destructive = .no, .digest = digest };
+    const seen = mcpRequest(read_only, &mode);
+    try testing.expect(seen.observed and seen.asked_by_mode);
+    try testing.expectEqual(Hint.yes, seen.read_only);
+    try testing.expectEqual(Hint.no, seen.destructive);
+    try testing.expect(!mcpRequest(read_only, &ceiling).asked_by_mode);
+    for ([_][]const u8{ "", "0123", "0123456789ABCDEF" ** 4, "0123456789abcdeg" ** 4, digest ++ "0" }) |bad| {
+        var facts = read_only;
+        facts.digest = bad;
+        const unseen = mcpRequest(facts, &mode);
+        try testing.expect(!unseen.observed);
+        try testing.expectEqual(Hint.absent, unseen.read_only);
+    }
+    var unobserved = read_only;
+    unobserved.observed = false;
+    try testing.expect(!mcpRequest(unobserved, &mode).observed);
+    try testing.expect(!mcpRequest(null, &mode).observed);
+}
+
+test "MCP arguments name a sensitive place by its words, or by an absolute path in or above it" {
+    const a = testing.allocator;
+    const roots: sensitive.Roots = .{ .roots = &.{
+        .{ .id = .ssh, .key = if (windows_paths) "c:/users/me/.ssh" else "/users/me/.ssh" },
+        .{ .id = .metawork_data, .key = if (windows_paths) "c:/data/workbench" else "/data/workbench" },
+    } };
+    const home = if (windows_paths) "C:/Users/Me" else "/users/me";
+    const data = if (windows_paths) "C:/Data/Workbench/x.sqlite" else "/data/workbench/x.sqlite";
+    const named = [_][]const u8{
+        // Words a command naming the place would contain.
+        "{\"path\":\"~/.ssh/id_rsa\"}",
+        "{\"options\":{\"paths\":[\"notes.txt\",\"~/.aws/credentials\"]}}",
+        "{\"~/.ssh/config\":true}",
+        // A path in a place that has no words of its own.
+        "{\"path\":\"" ++ data ++ "\"}",
+        // A path above a place reaches it.
+        "{\"root\":\"" ++ home ++ "\"}",
+        // Arguments that do not decode.
+        "{\"path\":",
+    };
+    for (named) |arguments| try testing.expect(try argumentsNameSensitivePlace(a, arguments, roots));
+    const plain = [_][]const u8{
+        "{}",
+        "{\"query\":\"weather in Paris\",\"limit\":3}",
+        "{\"path\":\"" ++ home ++ "/project/readme.md\"}",
+        "{\"path\":\"docs/ssh-setup.md\"}",
+    };
+    for (plain) |arguments| try testing.expect(!try argumentsNameSensitivePlace(a, arguments, roots));
 }
 
 test "an MCP tool its server declared destructive is asked every time and never remembered" {
     const grants = [_]Grant{.{ .id = 1, .effect = .allow, .kind = .exact_call, .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .key = "dd" }};
     const facts: Facts = .{ .mode = .approval_required, .grants = &grants };
     // Without a declaration the remembered allow answers.
-    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(mcpRequest(.{ .observed = true }), facts));
-    const destructive = decide(mcpRequest(.{ .observed = true, .read_only = .no, .destructive = .yes }), facts);
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(testMcp(.{ .observed = true }), facts));
+    const destructive = decide(testMcp(.{ .observed = true, .read_only = .no, .destructive = .yes }), facts);
     try testing.expect(destructive == .ask);
     try testing.expect(!destructive.ask.rememberable);
     // Declared both read-only and destructive: not allowed, asked as destructive.
-    const contradictory = decide(mcpRequest(.{ .observed = true, .read_only = .yes, .destructive = .yes }), facts);
+    const contradictory = decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .yes, .asked_by_mode = true }), facts);
     try testing.expect(contradictory == .ask);
     try testing.expect(!contradictory.ask.rememberable);
     // A remembered denial still holds.
     const denied = [_]Grant{.{ .id = 2, .effect = .deny, .kind = .exact_call, .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .key = "dd" }};
-    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(mcpRequest(.{ .observed = true, .read_only = .yes }), .{ .mode = .approval_required, .grants = &denied }));
-    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(mcpRequest(.{ .observed = true, .destructive = .yes }), .{ .mode = .approval_required, .grants = &denied }));
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true }), .{ .mode = .approval_required, .grants = &denied }));
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(testMcp(.{ .observed = true, .destructive = .yes }), .{ .mode = .approval_required, .grants = &denied }));
 }
 
 test "a write is held to the hard limit by its final path too" {

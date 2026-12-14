@@ -1205,24 +1205,11 @@ pub const PolicyKeys = struct {
         };
         if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash"))
             result.command_place = try commandPlace(allocator, permission.arguments_json);
-        if (permission.tool.namespace == .mcp) result.mcp = switch (facts.target) {
-            .mcp => |mcp| if (mcp.observed) .{
-                .observed = true,
-                .read_only = mcpHint(mcp.read_only),
-                .destructive = mcpHint(mcp.destructive),
-            } else .{ .observed = false },
-            else => .{ .observed = false },
-        };
+        if (permission.tool.namespace == .mcp) result.mcp = permission_decision.mcpRequest(switch (facts.target) {
+            .mcp => |mcp| mcp,
+            else => null,
+        }, permission.responses);
         return result;
-    }
-
-    fn mcpHint(hint: agent.permission_facts.McpHint) permission_decision.Hint {
-        return switch (hint) {
-            .absent => .absent,
-            .yes => .yes,
-            .no => .no,
-            .invalid => .invalid,
-        };
     }
 
     /// What a read reaches. A target the Agent did not establish, or one it
@@ -1382,8 +1369,20 @@ pub const PolicyInput = struct {
         permission: agent.PermissionRequest,
         facts: agent.PermissionFacts,
     ) std.mem.Allocator.Error!permission_decision.Outcome {
-        const request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
+        var request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
         if (request.fetch) |fetch| if (fetch.host != null) self.hosts.collect(task);
+        const places: permission_decision.sensitive.Roots = .{
+            .roots = runtime.sensitive_places,
+            .exception = if (runtime.attachments_root_key) |root|
+                std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
+            else
+                null,
+        };
+        // Only a tool that may be allowed unasked needs its arguments read.
+        if (request.mcp) |*mcp| {
+            if (mcp.observed and mcp.read_only == .yes)
+                mcp.names_sensitive_place = try permission_decision.argumentsNameSensitivePlace(runtime.allocator, permission.arguments_json, places);
+        }
         return permission_decision.decide(request, .{
             .mode = switch (task.durable.permission_profile) {
                 .approval_required => .approval_required,
@@ -1398,13 +1397,7 @@ pub const PolicyInput = struct {
                 break :blk &self.writable;
             } else &.{},
             .grants = decisionGrants(&task.durable.permission_grants, &self.grants),
-            .places = .{
-                .roots = runtime.sensitive_places,
-                .exception = if (runtime.attachments_root_key) |root|
-                    std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
-                else
-                    null,
-            },
+            .places = places,
             .user_hosts = self.hosts.views(),
         });
     }
