@@ -117,6 +117,7 @@ import { AccountRequests } from "./requests/account.ts";
 import { InstructionRequests } from "./requests/instructions.ts";
 import { McpRequests } from "./requests/mcp.ts";
 import { ModelRequests } from "./requests/models.ts";
+import { OfficeRequests } from "./requests/office.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
 import { TaskRequests } from "./requests/tasks.ts";
@@ -206,6 +207,10 @@ export class BridgeClient {
   /** The `metawork.mcp` requests. */
   readonly mcp = new McpRequests((command, payload, timeoutMs) =>
     this.invoke(command, payload, timeoutMs),
+  );
+  /** The `metawork.office` requests. */
+  readonly office = new OfficeRequests((command, payload) =>
+    this.invoke(command, payload),
   );
   /** The `metawork.models` requests. */
   readonly models = new ModelRequests((command, payload) =>

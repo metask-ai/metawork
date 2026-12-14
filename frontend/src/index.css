@@ -5663,7 +5663,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   white-space: nowrap;
 }
 
-.mcp-installation-card {
+.mcp-installation-card,
+.office-request-card {
   display: grid;
   gap: 10px;
   min-width: 0;
@@ -5671,6 +5672,12 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   padding: 12px;
   border: 1px solid var(--ui-border);
   border-radius: 10px;
+}
+
+.office-request-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .mcp-structured-command {
