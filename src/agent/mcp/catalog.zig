@@ -210,6 +210,10 @@ const ProjectionStorage = struct {
     published_tools: []const Tool,
     published_issues: []const Issue,
     arena: std.heap.ArenaAllocator,
+    /// AgentCore's permission binding of each of `tools`, in order: how its
+    /// permission requests name the tool. Empty for a projection that did not
+    /// come from AgentCore's own catalog in this process.
+    permission_bindings: []const []const u8 = &.{},
 };
 
 const SelectionStorage = struct {
@@ -219,7 +223,21 @@ const SelectionStorage = struct {
     arena: std.heap.ArenaAllocator,
     raw_selectors: []wire.McpSelectorV1,
     published_tools: []const ActivationTool,
+    permission_tools: []const PermissionTool = &.{},
 };
+
+/// One selected tool as AgentCore's permission requests name it. Stays in
+/// the Agent: it lets a Session tell which server a request's tool is on.
+pub const PermissionTool = struct {
+    binding_identity: [32]u8,
+    name: []const u8,
+    permission_binding: []const u8,
+};
+
+/// The selected tools whose permission binding this process knows.
+pub fn selectionPermissionTools(selection: *const Selection) []const PermissionTool {
+    return selectionStorageConst(selection).permission_tools;
+}
 
 const ActivationStorage = struct {
     allocator: std.mem.Allocator,
@@ -326,6 +344,7 @@ pub fn createSelection(
     const arena = storage.arena.allocator();
     const raw_selectors = try arena.alloc(wire.McpSelectorV1, requested.len);
     storage.raw_selectors = raw_selectors;
+    var permission_tools: std.ArrayList(PermissionTool) = .empty;
     for (requested, raw_selectors, 0..) |source, *raw, index| {
         const server = projectionServer(
             projection_storage.servers,
@@ -352,8 +371,19 @@ pub fn createSelection(
             .tool_name = sdk.bytesView(name),
             .reserved = [_]u64{0} ** 3,
         };
+        if (projectionPermissionBinding(projection_storage, source.binding_identity, source.tool_name)) |binding|
+            try permission_tools.append(arena, .{ .binding_identity = source.binding_identity, .name = name, .permission_binding = binding });
     }
+    storage.permission_tools = permission_tools.items;
     return @ptrCast(storage);
+}
+
+fn projectionPermissionBinding(storage: *const ProjectionStorage, identity: [32]u8, name: []const u8) ?[]const u8 {
+    if (storage.permission_bindings.len != storage.tools.len) return null;
+    for (storage.tools, storage.permission_bindings) |tool, binding| {
+        if (std.mem.eql(u8, &tool.binding_identity, &identity) and std.mem.eql(u8, tool.name, name)) return binding;
+    }
+    return null;
 }
 
 /// Builds a complete selection candidate for the current Desired Registry
@@ -588,7 +618,7 @@ fn testActivation(allocator: std.mem.Allocator, owner_id: u64, generation: u64, 
         .server_binding_identity = identity,
         .canonical_name = name,
         .schema_fingerprint = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        .permission_binding = "fixture-binding",
+        .permission_binding = try std.fmt.allocPrint(temporary.allocator(), "binding-of-{s}", .{name}),
     };
     const projection = try copyProjection(allocator, owner_id, .{
         .schema = "agentcore.mcp-catalog/v1",
@@ -621,6 +651,11 @@ pub const ProjectionWire = struct {
     servers: []const Server,
     tools: []const Tool,
     issues: []const Issue,
+    /// AgentCore's permission binding of each of `tools`, in order, or none.
+    /// It crosses to the other half and back with the selection made from
+    /// it: the execution half, where AgentCore asks, then knows which server
+    /// a request's tool is on.
+    permission_bindings: []const []const u8 = &.{},
 };
 
 pub const SelectionWire = struct {
@@ -628,6 +663,8 @@ pub const SelectionWire = struct {
     generation: u64,
     selectors: []const Selector,
     published_tools: []const ActivationTool,
+    /// The selected tools whose permission binding is known.
+    permission_tools: []const PermissionTool = &.{},
 };
 
 pub const ActivationWire = struct {
@@ -655,6 +692,7 @@ fn projectionToWire(projection: *const Projection) ProjectionWire {
         .servers = storage.servers,
         .tools = storage.tools,
         .issues = storage.issues,
+        .permission_bindings = storage.permission_bindings,
     };
 }
 
@@ -672,6 +710,7 @@ pub fn selectionToWire(selection: *const Selection, scratch: std.mem.Allocator) 
         .generation = storage.generation,
         .selectors = selectors,
         .published_tools = storage.published_tools,
+        .permission_tools = storage.permission_tools,
     };
 }
 
@@ -739,6 +778,14 @@ fn projectionFromWire(allocator: std.mem.Allocator, io: std.Io, value: Projectio
         };
         @field(storage, field) = issues;
     }
+    // Bindings that do not line up with the tools name none of them: a
+    // selection made from this copy then knows no binding, and its tools are
+    // asked about as unobserved ones.
+    if (value.permission_bindings.len == value.tools.len) {
+        const bindings = try arena.alloc([]const u8, value.permission_bindings.len);
+        for (value.permission_bindings, bindings) |source, *target| target.* = try arena.dupe(u8, source);
+        storage.permission_bindings = bindings;
+    }
     if (value.observed_age_ns) |age| {
         storage.observed_io = io;
         storage.observed_at = std.Io.Timestamp.now(io, .awake).subDuration(.fromNanoseconds(age));
@@ -769,6 +816,23 @@ pub fn selectionFromWire(allocator: std.mem.Allocator, value: SelectionWire) std
     };
     storage.raw_selectors = raw_selectors;
     storage.published_tools = try copyTools(arena, value.published_tools);
+    // Only bindings of tools this selection selects, each once.
+    var permission_tools: std.ArrayList(PermissionTool) = .empty;
+    for (value.permission_tools, 0..) |tool, index| {
+        const selected = for (value.selectors) |selector| {
+            if (std.mem.eql(u8, &selector.binding_identity, &tool.binding_identity) and std.mem.eql(u8, selector.tool_name, tool.name)) break true;
+        } else false;
+        const repeated = for (value.permission_tools[0..index]) |previous| {
+            if (std.mem.eql(u8, &previous.binding_identity, &tool.binding_identity) and std.mem.eql(u8, previous.name, tool.name)) break true;
+        } else false;
+        if (!selected or repeated) continue;
+        try permission_tools.append(arena, .{
+            .binding_identity = tool.binding_identity,
+            .name = try arena.dupe(u8, tool.name),
+            .permission_binding = try arena.dupe(u8, tool.permission_binding),
+        });
+    }
+    storage.permission_tools = permission_tools.items;
     return @ptrCast(storage);
 }
 
@@ -834,6 +898,77 @@ test "a copy of an activation answers every read, and its own selection, like th
             try std.testing.expectEqualStrings("write", try sdk.borrowedBytes(raw.selectors.?[1].tool_name));
         }
     }.run, .{});
+}
+
+fn expectPermissionTools(selection: *const Selection, names: []const []const u8) !void {
+    const tools = selectionPermissionTools(selection);
+    try std.testing.expectEqual(names.len, tools.len);
+    for (names, tools) |name, tool| {
+        try std.testing.expectEqualStrings(name, tool.name);
+        var expected: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "binding-of-{s}", .{name}), tool.permission_binding);
+        try std.testing.expectEqualSlices(u8, &([_]u8{1} ** 32), &tool.binding_identity);
+    }
+}
+
+test "a selection keeps AgentCore's permission binding of each tool across the halves and back" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const servers = [_]ExpectedServer{.{ .id = "files", .binding_identity = @splat(1), .namespace = "files", .allowed_tools = &.{ "read", "write" }, .configuration_fingerprint = @splat(7) }};
+            const original = try testActivation(allocator, 11, 4, &.{ "read", "write" }, &servers);
+            defer original.deinit();
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            // The execution half sends its activation over; the UI half sends
+            // it back to have a selection made, as admission does.
+            const copy = try activationFromWire(allocator, std.testing.io, try activationToWire(original, scratch.allocator()));
+            defer copy.deinit();
+            const back = try activationFromWire(allocator, std.testing.io, try activationToWire(copy, scratch.allocator()));
+            defer back.deinit();
+            const selection = (try createSelectionForActivation(allocator, 11, back, &.{.{ .id = "files", .tools = &.{"write"} }})).?;
+            defer selection.deinit();
+            try expectPermissionTools(selection, &.{"write"});
+            // The selection crosses to the UI half and back for a Session.
+            const ui = try selectionFromWire(allocator, try selectionToWire(selection, scratch.allocator()));
+            defer ui.deinit();
+            try expectPermissionTools(ui, &.{"write"});
+            const execution = try selectionFromWire(allocator, try selectionToWire(ui, scratch.allocator()));
+            defer execution.deinit();
+            try expectPermissionTools(execution, &.{"write"});
+        }
+    }.run, .{});
+}
+
+test "a selection keeps bindings only of the tools it selects, and a projection only bindings that line up" {
+    const a = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const selectors = [_]Selector{.{ .binding_identity = @splat(1), .tool_name = "read" }};
+    const selection = try selectionFromWire(a, .{
+        .owner_id = 1,
+        .generation = 1,
+        .selectors = &selectors,
+        .published_tools = &.{},
+        .permission_tools = &.{
+            .{ .binding_identity = @splat(1), .name = "read", .permission_binding = "binding-of-read" },
+            // Selected nowhere, or named twice.
+            .{ .binding_identity = @splat(1), .name = "write", .permission_binding = "binding-of-write" },
+            .{ .binding_identity = @splat(2), .name = "read", .permission_binding = "binding-of-other" },
+            .{ .binding_identity = @splat(1), .name = "read", .permission_binding = "binding-again" },
+        },
+    });
+    defer selection.deinit();
+    try expectPermissionTools(selection, &.{"read"});
+    const servers = [_]ExpectedServer{.{ .id = "files", .binding_identity = @splat(1), .namespace = "files", .allowed_tools = &.{ "read", "write" }, .configuration_fingerprint = @splat(7) }};
+    const original = try testActivation(a, 11, 4, &.{ "read", "write" }, &servers);
+    defer original.deinit();
+    var sent = try activationToWire(original, scratch.allocator());
+    sent.projection.permission_bindings = sent.projection.permission_bindings[0..1];
+    const short = try activationFromWire(a, std.testing.io, sent);
+    defer short.deinit();
+    const unbound = (try createSelectionForActivation(a, 11, short, &.{.{ .id = "files", .tools = &.{ "read", "write" } }})).?;
+    defer unbound.deinit();
+    try std.testing.expectEqual(@as(usize, 0), selectionPermissionTools(unbound).len);
 }
 
 pub fn belongsTo(selection: *const Selection, owner_id: u64) bool {
@@ -923,7 +1058,8 @@ fn copyProjection(
     }
 
     const tools = try arena.alloc(Tool, catalog.tools.len);
-    for (catalog.tools, tools, 0..) |source, *target, index| {
+    const permission_bindings = try arena.alloc([]const u8, catalog.tools.len);
+    for (catalog.tools, tools, permission_bindings, 0..) |source, *target, *binding, index| {
         const identity = decodeIdentity(source.server_binding_identity) orelse
             return error.InvalidCatalogDescriptor;
         if (expectedServer(expected_servers, identity) == null)
@@ -938,6 +1074,7 @@ fn copyProjection(
             .binding_identity = identity,
             .name = try arena.dupe(u8, source.canonical_name),
         };
+        binding.* = try arena.dupe(u8, source.permission_binding);
     }
 
     const issues = try arena.alloc(Issue, catalog.issues.len);
@@ -956,6 +1093,7 @@ fn copyProjection(
     }
     storage.servers = servers;
     storage.tools = tools;
+    storage.permission_bindings = permission_bindings;
     storage.issues = issues;
 
     // The public projection is deliberately a second copy. Callers may

@@ -621,6 +621,10 @@ pub const Session = struct {
     event_delivery_lost: std.atomic.Value(bool) = .init(false),
     shell_policy: ShellPolicy = .disabled,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
+    /// The MCP tools this Session selected, each with its server and what the
+    /// server listed last. Replaced only while the Session is idle (the
+    /// Runtime applies a selection then), read by the permission callback.
+    mcp_tools: mcp_runtime.tool_observation.SessionTools = .{},
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
     active_refs: usize = 0,
@@ -2877,6 +2881,7 @@ pub const Session = struct {
         std.debug.assert(self.skill_restore_inputs == null);
         std.debug.assert(self.run_image == null);
         if (self.image_fixture_binding) |*binding| binding.deinit(self.agent_runtime.allocator);
+        self.mcp_tools.deinit();
         self.control_block.deinit();
         self.agent_runtime.allocator.destroy(self.control_block);
         if (self.run_input) |*input|
@@ -3931,12 +3936,50 @@ pub const Session = struct {
         const namespace: surface.permission_facts.Namespace = switch (permission.tool.namespace) {
             .builtin => .builtin,
             .host => .host,
-            .mcp => .mcp,
+            .mcp => return self.mcpPermissionFacts(permission.tool.binding, permission.tool.name) catch .{},
         };
         return surface.permission_facts.establish(self.agent_runtime.allocator, namespace, permission.tool.name, permission.arguments_json, .{
             .workspace_root = self.workspace_root,
             .home = self.workspace_home,
         }) catch .{};
+    }
+
+    /// What the server last listed of the MCP tool a request asks for, by
+    /// the binding AgentCore names it with. A tool this Session did not
+    /// select, or one no complete listing described, is not observed.
+    fn mcpPermissionFacts(self: *Session, binding: []const u8, name: []const u8) std.mem.Allocator.Error!surface.PermissionFacts {
+        const allocator = self.agent_runtime.allocator;
+        self.lock();
+        defer self.unlock();
+        const found = self.mcp_tools.find(binding, name) orelse return .{ .target = .{ .mcp = .{} } };
+        const server = try allocator.dupe(u8, found.server_id);
+        errdefer allocator.free(server);
+        const definition = found.definition orelse
+            return .{ .target = .{ .mcp = .{ .server = server, .digest = try allocator.dupe(u8, "") } } };
+        const hex = definition.digestHex();
+        return .{ .target = .{ .mcp = .{
+            .server = server,
+            .observed = true,
+            .read_only = mcpHint(definition.read_only),
+            .destructive = mcpHint(definition.destructive),
+            .digest = try allocator.dupe(u8, &hex),
+        } } };
+    }
+
+    fn mcpHint(hint: mcp_runtime.tool_observation.Hint) surface.permission_facts.McpHint {
+        return switch (hint) {
+            .absent => .absent,
+            .yes => .yes,
+            .no => .no,
+            .invalid => .invalid,
+        };
+    }
+
+    /// Takes `tools` in place of the Session's own. The Runtime calls it
+    /// while the Session is idle and locked.
+    pub fn adoptMcpToolsLocked(self: *Session, tools: mcp_runtime.tool_observation.SessionTools) void {
+        self.mcp_tools.deinit();
+        self.mcp_tools = tools;
     }
 
     fn handleUiRequest(self: *Session, callback_run_id: u64, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) u32 {
