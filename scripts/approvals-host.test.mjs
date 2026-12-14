@@ -870,6 +870,14 @@ const answered = () => ({
   answered: true,
 });
 
+/**
+ * Lets an older answer's result run its whole course (its outcome, the
+ * stale rejection and the continuation's return, a few microtasks) before
+ * the test says nothing changed: one macrotask comes after all of them.
+ */
+const settled = () =>
+  act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
 async function answerThenReconnect(ctx, replies) {
   let call = 0;
   const app = await renderRequest(ctx, {
@@ -892,6 +900,7 @@ test("an answer sent in an older generation holds nothing in the new one: the re
   // changes nothing.
   const waits = app.refreshes.length;
   await act(async () => replies[0].resolve(answered()));
+  await settled();
   assert.equal(responseStatus(), null);
   assert.equal(allowOnce().disabled, false);
   assert.equal(app.refreshes.length, waits);
@@ -913,6 +922,7 @@ test("an answer that fails in an older generation shows no failure in the new on
   await act(async () =>
     replies[0].reject(new Error("the old connection ended")),
   );
+  await settled();
   assert.equal(responseStatus(), null);
   assert.equal(allowOnce().disabled, false);
   assert.equal(app.refreshes.length, waits);

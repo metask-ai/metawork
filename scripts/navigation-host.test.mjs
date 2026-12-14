@@ -798,9 +798,16 @@ test("the Workbench item counts the Tasks waiting for approval, on every page, a
       pendingUi: request(`request-${task.id}`),
       permissionReviewState,
     });
-  // Under automatic review a request calls for nobody yet.
+  // Under automatic review a request calls for nobody yet. The revision
+  // has rendered once its Task shows as working.
   wait(app.snapshot.tasks[1], "reviewing");
   await app.publish();
+  await waitFor(() =>
+    assert.ok(
+      taskRow("5")?.querySelector('.task-signal[data-signal="running"]'),
+      "the reviewing Task shows as working",
+    ),
+  );
   assert.equal(badge(), null);
   wait(app.snapshot.tasks[1], "needs_user");
   await app.publish();
