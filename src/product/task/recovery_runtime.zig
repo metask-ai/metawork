@@ -21,6 +21,7 @@ const product_skill = @import("metawork_product_skill");
 const recovery_job = @import("product_task_recovery_job");
 const input_queue = @import("input_queue.zig");
 const approval = @import("approval.zig");
+const model_binding = @import("model_binding.zig");
 const runtime = @import("runtime.zig");
 const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
@@ -1750,25 +1751,9 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
             .refused => |err| return .{ .refused = admission.refusal(err) },
             .candidate => |result| {
                 admission.candidate = result.value;
-                const renew = switch (admission.plan) {
-                    .renew => true,
-                    .set_model => |change| change.renew,
-                    .rebind, .restore => false,
-                    .keep, .blocked => unreachable,
-                };
-                if (renew) {
-                    const input = admission.candidate.?.input();
-                    const renewal = self.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-                        self.failMetaskCredentialUpdate(task_id, input.credential_generation, err, leaves.operation);
-                        return .{ .refused = admission.refusal(if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable) };
-                    };
-                    switch (renewal) {
-                        .unrelated => return .{ .refused = admission.refusal(error.ExecutionUnavailable) },
-                        .deferred => return .{ .refused = admission.refusal(error.TaskBusy) },
-                        .updated, .unchanged => {},
-                    }
-                }
-                if (admission.plan == .renew) {
+                const adoption = model_binding.adoptCandidate(self, task_id, admission.plan, admission.candidate.?.input(), leaves.operation) catch |err|
+                    return .{ .refused = admission.refusal(err) };
+                if (adoption == .keep) {
                     admission.candidate.?.deinit();
                     admission.candidate = null;
                     admission.plan = .keep;

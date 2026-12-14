@@ -33,7 +33,7 @@ const RATCHET = {
   // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
   taskCallbacks: 30,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 188,
+  taskMethodsCalledByControl: 187,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -51,12 +51,12 @@ const RATCHET = {
   portCommands: 26,
   portQueries: 88,
   portProtocol: 9,
-  portOther: 65,
+  portOther: 64,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval
-  // callbacks (21 -> 14).
-  g4ExceptionPaths: 14,
+  // callbacks (21 -> 14) and the scheduled launch decides no renewal (14 -> 13).
+  g4ExceptionPaths: 13,
 };
 
 // G4: functions through which the execution table or an owner callback may

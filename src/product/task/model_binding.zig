@@ -263,6 +263,41 @@ pub fn renewsMetaskCredential(self: *const Runtime, task_id: u64) bool {
 /// Session/Host atomic handoff; any current login renews the installed
 /// credential in place. `value` is the token of `generation`, lent for the
 /// call.
+/// What a binding plan's candidate is for: a renewal only (`keep`), or the
+/// model a rebind, a restore or a new model sets up (`install`).
+pub const Adoption = enum { keep, install };
+
+/// Takes the candidate Models resolved for the plan: renews the installed
+/// binding's Metask credential where the plan says so, and accounts for a
+/// renewal that failed on the binding. The one place a binding plan's
+/// renewal is decided, for a Run's admission, a restore's and Control's.
+pub fn adoptCandidate(
+    self: *Runtime,
+    task_id: u64,
+    plan: BindingPlan,
+    input: models_contract.SourceCandidateInput,
+    effects: OperationEffects,
+) error{ OutOfMemory, ExecutionUnavailable, TaskBusy }!Adoption {
+    const renew = switch (plan) {
+        .renew => true,
+        .set_model => |change| change.renew,
+        .rebind, .restore => false,
+        .keep, .blocked => unreachable,
+    };
+    if (renew) {
+        const renewal = renewMetaskCredential(self, task_id, input.credential_generation, input.api_key, .admission) catch |err| {
+            failMetaskCredentialUpdate(self, task_id, input.credential_generation, err, effects);
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable;
+        };
+        switch (renewal) {
+            .unrelated => return error.ExecutionUnavailable,
+            .deferred => return error.TaskBusy,
+            .updated, .unchanged => {},
+        }
+    }
+    return if (plan == .renew) .keep else .install;
+}
+
 pub fn renewMetaskCredential(self: *Runtime, task_id: u64, generation: u64, value: []const u8, origin: CredentialOrigin) !CredentialRenewal {
     const task = find(self, task_id) orelse return error.UnknownTask;
     if (task.runtime.restore_job != null) return .unrelated;

@@ -8131,39 +8131,29 @@ pub const Runtime = struct {
 
     fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
         const plan = self.taskBindingPlan(task_id, self.metaskUse());
-        const renew = switch (plan) {
+        switch (plan) {
             .blocked => |reason| return switch (reason) {
                 .unknown_task => error.UnknownTask,
                 .intent_unconfirmed => error.TaskPersistenceOutcomeUnknown,
                 .authorization, .model_unavailable => error.ExecutionUnavailable,
             },
             .keep => return .{ .plan = plan },
-            .renew => true,
-            .set_model => |change| change.renew,
-            .rebind, .restore => false,
-        };
+            .renew, .set_model, .rebind, .restore => {},
+        }
         const intent = self.task_runtime.modelFacts(task_id).?.intent.?;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
         var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         const input = candidate.input();
         try self.prepareTaskCredential(input.projectedKey());
-        if (renew) {
-            const renewal = self.task_runtime.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-                self.task_runtime.failMetaskCredentialUpdate(task_id, input.credential_generation, err, self.taskRuntimeOperationEffects());
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable;
-            };
-            switch (renewal) {
-                .unrelated => return error.ExecutionUnavailable,
-                .deferred => return error.TaskBusy,
-                .updated, .unchanged => {},
-            }
+        // Renewing and its failure are Task's to decide and account for.
+        switch (try self.task_runtime.adoptBindingCandidate(task_id, plan, input, self.taskRuntimeOperationEffects())) {
+            .keep => {
+                candidate.deinit();
+                return .{ .plan = .keep };
+            },
+            .install => return .{ .plan = plan, .candidate = candidate },
         }
-        if (plan == .renew) {
-            candidate.deinit();
-            return .{ .plan = .keep };
-        }
-        return .{ .plan = plan, .candidate = candidate };
     }
 
     fn writeTaskCatalogProjection(

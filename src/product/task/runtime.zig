@@ -2601,6 +2601,12 @@ pub const Runtime = struct {
 
     pub const ModelIntentWrite = model_binding.ModelIntentWrite;
 
+    /// Takes the candidate Models resolved for a binding plan: renews where
+    /// the plan says so and accounts for a failed renewal.
+    pub fn adoptBindingCandidate(self: *Runtime, task_id: u64, plan: BindingPlan, input: models_contract.SourceCandidateInput, effects: OperationEffects) error{ OutOfMemory, ExecutionUnavailable, TaskBusy }!model_binding.Adoption {
+        return model_binding.adoptCandidate(self, task_id, plan, input, effects);
+    }
+
     pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?u64 {
         return model_binding.settleModelIntent(self, write);
     }
