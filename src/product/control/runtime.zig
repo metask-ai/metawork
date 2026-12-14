@@ -4026,7 +4026,7 @@ pub const Runtime = struct {
                     restored.catalog_generation,
                 ) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    else => error.InvalidAutomationExecution,
+                    error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.InvalidAutomationExecution,
                 };
                 if (candidate) |existing| {
                     var owned = existing;
