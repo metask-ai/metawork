@@ -76,7 +76,7 @@
 ### Inno 安装迁移
 
 - **做什么**：NSIS 安装器找到当前用户的 Inno 安装时，预选旧目录，保护旧 WebView2 profile，运行 Inno 卸载程序，清理旧入口，再恢复桌面快捷方式和任务栏固定项。行为见 [Windows 分发](windows-distribution.md#现有-inno-用户)。
-- **代码**：`packaging/windows/migration.ps1`；`packaging/windows/migration.nsh` 中的 `MetaWorkFindLegacy`、`MetaWorkSelectDirectory`、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`、`NATIVE_HOOK_POSTUNINSTALL` 及 `MW_INNO`、`MW_RECOVERY`。入口是 `app.zon` 的 `installer.hooks`。测试是 `scripts/ci/windows-migration.ps1` 的 Inno 场景，它下载并核验 0.3.4 安装器；`scripts/ci/windows-migration-hooks.nsi` 检查钩子的 include 位置。没有 guard。`migration.nsh` 把两个身份传给 `migration.ps1`：`-AppId` 是安装包的 app_id（从 `app.zon` 读出，旧 profile 复制到它的目录、日志也写在那里），`-InnoAppId` 是 Inno 时代的包运行时的身份（核对旧镜像、清理它的通知注册），借用[正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装)的 `MW_LEGACY_ID`。
+- **代码**：`packaging/windows/migration.ps1`；`packaging/windows/migration.nsh` 中的 `MetaWorkFindLegacy`、`MetaWorkSelectDirectory`、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`、`NATIVE_HOOK_POSTUNINSTALL` 及 `MW_INNO`、`MW_RECOVERY`。入口是 `app.zon` 的 `installer.hooks`。测试是 `scripts/ci/windows-migration.ps1` 的 Inno 场景，它下载并核验 0.3.4 安装器，默认目录迁移时另有一个别的应用的 WebView2 进程（替身）在运行；`scripts/ci/windows-migration-hooks.nsi` 检查钩子的 include 位置；`scripts/packaging-inno-migration.test.mjs` 在本机用替身进程测运行检查，分得清旧安装自己的 WebView2 和别的应用的。没有 guard。`migration.nsh` 把两个身份传给 `migration.ps1`：`-AppId` 是安装包的 app_id（从 `app.zon` 读出，旧 profile 复制到它的目录、日志也写在那里），`-InnoAppId` 是 Inno 时代的包运行时的身份（核对旧镜像、清理它的通知注册），借用[正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装)的 `MW_LEGACY_ID`。
 - **owner**：Windows 分发。
 - **为什么需要**：0.1.2–0.3.4 的 Windows 安装器是 Inno，0.3.5 起是 Native SDK 生成的 NSIS。
 - **删除条件**：待定。在 0.4.0 删除；原先还规定「正式版身份切换先于 0.4.0 发布时，在切换的那个版本删除」，理由是免得为新身份重写钩子和脚本里写死的 `com.metask.metawork.dev`。现在它们不再写死身份，切换以后照样能用，这条理由已不成立。建议只按 0.4.0 删除，让 Inno 时代的用户也能直接升级到切换的版本。
