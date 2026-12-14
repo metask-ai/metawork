@@ -227,7 +227,8 @@ const CatalogJob = struct {
             .canonical_user_home = self.canonical_user_home,
             .additional_sources = additional,
             .default_source_priority = sources.default_source_priority,
-            .source_lifetime = self.source_roots.builtin_lifetime,
+            // Pins the built-in source only when the query reads it.
+            .source_lifetime = if (discovery.builtin == .checked) self.source_roots.builtin_lifetime else null,
             .target = switch (self.scope) {
                 .personal => .management,
                 .workspace => .{ .workspace = .{
@@ -398,6 +399,7 @@ pub const Runtime = struct {
         if (!self.sourceGenerationsAvailable()) return error.CatalogRequestGenerationExhausted;
         self.ports.source_roots.builtin_root = source.root;
         self.ports.source_roots.builtin_lifetime = source.lifetime;
+        if (!same_root) self.state.builtin_unavailable_noted = false;
         if (catalogInUse(&self.state.catalog, self.personal_job, self.personal_reschedule_pending)) {
             self.invalidateSourceControl(&self.state.catalog, budget);
             self.personal_reschedule_pending = true;
@@ -1773,6 +1775,7 @@ pub const Runtime = struct {
             !self.shutting_down;
         if (current) {
             control.source_checks = job.root_checks;
+            if (job.root_checks) |checks| self.state.noteBuiltinRoot(checks.builtin);
             control.completed_generation = job.request_generation;
             control.query_succeeded = false;
             control.needs_query = false;
@@ -3555,7 +3558,7 @@ test "source pending dispatch allocation failure is explicit and not automatical
     try std.testing.expectEqual(@as(usize, 0), harness.query_count);
 }
 
-test "builtin source path is frozen before worker dispatch and missing root blocks Core query" {
+test "builtin source path is frozen before worker dispatch and a missing root leaves only itself out" {
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
@@ -3579,9 +3582,12 @@ test "builtin source path is frozen before worker dispatch and missing root bloc
     try runtime.refreshPersonal();
     harness.runQueued();
     _ = runtime.sync(harness.budget(), test_snapshot_limits, null);
-    try std.testing.expectEqual(@as(usize, 1), harness.query_count);
+    // A built-in root that is gone leaves the rest of the catalog queried;
+    // this harness's query itself always fails.
+    try std.testing.expectEqual(@as(usize, 2), harness.query_count);
+    try std.testing.expectEqual(@as(usize, 0), harness.last_source_count);
     try std.testing.expectEqual(sources.RootFailure.unreadable, runtime.state.catalog.source_checks.?.builtin.blocked);
-    try std.testing.expectEqual(catalog.CatalogAvailability.unavailable, runtime.personalCatalogProjection().availability);
+    try std.testing.expect(runtime.state.builtin_unavailable_noted);
 }
 
 const TestSourceLifetime = struct {
@@ -3654,7 +3660,10 @@ test "builtin job cannot leak a source pin on queue rejection, missing root or r
     try runtime.refreshPersonal();
     harness.runQueued();
     _ = runtime.sync(harness.budget(), test_snapshot_limits, null);
-    try std.testing.expectEqual(@as(usize, 0), harness.query_count);
+    // The query runs without the built-in source and does not pin it.
+    try std.testing.expectEqual(@as(usize, 1), harness.query_count);
+    try std.testing.expectEqual(@as(usize, 0), harness.last_source_count);
+    try std.testing.expect(harness.last_source_lifetime == null);
     try std.testing.expectEqual(@as(usize, 1), source.references);
 }
 

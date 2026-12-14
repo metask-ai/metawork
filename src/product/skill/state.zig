@@ -295,6 +295,9 @@ pub const InitError = management.Error || enablement.Error;
 
 pub const State = struct {
     log_sink: ?log.Sink = null,
+    /// Whether the current built-in root has been logged as unavailable; a
+    /// new root is logged again.
+    builtin_unavailable_noted: bool = false,
     inventory: ?management.Inventory,
     transactions: ?management.Transactions,
     management_health: ManagementHealth,
@@ -319,6 +322,17 @@ pub const State = struct {
         }
         log.storageHealthChanged(self.log_sink, .skills, self.management_health, health, log.storageFailureOrigin(cause));
         self.management_health = health;
+    }
+
+    /// Logs, once per built-in root, a catalog query that had to leave it out.
+    pub fn noteBuiltinRoot(self: *State, check: sources.RootCheck) void {
+        const failure = switch (check) {
+            .blocked => |reason| reason,
+            else => return,
+        };
+        if (self.builtin_unavailable_noted) return;
+        self.builtin_unavailable_noted = true;
+        if (self.log_sink) |sink| sink.record(.warn, .@"skill.builtin_unavailable", .{ .reason = failure, .origin = log.Origin.environment });
     }
 
     pub fn setEnablementHealth(self: *State, health: EnablementHealth, err: ?anyerror) void {
@@ -556,6 +570,29 @@ test "undecodable persisted Skill records are abandoned without recovery" {
     );
     defer restored_enablement.deinit();
     try std.testing.expectEqual(@as(usize, 0), restored_enablement.items().len);
+}
+
+test "a built-in root left out of a query is logged once until the root changes" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var records: log.testing.Records = .{ .only = .@"skill.builtin_unavailable" };
+    var value = try State.init(std.testing.io, std.testing.allocator, .{ .log_sink = records.sink() }, .{
+        .max_assets = 4,
+        .max_policy_key_bytes = 64,
+    });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    value.noteBuiltinRoot(.checked);
+    value.noteBuiltinRoot(.disabled);
+    try std.testing.expectEqual(0, records.count);
+    value.noteBuiltinRoot(.{ .blocked = .unreadable });
+    value.noteBuiltinRoot(.{ .blocked = .changed });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"skill.builtin_unavailable", .warn, .{ .reason = "unreadable", .origin = "environment" });
+    // The Skill runtime clears this when the built-in root changes.
+    value.builtin_unavailable_noted = false;
+    value.noteBuiltinRoot(.{ .blocked = .unsupported_entry });
+    try std.testing.expectEqual(2, records.count);
 }
 
 test "an enablement store read in an earlier schema is written back once in the current one" {

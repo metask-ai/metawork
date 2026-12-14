@@ -520,6 +520,55 @@ fn awaitPersonalCatalog(control: *control_api.Runtime) !void {
     return error.SkillCatalogTimeout;
 }
 
+fn hasSkill(projection: anytype, name: []const u8) bool {
+    for (projection.skills) |skill| if (std.mem.eql(u8, skill.invocation_name, name)) return true;
+    return false;
+}
+
+// The built-in root ships beside the application, which a user can move or
+// replace while it runs. Losing it leaves only the built-in Skill out of the
+// next query; personal Skills stay, read through canonical Core.
+test "Skill catalog keeps personal Skills when the built-in root disappears after startup" {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    try temporary.dir.createDirPath(std.testing.io, "home/.agents/skills/personal-marker");
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "home/.agents/skills/personal-marker/SKILL.md", .data = "---\nname: personal-marker\ndescription: Personal marker\n---\nMarker.\n" });
+    try temporary.dir.createDirPath(std.testing.io, "builtin/office");
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "builtin/office/SKILL.md", .data = "---\nname: office\ndescription: Built-in marker\n---\nMarker.\n" });
+    const home = try temporary.dir.realPathFileAlloc(std.testing.io, "home", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const builtin_root = try temporary.dir.realPathFileAlloc(std.testing.io, "builtin", std.testing.allocator);
+    defer std.testing.allocator.free(builtin_root);
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    var configuration = f.productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.builtin_skill_root = builtin_root;
+    configuration.skill_enablement = .{ .file_store = &enablement };
+    var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    try awaitPersonalCatalog(&control);
+    const before = control.skillCatalog();
+    try std.testing.expect(hasSkill(before, "office"));
+    try std.testing.expect(hasSkill(before, "personal-marker"));
+    try temporary.dir.deleteTree(std.testing.io, "builtin");
+    try control.refreshSkillCatalog();
+    try awaitPersonalCatalog(&control);
+    const after = control.skillCatalog();
+    try std.testing.expectEqual(@TypeOf(after.availability).ready, after.availability);
+    try std.testing.expect(!hasSkill(after, "office"));
+    try std.testing.expect(hasSkill(after, "personal-marker"));
+}
+
 // Same canonical runtime, Product executor and local Provider infrastructure;
 // the asset is the issue's relative-only definition, imported through Product.
 test "Skill resource context reads a managed import through tool and typed inputs" {
