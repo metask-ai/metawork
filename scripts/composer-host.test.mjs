@@ -123,6 +123,7 @@ const command = {
   selectModel: "metawork.tasks.selectModel",
   refreshWorkspaceCatalog: "metawork.workspaces.refreshSkillCatalog",
   archive: "metawork.tasks.archive",
+  stop: "metawork.tasks.stop",
 };
 
 function deferred() {
@@ -470,4 +471,33 @@ test("a failed Run's input goes back into an empty draft; a draft with content s
   await settled();
   assert.equal(composerInput().value, "My own words");
   assert.equal(app.named(command.selectModel).length, 0);
+});
+
+/** Keeps the fixture's running Run on Task 3. */
+function runningRun(task) {
+  const running = fixture.tasks[0];
+  Object.assign(task, {
+    currentRunId: running.currentRunId,
+    currentRunPhase: running.currentRunPhase,
+    activeOperation: running.activeOperation,
+    inputReady: running.inputReady,
+    runs: structuredClone(running.runs),
+  });
+}
+
+// The stop is App's until step 15; the Composer shows what it says.
+
+test("a stop the Host fails is told over the Composer, then reads the view", async (ctx) => {
+  const app = await renderApp(ctx, { setup: runningRun });
+  const stop = () => screen.getByRole("button", { name: t("task.stop") });
+  await waitFor(() => assert.equal(stop().disabled, false));
+  fireEvent.click(stop());
+  await waitFor(() => assert.equal(app.named(command.stop).length, 1));
+  assert.equal(screen.queryByText(t("run.stop_failed")), null);
+  await app.fail(command.stop, new Error("refused"));
+  await screen.findByText(t("run.stop_failed"));
+  // The stop reads the view; it can be asked again once that is in.
+  assert.equal(stop().disabled, true);
+  await app.viewsRead();
+  await waitFor(() => assert.equal(stop().disabled, false));
 });
